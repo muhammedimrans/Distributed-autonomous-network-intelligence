@@ -1,0 +1,539 @@
+//! Release 9 — Node installation framework.
+//! Implements `zero node install --type guard|mix|exit`
+#![allow(dead_code)]
+#![allow(clippy::should_implement_trait)]
+
+use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const NODE_TOML_PATH: &str = "~/.zero_protocol/node.toml";
+pub const SYSTEMD_UNIT_DIR: &str = "/etc/systemd/system";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeRole {
+    Guard,
+    Mix,
+    Exit,
+}
+
+impl NodeRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NodeRole::Guard => "guard",
+            NodeRole::Mix => "mix",
+            NodeRole::Exit => "exit",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "guard" => Some(NodeRole::Guard),
+            "mix" => Some(NodeRole::Mix),
+            "exit" => Some(NodeRole::Exit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeIdentity {
+    pub signing_pk: String, // hex-encoded Ed25519 verifying key
+    pub signing_sk: String, // hex-encoded Ed25519 signing key (seed)
+    /// Hex-encoded ML-DSA-65 verifying key (1952 B). Empty on pre-dual-sign configs.
+    #[serde(default)]
+    pub ml_dsa65_pk: String,
+    /// Hex-encoded ML-DSA-65 seed (32 B), optionally key_protect-wrapped.
+    /// Empty on pre-dual-sign configs.
+    #[serde(default)]
+    pub ml_dsa65_sk: String,
+    pub x25519_pk: String, // hex-encoded X25519 public key
+    pub x25519_sk: String, // hex-encoded X25519 secret key
+    pub role: NodeRole,
+    pub bind_addr: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NodeConfig {
+    pub identity: NodeIdentity,
+    pub admission_token: Option<String>,
+    pub dir_url: String,
+    pub log_level: String,
+}
+
+/// F9: wrap a raw secret key with `key_protect::protect` for the on-disk
+/// node.toml, the same way runtime node_<port>.key files are wrapped. Falls
+/// back to plaintext bytes if no protection mechanism is available (no
+/// ZERO_KEY_PASSPHRASE on Unix, DPAPI unavailable) -- matches the existing
+/// fallback behavior of the runtime key files rather than failing install.
+fn protect_or_plaintext(raw: &[u8; 32]) -> Vec<u8> {
+    match crate::key_protect::protect(raw) {
+        Some(protected) => protected,
+        None => {
+            eprintln!(
+                "[install] WARNING: no key protection available (set ZERO_KEY_PASSPHRASE); \
+                 writing node.toml secrets in plaintext"
+            );
+            raw.to_vec()
+        }
+    }
+}
+
+/// F9: dual-accept decode for a node.toml secret-key hex field. `is_protected`
+/// only checks a 4-byte magic prefix, not length, so a genuine protected blob
+/// (always >=61 bytes: 4B magic + 1B method + 16B salt + 24B nonce + 16B tag
+/// minimum) can never be mistaken for a 32-byte plaintext key by length --
+/// but a 32-byte plaintext key could in principle (2^-32 odds) start with the
+/// magic bytes. So: always attempt unprotect first, and fall back to treating
+/// the decoded bytes as a raw plaintext key on ANY failure (wrong/missing
+/// passphrase, not protected, or that vanishing false-positive case) -- this
+/// is what lets existing deployed guard/mix1/mix2/exit nodes keep working
+/// without re-provisioning.
+pub fn decode_node_secret_key_hex(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hex_str).ok()?;
+    if let Some(raw) = crate::key_protect::unprotect(&bytes) {
+        return raw.try_into().ok();
+    }
+    bytes.try_into().ok()
+}
+
+/// Generate a fresh node identity (Ed25519 + ML-DSA-65 + X25519 keypairs).
+pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
+    use rand::rngs::OsRng;
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_pk = signing_key.verifying_key().to_bytes();
+    let signing_sk = signing_key.to_bytes();
+
+    // Dual-sign identity: ML-DSA-65 alongside Ed25519 (architecture §5.3).
+    let ml = crate::crypto::ml_dsa65_generate_keypair();
+
+    let x25519_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let x25519_pk = x25519_dalek::PublicKey::from(&x25519_sk);
+
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    NodeIdentity {
+        signing_pk: hex::encode(signing_pk),
+        signing_sk: hex::encode(protect_or_plaintext(&signing_sk)),
+        ml_dsa65_pk: hex::encode(&ml.verifying_key),
+        ml_dsa65_sk: hex::encode(protect_or_plaintext(&ml.seed)),
+        x25519_pk: hex::encode(x25519_pk.to_bytes()),
+        x25519_sk: hex::encode(protect_or_plaintext(&x25519_sk.to_bytes())),
+        role,
+        bind_addr,
+        created_at,
+    }
+}
+
+/// Validate a bind address using the existing validate_announce_addr logic.
+pub fn validate_bind_addr(addr: &str) -> Result<(), String> {
+    crate::zero_dns::validate_announce_addr(addr).map_err(|e| e.to_string())
+}
+
+/// Return the config directory path.
+pub fn config_dir() -> PathBuf {
+    dirs_next::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".zero_protocol")
+}
+
+/// Write node.toml to ~/.zero_protocol/node.toml
+pub fn write_node_config(config: &NodeConfig) -> std::io::Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("node.toml");
+    let toml_str =
+        toml::to_string_pretty(config).map_err(|e| std::io::Error::other(e.to_string()))?;
+    std::fs::write(&path, toml_str)?;
+    eprintln!("[install] node config written to {}", path.display());
+    Ok(())
+}
+
+/// Generate a hardened systemd service unit file content for the node.
+pub fn generate_systemd_unit(role: &NodeRole, bind_addr: &str) -> String {
+    let role_str = role.as_str();
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/zero"))
+        .display()
+        .to_string();
+    format!(
+        "[Unit]\n\
+        Description=Zero Protocol {role} node\n\
+        After=network-online.target\n\
+        Wants=network-online.target\n\
+        \n\
+        [Service]\n\
+        ExecStart={exe} node {bind_addr} --type {role}\n\
+        Restart=on-failure\n\
+        RestartSec=5s\n\
+        RestartLimitIntervalSec=60s\n\
+        StartLimitBurst=5\n\
+        TimeoutStopSec=30\n\
+        KillMode=mixed\n\
+        User=zero\n\
+        MemoryMax=512M\n\
+        LimitNOFILE=65536\n\
+        EnvironmentFile=-/etc/zero_protocol/env\n\
+        \n\
+        [Install]\n\
+        WantedBy=multi-user.target\n",
+        role = role_str,
+        exe = exe,
+        bind_addr = bind_addr,
+    )
+}
+
+/// Enable the systemd service unit so it starts on reboot.
+///
+/// Runs `systemctl daemon-reload` then `systemctl enable zero-<role>.service`.
+/// No-ops on non-Linux. Returns Ok(()) if enable succeeds or is already enabled.
+pub fn enable_systemd_unit(_role: &NodeRole) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let unit_name = format!("zero-{}.service", _role.as_str());
+
+        let reload = std::process::Command::new("systemctl")
+            .args(["daemon-reload"])
+            .output()
+            .map_err(|e| format!("failed to run systemctl daemon-reload: {}", e))?;
+        if !reload.status.success() {
+            return Err(format!(
+                "systemctl daemon-reload failed: {}",
+                String::from_utf8_lossy(&reload.stderr)
+            ));
+        }
+
+        let enable = std::process::Command::new("systemctl")
+            .args(["enable", &unit_name])
+            .output()
+            .map_err(|e| format!("failed to run systemctl enable: {}", e))?;
+        if !enable.status.success() {
+            return Err(format!(
+                "systemctl enable {} failed: {}",
+                unit_name,
+                String::from_utf8_lossy(&enable.stderr)
+            ));
+        }
+
+        eprintln!("[install] systemctl enable {} — OK", unit_name);
+        return Ok(());
+    }
+
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+/// Enable timer units (backup, doctor, metrics) so they run on reboot.
+fn enable_timer_units() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("systemctl")
+            .args(["daemon-reload"])
+            .output();
+        for name in &["backup", "doctor", "metrics"] {
+            let unit = format!("zero-{}.timer", name);
+            let _ = std::process::Command::new("systemctl")
+                .args(["enable", &unit])
+                .output();
+        }
+    }
+}
+
+/// Write the systemd unit file. On non-Linux systems returns a "simulated" path
+/// (writes to config dir instead of /etc/systemd/system).
+pub fn write_systemd_unit(role: &NodeRole, content: &str) -> Result<PathBuf, String> {
+    let filename = format!("zero-{}.service", role.as_str());
+
+    #[cfg(target_os = "linux")]
+    {
+        let path = PathBuf::from(SYSTEMD_UNIT_DIR).join(&filename);
+        if let Err(e) = std::fs::write(&path, content) {
+            return Err(format!(
+                "failed to write systemd unit to {}: {}",
+                path.display(),
+                e
+            ));
+        }
+        return Ok(path);
+    }
+
+    // Non-Linux: write to config dir instead
+    #[allow(unreachable_code)]
+    {
+        let path = config_dir().join(&filename);
+        std::fs::write(&path, content).map_err(|e| format!("failed to write unit file: {}", e))?;
+        Ok(path)
+    }
+}
+
+/// Print a formatted installation summary.
+pub fn print_install_summary(
+    identity: &NodeIdentity,
+    config_path: &std::path::Path,
+    unit_path: Option<&std::path::Path>,
+    service_enabled: bool,
+) {
+    println!("\n+--------------------------------------------------------------+");
+    println!("|         Zero Protocol Node Installation Complete             |");
+    println!("+--------------------------------------------------------------+");
+    println!();
+    println!("  Role       : {}", identity.role.as_str());
+    println!("  Bind       : {}", identity.bind_addr);
+    println!("  Ed25519 PK : {}...", &identity.signing_pk[..16.min(identity.signing_pk.len())]);
+    if identity.ml_dsa65_pk.len() >= 16 {
+        println!(
+            "  ML-DSA-65  : {}... ({} hex chars)",
+            &identity.ml_dsa65_pk[..16],
+            identity.ml_dsa65_pk.len()
+        );
+    }
+    println!("  X25519 PK  : {}...", &identity.x25519_pk[..16.min(identity.x25519_pk.len())]);
+    println!("  Config     : {}", config_path.display());
+    if let Some(unit) = unit_path {
+        let enabled_label = if service_enabled {
+            "enabled (starts on reboot)"
+        } else {
+            "written (not enabled)"
+        };
+        println!("  SystemD    : {} — {}", unit.display(), enabled_label);
+    }
+    println!();
+    println!("  Next steps:");
+    println!("    1. zero node start              -- start the node");
+    println!("    2. zero admission add <token>   -- add admission token");
+    println!("    3. zero node status             -- verify DHT registration");
+    if !service_enabled {
+        println!(
+            "    NOTE: run 'systemctl enable zero-{}.service' to enable on reboot",
+            identity.role.as_str()
+        );
+    }
+    println!();
+}
+
+// ── Systemd Timer Units (R15-4) ───────────────────────────────────────────────
+
+/// Generate a daily backup timer + service unit pair.
+///
+/// Returns `(timer_unit_content, service_unit_content)`.
+pub fn generate_backup_timer() -> (String, String) {
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/zero"))
+        .display()
+        .to_string();
+    let timer = "[Unit]\n\
+        Description=Zero Protocol daily backup\n\
+        \n\
+        [Timer]\n\
+        OnCalendar=daily\n\
+        Persistent=true\n\
+        \n\
+        [Install]\n\
+        WantedBy=timers.target\n"
+        .to_string();
+    let service = format!(
+        "[Unit]\n\
+        Description=Zero Protocol backup (oneshot)\n\
+        \n\
+        [Service]\n\
+        Type=oneshot\n\
+        ExecStart={exe} backup\n",
+        exe = exe,
+    );
+    (timer, service)
+}
+
+/// Generate an hourly doctor-check timer + service unit pair.
+pub fn generate_doctor_timer() -> (String, String) {
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/zero"))
+        .display()
+        .to_string();
+    let timer = "[Unit]\n\
+        Description=Zero Protocol hourly health check\n\
+        \n\
+        [Timer]\n\
+        OnCalendar=hourly\n\
+        Persistent=true\n\
+        \n\
+        [Install]\n\
+        WantedBy=timers.target\n"
+        .to_string();
+    let service = format!(
+        "[Unit]\n\
+        Description=Zero Protocol doctor (oneshot)\n\
+        \n\
+        [Service]\n\
+        Type=oneshot\n\
+        ExecStart={exe} doctor\n",
+        exe = exe,
+    );
+    (timer, service)
+}
+
+/// Generate a 15-minute metrics timer + service unit pair.
+pub fn generate_metrics_timer() -> (String, String) {
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/zero"))
+        .display()
+        .to_string();
+    let timer = "[Unit]\n\
+        Description=Zero Protocol metrics collection\n\
+        \n\
+        [Timer]\n\
+        OnCalendar=*:0/15\n\
+        Persistent=true\n\
+        \n\
+        [Install]\n\
+        WantedBy=timers.target\n"
+        .to_string();
+    let service = format!(
+        "[Unit]\n\
+        Description=Zero Protocol metrics (oneshot)\n\
+        \n\
+        [Service]\n\
+        Type=oneshot\n\
+        ExecStart={exe} metrics\n",
+        exe = exe,
+    );
+    (timer, service)
+}
+
+/// Write a timer + service unit pair to disk.
+///
+/// On Linux: writes to `SYSTEMD_UNIT_DIR/zero-<name>.timer` and `.service`.
+/// On other platforms: writes to `config_dir()` (same pattern as write_systemd_unit).
+///
+/// Returns the path of the timer file.
+pub fn write_timer_units(name: &str, timer: &str, service: &str) -> Result<PathBuf, String> {
+    let timer_filename = format!("zero-{}.timer", name);
+    let service_filename = format!("zero-{}.service", name);
+
+    #[cfg(target_os = "linux")]
+    {
+        let timer_path = PathBuf::from(SYSTEMD_UNIT_DIR).join(&timer_filename);
+        let service_path = PathBuf::from(SYSTEMD_UNIT_DIR).join(&service_filename);
+        std::fs::write(&timer_path, timer)
+            .map_err(|e| format!("failed to write timer unit: {}", e))?;
+        std::fs::write(&service_path, service)
+            .map_err(|e| format!("failed to write service unit: {}", e))?;
+        return Ok(timer_path);
+    }
+
+    #[allow(unreachable_code)]
+    {
+        let timer_path = config_dir().join(&timer_filename);
+        let service_path = config_dir().join(&service_filename);
+        std::fs::write(&timer_path, timer)
+            .map_err(|e| format!("failed to write timer unit: {}", e))?;
+        std::fs::write(&service_path, service)
+            .map_err(|e| format!("failed to write service unit: {}", e))?;
+        Ok(timer_path)
+    }
+}
+
+/// Top-level install workflow. Returns (identity, config_path).
+pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, PathBuf), String> {
+    // 1. Validate bind address
+    validate_bind_addr(bind_addr)
+        .map_err(|e| format!("invalid bind address '{}': {}", bind_addr, e))?;
+
+    // 2. Generate identity
+    let identity = generate_identity(role.clone(), bind_addr.to_string());
+
+    // 3. Build config
+    let config = NodeConfig {
+        identity: NodeIdentity {
+            signing_pk: identity.signing_pk.clone(),
+            signing_sk: identity.signing_sk.clone(),
+            ml_dsa65_pk: identity.ml_dsa65_pk.clone(),
+            ml_dsa65_sk: identity.ml_dsa65_sk.clone(),
+            x25519_pk: identity.x25519_pk.clone(),
+            x25519_sk: identity.x25519_sk.clone(),
+            role: role.clone(),
+            bind_addr: bind_addr.to_string(),
+            created_at: identity.created_at,
+        },
+        admission_token: None,
+        dir_url: "https://dir.zero.network".to_string(),
+        log_level: "info".to_string(),
+    };
+
+    // 4. Write config
+    write_node_config(&config).map_err(|e| format!("failed to write node config: {}", e))?;
+
+    let config_path = config_dir().join("node.toml");
+
+    // 5. Generate and write systemd unit
+    let unit_content = generate_systemd_unit(&role, bind_addr);
+    let unit_path = write_systemd_unit(&role, &unit_content).ok();
+
+    // 6. Enable the service unit so it starts on reboot (best-effort)
+    let service_enabled = enable_systemd_unit(&role).is_ok();
+
+    // 7. Write timer units (best-effort — ignore errors so install succeeds on non-Linux)
+    let (backup_timer, backup_svc) = generate_backup_timer();
+    let _ = write_timer_units("backup", &backup_timer, &backup_svc);
+    let (doctor_timer, doctor_svc) = generate_doctor_timer();
+    let _ = write_timer_units("doctor", &doctor_timer, &doctor_svc);
+    let (metrics_timer, metrics_svc) = generate_metrics_timer();
+    let _ = write_timer_units("metrics", &metrics_timer, &metrics_svc);
+    enable_timer_units();
+
+    // 8. Print summary
+    print_install_summary(
+        &identity,
+        &config_path,
+        unit_path.as_deref(),
+        service_enabled,
+    );
+
+    Ok((identity, config_path))
+}
+
+/// Offline node self-registration validation.
+///
+/// Checks that the node has a valid identity (node.toml) and passes admission
+/// configuration. Returns `NodeRegistrationStatus` without making any network calls.
+pub fn register_node_offline_check() -> crate::bootstrap_registry::NodeRegistrationStatus {
+    let dir = config_dir();
+    let node_toml = dir.join("node.toml");
+
+    // 1. Identity check
+    let identity_valid = if node_toml.exists() {
+        match std::fs::read_to_string(&node_toml) {
+            Ok(s) => toml::from_str::<NodeConfig>(&s).is_ok(),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    if !identity_valid {
+        return crate::bootstrap_registry::NodeRegistrationStatus::fail(
+            "node.toml missing or corrupt — run: zero node install",
+        );
+    }
+
+    // 2. Admission check (not required but noted)
+    let admission_cfg = crate::admission::AdmissionConfig::load();
+    let admission_valid = !admission_cfg.enabled || !admission_cfg.allowed_tokens.is_empty();
+
+    if !admission_valid {
+        return crate::bootstrap_registry::NodeRegistrationStatus {
+            success: false,
+            identity_valid: true,
+            admission_valid: false,
+            detail: "admission is enabled but no tokens configured — run: zero admission add"
+                .to_string(),
+        };
+    }
+
+    crate::bootstrap_registry::NodeRegistrationStatus::ok(
+        "identity valid, admission configured — ready to register",
+    )
+}

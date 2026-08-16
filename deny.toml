@@ -1,0 +1,55 @@
+# cargo-deny configuration — cargo-deny 0.19.x (v2 config format)
+# Run: cargo deny check
+
+[graph]
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-pc-windows-msvc" },
+]
+
+# ── Advisories ───────────────────────────────────────────────────────────────
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# vulnerability = "deny" removed in v2 — vulnerabilities are denied by default
+# Suppress unmaintained/unsound scope checks; cargo-audit is the advisory gate
+# and known cases are tracked in NEXTPLAN.md
+unmaintained = "none"
+unsound = "none"
+ignore = []
+
+# ── Licenses ─────────────────────────────────────────────────────────────────
+[licenses]
+version = 2
+# Only these SPDX identifiers are permitted; anything else is denied
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "OpenSSL",
+    "WTFPL",
+    "CDLA-Permissive-2.0",
+]
+
+# ── Bans ─────────────────────────────────────────────────────────────────────
+[bans]
+# Warn on multiple versions of the same crate (noise during deps upgrades)
+multiple-versions = "warn"
+# Deny wildcard dependencies
+wildcards = "deny"
+# Known acceptable duplicates (transitive deps that haven't converged yet)
+skip = [
+    # { name = "example", version = "=1.0.0" },
+]
+
+# ── Sources ──────────────────────────────────────────────────────────────────
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

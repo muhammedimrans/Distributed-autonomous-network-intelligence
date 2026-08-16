@@ -1,0 +1,333 @@
+% ============================================================================
+%  Zero Protocol — bibliography
+%  Regenerated for the updated paper (branch windows-native). Superset of the
+%  original references.bib, with additions for the subsystems the earlier paper
+%  did not cover (DHT/Kademlia, decentralized naming, PQ signatures, obfs,
+%  Argon2, STUN, SOCKS5, Sybil).
+% ============================================================================
+
+% ── Mix networks, onion routing, Sphinx ─────────────────────────────────────
+
+@inproceedings{sphinx2009,
+  author    = {George Danezis and Ian Goldberg},
+  title     = {{Sphinx: A Compact and Provably Secure Mix Format}},
+  booktitle = {Proceedings of the 30th IEEE Symposium on Security and Privacy (S\&P)},
+  year      = {2009},
+  pages     = {269--282},
+  publisher = {IEEE},
+  address   = {Oakland, CA},
+  doi       = {10.1109/SP.2009.15}
+}
+
+@inproceedings{tor2004,
+  author    = {Roger Dingledine and Nick Mathewson and Paul Syverson},
+  title     = {{Tor: The Second-Generation Onion Router}},
+  booktitle = {Proceedings of the 13th USENIX Security Symposium},
+  year      = {2004},
+  pages     = {303--320},
+  publisher = {USENIX Association},
+  address   = {San Diego, CA}
+}
+
+@inproceedings{chaum1981,
+  author    = {David L. Chaum},
+  title     = {{Untraceable Electronic Mail, Return Addresses, and Digital Pseudonyms}},
+  booktitle = {Communications of the ACM},
+  year      = {1981},
+  volume    = {24},
+  number    = {2},
+  pages     = {84--90},
+  doi       = {10.1145/358549.358563}
+}
+
+% ── Poisson mixing and modern mixnets ───────────────────────────────────────
+
+@inproceedings{loopix2017,
+  author    = {Ania Piotrowska and Jamie Hayes and Tariq Elahi and
+               Sebastian Meiser and George Danezis},
+  title     = {{The Loopix Anonymity System}},
+  booktitle = {Proceedings of the 26th USENIX Security Symposium},
+  year      = {2017},
+  pages     = {1199--1216},
+  publisher = {USENIX Association},
+  address   = {Vancouver, BC, Canada}
+}
+
+@article{nym2020,
+  author    = {Claudia Diaz and Harry Halpin and Aggelos Kiayias},
+  title     = {{The Nym Network: The Next Generation of Privacy Infrastructure}},
+  journal   = {Nym Technologies -- Whitepaper},
+  year      = {2021}
+}
+
+@inproceedings{kwon2020xrd,
+  author    = {Albert Kwon and David Lu and Srinivas Devadas},
+  title     = {{XRD: Scalable Messaging System with Cryptographic Privacy}},
+  booktitle = {17th USENIX Symposium on Networked Systems Design and Implementation (NSDI)},
+  year      = {2020},
+  pages     = {759--776},
+  publisher = {USENIX Association}
+}
+
+@inproceedings{kwon2017riposte,
+  author    = {Henry Corrigan-Gibbs and Dan Boneh and David Mazi\`{e}res},
+  title     = {{Riposte: An Anonymous Messaging System Handling Millions of Users}},
+  booktitle = {Proceedings of the 36th IEEE Symposium on Security and Privacy (S\&P)},
+  year      = {2015},
+  pages     = {321--338},
+  publisher = {IEEE},
+  doi       = {10.1109/SP.2015.27}
+}
+
+% ── Traffic analysis and attacks ────────────────────────────────────────────
+
+@inproceedings{murdoch2005,
+  author    = {Steven J. Murdoch and George Danezis},
+  title     = {{Low-Cost Traffic Analysis of Tor}},
+  booktitle = {Proceedings of the 26th IEEE Symposium on Security and Privacy (S\&P)},
+  year      = {2005},
+  pages     = {183--195},
+  publisher = {IEEE},
+  doi       = {10.1109/SP.2005.12}
+}
+
+@inproceedings{shmatikov2006,
+  author    = {Vitaly Shmatikov and Ming-Hsiu Wang},
+  title     = {{Timing Analysis in Low-Latency Mix Networks: Attacks and Defenses}},
+  booktitle = {European Symposium on Research in Computer Security (ESORICS)},
+  year      = {2006},
+  pages     = {18--33},
+  publisher = {Springer},
+  series    = {LNCS},
+  volume    = {4189}
+}
+
+@inproceedings{danezis2003statistical,
+  author    = {George Danezis},
+  title     = {{Statistical Disclosure Attacks: Traffic Confirmation in Open Environments}},
+  booktitle = {Security and Privacy in the Age of Uncertainty (SEC)},
+  year      = {2003},
+  pages     = {421--426},
+  publisher = {Springer}
+}
+
+@inproceedings{overlier2006,
+  author    = {Lasse Overlier and Paul Syverson},
+  title     = {{Locating Hidden Servers}},
+  booktitle = {Proceedings of the 27th IEEE Symposium on Security and Privacy (S\&P)},
+  year      = {2006},
+  pages     = {100--114},
+  publisher = {IEEE},
+  doi       = {10.1109/SP.2006.24}
+}
+
+@inproceedings{vanguards2018,
+  author    = {Mike Perry and Roger Dingledine},
+  title     = {{Vanguards: A Defense Against Guard Discovery Attacks}},
+  booktitle = {7th Workshop on Hot Topics in Privacy Enhancing Technologies (HotPETs)},
+  year      = {2018}
+}
+
+@inproceedings{sybil2002,
+  author    = {John R. Douceur},
+  title     = {{The Sybil Attack}},
+  booktitle = {Peer-to-Peer Systems: First International Workshop (IPTPS)},
+  year      = {2002},
+  pages     = {251--260},
+  publisher = {Springer},
+  doi       = {10.1007/3-540-45748-8_24}
+}
+
+% ── DHT and decentralized naming ────────────────────────────────────────────
+
+@inproceedings{kademlia2002,
+  author    = {Petar Maymounkov and David Mazi\`{e}res},
+  title     = {{Kademlia: A Peer-to-Peer Information System Based on the XOR Metric}},
+  booktitle = {Peer-to-Peer Systems: First International Workshop (IPTPS)},
+  year      = {2002},
+  pages     = {53--65},
+  publisher = {Springer},
+  doi       = {10.1007/3-540-45748-8_5}
+}
+
+@inproceedings{gns2014,
+  author    = {Matthias Wachs and Martin Schanzenbach and Christian Grothoff},
+  title     = {{A Censorship-Resistant, Privacy-Enhancing and Fully Decentralized
+               Name System (GNS)}},
+  booktitle = {Cryptology and Network Security (CANS)},
+  year      = {2014},
+  pages     = {127--142},
+  publisher = {Springer},
+  series    = {LNCS},
+  volume    = {8813},
+  doi       = {10.1007/978-3-319-12280-9_9}
+}
+
+% ── Post-quantum cryptography ───────────────────────────────────────────────
+
+@techreport{fips203,
+  author      = {{National Institute of Standards and Technology}},
+  title       = {{FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard}},
+  institution = {NIST},
+  year        = {2024},
+  type        = {Federal Information Processing Standard},
+  number      = {203},
+  address     = {Gaithersburg, MD},
+  doi         = {10.6028/NIST.FIPS.203}
+}
+
+@techreport{fips204,
+  author      = {{National Institute of Standards and Technology}},
+  title       = {{FIPS 204: Module-Lattice-Based Digital Signature Standard (ML-DSA)}},
+  institution = {NIST},
+  year        = {2024},
+  type        = {Federal Information Processing Standard},
+  number      = {204},
+  address     = {Gaithersburg, MD},
+  doi         = {10.6028/NIST.FIPS.204}
+}
+
+@inproceedings{kyber2020,
+  author    = {Roberto Avanzi and Joppe Bos and L{\'e}o Ducas and Eike Kiltz and
+               Tancr{\`e}de Lepoint and Vadim Lyubashevsky and John M. Schanck and
+               Peter Schwabe and Gregor Seiler and Damien Stehl{\'e}},
+  title     = {{CRYSTALS-Kyber Algorithm Specifications and Supporting Documentation}},
+  note      = {NIST PQC Round 3 Submission},
+  year      = {2021},
+  url       = {https://pq-crystals.org/kyber/}
+}
+
+@article{pqcrypto2017,
+  author  = {Daniel J. Bernstein and Tanja Lange},
+  title   = {Post-quantum cryptography},
+  journal = {Nature},
+  year    = {2017},
+  volume  = {549},
+  pages   = {188--194},
+  doi     = {10.1038/nature23461}
+}
+
+% ── Classical primitives ────────────────────────────────────────────────────
+
+@inproceedings{curve25519,
+  author    = {Daniel J. Bernstein},
+  title     = {{Curve25519: New Diffie-Hellman Speed Records}},
+  booktitle = {Public Key Cryptography -- PKC 2006},
+  year      = {2006},
+  pages     = {207--228},
+  publisher = {Springer},
+  series    = {LNCS},
+  volume    = {3958},
+  doi       = {10.1007/11745853_14}
+}
+
+@techreport{rfc7748,
+  author      = {Adam Langley and Mike Hamburg and Sean Turner},
+  title       = {{Elliptic Curves for Security}},
+  institution = {IETF},
+  year        = {2016},
+  type        = {Request for Comments},
+  number      = {7748},
+  doi         = {10.17487/RFC7748}
+}
+
+@techreport{rfc8439,
+  author      = {Yoav Nir and Adam Langley},
+  title       = {{ChaCha20 and Poly1305 for IETF Protocols}},
+  institution = {IETF},
+  year        = {2018},
+  type        = {Request for Comments},
+  number      = {8439},
+  doi         = {10.17487/RFC8439}
+}
+
+@inproceedings{blake2,
+  author    = {Jean-Philippe Aumasson and Samuel Neves and Zooko Wilcox-O'Hearn
+               and Christian Winnerlein},
+  title     = {{BLAKE2: Simpler, Smaller, Fast as MD5}},
+  booktitle = {Applied Cryptography and Network Security (ACNS)},
+  year      = {2013},
+  pages     = {119--135},
+  publisher = {Springer},
+  series    = {LNCS},
+  volume    = {7954},
+  doi       = {10.1007/978-3-642-38980-1_8}
+}
+
+@techreport{rfc7693,
+  author      = {Markku-Juhani O. Saarinen and Jean-Philippe Aumasson},
+  title       = {{The BLAKE2 Cryptographic Hash and Message Authentication Code (MAC)}},
+  institution = {IETF},
+  year        = {2015},
+  type        = {Request for Comments},
+  number      = {7693},
+  doi         = {10.17487/RFC7693}
+}
+
+@techreport{rfc9106,
+  author      = {Alex Biryukov and Daniel Dinu and Dmitry Khovratovich and Simon Josefsson},
+  title       = {{Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications}},
+  institution = {IETF},
+  year        = {2021},
+  type        = {Request for Comments},
+  number      = {9106},
+  doi         = {10.17487/RFC9106}
+}
+
+@techreport{hkdf2010,
+  author      = {Hugo Krawczyk and Pasi Eronen},
+  title       = {{HMAC-based Extract-and-Expand Key Derivation Function (HKDF)}},
+  institution = {IETF},
+  year        = {2010},
+  type        = {Request for Comments},
+  number      = {5869}
+}
+
+% ── Transport, TLS, and network plumbing ────────────────────────────────────
+
+@techreport{rfc8446,
+  author      = {Eric Rescorla},
+  title       = {{The Transport Layer Security (TLS) Protocol Version 1.3}},
+  institution = {IETF},
+  year        = {2018},
+  type        = {Request for Comments},
+  number      = {8446},
+  doi         = {10.17487/RFC8446}
+}
+
+@misc{wireguard2017,
+  author    = {Jason A. Donenfeld},
+  title     = {{WireGuard: Next Generation Kernel Network Tunnel}},
+  booktitle = {Proceedings of the Network and Distributed System Security Symposium (NDSS)},
+  year      = {2017},
+  publisher = {Internet Society}
+}
+
+@techreport{rfc5389,
+  author      = {Jonathan Rosenberg and Rohan Mahy and Philip Matthews and Dan Wing},
+  title       = {{Session Traversal Utilities for NAT (STUN)}},
+  institution = {IETF},
+  year        = {2008},
+  type        = {Request for Comments},
+  number      = {5389},
+  doi         = {10.17487/RFC5389}
+}
+
+@techreport{rfc1928,
+  author      = {Marcus Leech and Matt Ganis and Ying-Da Lee and Ron Kuris and
+                 David Koblas and LaMont Jones},
+  title       = {{SOCKS Protocol Version 5}},
+  institution = {IETF},
+  year        = {1996},
+  type        = {Request for Comments},
+  number      = {1928},
+  doi         = {10.17487/RFC1928}
+}
+
+@misc{obfs4,
+  author = {Yawning Angel},
+  title  = {{obfs4: The obfourscator}},
+  year   = {2014},
+  note   = {Tor pluggable transport specification},
+  url    = {https://gitlab.com/yawning/obfs4}
+}

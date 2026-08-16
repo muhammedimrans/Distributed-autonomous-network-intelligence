@@ -1,0 +1,26 @@
+{
+  "_spec": "spec/handshake.md \u00a76",
+  "_note": "IKM is 64 bytes of os.urandom. The real protocol's IKM is 96 bytes (SS_ec 64B \u2016 SS_pq 32B, per spec \u00a76) \u2014 this vector tests HKDF-Expand and the INFO()/label derivation chain starting from MS, not the SS_ec/SS_pq concatenation step, which HKDF-Extract's variable-length IKM handling makes irrelevant to this vector's actual purpose. TH is echoed from spec/vectors/transcript.json (network_id=1 entry) so the KDF vector chains from the transcript vector.",
+  "TH": "baa0ff34651616f91aabf34754d77df3f91d002c846635c941d03b4544426488",
+  "IKM": "83efa1c64cc2942619012f3d4770efff77f75d719d66efcea7f73cd9043bf9447bce1eb039bc85136005ca5fc450939cad6706bbc484e100e64f38a8cbf6f5a6",
+  "MS": "5ed8580f87530c78c5ad15c506b70ebe6a29c968ccccae452fbe4b08477e07d81275ca4402fd3b090e0cc295851880e964c106268f269abd53d056ffeb3aa4e0",
+  "hop_index": 0,
+  "epoch": 0,
+  "derived": {
+    "auth": "22c04f20a408fbba7ceb0b442d1cfc5a0ca81500ebbb171e9211206c1fe399c7",
+    "fwd": "41f92dd5afd65edd7183d428a90b89b29a2e6b23eff8f1225966ba07cb7a8b35",
+    "bwd": "93dcf0758b9f22a0d4ec20047642f6443deb1caf6d43de049a3a187ad2c5b079",
+    "hdr": "2280ef4b601a36509325f6a55c95e32c40d72ba218d3bba6fa7f6f1eb4aa90a7",
+    "replay": "771ed04a25643e8207c446df5f8b03ffcca97c12d884de000e1b4165ea99dde9",
+    "keepalive": "0485a69cf8067ed10fe9fe8b7782ff8a0f62eea226d8a26a89e16ebde8fed8d8",
+    "e2e": "bd05875125dc79d64577968de59d476387d4a7fd41ab8cb574f23af4fff5487a",
+    "pad": "40cf68d174964d162eb76451ee92089e361b50fb314434cf06118da3f8f4ace4",
+    "loop": "69e9624934592c18151ddd6968f7c1663fc5116a6b649783c9867de6bd7ffd99",
+    "ratchet": "dca47599dae0b5f45074930eb498ca612f99efdecd04b25c7f9c7ed7c22b8c25"
+  },
+  "cross_hop_proof": {
+    "_note": "fwd label recomputed at hop_index=1, all other inputs identical to the main entry above. Values MUST differ (spec \u00a76 no-collision guarantee).",
+    "hop_index": 1,
+    "fwd@hop_index=1": "76bdd33996477d75c6b86ce07a7f246739685b2c7738eee307b02b7e5863c335"
+  }
+}

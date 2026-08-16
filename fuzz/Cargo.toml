@@ -1,0 +1,65 @@
+# Fuzzing workspace for Zero Protocol.
+#
+# Deliberately NOT a member of the parent workspace: cargo-fuzz requires a nightly
+# toolchain, and making the main build depend on nightly would be a regression in
+# buildability for every contributor.
+#
+# Usage:
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run sphinx_process -- -max_total_time=300
+#
+# Addresses blocker B-4 and technical debt TD-03: the repository carries 318 `unwrap()`
+# calls and `sphinx.rs` alone has 30 asserts, 9 `panic!` and 16 `expect` on a
+# network-reachable path. Fuzzing is the technique that finds this class and it has
+# never been run.
+
+[package]
+name = "zero_protocol-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.zero_protocol]
+path = ".."
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "sphinx_process"
+path = "fuzz_targets/sphinx_process.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "packet_parse"
+path = "fuzz_targets/packet_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ip_packet_parse"
+path = "fuzz_targets/ip_packet_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "morphing_unwrap"
+path = "fuzz_targets/morphing_unwrap.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "replay_window"
+path = "fuzz_targets/replay_window.rs"
+test = false
+doc = false

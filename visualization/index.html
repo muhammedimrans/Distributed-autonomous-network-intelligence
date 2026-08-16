@@ -1,0 +1,2641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Zero Protocol — Private Internet Infrastructure</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
+<style>
+:root{
+  --bg:#020b18;--bg2:#060f1f;--bg3:#0a1628;
+  --panel:rgba(6,15,31,0.88);
+  --border:rgba(56,189,248,0.12);--border-h:rgba(56,189,248,0.35);
+  --accent:#38bdf8;--accent2:#818cf8;--accent3:#34d399;--accent4:#a78bfa;
+  --warn:#fbbf24;--danger:#f87171;
+  --text:#e2e8f0;--text2:#94a3b8;--muted:#475569;
+  --glass:rgba(56,189,248,0.04);--glass2:rgba(255,255,255,0.02);
+  --glow-b:0 0 30px rgba(56,189,248,0.25),0 0 80px rgba(56,189,248,0.08);
+  --glow-p:0 0 30px rgba(129,140,248,0.25),0 0 80px rgba(129,140,248,0.08);
+  --glow-g:0 0 20px rgba(52,211,153,0.3);
+}
+*{margin:0;padding:0;box-sizing:border-box;}
+html{scroll-behavior:smooth;}
+body{background:var(--bg);color:var(--text);font-family:'SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;overflow-x:hidden;min-height:100vh;}
+
+/* ── LOADING ── */
+#loading{position:fixed;inset:0;z-index:9999;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2rem;}
+.ld-logo{font-size:2.2rem;font-weight:800;letter-spacing:.15em;background:linear-gradient(135deg,#fff 20%,var(--accent));-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.ld-text{font-family:'SF Mono',Consolas,monospace;font-size:.82rem;color:var(--accent3);height:1.2em;}
+.ld-bar{width:280px;height:2px;background:rgba(56,189,248,.15);border-radius:2px;overflow:hidden;}
+.ld-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:2px;transition:width .12s ease;}
+
+/* ── NAV ── */
+nav{position:fixed;top:0;left:0;right:0;z-index:1000;height:60px;display:flex;align-items:center;padding:0 2rem;gap:2rem;background:rgba(2,11,24,0.85);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border-bottom:1px solid rgba(56,189,248,0.08);}
+.nav-logo{font-size:1rem;font-weight:800;letter-spacing:.12em;background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;white-space:nowrap;flex-shrink:0;}
+.nav-links{display:flex;gap:.2rem;overflow-x:auto;scrollbar-width:none;flex:1;}
+.nav-links::-webkit-scrollbar{display:none;}
+.nav-btn{padding:.38rem .82rem;border-radius:100px;border:none;background:transparent;color:var(--muted);cursor:pointer;font-size:.78rem;font-weight:500;white-space:nowrap;transition:all .2s;letter-spacing:.02em;}
+.nav-btn:hover{color:var(--text);}
+.nav-btn.active{background:rgba(56,189,248,.1);color:var(--accent);border:1px solid rgba(56,189,248,.2);}
+.nav-status{display:flex;align-items:center;gap:.5rem;font-size:.72rem;color:var(--accent3);white-space:nowrap;flex-shrink:0;font-family:'SF Mono',monospace;}
+.pulse-dot{width:6px;height:6px;border-radius:50%;background:var(--accent3);animation:pulse-a 2s infinite;}
+@keyframes pulse-a{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(52,211,153,.5);}50%{opacity:.7;box-shadow:0 0 0 6px rgba(52,211,153,0);}}
+
+/* ── SECTIONS ── */
+.section{padding:80px 2.5rem 4rem;display:none;}
+.section.active{display:block;}
+.sec-title{font-size:2.4rem;font-weight:800;line-height:1.1;margin-bottom:.5rem;background:linear-gradient(135deg,#fff 30%,var(--accent));-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.sec-sub{color:var(--text2);margin-bottom:2.5rem;font-size:.95rem;line-height:1.6;max-width:680px;}
+
+/* ── HERO ── */
+#hero{display:flex !important;flex-direction:column;align-items:center;justify-content:center;text-align:center;overflow:hidden;padding:0 2rem;position:relative;min-height:100vh;}
+#hero-canvas{position:absolute;inset:0;width:100%;height:100%;opacity:.9;}
+.hero-content{position:relative;z-index:2;display:flex;flex-direction:column;align-items:center;gap:0;}
+.hero-badge{display:inline-flex;align-items:center;gap:.5rem;padding:.35rem 1.1rem;border-radius:100px;border:1px solid rgba(56,189,248,.3);background:rgba(56,189,248,.07);font-size:.75rem;color:var(--accent);letter-spacing:.06em;margin-bottom:1.8rem;backdrop-filter:blur(10px);}
+.hero-badge::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent3);animation:pulse-a 2s infinite;}
+.hero-title{font-size:clamp(3rem,7vw,6.5rem);font-weight:900;line-height:1;letter-spacing:-.02em;margin-bottom:1rem;background:linear-gradient(135deg,#ffffff 0%,#a5d8ff 50%,var(--accent2) 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.hero-sub{font-size:clamp(1rem,2vw,1.25rem);color:var(--text2);max-width:560px;margin-bottom:2.5rem;line-height:1.6;}
+.hero-cta{display:flex;gap:1rem;justify-content:center;flex-wrap:wrap;margin-bottom:3.5rem;}
+.btn{padding:.8rem 2rem;border-radius:10px;font-size:.9rem;cursor:pointer;font-weight:600;transition:all .25s;border:none;letter-spacing:.02em;}
+.btn-primary{background:var(--accent);color:#020b18;box-shadow:0 0 0 0 rgba(56,189,248,0);}
+.btn-primary:hover{transform:translateY(-2px);box-shadow:var(--glow-b);}
+.btn-ghost{background:rgba(255,255,255,.04);color:var(--text);border:1px solid rgba(255,255,255,.12);}
+.btn-ghost:hover{border-color:var(--accent);color:var(--accent);transform:translateY(-2px);}
+.hero-stats{display:flex;gap:2.5rem;justify-content:center;flex-wrap:wrap;}
+.hstat{text-align:center;backdrop-filter:blur(10px);padding:1rem 1.5rem;border-radius:12px;background:rgba(255,255,255,.03);border:1px solid rgba(56,189,248,.1);}
+.hstat-val{font-size:1.6rem;font-weight:700;color:#fff;font-variant-numeric:tabular-nums;}
+.hstat-lbl{font-size:.68rem;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-top:.3rem;}
+
+/* ── GLASS CARD ── */
+.card{background:rgba(255,255,255,.025);border:1px solid var(--border);border-radius:16px;padding:1.75rem;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);transition:border-color .3s,box-shadow .3s;box-shadow:inset 0 1px 0 rgba(255,255,255,.05);}
+.card:hover{border-color:var(--border-h);box-shadow:var(--glow-b),inset 0 1px 0 rgba(255,255,255,.05);}
+.card-title{font-size:.82rem;font-weight:600;color:var(--accent);letter-spacing:.06em;text-transform:uppercase;margin-bottom:1.1rem;}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:1.25rem;}
+@media(max-width:900px){.grid2,.grid3{grid-template-columns:1fr;}}
+
+/* ── TERMINAL ── */
+.terminal{background:#010b17;border:1px solid rgba(52,211,153,.2);border-radius:12px;padding:1.5rem;font-family:'SF Mono',Consolas,monospace;font-size:.8rem;min-height:320px;overflow:hidden;position:relative;}
+.terminal::before{content:'● ● ●';position:absolute;top:.75rem;left:1rem;font-size:.6rem;color:var(--muted);letter-spacing:.3em;}
+.term-line{color:var(--accent3);margin:.18rem 0;opacity:0;transform:translateX(-6px);transition:all .28s;line-height:1.5;}
+.term-line.show{opacity:1;transform:none;}
+.term-ok{color:var(--accent3);}
+.term-warn{color:var(--warn);}
+.term-info{color:var(--accent);}
+.term-dim{color:var(--muted);}
+.start-btn{margin-top:1rem;padding:.65rem 1.6rem;background:linear-gradient(135deg,var(--accent3),#059669);color:#010b17;border:none;border-radius:8px;cursor:pointer;font-weight:700;font-size:.85rem;transition:all .2s;letter-spacing:.03em;}
+.start-btn:hover{transform:translateY(-1px);box-shadow:var(--glow-g);}
+
+/* ── NODE CANVAS ── */
+#node-canvas{width:100%;height:420px;border-radius:14px;border:1px solid var(--border);display:block;background:#010d1a;}
+.node-table{width:100%;border-collapse:collapse;font-size:.82rem;margin-top:1.5rem;}
+.node-table th{color:var(--muted);text-align:left;padding:.6rem .9rem;border-bottom:1px solid var(--border);font-weight:500;text-transform:uppercase;font-size:.7rem;letter-spacing:.08em;}
+.node-table td{padding:.6rem .9rem;border-bottom:1px solid rgba(56,189,248,.05);}
+.node-table tr:hover td{background:var(--glass);}
+.badge{display:inline-block;padding:.2rem .65rem;border-radius:100px;font-size:.7rem;font-weight:600;}
+.badge-guard{background:rgba(56,189,248,.12);color:var(--accent);}
+.badge-mix{background:rgba(129,140,248,.12);color:var(--accent2);}
+.badge-exit{background:rgba(52,211,153,.12);color:var(--accent3);}
+.badge-online{background:rgba(52,211,153,.1);color:var(--accent3);}
+
+/* ── AUTH ── */
+.seq-msg{display:flex;align-items:center;gap:.5rem;margin:.45rem 0;opacity:0;transform:translateY(5px);transition:all .35s;}
+.seq-msg.show{opacity:1;transform:none;}
+.seq-arrow{height:2px;flex:1;background:linear-gradient(90deg,var(--accent),var(--accent2));position:relative;}
+.seq-arrow::after{content:'▶';position:absolute;right:-8px;top:-7px;color:var(--accent2);font-size:.65rem;}
+.seq-label{font-size:.72rem;color:var(--text);background:rgba(6,15,31,.9);padding:.2rem .55rem;border-radius:4px;white-space:nowrap;border:1px solid rgba(56,189,248,.1);}
+.kdf-tree{background:#010d1a;border-radius:10px;padding:1.5rem;font-family:'SF Mono',Consolas,monospace;font-size:.78rem;line-height:2.1;border:1px solid rgba(56,189,248,.1);}
+
+/* ── CIRCUIT ── */
+.circuit-tabs{display:flex;gap:.5rem;margin-bottom:1.5rem;flex-wrap:wrap;}
+.ctab{padding:.45rem 1.1rem;border-radius:100px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;font-size:.8rem;transition:all .2s;}
+.ctab.active{background:rgba(56,189,248,.08);border-color:rgba(56,189,248,.4);color:var(--accent);}
+.ctab:hover:not(.active){color:var(--text);}
+.circuit-vis{background:#010d1a;border-radius:12px;padding:2rem;position:relative;overflow:hidden;}
+#circuit-svg{width:100%;height:190px;}
+.circuit-desc{margin-top:1.2rem;font-size:.85rem;color:var(--text2);line-height:1.8;}
+.circuit-desc strong{color:var(--accent);}
+
+/* ── PACKET ── */
+.packet-vis{background:#010d1a;border-radius:10px;padding:1.5rem;overflow-x:auto;}
+.packet-row{display:flex;height:54px;border-radius:8px;overflow:hidden;margin-bottom:.6rem;min-width:620px;gap:2px;}
+.pkt-field{display:flex;align-items:center;justify-content:center;font-size:.7rem;font-weight:700;cursor:pointer;transition:all .2s;position:relative;flex-shrink:0;border-radius:4px;}
+.pkt-field:hover{filter:brightness(1.3);z-index:2;transform:scaleY(1.08);}
+.pkt-field .tt{position:absolute;bottom:115%;left:50%;transform:translateX(-50%);background:#0f1e35;border:1px solid var(--border);padding:.5rem .8rem;border-radius:8px;font-size:.7rem;white-space:nowrap;pointer-events:none;opacity:0;transition:opacity .2s;z-index:10;}
+.pkt-field:hover .tt{opacity:1;}
+.f-ver{background:#1d4ed8;color:#fff;width:2%;}
+.f-alpha{background:#7c3aed;color:#fff;width:5%;}
+.f-gamma{background:#0e7490;color:#fff;width:5%;}
+.f-beta{background:#065f46;color:#fff;width:19%;}
+.f-pay{background:#92400e;color:#fff;width:64%;}
+.f-mac{background:#7f1d1d;color:#fff;width:5%;}
+.f-pqcts{background:#4c1d95;color:#fff;}
+.field-info{margin-top:1rem;padding:1.1rem;background:rgba(56,189,248,.04);border:1px solid rgba(56,189,248,.12);border-radius:10px;font-size:.83rem;display:none;}
+.field-info.show{display:block;}
+.fi-name{font-weight:700;color:var(--accent);margin-bottom:.4rem;}
+.fi-detail{color:var(--text2);line-height:1.7;}
+
+/* ── FLOW ── */
+#flow-canvas{width:100%;height:460px;border-radius:14px;background:#010d1a;border:1px solid var(--border);display:block;}
+.flow-controls{display:flex;gap:.75rem;margin-top:1.1rem;flex-wrap:wrap;}
+.flow-btn{padding:.45rem 1.1rem;border-radius:100px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;font-size:.8rem;transition:all .2s;}
+.flow-btn:hover,.flow-btn.active{background:rgba(56,189,248,.08);color:var(--accent);border-color:rgba(56,189,248,.35);}
+
+/* ── THREAT ── */
+.threat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:1rem;margin-bottom:1.5rem;}
+.threat-card{background:rgba(255,255,255,.02);border:1px solid var(--border);border-left:3px solid var(--border);border-radius:12px;padding:1.25rem;cursor:pointer;transition:all .25s;}
+.threat-card:hover{border-left-color:var(--accent);transform:translateY(-2px);box-shadow:var(--glow-b);}
+.threat-card.selected{border-left-color:var(--danger);background:rgba(248,113,113,.04);}
+.threat-id{font-size:.7rem;color:var(--muted);font-family:monospace;margin-bottom:.35rem;letter-spacing:.06em;}
+.threat-name{font-size:.9rem;font-weight:600;margin-bottom:.5rem;color:var(--text);}
+.threat-risk{font-size:.7rem;padding:.2rem .65rem;border-radius:100px;display:inline-block;font-weight:600;}
+.risk-critical{background:rgba(248,113,113,.15);color:#f87171;}
+.risk-high{background:rgba(251,191,36,.15);color:#fbbf24;}
+.risk-medium{background:rgba(56,189,248,.15);color:var(--accent);}
+.risk-low{background:rgba(52,211,153,.15);color:var(--accent3);}
+.threat-detail{padding:1.75rem;background:rgba(255,255,255,.02);border:1px solid var(--border);border-radius:14px;}
+.threat-detail h3{color:var(--danger);margin-bottom:1.2rem;font-size:1.1rem;}
+.detail-row{display:flex;gap:1rem;margin:.6rem 0;font-size:.84rem;}
+.detail-lbl{color:var(--muted);width:130px;flex-shrink:0;}
+.detail-val{color:var(--text2);line-height:1.6;}
+.attack-sim-btn{padding:.65rem 1.6rem;background:linear-gradient(135deg,var(--danger),#dc2626);color:#fff;border:none;border-radius:8px;cursor:pointer;font-weight:600;font-size:.85rem;margin-top:1.2rem;transition:all .2s;}
+.attack-sim-btn:hover{transform:translateY(-1px);box-shadow:0 0 20px rgba(248,113,113,.3);}
+.attack-log{background:#010b17;border-radius:8px;padding:1rem;font-family:'SF Mono',Consolas,monospace;font-size:.77rem;max-height:200px;overflow-y:auto;margin-top:.9rem;border:1px solid rgba(248,113,113,.15);}
+.alog-ok{color:var(--accent3);}
+.alog-warn{color:var(--warn);}
+.alog-block{color:var(--danger);}
+
+/* ── CRYPTO ── */
+.crypto-table{width:100%;border-collapse:collapse;font-size:.82rem;}
+.crypto-table th{color:var(--muted);text-align:left;padding:.65rem .9rem;border-bottom:1px solid var(--border);font-weight:500;font-size:.72rem;text-transform:uppercase;letter-spacing:.07em;}
+.crypto-table td{padding:.6rem .9rem;border-bottom:1px solid rgba(56,189,248,.05);}
+.crypto-table tr:hover td{background:var(--glass);}
+code{font-family:'SF Mono',Consolas,monospace;font-size:.8em;background:rgba(56,189,248,.09);padding:.1em .38em;border-radius:4px;color:var(--accent);}
+.finding-closed{color:var(--accent3);}
+.finding-open{color:var(--danger);}
+.findings-list{font-size:.8rem;line-height:2.2;}
+
+/* ── DASHBOARD ── */
+.metric-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:1rem;margin-bottom:1.5rem;}
+.metric-card{background:rgba(255,255,255,.025);border:1px solid var(--border);border-radius:14px;padding:1.5rem;transition:all .3s;}
+.metric-card:hover{border-color:var(--border-h);box-shadow:var(--glow-b);}
+.metric-val{font-size:2rem;font-weight:700;color:#fff;font-variant-numeric:tabular-nums;line-height:1;}
+.metric-lbl{font-size:.72rem;color:var(--muted);margin-top:.35rem;text-transform:uppercase;letter-spacing:.06em;}
+.metric-delta{font-size:.72rem;margin-top:.6rem;color:var(--accent3);}
+.progress-bar{background:rgba(56,189,248,.08);border-radius:100px;height:4px;margin-top:.75rem;overflow:hidden;}
+.progress-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:100px;transition:width 1.2s ease;}
+.live-log{background:#010b17;border-radius:10px;padding:1rem;font-family:'SF Mono',Consolas,monospace;font-size:.76rem;height:240px;overflow-y:auto;border:1px solid rgba(56,189,248,.1);}
+.log-line{margin:.1rem 0;line-height:1.6;}
+.syscheck{display:flex;justify-content:space-between;align-items:center;padding:.35rem 0;border-bottom:1px solid rgba(56,189,248,.05);font-size:.8rem;}
+
+/* ── GLOBE SECTION ── */
+#globe-section-canvas{width:100%;height:520px;border-radius:14px;border:1px solid var(--border);display:block;background:#010d1a;cursor:grab;}
+#globe-section-canvas:active{cursor:grabbing;}
+.globe-legend{display:flex;gap:1.5rem;flex-wrap:wrap;margin-top:1rem;}
+.legend-item{display:flex;align-items:center;gap:.5rem;font-size:.8rem;color:var(--text2);}
+.legend-dot{width:9px;height:9px;border-radius:50%;flex-shrink:0;}
+
+/* ── SCROLLBAR ── */
+::-webkit-scrollbar{width:4px;height:4px;}
+::-webkit-scrollbar-track{background:transparent;}
+::-webkit-scrollbar-thumb{background:rgba(56,189,248,.2);border-radius:2px;}
+
+/* ── SUBSYSTEM LIST ── */
+.subsys-item{display:flex;justify-content:space-between;align-items:center;padding:.4rem 0;border-bottom:1px solid rgba(56,189,248,.06);font-size:.8rem;}
+
+/* ── VIDEO THEATER & CINEMATIC 3D MOTION STUDIO ── */
+.video-theater{background:radial-gradient(ellipse at top,#03152d 0%,#01060f 100%);border:1px solid rgba(56,189,248,0.3);border-radius:20px;overflow:hidden;box-shadow:0 30px 100px rgba(0,0,0,0.9),0 0 60px rgba(56,189,248,0.12);position:relative;margin-bottom:2.5rem;}
+.video-topbar{display:flex;justify-content:space-between;align-items:center;padding:.9rem 1.6rem;background:rgba(2,10,24,0.95);border-bottom:1px solid rgba(56,189,248,0.15);font-size:.82rem;backdrop-filter:blur(20px);}
+.video-top-left{display:flex;align-items:center;gap:1rem;}
+.video-rec-dot{width:10px;height:10px;border-radius:50%;background:#ef4444;box-shadow:0 0 14px #ef4444;animation:pulse-a 1.2s infinite;}
+.video-scene-tag{background:linear-gradient(90deg,rgba(56,189,248,0.18),rgba(129,140,248,0.18));color:#fff;padding:.3rem .9rem;border-radius:100px;font-size:.74rem;font-weight:700;letter-spacing:.06em;border:1px solid rgba(56,189,248,0.35);box-shadow:0 0 15px rgba(56,189,248,0.15);}
+.video-top-right{display:flex;align-items:center;gap:1rem;font-family:'SF Mono',monospace;font-size:.75rem;color:var(--text2);}
+.video-badge-pq{background:rgba(167,139,250,0.18);color:#d8b4fe;padding:.25rem .7rem;border-radius:6px;border:1px solid rgba(167,139,248,0.4);font-size:.7rem;font-weight:700;}
+
+.video-viewport{position:relative;width:100%;height:580px;background:#00040a;overflow:hidden;cursor:crosshair;}
+#video-canvas-3d{width:100%;height:100%;display:block;position:absolute;inset:0;z-index:1;}
+#video-canvas-2d{width:100%;height:100%;display:block;position:absolute;inset:0;z-index:2;pointer-events:none;}
+
+/* Cinematic Letterbox & Camera Framing */
+.cinema-matte-top{position:absolute;top:0;left:0;right:0;height:24px;background:linear-gradient(180deg,#000 60%,transparent);z-index:10;pointer-events:none;}
+.cinema-matte-bot{position:absolute;bottom:0;left:0;right:0;height:24px;background:linear-gradient(0deg,#000 60%,transparent);z-index:10;pointer-events:none;}
+.cinema-crosshair{position:absolute;width:24px;height:24px;border:1px solid rgba(56,189,248,0.3);z-index:11;pointer-events:none;}
+.cinema-ch-tl{top:32px;left:32px;border-right:none;border-bottom:none;}
+.cinema-ch-tr{top:32px;right:32px;border-left:none;border-bottom:none;}
+.cinema-ch-bl{bottom:32px;left:32px;border-right:none;border-top:none;}
+.cinema-ch-br{bottom:32px;right:32px;border-left:none;border-top:none;}
+
+/* Big Play Overlay */
+.video-big-play-scrim{position:absolute;inset:0;background:rgba(1,6,15,0.7);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);z-index:30;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1.5rem;transition:all .35s ease;cursor:pointer;}
+.video-big-play-scrim.hidden{opacity:0;pointer-events:none;transform:scale(1.05);}
+.v-big-play-btn{width:88px;height:88px;border-radius:50%;background:linear-gradient(135deg,#38bdf8,#818cf8);color:#020b18;display:flex;align-items:center;justify-content:center;font-size:2.2rem;box-shadow:0 0 50px rgba(56,189,248,0.6),0 0 100px rgba(129,140,248,0.3);transition:all .3s ease;border:2px solid rgba(255,255,255,0.8);}
+.v-big-play-btn:hover{transform:scale(1.1);box-shadow:0 0 70px rgba(56,189,248,0.9);}
+.v-big-play-title{font-size:1.6rem;font-weight:800;letter-spacing:.08em;color:#fff;text-shadow:0 0 20px rgba(56,189,248,0.5);text-align:center;}
+.v-big-play-sub{font-size:.9rem;color:var(--text2);max-width:500px;text-align:center;line-height:1.5;}
+
+/* In-Video Cinematic Subtitles HUD */
+.video-hud-subtitles{position:absolute;bottom:36px;left:50%;transform:translateX(-50%);width:92%;max-width:880px;background:rgba(2,11,26,0.88);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid rgba(56,189,248,0.3);border-radius:14px;padding:1.1rem 1.8rem;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.8),0 0 30px rgba(56,189,248,0.1);z-index:20;pointer-events:none;transition:all .3s ease;}
+.hud-sub-title{font-size:1.1rem;font-weight:800;color:#fff;margin-bottom:.35rem;letter-spacing:.02em;background:linear-gradient(135deg,#ffffff 0%,var(--accent) 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.hud-sub-desc{font-size:.9rem;color:#cbd5e1;line-height:1.55;font-family:system-ui,-apple-system,sans-serif;}
+
+/* Live Telemetry & Optics HUD */
+.video-hud-telemetry{position:absolute;top:32px;right:32px;background:rgba(2,11,26,0.88);backdrop-filter:blur(16px);border:1px solid rgba(56,189,248,0.25);border-radius:12px;padding:.85rem 1.2rem;font-family:'SF Mono',monospace;font-size:.74rem;display:flex;flex-direction:column;gap:.4rem;z-index:20;pointer-events:none;box-shadow:0 10px 30px rgba(0,0,0,0.6);}
+.v-tel-row{display:flex;justify-content:space-between;gap:1.4rem;}
+.v-tel-k{color:var(--muted);font-weight:600;}
+.v-tel-v{color:var(--accent);font-weight:700;}
+
+.video-hud-optics{position:absolute;top:32px;left:32px;background:rgba(2,11,26,0.85);backdrop-filter:blur(16px);border:1px solid rgba(129,140,248,0.25);border-radius:10px;padding:.6rem 1rem;font-family:'SF Mono',monospace;font-size:.7rem;color:var(--text2);z-index:20;pointer-events:none;display:flex;gap:1rem;}
+
+/* X-Ray Card */
+.video-xray-card{position:absolute;bottom:130px;left:32px;background:rgba(2,11,26,0.95);backdrop-filter:blur(20px);border:1px solid rgba(129,140,248,0.4);border-radius:12px;padding:1rem 1.3rem;font-family:'SF Mono',monospace;font-size:.74rem;max-width:320px;box-shadow:0 15px 40px rgba(0,0,0,0.8);display:none;z-index:25;}
+.video-xray-card.show{display:block;}
+.xray-title{color:var(--accent2);font-weight:800;margin-bottom:.5rem;text-transform:uppercase;letter-spacing:.08em;display:flex;align-items:center;gap:.4rem;}
+.xray-byte-row{display:flex;height:18px;border-radius:4px;overflow:hidden;margin:.5rem 0 .7rem;gap:1px;}
+
+/* Video Timeline & Controls */
+.video-controls-wrap{background:rgba(3,10,22,0.98);padding:1rem 1.8rem 1.3rem;border-top:1px solid rgba(56,189,248,0.15);}
+.video-timeline-container{position:relative;width:100%;height:28px;display:flex;align-items:center;cursor:pointer;margin-bottom:.9rem;}
+.video-timeline-bg{position:relative;width:100%;height:8px;background:rgba(255,255,255,0.08);border-radius:8px;overflow:hidden;}
+.video-timeline-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--accent2),var(--accent3));border-radius:8px;transition:width .05s linear;box-shadow:0 0 15px var(--accent);}
+.video-timeline-chapters{position:absolute;inset:0;display:flex;pointer-events:none;}
+.v-chap-tick{flex:1;border-right:2px solid rgba(2,10,22,0.95);position:relative;}
+.v-chap-tick:last-child{border-right:none;}
+.video-timeline-handle{position:absolute;top:50%;left:0%;width:18px;height:18px;background:#fff;border:3px solid var(--accent);border-radius:50%;transform:translate(-50%,-50%);box-shadow:0 0 16px var(--accent);pointer-events:none;}
+
+.video-btn-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:1rem;}
+.video-btn-left{display:flex;align-items:center;gap:.7rem;}
+.v-ctrl-btn{background:rgba(255,255,255,0.05);border:1px solid rgba(56,189,248,0.22);color:var(--text);padding:.5rem .95rem;border-radius:8px;cursor:pointer;font-size:.8rem;font-weight:600;display:inline-flex;align-items:center;gap:.45rem;transition:all .2s;}
+.v-ctrl-btn:hover{background:rgba(56,189,248,0.18);border-color:var(--accent);color:var(--accent);transform:translateY(-1px);box-shadow:0 0 15px rgba(56,189,248,0.2);}
+.v-ctrl-btn.active{background:rgba(56,189,248,0.25);border-color:var(--accent);color:#fff;}
+.v-ctrl-btn.btn-play{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#020b18;font-weight:800;border:none;padding:.55rem 1.4rem;box-shadow:0 0 20px rgba(56,189,248,0.5);}
+.v-ctrl-btn.btn-play:hover{transform:translateY(-2px);box-shadow:0 0 30px rgba(56,189,248,0.8);}
+
+.video-btn-right{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;}
+.v-speed-select{background:#0a1628;border:1px solid rgba(56,189,248,0.25);color:var(--accent);padding:.45rem .7rem;border-radius:8px;font-size:.78rem;font-family:monospace;cursor:pointer;}
+.v-time-display{font-family:'SF Mono',monospace;font-size:.85rem;color:var(--text);margin:0 .6rem;font-weight:600;}
+
+/* Chapter Cards Grid */
+.chapter-cards-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.1rem;margin-top:1.5rem;}
+.chap-card{background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:14px;padding:1.3rem;cursor:pointer;transition:all .25s;position:relative;}
+.chap-card:hover{border-color:var(--accent);background:rgba(56,189,248,0.06);transform:translateY(-3px);box-shadow:var(--glow-b);}
+.chap-card.active-chap{border-color:var(--accent);background:rgba(56,189,248,0.1);box-shadow:0 0 30px rgba(56,189,248,0.25);border-width:2px;}
+.chap-num{font-size:.7rem;color:var(--accent);text-transform:uppercase;font-family:monospace;margin-bottom:.35rem;letter-spacing:.08em;font-weight:700;}
+.chap-title{font-size:.95rem;font-weight:800;color:#fff;margin-bottom:.45rem;}
+.chap-desc{font-size:.8rem;color:var(--text2);line-height:1.5;}
+.chap-time{position:absolute;top:1.3rem;right:1.3rem;font-family:monospace;font-size:.74rem;color:var(--accent3);background:rgba(52,211,153,0.12);padding:.2rem .55rem;border-radius:6px;font-weight:700;}
+
+/* Guide & Format Comparison */
+.guide-archetypes{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.2rem;margin:1.5rem 0;}
+.archetype-card{background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:12px;padding:1.4rem;}
+.arch-tag{display:inline-block;padding:.2rem .6rem;border-radius:100px;font-size:.7rem;font-weight:700;margin-bottom:.6rem;}
+
+/* UTILITY */
+@keyframes float{0%,100%{transform:translateY(0);}50%{transform:translateY(-8px);}}
+.float-anim{animation:float 4s ease-in-out infinite;}
+</style>
+</head>
+<body>
+
+<!-- LOADING SCREEN -->
+<div id="loading">
+  <div class="ld-logo">ZERO PROTOCOL</div>
+  <div class="ld-text" id="ld-text">Initializing secure context...</div>
+  <div class="ld-bar"><div class="ld-fill" id="ld-fill"></div></div>
+</div>
+
+<!-- NAV -->
+<nav id="main-nav" style="opacity:0;transform:translateY(-10px);">
+  <div class="nav-logo">ZERO<span style="opacity:.45;font-weight:400"> PROTOCOL</span></div>
+  <div class="nav-links">
+    <button class="nav-btn" onclick="showSection('video')" style="background:rgba(56,189,248,.12);color:var(--accent);border:1px solid rgba(56,189,248,.3);font-weight:600;"><span style="color:#fbbf24">▶</span> V3 Video Explainer</button>
+    <button class="nav-btn active" onclick="showSection('hero')">Overview</button>
+    <button class="nav-btn" onclick="showSection('daemon')">Daemon</button>
+    <button class="nav-btn" onclick="showSection('nodes')">Node Discovery</button>
+    <button class="nav-btn" onclick="showSection('auth')">Auth Sequence</button>
+    <button class="nav-btn" onclick="showSection('circuit')">Circuit Builder</button>
+    <button class="nav-btn" onclick="showSection('packet')">Packet Explorer</button>
+    <button class="nav-btn" onclick="showSection('flow')">Network Flow</button>
+    <button class="nav-btn" onclick="showSection('threat')">Threat Simulator</button>
+    <button class="nav-btn" onclick="showSection('crypto')">Security</button>
+    <button class="nav-btn" onclick="showSection('dashboard')">Dashboard</button>
+    <button class="nav-btn" onclick="showSection('globe')">Global Network</button>
+  </div>
+  <div class="nav-status"><div class="pulse-dot"></div>4 NODES LIVE</div>
+</nav>
+
+<!-- ─── HERO ─── -->
+<section id="hero" class="section active" style="opacity:0;">
+  <canvas id="hero-canvas"></canvas>
+  <div class="hero-content">
+    <div class="hero-badge">Pre-Alpha v0.1.0-alpha.1 &nbsp;·&nbsp; 4 Live VPS Nodes</div>
+    <h1 class="hero-title">ZERO<br>PROTOCOL</h1>
+    <p class="hero-sub">Private Internet Infrastructure for the Post-Quantum Era</p>
+    <div class="hero-cta">
+      <button class="btn btn-primary" onclick="showSection('video')">▶ Watch V3 Mechanism Video</button>
+      <button class="btn btn-ghost" onclick="showSection('nodes')">Explore Network</button>
+      <button class="btn btn-ghost" onclick="showSection('circuit')">View Architecture</button>
+    </div>
+    <div class="hero-stats">
+      <div class="hstat"><div class="hstat-val" id="s-tests">0</div><div class="hstat-lbl">Tests Passing</div></div>
+      <div class="hstat"><div class="hstat-val" id="s-cves">0</div><div class="hstat-lbl">CVEs</div></div>
+      <div class="hstat"><div class="hstat-val">ML-KEM-768</div><div class="hstat-lbl">PQ Encryption</div></div>
+      <div class="hstat"><div class="hstat-val" id="s-replay">0</div><div class="hstat-lbl">Replay Window</div></div>
+      <div class="hstat"><div class="hstat-val">1344 B</div><div class="hstat-lbl">Sphinx Cell</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ─── VIDEO EXPLAINER STUDIO ─── -->
+<section id="video" class="section">
+  <div class="sec-title" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem;">
+    <div>
+      <span>Zero Protocol v3.0 — 3D Cinematic Motion Explainer</span>
+      <div class="sec-sub" style="margin-bottom:0;margin-top:.4rem;">True 3D WebGL motion-graphic walkthrough of post-quantum handshake, 4-layer Adiantum onion routing, Poisson mixnet timing obfuscation, and egress execution.</div>
+    </div>
+    <div style="display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;">
+      <button class="v-ctrl-btn" onclick="toggleSoundtrack()" id="btn-soundtrack"><span style="color:var(--accent4)">🎵</span> OST: <span id="lbl-soundtrack" style="color:var(--accent3)">ON</span></button>
+      <button class="v-ctrl-btn" onclick="toggleSpeech()" id="btn-narrate"><span style="color:var(--accent)">🎙️</span> Voiceover: <span id="lbl-narrate" style="color:var(--muted)">OFF</span></button>
+      <button class="v-ctrl-btn" onclick="toggleAudioFx()" id="btn-sfx"><span style="color:var(--warn)">🔊</span> SFX: <span id="lbl-sfx" style="color:var(--accent3)">ON</span></button>
+      <button class="v-ctrl-btn" onclick="toggleXRay()"><span style="color:var(--accent2)">🔬</span> X-Ray Wire</button>
+      <button class="v-ctrl-btn" onclick="exportVideoClip()" id="btn-export-clip" style="background:rgba(52,211,153,0.15);border-color:rgba(52,211,153,0.4);color:var(--accent3);"><span style="color:var(--accent3)">🎥</span> Record WebM</button>
+    </div>
+  </div>
+
+  <!-- VIDEO THEATER -->
+  <div class="video-theater" id="video-theater">
+    <!-- Top Bar -->
+    <div class="video-topbar">
+      <div class="video-top-left">
+        <div class="video-rec-dot"></div>
+        <span style="font-weight:800;letter-spacing:.08em;color:#fff;">ZERO PROTOCOL CINEMA 4K ENGINE</span>
+        <span class="video-scene-tag" id="v-scene-badge">ACT 1 / 8 — THE THREAT & 1-HOP FAILURE</span>
+      </div>
+      <div class="video-top-right">
+        <span class="video-badge-pq">THREE.JS 3D WEBGL ENGINE</span>
+        <span id="v-render-status" style="color:var(--accent3);font-weight:700;">● 60 FPS ACTIVE RENDER</span>
+      </div>
+    </div>
+
+    <!-- Viewport -->
+    <div class="video-viewport" id="video-viewport">
+      <!-- 3D Three.js WebGL Canvas -->
+      <canvas id="video-canvas-3d"></canvas>
+      <!-- 2D Overlay & HUD Canvas -->
+      <canvas id="video-canvas-2d"></canvas>
+
+      <!-- Cinematic Framing Mattes -->
+      <div class="cinema-matte-top"></div>
+      <div class="cinema-matte-bot"></div>
+      <div class="cinema-crosshair cinema-ch-tl"></div>
+      <div class="cinema-crosshair cinema-ch-tr"></div>
+      <div class="cinema-crosshair cinema-ch-bl"></div>
+      <div class="cinema-crosshair cinema-ch-br"></div>
+
+      <!-- Camera Optics & Metadata HUD -->
+      <div class="video-hud-optics">
+        <span>CAM: <strong id="hud-cam-mode" style="color:var(--accent)">CINEMATIC DIRECTOR</strong></span>
+        <span>OPTIC: <strong>35mm f/1.4 T2.0</strong></span>
+        <span>SHUTTER: <strong>1/120s</strong></span>
+        <span>AUDIO: <strong id="hud-audio-meter" style="color:var(--accent3)">STEREO SYNTH 48kHz</strong></span>
+      </div>
+
+      <!-- Big Play Overlay Scrim -->
+      <div class="video-big-play-scrim" id="video-big-play" onclick="startOrTogglePlay()">
+        <div class="v-big-play-btn">▶</div>
+        <div>
+          <div class="v-big-play-title">ZERO PROTOCOL V3.0</div>
+          <div class="v-big-play-sub">Click anywhere to start the 3D cinematic mechanism & traffic motion film with spatial audio soundtrack.</div>
+        </div>
+      </div>
+
+      <!-- Subtitles HUD -->
+      <div class="video-hud-subtitles" id="video-subtitles">
+        <div class="hud-sub-title" id="hud-title">ACT 1: The Threat Model & Single-Hop VPN Failure</div>
+        <div class="hud-sub-desc" id="hud-desc">Traditional VPNs funnel all user traffic into a single server that knows your real IP and destination. Zero Protocol v3.0 breaks this link with 4-hop zero-knowledge routing.</div>
+      </div>
+
+      <!-- Live Telemetry Widget -->
+      <div class="video-hud-telemetry">
+        <div class="v-tel-row"><span class="v-tel-k">ACTIVE HOP:</span><span class="v-tel-v" id="hud-hop">CLIENT (ORIGIN)</span></div>
+        <div class="v-tel-k" style="margin-top:.2rem;">CRYPTOGRAPHIC LAYER:</div>
+        <div class="v-tel-v" id="hud-crypto" style="font-size:.7rem;">Adiantum Wide-Block [4 Layers]</div>
+        <div class="v-tel-row" style="margin-top:.2rem;"><span class="v-tel-k">WIRE GEOMETRY:</span><span class="v-tel-v" id="hud-wiresize" style="color:var(--accent3)">1320 B (CONSTANT)</span></div>
+        <div class="v-tel-row"><span class="v-tel-k">POISSON QUEUE:</span><span class="v-tel-v" id="hud-poisson" style="color:var(--warn)">λ = 0.025 (40ms)</span></div>
+      </div>
+
+      <!-- X-Ray WireCell Breakdown Overlay -->
+      <div class="video-xray-card" id="video-xray">
+        <div class="xray-title">🔬 1320B WireCell Matrix</div>
+        <div class="xray-byte-row">
+          <div style="background:#38bdf8;width:5%;" title="Version (1B)"></div>
+          <div style="background:#a78bfa;width:10%;" title="IV / Nonce (16B)"></div>
+          <div style="background:#818cf8;width:25%;" title="Encrypted Routing (256B)"></div>
+          <div style="background:#34d399;width:55%;" title="Adiantum Payload (1024B)"></div>
+          <div style="background:#f87171;width:5%;" title="Reply Tag (24B)"></div>
+        </div>
+        <div style="font-size:.72rem;color:var(--text2);line-height:1.6;">
+          <div>• <strong>Type:</strong> WireCell [0x01 DATA]</div>
+          <div>• <strong>SPRP:</strong> XChaCha12 + AES-256 + NH</div>
+          <div>• <strong>Bit-growth:</strong> 0 Bytes (Strict Constant)</div>
+          <div>• <strong>Active Key:</strong> <code id="xray-key">k_fwd_guard</code></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Controls Bar -->
+    <div class="video-controls-wrap">
+      <!-- Timeline Scrubber -->
+      <div class="video-timeline-container" id="video-timeline" onclick="seekTimeline(event)">
+        <div class="video-timeline-bg">
+          <div class="video-timeline-fill" id="v-timeline-fill"></div>
+          <div class="video-timeline-chapters">
+            <div class="v-chap-tick" title="Act 1: Threat Model"></div>
+            <div class="v-chap-tick" title="Act 2: PQ Handshake"></div>
+            <div class="v-chap-tick" title="Act 3: Adiantum Wrapping"></div>
+            <div class="v-chap-tick" title="Act 4: Transport Morphs"></div>
+            <div class="v-chap-tick" title="Act 5: Poisson Mixnet"></div>
+            <div class="v-chap-tick" title="Act 6: Safe Exit Egress"></div>
+            <div class="v-chap-tick" title="Act 7: Inbound Return"></div>
+            <div class="v-chap-tick" title="Act 8: Proof-of-Relay & AI Pay"></div>
+          </div>
+        </div>
+        <div class="video-timeline-handle" id="v-timeline-handle"></div>
+      </div>
+
+      <!-- Action Buttons -->
+      <div class="video-btn-bar">
+        <div class="video-btn-left">
+          <button class="v-ctrl-btn btn-play" id="btn-play" onclick="togglePlayPause()">▶ PLAY</button>
+          <button class="v-ctrl-btn" onclick="skipSeconds(-5)" title="Rewind 5s">⏪ 5s</button>
+          <button class="v-ctrl-btn" onclick="skipSeconds(5)" title="Forward 5s">⏩ 5s</button>
+          <button class="v-ctrl-btn" onclick="prevChapter()" title="Previous Chapter">⏮ Prev Act</button>
+          <button class="v-ctrl-btn" onclick="nextChapter()" title="Next Chapter">⏭ Next Act</button>
+          <div class="v-time-display" id="v-time-code">00:00 / 04:00</div>
+        </div>
+
+        <div class="video-btn-right">
+          <!-- Camera Mode Switcher -->
+          <select class="v-speed-select" id="v-cam-select" onchange="setCameraMode(this.value)">
+            <option value="cinematic">🎥 3D Cinematic Cam</option>
+            <option value="orbit">🔄 3D Orbit Cam</option>
+            <option value="topdown">📐 Top-Down Grid</option>
+            <option value="wireframe">🕸️ X-Ray Mesh Cam</option>
+          </select>
+
+          <!-- Chapter Selector -->
+          <select class="v-speed-select" id="v-chap-select" onchange="jumpToChapter(parseInt(this.value))">
+            <option value="0">Act 1: 1-Hop VPN Failure & Threat</option>
+            <option value="1">Act 2: Telescoping PQ Handshake</option>
+            <option value="2">Act 3: Adiantum 4-Layer Wrapping</option>
+            <option value="3">Act 4: Hop-1 Transport Adaptation</option>
+            <option value="4">Act 5: Poisson Mixing & Packet Travel</option>
+            <option value="5">Act 6: Exit Node & Safe Firewall</option>
+            <option value="6">Act 7: Inbound Return Path</option>
+            <option value="7">Act 8: Proof-of-Relay & AI Agents</option>
+          </select>
+
+          <!-- Attack Simulation Injection -->
+          <button class="v-ctrl-btn" onclick="triggerVideoAttack()" style="border-color:rgba(248,113,113,0.4);color:#f87171;" title="Simulate an adversary tampering with packet on the wire">⚡ Tamper Cell</button>
+
+          <!-- Speed -->
+          <select class="v-speed-select" id="v-speed-select" onchange="setPlaybackSpeed(parseFloat(this.value))">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1.0× Speed</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2.0×</option>
+          </select>
+
+          <!-- Fullscreen -->
+          <button class="v-ctrl-btn" onclick="toggleFullscreen()" title="Fullscreen Video Mode">⛶ Fullscreen</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CHAPTER CARDS -->
+  <div class="card" style="margin-bottom:2rem;">
+    <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;">
+      <span>Video Chapters & Cryptographic Mechanics</span>
+      <span style="font-size:.75rem;color:var(--text2);font-weight:400;">Click any act to instantly jump the video presentation</span>
+    </div>
+    <div class="chapter-cards-grid">
+      <div class="chap-card active-chap" id="cc-0" onclick="jumpToChapter(0)">
+        <div class="chap-num">Act 01 · Threat Model</div>
+        <div class="chap-time">00:00</div>
+        <div class="chap-title">The 1-Hop VPN Failure</div>
+        <div class="chap-desc">3D visualization of centralized VPN single points of failure vs Zero Protocol's distributed 4-hop zero-knowledge privacy mesh.</div>
+      </div>
+      <div class="chap-card" id="cc-1" onclick="jumpToChapter(1)">
+        <div class="chap-num">Act 02 · Cryptography</div>
+        <div class="chap-time">00:30</div>
+        <div class="chap-title">Telescoping PQ Handshake</div>
+        <div class="chap-desc">3D quantum lattice crystals performing X25519 + ML-KEM-768 key encapsulation across Guard, Relay, Mix, and Exit nodes.</div>
+      </div>
+      <div class="chap-card" id="cc-2" onclick="jumpToChapter(2)">
+        <div class="chap-num">Act 03 · Wire Framing</div>
+        <div class="chap-time">01:00</div>
+        <div class="chap-title">Adiantum 4-Layer Onion</div>
+        <div class="chap-desc">Concentric 3D geodesic energy shields wrapping a 1320B WireCell with Adiantum Wide-Block SPRP and zero bit-growth.</div>
+      </div>
+      <div class="chap-card" id="cc-3" onclick="jumpToChapter(3)">
+        <div class="chap-num">Act 04 · Anti-Censorship</div>
+        <div class="chap-time">01:30</div>
+        <div class="chap-title">Transport Adaptation</div>
+        <div class="chap-desc">Holographic 3D morphing prism adapting packets between Raw UDP, Obfs4, TLS 1.3 Mimicry, and QUIC to evade DPI firewalls.</div>
+      </div>
+      <div class="chap-card" id="cc-4" onclick="jumpToChapter(4)">
+        <div class="chap-num">Act 05 · Mixnet Core</div>
+        <div class="chap-time">02:00</div>
+        <div class="chap-title">Poisson Mixing & Shuffling</div>
+        <div class="chap-desc">3D mixing vortex holding cells in memoryless Poisson queues with Fisher-Yates batch shuffling and cover traffic streams.</div>
+      </div>
+      <div class="chap-card" id="cc-5" onclick="jumpToChapter(5)">
+        <div class="chap-num">Act 06 · Egress Defense</div>
+        <div class="chap-time">02:45</div>
+        <div class="chap-title">Exit Node & Safe Firewall</div>
+        <div class="chap-desc">3D cybernetic forcefield gateway clamping TCP MSS to 1180B and filtering SSRF / private metadata subnets before web egress.</div>
+      </div>
+      <div class="chap-card" id="cc-6" onclick="jumpToChapter(6)">
+        <div class="chap-num">Act 07 · Inbound Return</div>
+        <div class="chap-time">03:15</div>
+        <div class="chap-title">Return Path Wrapping</div>
+        <div class="chap-desc">3D reverse-flow laser stream wrapping backward encryption shields from destination web server back to the client.</div>
+      </div>
+      <div class="chap-card" id="cc-7" onclick="jumpToChapter(7)">
+        <div class="chap-num">Act 08 · Tokenomics</div>
+        <div class="chap-time">03:45</div>
+        <div class="chap-title">Proof-of-Relay & AI Agents</div>
+        <div class="chap-desc">Sublinear reward distribution vortex and RFC 9474 Blind RSA-2048 anonymous e-cash token exchange for autonomous AI agents.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIDEO DESIGN & UNDERSTANDING GUIDE -->
+  <div class="card" style="margin-bottom:2rem;">
+    <div class="card-title">Educational Guide: Which Type of Video Works Best for Understanding Zero Protocol?</div>
+    <p style="color:var(--text2);font-size:.88rem;line-height:1.7;">
+      When explaining a high-assurance post-quantum mixnet protocol like <strong>Zero Protocol v3.0</strong>, choosing the right video presentation style is critical for cognitive comprehension. Here is a breakdown of video archetypes and why our <strong>Interactive Motion-Graphic Studio</strong> is the optimal solution:
+    </p>
+
+    <div class="guide-archetypes">
+      <div class="archetype-card">
+        <span class="arch-tag" style="background:rgba(56,189,248,0.15);color:var(--accent)">★ RECOMMENDED (THIS PLAYER)</span>
+        <h4 style="color:#fff;margin-bottom:.5rem;">1. Interactive Motion-Graphic Explainer</h4>
+        <p style="color:var(--text2);font-size:.8rem;line-height:1.55;">
+          <strong>Best For:</strong> Broad understanding, technical investors, system operators, and live demonstrations.<br><br>
+          <strong>Why it Works:</strong> Combines smooth 2D/3D kinetic animations (pulsing nodes, glowing onion layers, particle streams) with synchronized telemetry, interactive timeline scrubbing, and the ability to pause and inspect exact cryptographic wire bytes.
+        </p>
+      </div>
+
+      <div class="archetype-card">
+        <span class="arch-tag" style="background:rgba(129,140,248,0.15);color:var(--accent2)">SPATIAL 3D TOPOLOGY</span>
+        <h4 style="color:#fff;margin-bottom:.5rem;">2. 3D Spatial Wireframe Globe</h4>
+        <p style="color:var(--text2);font-size:.8rem;line-height:1.55;">
+          <strong>Best For:</strong> Geographic routing, showing global WAN latency, multi-jurisdiction node isolation, and global adversary evasion.<br><br>
+          <strong>Strength:</strong> Intuitive visual of packets flying between continents; available in the "Global Network" tab of this visualizer.
+        </p>
+      </div>
+
+      <div class="archetype-card">
+        <span class="arch-tag" style="background:rgba(52,211,153,0.15);color:var(--accent3)">SECURITY BLUEPRINT</span>
+        <h4 style="color:#fff;margin-bottom:.5rem;">3. Cryptographic State Machine Blueprint</h4>
+        <p style="color:var(--text2);font-size:.8rem;line-height:1.55;">
+          <strong>Best For:</strong> Security auditors, cryptographers, and protocol engineers.<br><br>
+          <strong>Strength:</strong> Visualizes the state transitions of the 9-key KDF tree, Adiantum wide-block SPRP avalanche testing, and memoryless Poisson delay mathematics.
+        </p>
+      </div>
+
+      <div class="archetype-card">
+        <span class="arch-tag" style="background:rgba(251,191,36,0.15);color:var(--warn)">NARRATIVE WHITEBOARD</span>
+        <h4 style="color:#fff;margin-bottom:.5rem;">4. Step-by-Step Whiteboard Narrative</h4>
+        <p style="color:var(--text2);font-size:.8rem;line-height:1.55;">
+          <strong>Best For:</strong> First-time learners and non-technical stakeholders.<br><br>
+          <strong>Strength:</strong> Uses real-world analogies (e.g. Russian nesting dolls for onion peeling, a shuffling deck of cards for Poisson mixing) to build intuition without mathematical overload.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <!-- COMPLETE TRANSCRIPT & TECHNICAL PROTOCOL SCRIPT -->
+  <div class="card">
+    <div class="card-title">Full Video Narration Script & Technical Breakdown</div>
+    <div style="font-family:'SF Mono',monospace;font-size:.78rem;line-height:1.9;color:var(--text2);background:#010b17;padding:1.4rem;border-radius:10px;border:1px solid rgba(56,189,248,0.1);max-height:360px;overflow-y:auto;">
+      <div><span style="color:var(--accent)">[00:00 - ACT 1]</span> <span style="color:#fff">The Single-Hop Vulnerability:</span> "Commercial VPNs route your traffic through a single middleman. Even with 'no-log' promises, that single server sees your real client IP and every destination domain. If subpoenaed or seized, all privacy is lost. Zero Protocol v3.0 solves this by splitting routing across Guard, Relay, Mix, and Exit nodes with zero cross-hop linkability."</div>
+      <div style="margin-top:.6rem;"><span style="color:var(--accent)">[00:30 - ACT 2]</span> <span style="color:#fff">Telescoping PQ Handshake:</span> "Before sending data, the client builds a telescoping circuit. At each hop, client executes a hybrid X25519 and ML-KEM-768 post-quantum key encapsulation. Node identities are validated using Ed25519 and ML-DSA-65 signatures. 9 per-hop session keys (k_fwd, k_bwd, k_e2e_enc) are derived using BLAKE2b HKDF."</div>
+      <div style="margin-top:.6rem;"><span style="color:var(--accent)">[01:00 - ACT 3]</span> <span style="color:#fff">Adiantum 4-Layer Onion Wrapping:</span> "The client frames user data into a strict 1320-byte WireCell. Using Adiantum Wide-Block SPRP (XChaCha12 + AES-256 + NHPoly1305), the client wraps 4 concentric layers. Unlike standard block ciphers, any single-bit tampering triggers a pseudo-random avalanche across the entire cell, preventing tagging attacks without adding length overhead."</div>
+      <div style="margin-top:.6rem;"><span style="color:var(--accent)">[01:30 - ACT 4]</span> <span style="color:#fff">Hop-1 Pluggable Transport Adaptation:</span> "To evade state-level Deep Packet Inspection (DPI), the client tests 4 transport morphs in sequence: Raw UDP on port 443, Obfs4-Lite entropy scrambling, TLS 1.3 handshake mimicry, and QUIC datagram framing. Censorship middleboxes see ordinary HTTPS web traffic."</div>
+      <div style="margin-top:.6rem;"><span style="color:var(--accent)">[02:00 - ACT 5]</span> <span style="color:#fff">Multi-Hop Routing & The Poisson Mix Engine:</span> "The cell travels to Guard (peels Layer 1) → Relay (peels Layer 2) → Mix Node. In the Mix Node, cells enter an exponential Poisson delay queue (mean 40ms for L3, 200ms for L4). The node accumulates packets from multiple clients, performs a Fisher-Yates batch shuffle, and injects constant-rate dummy cover cells (200 cells/s) to defeat passive timing correlation."</div>
+      <div style="margin-top:.6rem;"><span style="color:var(--accent)">[02:45 - ACT 6]</span> <span style="color:#fff">Exit Node Egress & Safe Firewall:</span> "The Exit Node peels Layer 4, revealing the destination IP. TCP MSS is clamped to 1180 bytes to prevent fragmentation side-channels. The packet passes the Safe Egress Firewall (blocking SSRF, internal subnets, and cloud metadata 169.254.169.254) before entering the public web."</div>
+      <div style="margin-top:.6rem;"><span style="color:var(--accent)">[03:15 - ACT 7]</span> <span style="color:#fff">Inbound Return Traffic Onion Wrapping:</span> "The destination web server replies. The Exit Node encrypts the response with k_bwd_exit. Mix 2 wraps k_bwd_mix. Relay wraps k_bwd_relay. Guard wraps k_bwd_guard. The client receives the 1320-byte cell and peels all 4 layers in reverse order using its stored backward keys."</div>
+      <div style="margin-top:.6rem;"><span style="color:var(--accent)">[03:45 - ACT 8]</span> <span style="color:#fff">Proof-of-Relay Economics & AI Agent Micro-Billing:</span> "Node operators exchange bilateral signed receipts for relayed bytes, earning 50% network fees weighted by a sublinear x^0.8 curve. Autonomous AI agents purchase RFC 9474 Blind RSA-2048 tokens via Lightning or crypto escrows, redeeming unblinded credentials on Zero circuits with zero identity footprint."</div>
+    </div>
+  </div>
+</section>
+
+<!-- ─── DAEMON STARTUP ─── -->
+<section id="daemon" class="section">
+  <div class="sec-title">Daemon Startup</div>
+  <div class="sec-sub">Watch <code>zero --level 3</code> initialize all subsystems in sequence</div>
+  <div class="grid2">
+    <div>
+      <div class="terminal" id="terminal"><div style="color:var(--muted);font-size:.8rem;padding-top:1rem;">Click "Start Daemon" to simulate startup sequence...</div></div>
+      <button class="start-btn" onclick="runStartup()">▶ Start Daemon</button>
+    </div>
+    <div>
+      <div class="card" style="margin-bottom:1.25rem;">
+        <div class="card-title">Subsystem Status</div>
+        <div id="subsystem-list"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">Privacy Level</div>
+        <div style="font-size:.83rem;color:var(--text2);line-height:2;">
+          <div><strong style="color:var(--text);">L1</strong> — Raw UDP (no mixing)</div>
+          <div><strong style="color:var(--text);">L2</strong> — Obfs4-Lite XOR scrambling</div>
+          <div><strong style="color:var(--accent);">L3 ← Default</strong> — TLS 1.3 morph + 25 pkt/s cover</div>
+          <div><strong style="color:var(--text);">L4</strong> — L3 + loop traffic</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ─── NODES ─── -->
+<section id="nodes" class="section">
+  <div class="sec-title">Node Discovery</div>
+  <div class="sec-sub">4-node live network · 3-tier bootstrap cascade: peer_health.json → bootstrap.toml → hardcoded seeds</div>
+  <canvas id="node-canvas"></canvas>
+  <table class="node-table">
+    <thead><tr><th>Role</th><th>Address</th><th>Ed25519 PK (first 16 hex)</th><th>Status</th><th>Gossip Peers</th></tr></thead>
+    <tbody>
+      <tr><td><span class="badge badge-guard">Guard</span></td><td>89.167.84.13:9001</td><td><code>4a8f3c2e1b6d9a7f</code></td><td><span class="badge badge-online">ONLINE</span></td><td>3</td></tr>
+      <tr><td><span class="badge badge-mix">Mix1</span></td><td>204.168.177.167:9002</td><td><code>7e2d5c8b4a1f6e3d</code></td><td><span class="badge badge-online">ONLINE</span></td><td>3</td></tr>
+      <tr><td><span class="badge badge-mix">Mix2</span></td><td>204.168.174.147:9003</td><td><code>9c1e4b7d2a8f5c3e</code></td><td><span class="badge badge-online">ONLINE</span></td><td>2</td></tr>
+      <tr><td><span class="badge badge-exit">Exit</span></td><td>204.168.195.49:9004</td><td><code>3f6a9c2e5b8d1a7c</code></td><td><span class="badge badge-online">ONLINE</span></td><td>2</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ─── AUTH ─── -->
+<section id="auth" class="section">
+  <div class="sec-title">Authentication Sequence</div>
+  <div class="sec-sub">Hybrid X25519 + ML-KEM-768 handshake between client and guard node</div>
+  <div class="grid2">
+    <div class="card">
+      <div class="card-title">Handshake Diagram</div>
+      <div style="display:flex;justify-content:space-between;margin-bottom:1rem;font-size:.78rem;">
+        <span style="color:var(--accent);background:rgba(56,189,248,.1);padding:.3rem .8rem;border-radius:6px;border:1px solid rgba(56,189,248,.2);">Client</span>
+        <span style="color:var(--accent2);background:rgba(129,140,248,.1);padding:.3rem .8rem;border-radius:6px;border:1px solid rgba(129,140,248,.2);">Guard Node</span>
+      </div>
+      <div id="auth-seq"><div style="color:var(--muted);font-size:.82rem;text-align:center;padding:2rem;">Click Animate to visualize the handshake</div></div>
+      <button class="start-btn" onclick="runAuth()" style="margin-top:1rem;">▶ Animate Handshake</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:1.25rem;">
+      <div class="card">
+        <div class="card-title">Key Derivation (per hop)</div>
+        <div class="kdf-tree">
+<span style="color:var(--accent2)">ECDH(client_ephemeral, guard_static)</span>
+<span style="color:var(--accent2)"> + ML-KEM-768 shared secret</span>
+  │
+  ├─ <span style="color:var(--warn)">"zero-sphinx-v1-enc"  </span>→ <span style="color:var(--accent3)">k_enc</span>   [32B XChaCha20]
+  ├─ <span style="color:var(--warn)">"zero-sphinx-v1-mac"  </span>→ <span style="color:var(--accent3)">k_mac</span>   [32B BLAKE2b]
+  ├─ <span style="color:var(--warn)">"zero-sphinx-v1-blind"</span>→ <span style="color:var(--accent3)">k_blind</span> [32B EC scalar]
+  ├─ <span style="color:var(--warn)">"zero-sphinx-v1-pay"  </span>→ <span style="color:var(--accent3)">k_pay</span>   [32B payload]
+  └─ <span style="color:var(--warn)">"zero-sphinx-v1-reply"</span>→ <span style="color:var(--accent3)">k_reply</span> [32B reply MAC]</div>
+      </div>
+      <div class="card">
+        <div class="card-title">IPC Authentication</div>
+        <div style="font-size:.83rem;color:var(--text2);line-height:2;">
+          <div>Unix socket: <code>0o600</code> + <code>SO_PEERCRED</code> UID check</div>
+          <div>Windows: DPAPI-wrapped token, 8h expiry</div>
+          <div>Comparison: constant-time via <code>subtle</code> crate</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ─── CIRCUIT ─── -->
+<section id="circuit" class="section">
+  <div class="sec-title">Circuit Builder</div>
+  <div class="sec-sub">Interactive Sphinx circuit construction across all 4 privacy levels</div>
+  <div class="circuit-tabs">
+    <button class="ctab active" onclick="setCircuit(0)">L1 — Raw</button>
+    <button class="ctab" onclick="setCircuit(1)">L2 — Obfs4-Lite</button>
+    <button class="ctab" onclick="setCircuit(2)">L3 — TLS Morph</button>
+    <button class="ctab" onclick="setCircuit(3)">L4 — Loop</button>
+    <button class="ctab" onclick="setCircuit(4)">Hidden Service</button>
+    <button class="ctab" onclick="setCircuit(5)">PQ Sphinx V2</button>
+  </div>
+  <div class="card">
+    <div class="circuit-vis">
+      <svg id="circuit-svg" viewBox="0 0 900 190"></svg>
+    </div>
+    <div class="circuit-desc" id="circuit-desc"></div>
+  </div>
+</section>
+
+<!-- ─── PACKET ─── -->
+<section id="packet" class="section">
+  <div class="sec-title">Packet Format Explorer</div>
+  <div class="sec-sub">Click any field to inspect its role in the Sphinx wire format</div>
+  <div class="card" style="margin-bottom:1.5rem;">
+    <div class="card-title">Sphinx V1 — 1344 bytes wire format</div>
+    <div class="packet-vis"><div class="packet-row" id="pkt-v1"></div></div>
+    <div class="field-info" id="field-info-v1"></div>
+  </div>
+  <div class="card">
+    <div class="card-title" style="color:var(--accent4);">PQ Sphinx V2 — 4673+ bytes header</div>
+    <div class="packet-vis"><div class="packet-row" id="pkt-v2"></div></div>
+    <div class="field-info" id="field-info-v2"></div>
+  </div>
+</section>
+
+<!-- ─── FLOW ─── -->
+<section id="flow" class="section">
+  <div class="sec-title">Network Flow Animation</div>
+  <div class="sec-sub">Real-time visualization of Sphinx cell routing through the mixnet</div>
+  <canvas id="flow-canvas"></canvas>
+  <div class="flow-controls">
+    <button class="flow-btn active" onclick="setFlowMode('normal',event)">Normal Traffic</button>
+    <button class="flow-btn" onclick="setFlowMode('cover',event)">Cover Traffic</button>
+    <button class="flow-btn" onclick="setFlowMode('hs',event)">Hidden Service</button>
+    <button class="flow-btn" onclick="setFlowMode('pq',event)">PQ Sphinx V2</button>
+  </div>
+</section>
+
+<!-- ─── THREAT ─── -->
+<section id="threat" class="section">
+  <div class="sec-title">Threat Simulator</div>
+  <div class="sec-sub">Select an attack vector and simulate it against Zero Protocol's defenses in real time</div>
+  <div class="threat-grid" id="threat-grid"></div>
+  <div class="threat-detail" id="threat-detail" style="display:none;"></div>
+</section>
+
+<!-- ─── CRYPTO ─── -->
+<section id="crypto" class="section">
+  <div class="sec-title">Security Deep Dive</div>
+  <div class="sec-sub">Complete cryptographic inventory — every algorithm, every constant, sourced from src/</div>
+  <div class="grid2" style="margin-bottom:1.5rem;">
+    <div class="card">
+      <div class="card-title">Algorithm Inventory</div>
+      <table class="crypto-table">
+        <thead><tr><th>Purpose</th><th>Algorithm</th><th>Crate</th></tr></thead>
+        <tbody>
+          <tr><td>Asymmetric KEM</td><td>X25519 + ML-KEM-768</td><td><code>x25519-dalek 2.x</code></td></tr>
+          <tr><td>Post-Quantum KEM</td><td>ML-KEM-768</td><td><code>ml-kem =0.3.0-pre</code></td></tr>
+          <tr><td>AEAD</td><td>XChaCha20-Poly1305</td><td><code>chacha20poly1305</code></td></tr>
+          <tr><td>Sphinx keystream</td><td>ChaCha20 (RFC 8439)</td><td><code>chacha20 0.9</code></td></tr>
+          <tr><td>MAC / KDF</td><td>BLAKE2b-256</td><td><code>blake2 0.10</code></td></tr>
+          <tr><td>Signing</td><td>Ed25519</td><td><code>ed25519-dalek 2.x</code></td></tr>
+          <tr><td>Key-at-rest (Unix)</td><td>Argon2id + XChaCha20</td><td><code>argon2 0.5</code></td></tr>
+          <tr><td>Key-at-rest (Win)</td><td>DPAPI</td><td><code>windows-sys 0.52</code></td></tr>
+          <tr><td>Constant-time cmp</td><td>subtle</td><td><code>subtle 2.x</code></td></tr>
+          <tr><td>Hash (SBOM)</td><td>SHA-256</td><td><code>sha2 0.10</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="card-title">Security Findings Register</div>
+      <div class="findings-list">
+        <div><span class="finding-closed">✓</span> CRYPTO-01 CRITICAL — Reply MAC <code>60543ca</code></div>
+        <div><span class="finding-closed">✓</span> CRYPTO-02 HIGH — Session ownership <code>60543ca</code></div>
+        <div><span class="finding-closed">✓</span> CRYPTO-05 HIGH — Replay window 1024→65536 <code>41668c5</code></div>
+        <div><span class="finding-closed">✓</span> CRYPTO-06/07 HIGH — Key-at-rest <code>716e961</code></div>
+        <div><span class="finding-closed">✓</span> AUTH-02/03 HIGH — IPC hardening <code>4c65eb9</code></div>
+        <div><span class="finding-closed">✓</span> API-01 HIGH — 0.0.0.0→127.0.0.1 <code>2010c09</code></div>
+        <div><span class="finding-closed">✓</span> API-03 HIGH — IPv6 SSRF mask <code>2010c09</code></div>
+        <div><span class="finding-closed">✓</span> AUTH-05 MEDIUM — HTTPS enforce <code>2d2a8c0</code></div>
+        <div><span class="finding-closed">✓</span> CRYPTO-03/04 MEDIUM — ChaCha20+KDF <code>3021011</code></div>
+        <div><span class="finding-closed">✓</span> AUTH-06 MEDIUM — Descriptor replay <code>R10A</code></div>
+        <div><span class="finding-open">○</span> AUTH-04 LOW — IPC replay counter (accepted risk)</div>
+        <div><span class="finding-open">○</span> AUTH-08 LOW — DoH open resolver (accepted risk)</div>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-title">Sphinx KDF Tree (src/sphinx.rs:83-105)</div>
+    <div class="kdf-tree">
+<span style="color:var(--warn)">BLAKE2b-256(shared_secret, key="zero-sphinx-v1-enc")   </span>→ <span style="color:var(--accent3)">k_enc</span>   [32B] XChaCha20-Poly1305 header key
+<span style="color:var(--warn)">BLAKE2b-256(shared_secret, key="zero-sphinx-v1-mac")   </span>→ <span style="color:var(--accent3)">k_mac</span>   [32B] BLAKE2b native keyed MAC
+<span style="color:var(--warn)">BLAKE2b-256(shared_secret, key="zero-sphinx-v1-blind") </span>→ <span style="color:var(--accent3)">k_blind</span> [32B] EC scalar blinding factor
+<span style="color:var(--warn)">BLAKE2b-256(shared_secret, key="zero-sphinx-v1-pay")   </span>→ <span style="color:var(--accent3)">k_pay</span>   [32B] payload layer key
+<span style="color:var(--warn)">BLAKE2b-256(shared_secret, key="zero-sphinx-v1-reply") </span>→ <span style="color:var(--accent3)">k_reply</span> [32B] exit→client reply MAC key
+
+<span style="color:var(--accent2)">PQ V2 hybrid (src/pq_sphinx.rs):</span>
+<span style="color:var(--warn)">BLAKE2b("zero-pq-sphinx-v2-routing\x00" || x25519_ss || mlkem_ss) </span>→ routing_secret [32B]
+  All 5 per-hop keys derived identically from routing_secret with "zero-pq-sphinx-v2-*" labels</div>
+  </div>
+</section>
+
+<!-- ─── DASHBOARD ─── -->
+<section id="dashboard" class="section">
+  <div class="sec-title">Live Dashboard</div>
+  <div class="sec-sub">Simulated real-time metrics based on Prometheus counter definitions in src/node_monitor.rs</div>
+  <div class="metric-grid" id="metrics"></div>
+  <div class="grid2">
+    <div class="card">
+      <div class="card-title">Node Health — 17/17 Checks</div>
+      <div id="doctor-checks"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">Daemon Log</div>
+      <div class="live-log" id="live-log"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ─── GLOBE ─── -->
+<section id="globe" class="section">
+  <div class="sec-title">Global Network</div>
+  <div class="sec-sub">3D globe showing 4 live Zero Protocol nodes · drag to rotate · scroll to zoom</div>
+  <canvas id="globe-section-canvas"></canvas>
+  <div class="globe-legend">
+    <div class="legend-item"><div class="legend-dot" style="background:var(--accent)"></div>Guard (DE)</div>
+    <div class="legend-item"><div class="legend-dot" style="background:var(--accent2)"></div>Mix Nodes (US-East)</div>
+    <div class="legend-item"><div class="legend-dot" style="background:var(--accent3)"></div>Exit (US-East)</div>
+    <div class="legend-item"><div class="legend-dot" style="background:var(--warn)"></div>Active Circuit</div>
+    <div class="legend-item"><div class="legend-dot" style="background:rgba(255,255,255,.25)"></div>Cover Traffic</div>
+  </div>
+  <div class="grid3" style="margin-top:1.5rem;">
+    <div class="card"><div class="metric-val">4/4</div><div class="metric-lbl">Nodes Online</div><div class="progress-bar"><div class="progress-fill" style="width:100%"></div></div></div>
+    <div class="card"><div class="metric-val">~260ms</div><div class="metric-lbl">WAN Round-Trip</div><div class="progress-bar"><div class="progress-fill" style="width:60%"></div></div></div>
+    <div class="card"><div class="metric-val">1,034</div><div class="metric-lbl">Nonces (Guard replay)</div><div class="progress-bar"><div class="progress-fill" style="width:1.5%"></div></div></div>
+  </div>
+</section>
+
+<script>
+// ══════════════════════════════════════════════════════
+// LOADING SCREEN
+// ══════════════════════════════════════════════════════
+(function(){
+  const msgs=['Generating ephemeral keys...','Bootstrapping DHT peers...','Verifying Ed25519 consensus...','Building Sphinx circuits...','Activating cover traffic...','Zero Protocol ready.'];
+  let i=0;
+  const fill=document.getElementById('ld-fill');
+  const txt=document.getElementById('ld-text');
+  const interval=setInterval(()=>{
+    const pct=((i+1)/msgs.length)*100;
+    fill.style.width=pct+'%';
+    txt.textContent=msgs[i];
+    i++;
+    if(i>=msgs.length){
+      clearInterval(interval);
+      setTimeout(()=>{
+        const ld=document.getElementById('loading');
+        ld.style.pointerEvents='none';
+        gsap.to(ld,{opacity:0,duration:.7,onComplete:()=>{ld.style.display='none';}});
+        gsap.fromTo('#main-nav',{opacity:0,y:-10},{opacity:1,y:0,duration:.5,delay:.2});
+        gsap.fromTo('#hero',{opacity:0},{opacity:1,duration:.6,delay:.3});
+        // start hero globe
+        initHeroGlobe();
+        // animate counters
+        setTimeout(()=>{
+          animateCounter(document.getElementById('s-tests'),2294,'',2200);
+          animateCounter(document.getElementById('s-replay'),65536,'',1800);
+        },600);
+      },400);
+    }
+  },260);
+})();
+
+function animateCounter(el,target,suffix,dur){
+  if(!el)return;
+  const start=performance.now();
+  (function tick(now){
+    const p=Math.min((now-start)/dur,1);
+    const ease=1-Math.pow(1-p,3);
+    el.textContent=Math.round(target*ease).toLocaleString()+suffix;
+    if(p<1)requestAnimationFrame(tick);
+  })(performance.now());
+}
+
+// ══════════════════════════════════════════════════════
+// SECTION SWITCHING
+// ══════════════════════════════════════════════════════
+const sectionIds=['video','hero','daemon','nodes','auth','circuit','packet','flow','threat','crypto','dashboard','globe'];
+function showSection(id){
+  const prev=document.querySelector('.section.active');
+  const next=document.getElementById(id);
+  if(!next||prev===next)return;
+  // Synchronously swap sections — no async onComplete that leaves a black gap
+  prev.classList.remove('active');
+  next.classList.add('active');
+  // Reset scroll so content appears at top of new section immediately
+  window.scrollTo(0,0);
+  // Opacity-only fade (no y transform — avoids translateY pushing content off-screen)
+  gsap.fromTo(next,{opacity:0},{opacity:1,duration:.3,ease:'power1.out'});
+  document.querySelectorAll('.nav-btn').forEach((b,i)=>b.classList.toggle('active',sectionIds[i]===id));
+  if(id==='video')initVideoPlayer();
+  if(id==='nodes')initNodeMap();
+  if(id==='flow')initFlow();
+  if(id==='globe')initGlobe();
+  if(id==='dashboard')initDashboard();
+}
+
+// ══════════════════════════════════════════════════════
+// ZERO PROTOCOL V3.0 — 3D CINEMATIC MOTION STUDIO ENGINE
+// ══════════════════════════════════════════════════════
+let videoInited=false;
+let vPlaying=false;
+let vTime=0;
+const vDuration=240; // 4 minutes total (30s per act)
+let vSpeed=1;
+let vAudioFx=true;
+let vSoundtrack=true;
+let vSpeech=false;
+let vXRay=false;
+let vCamMode='cinematic'; // 'cinematic' | 'orbit' | 'topdown' | 'wireframe'
+let vAttackUntil=0;
+let vLastTimestamp=null;
+let vCanvas3D, vRenderer, vScene, vCamera;
+let vCanvas2D, vCtx2D;
+let vActGroups=[];
+let vPktBeams=[];
+let vOrbitRot={x:0.2, y:-0.3}, vTargetOrbitRot={x:0.2, y:-0.3};
+let vIsDragging=false, vDragPrev={x:0, y:0};
+
+const acts=[
+  {
+    num:1,title:'ACT 1: The Single-Hop VPN Vulnerability',
+    tag:'ACT 1 / 8 — THE THREAT & 1-HOP FAILURE',
+    hop:'CLIENT (ORIGIN)',crypto:'Plaintext vs 1-Hop VPN',wire:'Variable (Leaking)',poisson:'None (Direct)',
+    subTitle:'Act 1: The Threat Model & Single-Hop VPN Failure',
+    subDesc:'Traditional 1-hop VPNs concentrate trust into a single server that knows your real IP and destination domains. Zero Protocol v3.0 eliminates this single point of failure by distributing routing across 4 zero-knowledge hops.',
+    speech:'Commercial VPNs route all user traffic through a single middleman server. Even with no-log marketing promises, that single server sees your real client IP address and every destination target. Zero Protocol version 3 splits routing across Guard, Relay, Mix, and Exit nodes with zero cross-hop linkability.'
+  },
+  {
+    num:2,title:'ACT 2: Telescoping Hybrid PQ Handshake',
+    tag:'ACT 2 / 8 — TELESCOPING PQ HANDSHAKE',
+    hop:'CLIENT → GUARD → RELAY → MIX → EXIT',crypto:'X25519 + ML-KEM-768 + ML-DSA-65',wire:'Handshake Cells',poisson:'Negotiation State',
+    subTitle:'Act 2: Telescoping Post-Quantum Circuit Handshake',
+    subDesc:'The client builds the circuit hop-by-hop. At each node, a hybrid post-quantum key exchange (X25519 + ML-KEM-768) derives 9 per-hop session keys (k_fwd, k_bwd, k_e2e_enc) with forward secrecy against quantum computers.',
+    speech:'Before transmitting data, the client constructs a telescoping circuit. At each hop, the client performs hybrid X25519 and ML-KEM-768 post-quantum key encapsulation. Node identities are validated using Ed25519 and ML-DSA-65 signatures, deriving 9 per-hop session keys.'
+  },
+  {
+    num:3,title:'ACT 3: 1320B WireCell & Adiantum Wrapping',
+    tag:'ACT 3 / 8 — 4-LAYER ADIANTUM SPRP WRAPPING',
+    hop:'CLIENT ENCRYPTION STACK',crypto:'Adiantum Wide-Block SPRP (4 Layers)',wire:'1320 B (STRICT CONSTANT)',poisson:'Zero-Growth Layout',
+    subTitle:'Act 3: Adiantum 4-Layer Onion Encapsulation',
+    subDesc:'The client frames data into a strict 1320-byte WireCell and wraps 4 layers of Adiantum Wide-Block SPRP. Any single-bit tampering avalanches into pseudo-random noise across the entire block, preventing tagging attacks without length growth.',
+    speech:'The client frames user datagrams into a strict 1320-byte WireCell. Using Adiantum Wide-Block SPRP, composed of XChaCha12, AES-256, and NHPoly1305, the client wraps 4 concentric layers. Any bit tampering triggers a full pseudorandom avalanche across the entire cell.'
+  },
+  {
+    num:4,title:'ACT 4: Hop-1 Transport Adaptation',
+    tag:'ACT 4 / 8 — ANTI-CENSORSHIP TRANSPORT MORPHS',
+    hop:'CLIENT ➔ GUARD (HOP 1)',crypto:'Pluggable Transport Probing',wire:'1320 B + Protocol Framing',poisson:'Cover Traffic Active',
+    subTitle:'Act 4: Hop-1 Pluggable Transport Adaptation',
+    subDesc:'To bypass state-level Deep Packet Inspection (DPI), the client probes 4 transport morphs: Raw UDP:443, Obfs4 entropy scrambling, TLS 1.3 handshake mimicry, and QUIC. Traffic appears identical to normal web browsing.',
+    speech:'To bypass state-level Deep Packet Inspection firewalls, the client probes 4 transport morphs: Raw UDP on port 443, Obfs4 entropy scrambling, TLS 1.3 handshake mimicry, and QUIC. Censorship middleboxes see ordinary HTTPS web traffic.'
+  },
+  {
+    num:5,title:'ACT 5: Multi-Hop Peeling & The Poisson Mix Engine',
+    tag:'ACT 5 / 8 — POISSON MIXNET & BATCH SHUFFLE',
+    hop:'GUARD ➔ RELAY ➔ MIX ➔ EXIT',crypto:'Adiantum Per-Hop Peeling',wire:'1320 B (Constant Peeling)',poisson:'Exp(λ=0.025) Mean 40ms / 200ms',
+    subTitle:'Act 5: Multi-Hop Peeling & Poisson Mix Engine',
+    subDesc:'As the cell travels through Guard and Relay, outer layers are peeled. Inside the Mix Node, cells enter an exponential Poisson delay queue, batch-shuffled via Fisher-Yates and blended with constant dummy cover traffic to defeat timing correlation.',
+    speech:'The cell reaches Guard which peels Layer 1, then Relay which peels Layer 2. Inside the Mix Node, cells enter an exponential Poisson delay queue. The node batch-shuffles packet release order via Fisher-Yates and injects dummy cover cells to destroy timing correlation.'
+  },
+  {
+    num:6,title:'ACT 6: Exit Node Egress & Safe Firewall',
+    tag:'ACT 6 / 8 — EXIT PEEL & SAFE EGRESS FIREWALL',
+    hop:'EXIT NODE ➔ PUBLIC INTERNET',crypto:'Final Layer Peeled (Plaintext Egress)',wire:'IPv4 / IPv6 TCP/UDP Datagram',poisson:'MSS Clamped to 1180B',
+    subTitle:'Act 6: Exit Node Egress & Safe Firewall',
+    subDesc:'The Exit node peels the final Layer 4, clamps TCP MSS to 1180 bytes to eliminate packet fragmentation side-channels, verifies against the Safe Egress Firewall (blocking SSRF and private IPs), and forwards to the target destination.',
+    speech:'The Exit Node peels the final onion layer, revealing the destination address. TCP MSS is clamped to 1180 bytes to stop packet fragmentation side-channels. The packet passes the Safe Egress Firewall, filtering private subnets before public web egress.'
+  },
+  {
+    num:7,title:'ACT 7: Inbound Return Traffic Onion Wrapping',
+    tag:'ACT 7 / 8 — INBOUND RETURN ONION WRAPPING',
+    hop:'DESTINATION ➔ EXIT ➔ MIX ➔ RELAY ➔ GUARD ➔ CLIENT',crypto:'Reverse Adiantum Wrapping (k_bwd)',wire:'1320 B (Reverse Stack)',poisson:'Cover Blending',
+    subTitle:'Act 7: Inbound Return Path Onion Wrapping',
+    subDesc:'When the web server responds, the Exit Node encrypts with k_bwd_exit. Each intermediate node wraps another layer of encryption until the client unrolls all 4 layers using its stored backward keys.',
+    speech:'When the destination web server replies, the Exit Node encrypts the response with its backward key. Each intermediate node wraps another layer of encryption until the client unrolls all 4 layers in reverse order.'
+  },
+  {
+    num:8,title:'ACT 8: Proof-of-Relay & AI Agent Micro-Billing',
+    tag:'ACT 8 / 8 — PROOF-OF-RELAY & ANONYMOUS E-CASH',
+    hop:'DECENTRALIZED NODE POOL & AI CLIENTS',crypto:'RFC 9474 Blind RSA-2048 Tokens',wire:'Settlement Receipts',poisson:'50% Fee Split (x^0.8 Curve)',
+    subTitle:'Act 8: Proof-of-Relay Economics & AI Agent Payments',
+    subDesc:'Nodes exchange bilateral cryptographic receipts for relayed bytes, sharing 50% fees via a sublinear x^0.8 curve. Autonomous AI agents use RFC 9474 Blind RSA-2048 tokens for private, instant, anonymous micro-billing.',
+    speech:'Node operators exchange bilateral signed receipts for relayed bytes, earning 50% network fees weighted by a sublinear curve. Autonomous AI agents purchase RFC 9474 Blind RSA-2048 tokens for zero-knowledge, unlinkable micro-payments.'
+  }
+];
+
+// ══════════════════════════════════════════════════════
+// PROCEDURAL CYBERPUNK SOUNDTRACK & SFX ENGINE
+// ══════════════════════════════════════════════════════
+let audioCtx=null;
+let ostGain=null;
+let ostInterval=null;
+let ostStep=0;
+
+function getAudioCtx(){
+  if(!audioCtx){
+    const AudioContext=window.AudioContext||window.webkitAudioContext;
+    if(AudioContext){
+      audioCtx=new AudioContext();
+      ostGain=audioCtx.createGain();
+      ostGain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+      ostGain.connect(audioCtx.destination);
+    }
+  }
+  if(audioCtx&&audioCtx.state==='suspended')audioCtx.resume();
+  return audioCtx;
+}
+
+// Procedural Ambient Synth Soundtrack Generator
+function startSoundtrack(){
+  const ctx=getAudioCtx();
+  if(!ctx||!vSoundtrack||ostInterval)return;
+  
+  const chords=[
+    [130.81, 155.56, 196.00, 246.94], // Cm9
+    [103.83, 130.81, 155.56, 196.00], // Abmaj7
+    [87.31, 103.83, 130.81, 155.56],  // Fm9
+    [98.00, 130.81, 146.83, 196.00]   // Gsus4
+  ];
+
+  ostInterval=setInterval(()=>{
+    if(!vPlaying||!vSoundtrack)return;
+    const now=ctx.currentTime;
+    const chord=chords[Math.floor(ostStep/4)%chords.length];
+    const bassNote=chord[0]*0.5;
+    const arpNote=chord[ostStep%chord.length]*2;
+
+    // Ambient Bass Drone Pulse
+    const oscB=ctx.createOscillator();
+    const gB=ctx.createGain();
+    const filter=ctx.createBiquadFilter();
+    filter.type='lowpass';
+    filter.frequency.setValueAtTime(320+Math.sin(ostStep*0.5)*120, now);
+    oscB.type='sawtooth';
+    oscB.frequency.setValueAtTime(bassNote, now);
+    gB.gain.setValueAtTime(0.03, now);
+    gB.gain.exponentialRampToValueAtTime(0.001, now+1.1);
+    oscB.connect(filter);filter.connect(gB);gB.connect(ostGain);
+    oscB.start(now);oscB.stop(now+1.1);
+
+    // Arpeggiated Cyber Synth Bell
+    const oscA=ctx.createOscillator();
+    const gA=ctx.createGain();
+    oscA.type='sine';
+    oscA.frequency.setValueAtTime(arpNote, now);
+    gA.gain.setValueAtTime(0.025, now);
+    gA.gain.exponentialRampToValueAtTime(0.0005, now+0.45);
+    oscA.connect(gA);gA.connect(ostGain);
+    oscA.start(now);oscA.stop(now+0.45);
+
+    ostStep++;
+  }, 450);
+}
+
+function stopSoundtrack(){
+  if(ostInterval){
+    clearInterval(ostInterval);
+    ostInterval=null;
+  }
+}
+
+function toggleSoundtrack(){
+  vSoundtrack=!vSoundtrack;
+  const lbl=document.getElementById('lbl-soundtrack');
+  if(lbl){
+    lbl.textContent=vSoundtrack?'ON':'OFF';
+    lbl.style.color=vSoundtrack?'var(--accent3)':'var(--muted)';
+  }
+  if(vSoundtrack&&vPlaying)startSoundtrack();
+  else stopSoundtrack();
+}
+
+function playSfx(type){
+  if(!vAudioFx)return;
+  try{
+    const ctx=getAudioCtx();
+    if(!ctx)return;
+    const now=ctx.currentTime;
+    const osc=ctx.createOscillator();
+    const gain=ctx.createGain();
+    osc.connect(gain);gain.connect(ctx.destination);
+
+    if(type==='peel'){
+      osc.type='sine';
+      osc.frequency.setValueAtTime(420,now);
+      osc.frequency.exponentialRampToValueAtTime(1100,now+0.18);
+      gain.gain.setValueAtTime(0.08,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.22);
+      osc.start(now);osc.stop(now+0.22);
+    } else if(type==='handshake'){
+      osc.type='triangle';
+      osc.frequency.setValueAtTime(520,now);
+      osc.frequency.setValueAtTime(660,now+0.08);
+      osc.frequency.setValueAtTime(880,now+0.16);
+      gain.gain.setValueAtTime(0.06,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.3);
+      osc.start(now);osc.stop(now+0.3);
+    } else if(type==='poisson'){
+      osc.type='sine';
+      osc.frequency.setValueAtTime(320,now);
+      osc.frequency.exponentialRampToValueAtTime(780,now+0.12);
+      gain.gain.setValueAtTime(0.07,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.16);
+      osc.start(now);osc.stop(now+0.16);
+    } else if(type==='egress'){
+      osc.type='sine';
+      osc.frequency.setValueAtTime(950,now);
+      osc.frequency.exponentialRampToValueAtTime(1400,now+0.15);
+      gain.gain.setValueAtTime(0.09,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.25);
+      osc.start(now);osc.stop(now+0.25);
+    } else if(type==='tamper'){
+      osc.type='sawtooth';
+      osc.frequency.setValueAtTime(240,now);
+      osc.frequency.linearRampToValueAtTime(80,now+0.35);
+      gain.gain.setValueAtTime(0.12,now);
+      gain.gain.exponentialRampToValueAtTime(0.001,now+0.38);
+      osc.start(now);osc.stop(now+0.38);
+    }
+  }catch(e){}
+}
+
+let lastSpokenAct=-1;
+function speakAct(actIdx){
+  if(!vSpeech||!('speechSynthesis' in window))return;
+  window.speechSynthesis.cancel();
+  const act=acts[actIdx];
+  if(!act)return;
+  const ut=new SpeechSynthesisUtterance(act.speech);
+  ut.rate=1.05;ut.pitch=1.0;
+  window.speechSynthesis.speak(ut);
+}
+
+// ══════════════════════════════════════════════════════
+// THREE.JS 3D WEBGL ENGINE & SCENE GRAPH SETUP
+// ══════════════════════════════════════════════════════
+function initVideoPlayer(){
+  if(videoInited)return;
+  videoInited=true;
+  vCanvas3D=document.getElementById('video-canvas-3d');
+  vCanvas2D=document.getElementById('video-canvas-2d');
+  const viewport=document.getElementById('video-viewport');
+  if(!vCanvas3D||!vCanvas2D||!viewport||typeof THREE==='undefined')return;
+
+  vCtx2D=vCanvas2D.getContext('2d');
+
+  // Three.js Scene, Camera, Renderer
+  vScene=new THREE.Scene();
+  vScene.fog=new THREE.FogExp2(0x000612, 0.04);
+
+  const aspect=viewport.clientWidth/viewport.clientHeight||16/9;
+  vCamera=new THREE.PerspectiveCamera(45, aspect, 0.1, 1000);
+  vCamera.position.set(0, 1.8, 8.5);
+
+  vRenderer=new THREE.WebGLRenderer({
+    canvas:vCanvas3D,
+    antialias:true,
+    alpha:true,
+    preserveDrawingBuffer:true
+  });
+  vRenderer.setPixelRatio(Math.min(window.devicePixelRatio||1, 2));
+  vRenderer.setSize(viewport.clientWidth, viewport.clientHeight);
+  vRenderer.toneMapping=THREE.ACESFilmicToneMapping;
+  vRenderer.toneMappingExposure=1.2;
+
+  // Lights
+  const ambLight=new THREE.AmbientLight(0x0f2b48, 1.8);
+  vScene.add(ambLight);
+
+  const dirLight1=new THREE.DirectionalLight(0x38bdf8, 2.2);
+  dirLight1.position.set(5, 8, 5);
+  vScene.add(dirLight1);
+
+  const dirLight2=new THREE.DirectionalLight(0x818cf8, 1.8);
+  dirLight2.position.set(-5, -3, -4);
+  vScene.add(dirLight2);
+
+  // Background Cyber Grid Ground
+  const gridGeo=new THREE.PlaneGeometry(80, 80, 40, 40);
+  const gridMat=new THREE.MeshBasicMaterial({color:0x062846, wireframe:true, transparent:true, opacity:0.25});
+  const gridMesh=new THREE.Mesh(gridGeo, gridMat);
+  gridMesh.rotation.x=-Math.PI/2;
+  gridMesh.position.y=-2.5;
+  vScene.add(gridMesh);
+
+  // Background Starfield Particles
+  const starGeo=new THREE.BufferGeometry();
+  const starPos=[];
+  for(let s=0;s<600;s++){
+    starPos.push((Math.random()-0.5)*70, (Math.random()-0.5)*40, (Math.random()-0.5)*50);
+  }
+  starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+  const starMat=new THREE.PointsMaterial({color:0x38bdf8, size:0.12, transparent:true, opacity:0.6});
+  const starPoints=new THREE.Points(starGeo, starMat);
+  vScene.add(starPoints);
+
+  // Build 3D Objects for Each of the 8 Acts
+  build3DActScenes();
+
+  // Mouse & Touch Interactive Orbit Controls
+  viewport.addEventListener('mousedown',(e)=>{
+    if(e.button===0){
+      vIsDragging=true;
+      vDragPrev={x:e.clientX, y:e.clientY};
+    }
+  });
+  window.addEventListener('mousemove',(e)=>{
+    if(!vIsDragging)return;
+    const dx=e.clientX-vDragPrev.x;
+    const dy=e.clientY-vDragPrev.y;
+    vDragPrev={x:e.clientX, y:e.clientY};
+    vTargetOrbitRot.y+=dx*0.005;
+    vTargetOrbitRot.x=Math.max(-0.6, Math.min(0.8, vTargetOrbitRot.x+dy*0.005));
+  });
+  window.addEventListener('mouseup',()=>{vIsDragging=false;});
+
+  viewport.addEventListener('touchstart',(e)=>{
+    if(e.touches.length===1){
+      vIsDragging=true;
+      vDragPrev={x:e.touches[0].clientX, y:e.touches[0].clientY};
+    }
+  },{passive:true});
+  viewport.addEventListener('touchmove',(e)=>{
+    if(!vIsDragging||e.touches.length!==1)return;
+    const dx=e.touches[0].clientX-vDragPrev.x;
+    const dy=e.touches[0].clientY-vDragPrev.y;
+    vDragPrev={x:e.touches[0].clientX, y:e.touches[0].clientY};
+    vTargetOrbitRot.y+=dx*0.006;
+    vTargetOrbitRot.x=Math.max(-0.6, Math.min(0.8, vTargetOrbitRot.x+dy*0.006));
+  },{passive:true});
+  viewport.addEventListener('touchend',()=>{vIsDragging=false;});
+
+  function resize(){
+    if(!vCanvas3D||!vCanvas2D||!viewport)return;
+    const w=viewport.clientWidth;
+    const h=viewport.clientHeight;
+    vRenderer.setSize(w, h);
+    vCamera.aspect=w/h;
+    vCamera.updateProjectionMatrix();
+
+    vCanvas2D.width=w*(window.devicePixelRatio||1);
+    vCanvas2D.height=h*(window.devicePixelRatio||1);
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  requestAnimationFrame(videoRenderLoop);
+  updateVideoHUD();
+}
+
+// ══════════════════════════════════════════════════════
+// BUILD 3D ACT MODELS & HOLOGRAPHIC GEOMETRY
+// ══════════════════════════════════════════════════════
+function build3DActScenes(){
+  vActGroups=[];
+
+  // ── ACT 1: Centralized Server vs 4-Hop Zero-Knowledge Constellation ──
+  const g1=new THREE.Group();
+  // Left: Vulnerable Red Central Tower
+  const towerGeo=new THREE.CylinderGeometry(0.7, 0.9, 3.2, 8);
+  const towerMat=new THREE.MeshStandardMaterial({color:0xef4444, roughness:0.2, metalness:0.8, wireframe:false});
+  const tower=new THREE.Mesh(towerGeo, towerMat);
+  tower.position.set(-3.5, 0, 0);
+  g1.add(tower);
+
+  // Red Spy Radar Ring
+  const spyRingGeo=new THREE.RingGeometry(1.2, 1.35, 32);
+  const spyRingMat=new THREE.MeshBasicMaterial({color:0xf87171, side:THREE.DoubleSide, transparent:true, opacity:0.7});
+  const spyRing=new THREE.Mesh(spyRingGeo, spyRingMat);
+  spyRing.rotation.x=Math.PI/2;
+  spyRing.position.set(-3.5, 1.2, 0);
+  g1.add(spyRing);
+
+  // Right: 4-Hop Zero Protocol Constellation
+  const nodeCols=[0xfbbf24, 0x38bdf8, 0x818cf8, 0x34d399];
+  const nodePoss=[
+    new THREE.Vector3(1.2, -0.6, 0.8),
+    new THREE.Vector3(2.5, 0.8, -0.5),
+    new THREE.Vector3(4.0, -0.4, 0.6),
+    new THREE.Vector3(5.5, 0.7, -0.2)
+  ];
+  nodePoss.forEach((p,i)=>{
+    const nGeo=new THREE.OctahedronGeometry(0.45, 1);
+    const nMat=new THREE.MeshStandardMaterial({color:nodeCols[i], roughness:0.2, metalness:0.9, emissive:nodeCols[i], emissiveIntensity:0.3});
+    const nMesh=new THREE.Mesh(nGeo, nMat);
+    nMesh.position.copy(p);
+    g1.add(nMesh);
+  });
+  // Connecting Laser Beams
+  const curvePoints=[nodePoss[0], nodePoss[1], nodePoss[2], nodePoss[3]];
+  const curve=new THREE.CatmullRomCurve3(curvePoints);
+  const tubeGeo=new THREE.TubeGeometry(curve, 32, 0.05, 8, false);
+  const tubeMat=new THREE.MeshBasicMaterial({color:0x38bdf8, transparent:true, opacity:0.8});
+  g1.add(new THREE.Mesh(tubeGeo, tubeMat));
+  vScene.add(g1);
+  vActGroups.push(g1);
+
+  // ── ACT 2: Telescoping PQ Handshake Lattice Crystals ──
+  const g2=new THREE.Group();
+  for(let c=0;c<4;c++){
+    const crystalGeo=new THREE.IcosahedronGeometry(0.7, 0);
+    const crystalMat=new THREE.MeshStandardMaterial({color:c%2===0?0x38bdf8:0xa78bfa, roughness:0.1, metalness:0.9, wireframe:false});
+    const crystal=new THREE.Mesh(crystalGeo, crystalMat);
+    crystal.position.set(-4.5+c*3.0, Math.sin(c)*0.5, 0);
+    g2.add(crystal);
+
+    // Orbiting Key Ring
+    const kRingGeo=new THREE.TorusGeometry(1.1, 0.03, 8, 32);
+    const kRingMat=new THREE.MeshBasicMaterial({color:0x34d399, transparent:true, opacity:0.7});
+    const kRing=new THREE.Mesh(kRingGeo, kRingMat);
+    kRing.position.copy(crystal.position);
+    kRing.rotation.x=Math.PI/3;
+    g2.add(kRing);
+  }
+  vScene.add(g2);
+  vActGroups.push(g2);
+
+  // ── ACT 3: Adiantum 4-Layer Onion Geodesic Spheres ──
+  const g3=new THREE.Group();
+  const onionRadii=[2.2, 1.7, 1.2, 0.75];
+  const onionCols=[0x38bdf8, 0x818cf8, 0xa78bfa, 0x34d399];
+  onionRadii.forEach((r,i)=>{
+    const sGeo=new THREE.IcosahedronGeometry(r, 2);
+    const sMat=new THREE.MeshStandardMaterial({
+      color:onionCols[i],
+      wireframe:true,
+      transparent:true,
+      opacity:0.65-i*0.1
+    });
+    const sMesh=new THREE.Mesh(sGeo, sMat);
+    g3.add(sMesh);
+  });
+  // Encrypted Gold Payload Core (1280B)
+  const coreGeo=new THREE.DodecahedronGeometry(0.4, 0);
+  const coreMat=new THREE.MeshStandardMaterial({color:0xfbbf24, emissive:0xfbbf24, emissiveIntensity:0.5});
+  g3.add(new THREE.Mesh(coreGeo, coreMat));
+  vScene.add(g3);
+  vActGroups.push(g3);
+
+  // ── ACT 4: Pluggable Transport Morphing Prism ──
+  const g4=new THREE.Group();
+  const prismGeo=new THREE.CylinderGeometry(1.5, 1.5, 2.5, 6);
+  const prismMat=new THREE.MeshPhysicalMaterial({
+    color:0x38bdf8,
+    transmission:0.85,
+    opacity:1,
+    transparent:true,
+    roughness:0.1,
+    ior:1.5
+  });
+  const prismMesh=new THREE.Mesh(prismGeo, prismMat);
+  prismMesh.rotation.z=Math.PI/4;
+  g4.add(prismMesh);
+
+  // 4 Refracted Laser Beams radiating out
+  const beamCols=[0x38bdf8, 0x818cf8, 0x34d399, 0xa78bfa];
+  beamCols.forEach((col,i)=>{
+    const bGeo=new THREE.CylinderGeometry(0.04, 0.04, 5, 8);
+    const bMat=new THREE.MeshBasicMaterial({color:col});
+    const bMesh=new THREE.Mesh(bGeo, bMat);
+    bMesh.position.set(2.5, (i-1.5)*0.8, (i-1.5)*0.4);
+    bMesh.rotation.z=-Math.PI/3;
+    g4.add(bMesh);
+  });
+  vScene.add(g4);
+  vActGroups.push(g4);
+
+  // ── ACT 5: Poisson Mixnet Torus Vortex & Shuffling ──
+  const g5=new THREE.Group();
+  const vortexGeo=new THREE.TorusGeometry(2.0, 0.45, 16, 64);
+  const vortexMat=new THREE.MeshStandardMaterial({color:0x818cf8, wireframe:true, transparent:true, opacity:0.8});
+  const vortexMesh=new THREE.Mesh(vortexGeo, vortexMat);
+  vortexMesh.rotation.x=Math.PI/2.5;
+  g5.add(vortexMesh);
+
+  // Swirling Poisson Particles
+  const pCount=60;
+  const pGeo=new THREE.SphereGeometry(0.08, 8, 8);
+  for(let p=0;p<pCount;p++){
+    const pMat=new THREE.MeshBasicMaterial({color:p%3===0?0x38bdf8:(p%3===1?0xfbbf24:0x34d399)});
+    const pMesh=new THREE.Mesh(pGeo, pMat);
+    pMesh.userData={angle:(p/pCount)*Math.PI*2, radius:2.0+(Math.random()-0.5)*0.6, speed:0.02+Math.random()*0.03};
+    g5.add(pMesh);
+  }
+  vScene.add(g5);
+  vActGroups.push(g5);
+
+  // ── ACT 6: Exit Node & Safe Egress Forcefield Gate ──
+  const g6=new THREE.Group();
+  // Safe Firewall Forcefield (Honeycomb Emerald Ring)
+  const ffGeo=new THREE.RingGeometry(1.6, 2.4, 6);
+  const ffMat=new THREE.MeshStandardMaterial({color:0x34d399, wireframe:true, side:THREE.DoubleSide, emissive:0x34d399, emissiveIntensity:0.4});
+  const ffMesh=new THREE.Mesh(ffGeo, ffMat);
+  ffMesh.position.set(0, 0, 0);
+  g6.add(ffMesh);
+
+  // Egress Exit Node
+  const exitNodeGeo=new THREE.SphereGeometry(0.9, 32, 32);
+  const exitNodeMat=new THREE.MeshStandardMaterial({color:0x34d399, roughness:0.3, metalness:0.8});
+  const exitNode=new THREE.Mesh(exitNodeGeo, exitNodeMat);
+  exitNode.position.set(-3.5, 0, 0);
+  g6.add(exitNode);
+
+  // Internet Web Servers Target Cloud
+  for(let w=0;w<3;w++){
+    const webGeo=new THREE.DodecahedronGeometry(0.5, 0);
+    const webMat=new THREE.MeshStandardMaterial({color:0x64748b, roughness:0.5});
+    const webMesh=new THREE.Mesh(webGeo, webMat);
+    webMesh.position.set(3.8, (w-1)*1.4, (w-1)*0.5);
+    g6.add(webMesh);
+  }
+  vScene.add(g6);
+  vActGroups.push(g6);
+
+  // ── ACT 7: Inbound Return Path Reverse Laser Stream ──
+  const g7=new THREE.Group();
+  const retNodes=[-4.5, -2.2, 0, 2.2, 4.5];
+  retNodes.forEach((x,i)=>{
+    const rGeo=new THREE.OctahedronGeometry(0.5, 0);
+    const rMat=new THREE.MeshStandardMaterial({color:i===0?0xfbbf24:(i===4?0x64748b:0x38bdf8)});
+    const rMesh=new THREE.Mesh(rGeo, rMat);
+    rMesh.position.set(x, Math.sin(i*1.2)*0.4, 0);
+    g7.add(rMesh);
+  });
+  // Reverse Laser Stream Cylinder
+  const rStreamGeo=new THREE.CylinderGeometry(0.06, 0.06, 9.5, 8);
+  const rStreamMat=new THREE.MeshBasicMaterial({color:0x34d399, transparent:true, opacity:0.85});
+  const rStream=new THREE.Mesh(rStreamGeo, rStreamMat);
+  rStream.rotation.z=Math.PI/2;
+  g7.add(rStream);
+  vScene.add(g7);
+  vActGroups.push(g7);
+
+  // ── ACT 8: Proof-of-Relay Tokenomics & AI Agent Drones ──
+  const g8=new THREE.Group();
+  // Golden Sublinear Reward Curve Ring
+  const rewardRingGeo=new THREE.TorusGeometry(2.2, 0.08, 16, 64);
+  const rewardRingMat=new THREE.MeshStandardMaterial({color:0xfbbf24, metalness:0.9, roughness:0.2, emissive:0xfbbf24, emissiveIntensity:0.3});
+  const rewardRing=new THREE.Mesh(rewardRingGeo, rewardRingMat);
+  rewardRing.rotation.x=Math.PI/3;
+  g8.add(rewardRing);
+
+  // Floating Anonymous AI Agent Drones (RFC 9474 Tokens)
+  for(let a=0;a<5;a++){
+    const droneGeo=new THREE.TetrahedronGeometry(0.4, 0);
+    const droneMat=new THREE.MeshStandardMaterial({color:0x38bdf8, roughness:0.2, metalness:0.9});
+    const drone=new THREE.Mesh(droneGeo, droneMat);
+    const angle=(a/5)*Math.PI*2;
+    drone.position.set(Math.cos(angle)*2.2, Math.sin(angle)*0.8, Math.sin(angle)*2.2);
+    g8.add(drone);
+  }
+  vScene.add(g8);
+  vActGroups.push(g8);
+}
+
+// ══════════════════════════════════════════════════════
+// VIDEO PLAYBACK CONTROLS & CAMERA MODES
+// ══════════════════════════════════════════════════════
+function startOrTogglePlay(){
+  const scrim=document.getElementById('video-big-play');
+  if(scrim&&!scrim.classList.contains('hidden')){
+    scrim.classList.add('hidden');
+  }
+  togglePlayPause();
+}
+
+function togglePlayPause(){
+  vPlaying=!vPlaying;
+  const btn=document.getElementById('btn-play');
+  if(btn)btn.innerHTML=vPlaying?'❚❚ PAUSE':'▶ PLAY';
+  if(vPlaying){
+    getAudioCtx();
+    if(vSoundtrack)startSoundtrack();
+    const actIdx=Math.floor(vTime/30);
+    if(lastSpokenAct!==actIdx){
+      lastSpokenAct=actIdx;
+      speakAct(actIdx);
+    }
+  } else {
+    stopSoundtrack();
+    if('speechSynthesis' in window)window.speechSynthesis.cancel();
+  }
+}
+
+function skipSeconds(s){
+  vTime=Math.max(0,Math.min(vDuration-0.1,vTime+s));
+  updateVideoHUD();
+  const actIdx=Math.floor(vTime/30);
+  if(vPlaying&&lastSpokenAct!==actIdx){
+    lastSpokenAct=actIdx;
+    speakAct(actIdx);
+  }
+}
+
+function prevChapter(){
+  const curAct=Math.floor(vTime/30);
+  jumpToChapter(Math.max(0,curAct-1));
+}
+
+function nextChapter(){
+  const curAct=Math.floor(vTime/30);
+  jumpToChapter(Math.min(acts.length-1,curAct+1));
+}
+
+function jumpToChapter(idx){
+  idx=Math.max(0,Math.min(acts.length-1,idx));
+  vTime=idx*30;
+  updateVideoHUD();
+  lastSpokenAct=idx;
+  if(vPlaying)speakAct(idx);
+  playSfx('peel');
+}
+
+function seekTimeline(e){
+  const tl=document.getElementById('video-timeline');
+  if(!tl)return;
+  const rect=tl.getBoundingClientRect();
+  const frac=Math.max(0,Math.min(1,(e.clientX-rect.left)/rect.width));
+  vTime=frac*vDuration;
+  updateVideoHUD();
+  const actIdx=Math.floor(vTime/30);
+  if(vPlaying&&lastSpokenAct!==actIdx){
+    lastSpokenAct=actIdx;
+    speakAct(actIdx);
+  }
+}
+
+function setPlaybackSpeed(s){
+  vSpeed=s;
+}
+
+function setCameraMode(mode){
+  vCamMode=mode;
+  const lbl=document.getElementById('hud-cam-mode');
+  if(lbl)lbl.textContent=mode.toUpperCase();
+}
+
+function toggleSpeech(){
+  vSpeech=!vSpeech;
+  const lbl=document.getElementById('lbl-narrate');
+  if(lbl){
+    lbl.textContent=vSpeech?'ON':'OFF';
+    lbl.style.color=vSpeech?'var(--accent)':'var(--muted)';
+  }
+  if(vSpeech){
+    const actIdx=Math.floor(vTime/30);
+    speakAct(actIdx);
+  } else {
+    if('speechSynthesis' in window)window.speechSynthesis.cancel();
+  }
+}
+
+function toggleAudioFx(){
+  vAudioFx=!vAudioFx;
+  const lbl=document.getElementById('lbl-sfx');
+  if(lbl){
+    lbl.textContent=vAudioFx?'ON':'OFF';
+    lbl.style.color=vAudioFx?'var(--accent3)':'var(--muted)';
+  }
+}
+
+function toggleXRay(){
+  vXRay=!vXRay;
+  const card=document.getElementById('video-xray');
+  if(card)card.classList.toggle('show',vXRay);
+}
+
+function triggerVideoAttack(){
+  vAttackUntil=performance.now()+3200;
+  playSfx('tamper');
+}
+
+function toggleFullscreen(){
+  const el=document.getElementById('video-theater');
+  if(!el)return;
+  if(!document.fullscreenElement){
+    if(el.requestFullscreen)el.requestFullscreen();
+  } else {
+    if(document.exitFullscreen)document.exitFullscreen();
+  }
+}
+
+// ══════════════════════════════════════════════════════
+// EXPORT WEBM CLIP (Canvas + Audio Recording)
+// ══════════════════════════════════════════════════════
+function exportVideoClip(){
+  if(!vCanvas3D||!vCanvas2D)return;
+  const btn=document.getElementById('btn-export-clip');
+  if(btn)btn.innerHTML='⏳ RECORDING (5s)...';
+
+  try{
+    // Create combined composite canvas
+    const comp=document.createElement('canvas');
+    comp.width=vCanvas3D.width;
+    comp.height=vCanvas3D.height;
+    const compCtx=comp.getContext('2d');
+
+    const stream=comp.captureStream(60);
+    const recorder=new MediaRecorder(stream, {mimeType:'video/webm;codecs=vp9'});
+    const chunks=[];
+
+    recorder.ondataavailable=(e)=>{if(e.data.size>0)chunks.push(e.data);};
+    recorder.onstop=()=>{
+      const blob=new Blob(chunks,{type:'video/webm'});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement('a');
+      a.href=url;
+      a.download='zero-protocol-v3-cinematic-clip.webm';
+      a.click();
+      if(btn)btn.innerHTML='<span>🎥</span> Record WebM';
+    };
+
+    const drawInterval=setInterval(()=>{
+      compCtx.drawImage(vCanvas3D,0,0);
+      compCtx.drawImage(vCanvas2D,0,0);
+    }, 1000/60);
+
+    recorder.start();
+    if(!vPlaying)togglePlayPause();
+
+    setTimeout(()=>{
+      recorder.stop();
+      clearInterval(drawInterval);
+    }, 5000);
+  }catch(err){
+    console.error('Export video failed:',err);
+    if(btn)btn.innerHTML='<span>🎥</span> Record WebM';
+  }
+}
+
+function updateVideoHUD(){
+  const actIdx=Math.floor(vTime/30);
+  const act=acts[actIdx]||acts[0];
+
+  // Update Time display
+  const m=Math.floor(vTime/60),s=Math.floor(vTime%60);
+  const dm=Math.floor(vDuration/60),ds=Math.floor(vDuration%60);
+  const tStr=`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')} / ${String(dm).padStart(2,'0')}:${String(ds).padStart(2,'0')}`;
+  const elTime=document.getElementById('v-time-code');
+  if(elTime)elTime.textContent=tStr;
+
+  // Timeline Fill & Handle
+  const frac=(vTime/vDuration)*100;
+  const fill=document.getElementById('v-timeline-fill');
+  const handle=document.getElementById('v-timeline-handle');
+  if(fill)fill.style.width=`${frac}%`;
+  if(handle)handle.style.left=`${frac}%`;
+
+  // Scene Tag & Subtitles
+  const tag=document.getElementById('v-scene-badge');
+  if(tag)tag.textContent=act.tag;
+  const hTitle=document.getElementById('hud-title');
+  const hDesc=document.getElementById('hud-desc');
+  if(hTitle)hTitle.textContent=act.subTitle;
+  if(hDesc)hDesc.textContent=act.subDesc;
+
+  // Telemetry HUD
+  const hHop=document.getElementById('hud-hop');
+  const hCrypto=document.getElementById('hud-crypto');
+  const hWire=document.getElementById('hud-wiresize');
+  const hPoisson=document.getElementById('hud-poisson');
+  if(hHop)hHop.textContent=act.hop;
+  if(hCrypto)hCrypto.textContent=act.crypto;
+  if(hWire)hWire.textContent=act.wire;
+  if(hPoisson)hPoisson.textContent=act.poisson;
+
+  // Active Chapter Selector Dropdown & Cards
+  const sel=document.getElementById('v-chap-select');
+  if(sel&&sel.value!==String(actIdx))sel.value=String(actIdx);
+
+  document.querySelectorAll('.chap-card').forEach((c,i)=>{
+    c.classList.toggle('active-chap',i===actIdx);
+  });
+}
+
+// ══════════════════════════════════════════════════════
+// 60FPS 3D + 2D RENDER PIPELINE
+// ══════════════════════════════════════════════════════
+function videoRenderLoop(timestamp){
+  requestAnimationFrame(videoRenderLoop);
+  if(!vRenderer||!vScene||!vCamera||!vCtx2D)return;
+
+  if(!vLastTimestamp)vLastTimestamp=timestamp;
+  const dt=(timestamp-vLastTimestamp)/1000;
+  vLastTimestamp=timestamp;
+
+  if(vPlaying){
+    const prevAct=Math.floor(vTime/30);
+    vTime+=dt*vSpeed;
+    if(vTime>=vDuration){
+      vTime=0;
+      vPlaying=false;
+      const btn=document.getElementById('btn-play');
+      if(btn)btn.innerHTML='▶ PLAY';
+      stopSoundtrack();
+    }
+    const curAct=Math.floor(vTime/30);
+    if(prevAct!==curAct){
+      lastSpokenAct=curAct;
+      speakAct(curAct);
+      playSfx('peel');
+    }
+    updateVideoHUD();
+  }
+
+  const actIdx=Math.floor(vTime/30);
+  const actProgress=(vTime%30)/30; // 0..1 within act
+
+  // 1. Update 3D Camera based on Camera Mode & Act
+  vOrbitRot.x+=(vTargetOrbitRot.x-vOrbitRot.x)*0.08;
+  vOrbitRot.y+=(vTargetOrbitRot.y-vOrbitRot.y)*0.08;
+
+  if(vCamMode==='cinematic'){
+    // Dynamic Director Camera keyed to each Act
+    const camAngle=timestamp*0.0004+actIdx*0.7;
+    const camDist=7.8-Math.sin(actProgress*Math.PI)*1.2;
+    vCamera.position.x=Math.sin(camAngle)*camDist;
+    vCamera.position.y=1.5+Math.sin(actProgress*Math.PI*2)*0.6;
+    vCamera.position.z=Math.cos(camAngle)*camDist;
+    vCamera.lookAt(0, 0, 0);
+  } else if(vCamMode==='topdown'){
+    vCamera.position.set(0, 12, 0.1);
+    vCamera.lookAt(0, 0, 0);
+  } else {
+    // Interactive Orbit
+    const radius=8.5;
+    vCamera.position.x=radius*Math.sin(vOrbitRot.y)*Math.cos(vOrbitRot.x);
+    vCamera.position.y=radius*Math.sin(vOrbitRot.x)+1.5;
+    vCamera.position.z=radius*Math.cos(vOrbitRot.y)*Math.cos(vOrbitRot.x);
+    vCamera.lookAt(0, 0, 0);
+  }
+
+  // 2. Animate and toggle visibility of 3D Act Models
+  vActGroups.forEach((g,idx)=>{
+    const isCur=idx===actIdx;
+    g.visible=isCur;
+    if(isCur){
+      g.rotation.y=timestamp*0.0006*(idx%2===0?1:-1);
+
+      // Act 3 onion individual shell rotation
+      if(idx===2){
+        g.children.forEach((child,ci)=>{
+          if(child.isMesh&&ci<4){
+            child.rotation.x+=0.003*(ci+1);
+            child.rotation.y+=0.005*(ci+1);
+          }
+        });
+      }
+
+      // Act 5 swirling mixnet particles
+      if(idx===4){
+        g.children.forEach((child)=>{
+          if(child.userData&&child.userData.radius){
+            child.userData.angle+=child.userData.speed;
+            child.position.x=Math.cos(child.userData.angle)*child.userData.radius;
+            child.position.z=Math.sin(child.userData.angle)*child.userData.radius;
+            child.position.y=Math.sin(child.userData.angle*2)*0.3;
+          }
+        });
+      }
+    }
+  });
+
+  // Render 3D Scene
+  vRenderer.render(vScene, vCamera);
+
+  // 3. Render 2D Canvas HUD & Overlays
+  const W=vCanvas2D.width, H=vCanvas2D.height;
+  const ctx=vCtx2D;
+  ctx.clearRect(0, 0, W, H);
+  const scale=window.devicePixelRatio||1;
+
+  // Real-time Audio Spectrum & Radar Scope (bottom-right of viewport)
+  const rx=W-80*scale, ry=H-80*scale;
+  ctx.strokeStyle='rgba(56,189,248,0.2)';
+  ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.arc(rx, ry, 36*scale, 0, Math.PI*2);ctx.stroke();
+  const sweep=(timestamp*0.003)%(Math.PI*2);
+  ctx.strokeStyle='rgba(56,189,248,0.7)';
+  ctx.beginPath();ctx.moveTo(rx, ry);ctx.lineTo(rx+Math.cos(sweep)*36*scale, ry+Math.sin(sweep)*36*scale);ctx.stroke();
+
+  // Attack Tamper Glitch Layer if triggered
+  if(timestamp<vAttackUntil){
+    ctx.fillStyle='rgba(248,113,113,0.18)';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#f87171';
+    ctx.font=`bold ${14*scale}px 'SF Mono', monospace`;
+    ctx.textAlign='center';
+    ctx.fillText('⚡ ADVERSARY 1-BIT TAMPERING DETECTED ➔ ADIANTUM SPRP AVALANCHE: 100% PSEUDO-RANDOM NOISE (DROPPED)',W/2,H*0.22);
+  }
+}
+
+// ══════════════════════════════════════════════════════
+// HERO GLOBE (Three.js)
+// ══════════════════════════════════════════════════════
+function initHeroGlobe(){
+  if(typeof THREE==='undefined')return;
+  const canvas=document.getElementById('hero-canvas');
+  const W=canvas.offsetWidth,H=canvas.offsetHeight;
+  canvas.width=W;canvas.height=H;
+
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:true});
+  renderer.setSize(W,H);renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+
+  const scene=new THREE.Scene();
+  const camera=new THREE.PerspectiveCamera(42,W/H,.1,500);
+  camera.position.set(0,0,3.2);
+
+  // Stars
+  const starGeo=new THREE.BufferGeometry();
+  const sPts=new Float32Array(3000*3);
+  for(let i=0;i<3000;i++){sPts[i*3]=(Math.random()-.5)*180;sPts[i*3+1]=(Math.random()-.5)*180;sPts[i*3+2]=(Math.random()-.5)*180;}
+  starGeo.setAttribute('position',new THREE.BufferAttribute(sPts,3));
+  scene.add(new THREE.Points(starGeo,new THREE.PointsMaterial({color:0xffffff,size:0.08,transparent:true,opacity:.55})));
+
+  // Main sphere
+  const sphere=new THREE.Mesh(
+    new THREE.SphereGeometry(1,64,64),
+    new THREE.MeshPhongMaterial({color:0x020c1b,transparent:true,opacity:.95,shininess:30})
+  );
+  scene.add(sphere);
+
+  // Wireframe
+  scene.add(new THREE.Mesh(
+    new THREE.SphereGeometry(1.002,36,36),
+    new THREE.MeshBasicMaterial({color:0x38bdf8,wireframe:true,transparent:true,opacity:.04})
+  ));
+
+  // Atmosphere layers
+  [1.12,1.22].forEach((r,i)=>{
+    const m=new THREE.MeshBasicMaterial({color:i===0?0x38bdf8:0x818cf8,transparent:true,opacity:i===0?.05:.02,side:THREE.BackSide,blending:THREE.AdditiveBlending,depthWrite:false});
+    scene.add(new THREE.Mesh(new THREE.SphereGeometry(r,32,32),m));
+  });
+
+  // Lighting
+  scene.add(new THREE.AmbientLight(0x1e3a5f,1.2));
+  const dl=new THREE.DirectionalLight(0x38bdf8,.8);dl.position.set(3,3,3);scene.add(dl);
+  const pl=new THREE.PointLight(0x818cf8,.6,8);pl.position.set(-2,2,2);scene.add(pl);
+
+  // Helper
+  function ll3(lat,lng,r){
+    const phi=(90-lat)*Math.PI/180,theta=(lng+180)*Math.PI/180;
+    return new THREE.Vector3(-r*Math.sin(phi)*Math.cos(theta),r*Math.cos(phi),r*Math.sin(phi)*Math.sin(theta));
+  }
+  function arcPts(p1,p2,seg,h){
+    const pts=[];
+    for(let i=0;i<=seg;i++){
+      const t=i/seg,pt=new THREE.Vector3().lerpVectors(p1,p2,t);
+      pt.normalize().multiplyScalar(1.02+Math.sin(Math.PI*t)*h);pts.push(pt.clone());
+    }return pts;
+  }
+
+  const nodeData=[
+    {lat:51,lng:10,col:0x38bdf8},{lat:39,lng:-77,col:0x818cf8},
+    {lat:40,lng:-74,col:0x818cf8},{lat:37,lng:-79,col:0x34d399}
+  ];
+  const nodePts=nodeData.map(n=>ll3(n.lat,n.lng,1.03));
+
+  // Node spheres
+  const nodeMeshes=nodeData.map((n,i)=>{
+    const m=new THREE.Mesh(new THREE.SphereGeometry(.022,12,12),new THREE.MeshBasicMaterial({color:n.col,blending:THREE.AdditiveBlending}));
+    m.position.copy(nodePts[i]);scene.add(m);return m;
+  });
+
+  // Node glow rings
+  nodeData.forEach((n,i)=>{
+    const r=new THREE.Mesh(new THREE.RingGeometry(.032,.048,32),new THREE.MeshBasicMaterial({color:n.col,transparent:true,opacity:.5,side:THREE.DoubleSide,blending:THREE.AdditiveBlending,depthWrite:false}));
+    r.position.copy(nodePts[i]);r.lookAt(0,0,0);scene.add(r);
+  });
+
+  // Arcs
+  const arcDefs=[[0,1],[0,2],[1,3],[2,3]];
+  arcDefs.forEach(([a,b])=>{
+    const pts=arcPts(nodePts[a],nodePts[b],60,.28);
+    const geo=new THREE.BufferGeometry().setFromPoints(pts);
+    scene.add(new THREE.Line(geo,new THREE.LineBasicMaterial({color:0xfbbf24,transparent:true,opacity:.35,blending:THREE.AdditiveBlending})));
+  });
+
+  // Animated packets on arcs
+  const packets=[];
+  function spawnPkt(){
+    const [a,b]=arcDefs[Math.floor(Math.random()*arcDefs.length)];
+    const pts=arcPts(nodePts[a],nodePts[b],60,.28);
+    const m=new THREE.Mesh(new THREE.SphereGeometry(.012,8,8),new THREE.MeshBasicMaterial({color:0xfbbf24,blending:THREE.AdditiveBlending}));
+    scene.add(m);packets.push({pts,m,t:0,speed:.008+Math.random()*.006});
+  }
+  setInterval(spawnPkt,900);
+
+  // Mouse parallax
+  let mx=0,my=0;
+  document.addEventListener('mousemove',e=>{mx=(e.clientX/window.innerWidth-.5)*.3;my=(e.clientY/window.innerHeight-.5)*.3;});
+
+  let t=0;
+  function animate(){
+    requestAnimationFrame(animate);
+    t+=.005;
+    sphere.rotation.y+=.0012;
+
+    // Camera parallax
+    camera.position.x+=(mx-camera.position.x)*.04;
+    camera.position.y+=(-my-camera.position.y)*.04;
+    camera.lookAt(0,0,0);
+
+    // Pulse nodes
+    nodeMeshes.forEach((m,i)=>{const s=1+Math.sin(t+i*.8)*.25;m.scale.setScalar(s);});
+
+    // Move packets
+    packets.forEach((p,i)=>{
+      p.t+=p.speed;
+      if(p.t>=1){scene.remove(p.m);packets.splice(i,1);return;}
+      const idx=Math.min(Math.floor(p.t*(p.pts.length-1)),p.pts.length-2);
+      const frac=p.t*(p.pts.length-1)-idx;
+      p.m.position.lerpVectors(p.pts[idx],p.pts[idx+1],frac);
+    });
+
+    renderer.render(scene,camera);
+  }
+  animate();
+
+  window.addEventListener('resize',()=>{
+    const w=canvas.offsetWidth,h=canvas.offsetHeight;
+    renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix();
+  });
+}
+
+// ══════════════════════════════════════════════════════
+// DAEMON STARTUP
+// ══════════════════════════════════════════════════════
+const startupLines=[
+  {t:'info',s:'[zero] Zero Protocol v0.1.0-alpha.1 starting'},
+  {t:'info',s:'[zero] Privacy level: L3 (TLS Morph + Cover Traffic)'},
+  {t:'dim', s:'[zero] Loading config from ~/.zero_protocol/zero.toml'},
+  {t:'ok',  s:'[keys] Key protection: Argon2id+XChaCha20 (Unix)'},
+  {t:'ok',  s:'[keys] Node Ed25519 identity loaded (ZKP\\x01 format)'},
+  {t:'ok',  s:'[replay] Replay window initialized: WINDOW_SIZE=65536'},
+  {t:'ok',  s:'[replay] Persisting to ~/.zero_protocol/replay_window.bin'},
+  {t:'info',s:'[bootstrap] Tier 0: checking peer_health.json...'},
+  {t:'ok',  s:'[bootstrap] 4 healthy peers from previous session'},
+  {t:'ok',  s:'[dht] DHT initialized: K=8, MIN_NODES=3'},
+  {t:'ok',  s:'[gossip] Gossip protocol active — 4 known nodes'},
+  {t:'ok',  s:'[circuit] Building L3 circuit pool (3 parallel paths)'},
+  {t:'info',s:'[sphinx] MAX_HOPS=4 HEADER=320B PAYLOAD=1024B WIRE=1344B'},
+  {t:'ok',  s:'[pq] ML-KEM-768 per-hop keys enabled (PQ Sphinx V2)'},
+  {t:'ok',  s:'[guard] Pinned guard: 89.167.84.13:9001 (24h)'},
+  {t:'ok',  s:'[circuit] Circuit 1 built: guard→mix1→mix2→exit ✓'},
+  {t:'ok',  s:'[circuit] Circuit 2 built: guard→mix1→exit ✓'},
+  {t:'ok',  s:'[circuit] Circuit 3 built: guard→mix2→exit ✓'},
+  {t:'ok',  s:'[cover] Cover traffic: 25 pkt/s Poisson (L3)'},
+  {t:'ok',  s:'[socks5] SOCKS5 proxy: 127.0.0.1:1080'},
+  {t:'ok',  s:'[doh] DoH proxy: 127.0.0.1:5354 (IP-pinned resolvers)'},
+  {t:'ok',  s:'[ipc] IPC socket: /tmp/zero.sock (0o600 + PEERCRED)'},
+  {t:'ok',  s:'[monitor] Prometheus metrics: 127.0.0.1:9999/metrics'},
+  {t:'ok',  s:'[zero] All subsystems ONLINE — VPN active'},
+];
+const subsystems=[
+  {n:'Key Protection'},{n:'Replay Window'},{n:'Bootstrap'},{n:'DHT/Gossip'},
+  {n:'Circuit Pool'},{n:'PQ Sphinx V2'},{n:'Cover Traffic'},{n:'SOCKS5 Proxy'},
+  {n:'DoH Proxy'},{n:'IPC Socket'},{n:'Prometheus'}
+];
+
+// Build initial subsystem list
+document.getElementById('subsystem-list').innerHTML=subsystems.map(s=>`<div class="subsys-item" id="sys-${s.n.replace(/\W/g,'')}"><span style="color:var(--muted)">${s.n}</span><span style="color:var(--muted)">—</span></div>`).join('');
+
+function runStartup(){
+  const term=document.getElementById('terminal');
+  const sl=document.getElementById('subsystem-list');
+  term.innerHTML='';
+  sl.innerHTML=subsystems.map(s=>`<div class="subsys-item" id="sys-${s.n.replace(/\W/g,'')}"><span style="color:var(--muted)">${s.n}</span><span style="color:var(--muted)">waiting...</span></div>`).join('');
+  let i=0;
+  function step(){
+    if(i>=startupLines.length)return;
+    const l=startupLines[i];
+    const el=document.createElement('div');
+    el.className='term-line term-'+l.t;
+    el.textContent=l.s;
+    term.appendChild(el);
+    setTimeout(()=>el.classList.add('show'),10);
+    term.scrollTop=term.scrollHeight;
+    // match subsystem
+    subsystems.forEach(s=>{
+      const key=s.n.split(' ')[0].toLowerCase();
+      if(l.t==='ok'&&(l.s.includes('['+key+']')||l.s.toLowerCase().includes(s.n.toLowerCase().split(' ')[0]))){
+        const el2=document.getElementById('sys-'+s.n.replace(/\W/g,''));
+        if(el2)el2.querySelector('span:last-child').innerHTML='<span style="color:var(--accent3)">✓ ONLINE</span>';
+      }
+    });
+    i++;setTimeout(step,i<4?220:155);
+  }step();
+}
+
+// ══════════════════════════════════════════════════════
+// NODE MAP (Canvas 2D — enhanced)
+// ══════════════════════════════════════════════════════
+function initNodeMap(){
+  const c=document.getElementById('node-canvas');
+  if(c._init)return;c._init=true;
+  const ctx=c.getContext('2d');
+  function resize(){c.width=c.offsetWidth;c.height=c.offsetHeight;}
+  resize();window.addEventListener('resize',resize);
+
+  const nodes=[
+    {x:.1,y:.5,lbl:'Client',sub:'',col:'#fbbf24',r:14,role:'client'},
+    {x:.28,y:.5,lbl:'Guard',sub:'89.167.84.13:9001',col:'#38bdf8',r:18},
+    {x:.5,y:.25,lbl:'Mix1',sub:'204.168.177.167:9002',col:'#818cf8',r:16},
+    {x:.5,y:.75,lbl:'Mix2',sub:'204.168.174.147:9003',col:'#818cf8',r:16},
+    {x:.75,y:.5,lbl:'Exit',sub:'204.168.195.49:9004',col:'#34d399',r:18},
+    {x:.92,y:.5,lbl:'Internet',sub:'',col:'#64748b',r:14},
+  ];
+  const edges=[[0,1],[1,2],[1,3],[2,4],[3,4],[4,5]];
+  const packets=[];
+  let t=0;
+
+  function spawnPacket(){
+    const paths=[[0,1,2,4,5],[0,1,3,4,5]];
+    const path=paths[Math.floor(Math.random()*paths.length)];
+    packets.push({path,t:0,col:'#38bdf8',glow:true});
+    // cover traffic
+    if(Math.random()<.5)packets.push({path:[1,2,4,1],t:0,col:'rgba(56,189,248,.35)',glow:false});
+  }
+  setInterval(spawnPacket,1000);
+
+  function draw(){
+    const W=c.width,H=c.height;
+    ctx.clearRect(0,0,W,H);
+
+    // edges with gradient
+    edges.forEach(([a,b])=>{
+      const na=nodes[a],nb=nodes[b];
+      const grd=ctx.createLinearGradient(na.x*W,na.y*H,nb.x*W,nb.y*H);
+      grd.addColorStop(0,na.col+'30');grd.addColorStop(1,nb.col+'30');
+      ctx.beginPath();ctx.moveTo(na.x*W,na.y*H);ctx.lineTo(nb.x*W,nb.y*H);
+      ctx.strokeStyle=grd;ctx.lineWidth=1.5;ctx.stroke();
+    });
+
+    // packets with trail
+    packets.forEach((p,i)=>{
+      if(p.t>=p.path.length-1){packets.splice(i,1);return;}
+      const fi=Math.floor(p.t),frac=p.t%1;
+      const from=nodes[p.path[fi]],to=nodes[p.path[Math.min(fi+1,p.path.length-1)]];
+      const x=from.x*W+(to.x*W-from.x*W)*frac,y=from.y*H+(to.y*H-from.y*H)*frac;
+      // trail
+      if(p.glow){ctx.beginPath();ctx.arc(x,y,8,0,Math.PI*2);ctx.fillStyle=p.col.replace(')',',0.12)').replace('rgb','rgba');ctx.fill();}
+      ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);
+      ctx.fillStyle=p.col;
+      if(p.glow){ctx.shadowBlur=14;ctx.shadowColor=p.col;}
+      ctx.fill();ctx.shadowBlur=0;
+      p.t+=.016;
+    });
+
+    // nodes
+    nodes.forEach(n=>{
+      const nx=n.x*W,ny=n.y*H;
+      // outer pulse ring
+      const pr=n.r+10+Math.sin(t*.07+n.x*10)*5;
+      ctx.beginPath();ctx.arc(nx,ny,pr,0,Math.PI*2);
+      ctx.strokeStyle=n.col+'22';ctx.lineWidth=1.5;ctx.stroke();
+      // inner ring
+      ctx.beginPath();ctx.arc(nx,ny,n.r+5,0,Math.PI*2);
+      ctx.strokeStyle=n.col+'44';ctx.lineWidth=1;ctx.stroke();
+      // fill
+      const radGrad=ctx.createRadialGradient(nx,ny,0,nx,ny,n.r);
+      radGrad.addColorStop(0,n.col+'44');radGrad.addColorStop(1,n.col+'11');
+      ctx.beginPath();ctx.arc(nx,ny,n.r,0,Math.PI*2);
+      ctx.fillStyle=radGrad;ctx.strokeStyle=n.col;ctx.lineWidth=2;
+      ctx.shadowBlur=16;ctx.shadowColor=n.col;
+      ctx.fill();ctx.stroke();ctx.shadowBlur=0;
+      // label
+      ctx.fillStyle=n.col;ctx.font='bold 12px SF Mono,monospace';ctx.textAlign='center';
+      ctx.fillText(n.lbl,nx,ny+n.r+16);
+      if(n.sub){ctx.fillStyle=n.col+'88';ctx.font='9px SF Mono,monospace';ctx.fillText(n.sub,nx,ny+n.r+28);}
+    });
+
+    t++;requestAnimationFrame(draw);
+  }draw();
+}
+
+// ══════════════════════════════════════════════════════
+// AUTH SEQUENCE
+// ══════════════════════════════════════════════════════
+const authMsgs=[
+  {from:'C',lbl:'ClientHello (TLS 1.3 morph)'},
+  {from:'G',lbl:'ServerHello + Ed25519 cert'},
+  {from:'C',lbl:'X25519 ephemeral pubkey'},
+  {from:'G',lbl:'X25519 pubkey + ML-KEM-768 ciphertext'},
+  {from:'C',lbl:'ML-KEM-768 ct + SPHINX_CELL[0x01]'},
+  {from:'G',lbl:'SPHINX_REPLY[0x08] + k_reply MAC'},
+  {from:'C',lbl:'IPC token (DPAPI-sealed, 8h expiry)'},
+  {from:'G',lbl:'ACK — circuit ready'},
+];
+function runAuth(){
+  const seq=document.getElementById('auth-seq');
+  seq.innerHTML='';
+  authMsgs.forEach((m,i)=>{
+    const div=document.createElement('div');
+    div.className='seq-msg';
+    const isRight=m.from==='C';
+    div.innerHTML=`<span style="font-size:.72rem;color:${isRight?'var(--accent)':'var(--accent2)'};width:22px;text-align:center;font-weight:700">${m.from}</span>
+      <div style="flex:1;display:flex;align-items:center;flex-direction:${isRight?'row':'row-reverse'};gap:.5rem;">
+        <div class="seq-arrow" style="background:linear-gradient(${isRight?'90deg':'270deg'},var(--accent),var(--accent2))"></div>
+        <div class="seq-label">${m.lbl}</div>
+      </div>
+      <span style="font-size:.72rem;color:${isRight?'var(--accent2)':'var(--accent)'};width:22px;text-align:center;font-weight:700">${isRight?'G':'C'}</span>`;
+    seq.appendChild(div);
+    setTimeout(()=>div.classList.add('show'),i*380+80);
+  });
+}
+
+// ══════════════════════════════════════════════════════
+// CIRCUIT BUILDER
+// ══════════════════════════════════════════════════════
+const circuits=[
+  {name:'L1 Raw',hops:['Client','Exit'],col:'#64748b',
+   desc:'<strong>No mixing, no cover traffic.</strong> Single hop direct to exit. SOCKS5 → UDP → exit → internet. No anonymity guarantees. Wire format: raw UDP datagrams.'},
+  {name:'L2 Obfs4-Lite',hops:['Client','Guard','Exit'],col:'#818cf8',
+   desc:'<strong>XOR scrambling</strong> over 3-hop Sphinx circuit. Obfs4-Lite applies a pseudorandom XOR mask to evade DPI. Still vulnerable to global passive adversary. Wire: Sphinx 1344B + XOR mask per relay.'},
+  {name:'L3 TLS Morph',hops:['Client','Guard','Mix1','Exit'],col:'#38bdf8',
+   desc:'<strong>TLS 1.3 traffic morphing</strong> + <strong>25 pkt/s Poisson cover traffic</strong> + <strong>3 parallel circuits</strong>. ClientHello framing + AppData record sizes mimic real TLS. Default level — provides traffic-correlation resistance against non-global adversary.'},
+  {name:'L4 Loop',hops:['Client','Guard','Mix1','Mix2','Exit'],col:'#34d399',
+   desc:'<strong>Loop traffic</strong> — dummy cells loop back through the circuit on top of all L3 defenses. Strongest anonymity. Loop sentinel: 24-bit entropy CID (<code>0xDE000000 | random</code>).'},
+  {name:'Hidden Service',hops:['Client','Guard','Mix','IP','RP','Mix2','Guard2','Service'],col:'#fbbf24',
+   desc:'<strong>4-hop vanguard circuits</strong>. INTRODUCE1 → INTRODUCE2 → RENDEZVOUS1 → RENDEZVOUS2. Vanguard L2=4 nodes (1-3 day rotation), L3=8 nodes (1-7 day rotation). Service address never revealed to client.'},
+  {name:'PQ Sphinx V2',hops:['Client','Guard','Mix1','Mix2','Exit'],col:'#a78bfa',
+   desc:'<strong>ML-KEM-768 per-hop key encapsulation.</strong> Header: 4673 bytes (ver:1 + alpha:32 + gamma:32 + beta:256 + pq_cts:4352). Trial decapsulation of all 4 CT slots at each hop; MAC check is the discriminator. Post-quantum forward secrecy per hop.'},
+];
+let currentCircuit=2;
+function setCircuit(idx){
+  currentCircuit=idx;
+  document.querySelectorAll('.ctab').forEach((t,i)=>t.classList.toggle('active',i===idx));
+  drawCircuit();
+}
+function drawCircuit(){
+  const svg=document.getElementById('circuit-svg');
+  const c=circuits[currentCircuit];
+  const n=c.hops.length,W=900,H=190,M=55,sp=(W-M*2)/(n-1);
+  let html='';
+  // draw connections
+  c.hops.forEach((_,i)=>{
+    if(i<n-1){
+      const x1=M+i*sp,x2=M+(i+1)*sp;
+      html+=`<defs><linearGradient id="lg${i}" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="${c.col}" stop-opacity=".6"/><stop offset="100%" stop-color="${c.col}" stop-opacity=".9"/></linearGradient></defs>`;
+      html+=`<line x1="${x1}" y1="${H/2}" x2="${x2}" y2="${H/2}" stroke="url(#lg${i})" stroke-width="2.5" stroke-dasharray="6 4"><animate attributeName="stroke-dashoffset" values="0;-10" dur=".9s" repeatCount="indefinite"/></line>`;
+      html+=`<circle r="5.5" fill="${c.col}" filter="url(#glow)"><animate attributeName="opacity" values=".7;1;.7" dur="1.2s" repeatCount="indefinite"/><animateMotion dur="${1.6+i*.25}s" repeatCount="indefinite"><mpath href="#cp${i}"/></animateMotion></circle>`;
+      html+=`<path id="cp${i}" d="M${x1},${H/2} L${x2},${H/2}" fill="none"/>`;
+    }
+  });
+  html+=`<filter id="glow"><feGaussianBlur stdDeviation="3" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>`;
+  // draw nodes
+  c.hops.forEach((hop,i)=>{
+    const x=M+i*sp,isEdge=i===0||i===n-1;
+    const col=isEdge?'#64748b':c.col;
+    html+=`<g>
+      <circle cx="${x}" cy="${H/2}" r="22" fill="${col}15" stroke="${col}" stroke-width="2" filter="url(#glow)"/>
+      <circle cx="${x}" cy="${H/2}" r="28" fill="none" stroke="${col}" stroke-width="1" opacity=".3">
+        <animate attributeName="r" values="22;30;22" dur="2.5s" repeatCount="indefinite"/>
+        <animate attributeName="opacity" values=".3;0;.3" dur="2.5s" repeatCount="indefinite"/>
+      </circle>
+      <text x="${x}" y="${H/2+5}" text-anchor="middle" fill="${col}" font-size="9.5" font-family="SF Mono,monospace" font-weight="600">${hop.length>7?hop.slice(0,6)+'…':hop}</text>
+      <text x="${x}" y="${H/2+40}" text-anchor="middle" fill="${col}99" font-size="9" font-family="system-ui">${hop}</text>
+      ${i>0&&i<n-1?`<text x="${x}" y="${H/2-35}" text-anchor="middle" fill="${c.col}aa" font-size="8.5" font-family="SF Mono,monospace">hop ${i}</text>`:''}
+    </g>`;
+  });
+  svg.innerHTML=html;
+  document.getElementById('circuit-desc').innerHTML=c.desc;
+}
+setCircuit(2);
+
+// ══════════════════════════════════════════════════════
+// PACKET EXPLORER
+// ══════════════════════════════════════════════════════
+const v1Fields=[
+  {cls:'f-ver',label:'VER',w:'2%',name:'Version Byte',detail:'1 byte. 0x01 = Sphinx V1, 0x02 = PQ Sphinx V2. Discriminates packet format at the relay before any decryption attempt.'},
+  {cls:'f-alpha',label:'α',w:'5%',name:'Alpha (α) — 32 bytes',detail:'X25519 ephemeral public key. The relay performs ECDH with its static key to derive the shared secret. α is re-randomized at each hop: α_next = α × k_blind (scalar multiplication on Curve25519).'},
+  {cls:'f-gamma',label:'γ',w:'5%',name:'Gamma (γ) — 32 bytes',detail:'BLAKE2b-256 MAC over the beta header: BLAKE2b(alpha||beta, key=k_mac). Verified by each relay before processing. Wrong MAC → packet dropped silently. Prevents header forgery.'},
+  {cls:'f-beta',label:'β',w:'19%',name:'Beta (β) — 256 bytes',detail:'Encrypted routing header. 4 hops × 64-byte slots = 256 bytes. Each slot contains next-hop address (32B) + next-hop MAC (32B). XOR-streamed with ChaCha20(k_enc). Filler bytes appended to maintain constant size after each peel.'},
+  {cls:'f-pay',label:'Payload',w:'64%',name:'Payload — 1024 bytes',detail:'Onion-encrypted user data. Each hop XOR-decrypts one layer using XChaCha20-Poly1305(k_pay). Nonce = BLAKE2b(k_pay || "sphinx-v1-payload-nonce", 24B). At exit: plaintext TCP/UDP packet injected into internet via forwarder.'},
+  {cls:'f-mac',label:'MAC',w:'5%',name:'Reply MAC — 32 bytes',detail:'Exit→client authentication tag. BLAKE2b(payload, key=k_reply). k_reply derived per-hop with "zero-sphinx-v1-reply" label. Client verifies against rolling 256-entry window before TUN injection. Closes CRYPTO-01.'},
+];
+const v2Fields=[
+  {cls:'f-ver',label:'VER',w:'1%',name:'Version — 1 byte',detail:'0x02 = PQ Sphinx V2. Relay checks this before attempting ML-KEM-768 trial decapsulation.'},
+  {cls:'f-alpha',label:'α',w:'3%',name:'Alpha — 32 bytes',detail:'X25519 ephemeral pubkey. Same role as V1 but combined with ML-KEM-768 ciphertext for hybrid post-quantum security.'},
+  {cls:'f-gamma',label:'γ',w:'3%',name:'Gamma — 32 bytes',detail:'BLAKE2b MAC over header. Same verification as V1.'},
+  {cls:'f-beta',label:'β',w:'13%',name:'Beta — 256 bytes',detail:'Encrypted routing header, same structure as V1. Combined with pq_cts for full PQ protection.'},
+  {cls:'f-pqcts',label:'PQ CTs (4352B)',style:'flex:1;',name:'PQ Ciphertexts — 4352 bytes',detail:'4 × 1088-byte ML-KEM-768 ciphertexts. One real CT per hop + random fill for the remainder. Trial decapsulation: relay tries all 4 CT slots; MAC check discriminates the correct one. Used CT slot overwritten with random bytes before forwarding.'},
+  {cls:'f-pay',label:'Payload',w:'30%',name:'Payload — 1024 bytes',detail:'Same as V1. Hybrid routing_secret = BLAKE2b("zero-pq-sphinx-v2-routing\\x00" || x25519_ss || mlkem_ss). Per-hop keys use "zero-pq-sphinx-v2-*" label namespace.'},
+];
+function buildPacket(containerId,fields,infoId){
+  const row=document.getElementById(containerId);
+  if(!row)return;
+  row.innerHTML=fields.map(f=>`
+    <div class="pkt-field ${f.cls}" style="width:${f.w||'auto'};${f.style||''}" onclick="showFieldInfo('${infoId}','${f.name.replace(/'/g,"\\'")}.replace(/\n/g,' ')','${f.detail.replace(/'/g,"\\'").replace(/\n/g,' ')}')">
+      <span>${f.label}</span>
+      <div class="tt"><strong>${f.name}</strong></div>
+    </div>`).join('');
+}
+function showFieldInfo(id,name,detail){
+  const el=document.getElementById(id);
+  el.className='field-info show';
+  el.innerHTML=`<div class="fi-name">${name}</div><div class="fi-detail">${detail}</div>`;
+}
+buildPacket('pkt-v1',v1Fields,'field-info-v1');
+buildPacket('pkt-v2',v2Fields,'field-info-v2');
+
+// ══════════════════════════════════════════════════════
+// NETWORK FLOW
+// ══════════════════════════════════════════════════════
+let flowCanvas,flowCtx,flowMode='normal',flowPackets=[],flowSpawnTimer;
+function initFlow(){
+  if(flowCanvas)return;
+  flowCanvas=document.getElementById('flow-canvas');
+  flowCtx=flowCanvas.getContext('2d');
+  flowCanvas.width=flowCanvas.offsetWidth;
+  flowCanvas.height=flowCanvas.offsetHeight;
+  const W=flowCanvas.width,H=flowCanvas.height;
+  const nd={
+    client:{x:W*.08,y:H*.5,col:'#fbbf24',lbl:'Client'},
+    guard:{x:W*.28,y:H*.5,col:'#38bdf8',lbl:'Guard'},
+    mix1:{x:W*.5,y:H*.28,col:'#818cf8',lbl:'Mix1'},
+    mix2:{x:W*.5,y:H*.72,col:'#818cf8',lbl:'Mix2'},
+    exit:{x:W*.74,y:H*.5,col:'#34d399',lbl:'Exit'},
+    inet:{x:W*.92,y:H*.5,col:'#64748b',lbl:'Internet'},
+  };
+  const edges=[['client','guard'],['guard','mix1'],['guard','mix2'],['mix1','exit'],['mix2','exit'],['exit','inet']];
+  let t=0;
+
+  function spawnPkts(){
+    const cols={normal:'#38bdf8',cover:'rgba(56,189,248,.4)',hs:'#fbbf24',pq:'#a78bfa'};
+    const paths={
+      normal:[[nd.client,nd.guard,nd.mix1,nd.exit,nd.inet],[nd.client,nd.guard,nd.mix2,nd.exit,nd.inet]],
+      cover:[[nd.guard,nd.mix1,nd.exit,nd.guard],[nd.guard,nd.mix2,nd.exit,nd.guard]],
+      hs:[[nd.client,nd.guard,nd.mix1,nd.exit],[nd.exit,nd.mix2,nd.guard,nd.client]],
+      pq:[[nd.client,nd.guard,nd.mix1,nd.mix2,nd.exit,nd.inet]],
+    };
+    (paths[flowMode]||paths.normal).forEach(path=>{
+      flowPackets.push({path,t:0,col:cols[flowMode]||'#38bdf8',sz:flowMode==='pq'?7:4.5,trail:[]});
+    });
+  }
+  flowSpawnTimer=setInterval(spawnPkts,700);
+
+  function draw(){
+    flowCtx.clearRect(0,0,W,H);
+    // edges
+    edges.forEach(([a,b])=>{
+      const na=nd[a],nb=nd[b];
+      const g=flowCtx.createLinearGradient(na.x,na.y,nb.x,nb.y);
+      g.addColorStop(0,na.col+'20');g.addColorStop(1,nb.col+'20');
+      flowCtx.beginPath();flowCtx.moveTo(na.x,na.y);flowCtx.lineTo(nb.x,nb.y);
+      flowCtx.strokeStyle=g;flowCtx.lineWidth=1.5;flowCtx.stroke();
+    });
+    // packets + trails
+    flowPackets.forEach((p,pi)=>{
+      if(p.t>=p.path.length-1){flowPackets.splice(pi,1);return;}
+      const fi=Math.floor(p.t),fr=p.t%1;
+      const from=p.path[fi],to=p.path[Math.min(fi+1,p.path.length-1)];
+      const x=from.x+(to.x-from.x)*fr,y=from.y+(to.y-from.y)*fr;
+      p.trail.push({x,y});if(p.trail.length>12)p.trail.shift();
+      // draw trail
+      p.trail.forEach((pt,ti)=>{
+        const a=ti/p.trail.length;
+        flowCtx.beginPath();flowCtx.arc(pt.x,pt.y,p.sz*a*.7,0,Math.PI*2);
+        flowCtx.fillStyle=p.col.includes('rgba')?p.col:`${p.col}${Math.floor(a*60).toString(16).padStart(2,'0')}`;
+        flowCtx.fill();
+      });
+      // main dot
+      flowCtx.beginPath();flowCtx.arc(x,y,p.sz,0,Math.PI*2);
+      flowCtx.fillStyle=p.col;flowCtx.shadowBlur=14;flowCtx.shadowColor=p.col;
+      flowCtx.fill();flowCtx.shadowBlur=0;
+      p.t+=.018;
+    });
+    // nodes
+    Object.values(nd).forEach(n=>{
+      const pr=n===nd.client?12:18;
+      // pulse
+      flowCtx.beginPath();flowCtx.arc(n.x,n.y,pr+6+Math.sin(t*.06)*4,0,Math.PI*2);
+      flowCtx.strokeStyle=n.col+'25';flowCtx.lineWidth=1.5;flowCtx.stroke();
+      // fill
+      const rg=flowCtx.createRadialGradient(n.x,n.y,0,n.x,n.y,pr);
+      rg.addColorStop(0,n.col+'44');rg.addColorStop(1,n.col+'11');
+      flowCtx.beginPath();flowCtx.arc(n.x,n.y,pr,0,Math.PI*2);
+      flowCtx.fillStyle=rg;flowCtx.strokeStyle=n.col;flowCtx.lineWidth=2;
+      flowCtx.shadowBlur=16;flowCtx.shadowColor=n.col;
+      flowCtx.fill();flowCtx.stroke();flowCtx.shadowBlur=0;
+      // label
+      flowCtx.fillStyle=n.col;flowCtx.font='bold 12px system-ui';flowCtx.textAlign='center';
+      flowCtx.fillText(n.lbl,n.x,n.y+pr+18);
+    });
+    t++;requestAnimationFrame(draw);
+  }draw();
+}
+function setFlowMode(mode,e){
+  flowMode=mode;
+  document.querySelectorAll('.flow-btn').forEach(b=>b.classList.remove('active'));
+  if(e&&e.target)e.target.classList.add('active');
+  flowPackets=[];
+}
+
+// ══════════════════════════════════════════════════════
+// THREAT MODEL
+// ══════════════════════════════════════════════════════
+const threats=[
+  {id:'T-01',name:'Global Traffic Correlation',risk:'high',impact:'Circuit deanonymization by timing analysis across all relay nodes.',mitigation:'Poisson cover traffic (25 pkt/s L3), multipath circuits, L4 loop traffic.',residual:'L3 provides practical resistance; L4 with loop batching needed for full GPA defense.'},
+  {id:'T-02',name:'Replay Attack',risk:'critical',impact:'Captured Sphinx cell replayed through circuit to correlate endpoints.',mitigation:'WINDOW_SIZE=65,536 FIFO replay window (~43.7 min lifetime). Persisted to disk.',residual:'Closed. Window covers full ratchet rotation period with 600× margin.'},
+  {id:'T-03',name:'Sybil Attack on Path Selection',risk:'high',impact:'Adversary controls enough relays to be selected as all 4 hops.',mitigation:'Reputation scoring (SCORE_INITIAL=25.0, decay), Ed25519-signed NodeAds, TOFU pinning.',residual:'Sybil nodes need 4× more volume than established nodes to match selection probability.'},
+  {id:'T-04',name:'Header Forgery',risk:'critical',impact:'Attacker crafts a Sphinx cell with fake routing to redirect traffic.',mitigation:'BLAKE2b-256 MAC (k_mac) over alpha+beta verified at each hop before processing.',residual:'Closed. Forged headers are dropped silently — no error leaks timing info.'},
+  {id:'T-05',name:'Key Compromise at Rest',risk:'high',impact:'Attacker with filesystem access reads node private keys.',mitigation:'Windows: DPAPI (ZKP\\x01+0x02). Unix: Argon2id(m=65536)+XChaCha20 (ZKP\\x01+0x01).',residual:'Closed. Keys tied to OS user credential; wrong passphrase = fatal error.'},
+  {id:'T-06',name:'Reply Injection (UDP Reflection)',risk:'critical',impact:'Attacker injects fake MSG_SPHINX_REPLY packets to deliver malicious data.',mitigation:'k_reply BLAKE2b MAC appended by exit, verified by client before TUN injection.',residual:'Closed (CRYPTO-01). 256-entry rolling window prevents MAC reuse.'},
+  {id:'T-07',name:'SSRF via Exit Policy',risk:'high',impact:'Exit node exploited to reach private IPs or internal services.',mitigation:'Exit policy blocks: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, link-local. IPv6 mask fixed.',residual:'Closed. BitTorrent, SMTP, low ports also blocked.'},
+  {id:'T-08',name:'IPC Privilege Escalation',risk:'high',impact:'Unprivileged local user sends IPC commands to control the VPN daemon.',mitigation:'Unix: 0o600 socket + SO_PEERCRED UID check. Windows: DPAPI token + 8h expiry.',residual:'Closed (AUTH-02/03). UID mismatch → rejected before stream split.'},
+  {id:'T-09',name:'Directory Consensus Poisoning',risk:'medium',impact:'Attacker publishes fake NodeAds with malicious relay addresses.',mitigation:'Ed25519-signed NodeAds, TOFU pinning, signature expiry, HTTPS-only directory.',residual:'Single-signer consensus; multi-signer is roadmap item for v0.2.'},
+  {id:'T-10',name:'Quantum Adversary (Harvest-Now)',risk:'medium',impact:'QC-era attacker retroactively decrypts today\'s captured traffic.',mitigation:'ML-KEM-768 per-hop KEM provides post-quantum forward secrecy on PQ Sphinx V2 circuits.',residual:'PQ Sphinx V2 opt-in; V1 circuits use classical X25519 only.'},
+];
+function initThreats(){
+  const grid=document.getElementById('threat-grid');
+  if(grid.children.length)return;
+  const riskAccent={critical:'var(--danger)',high:'var(--warn)',medium:'var(--accent)',low:'var(--accent3)'};
+  grid.innerHTML=threats.map(t=>`
+    <div class="threat-card" id="tc-${t.id}" onclick="selectThreat('${t.id}')" style="border-left-color:${riskAccent[t.risk]}30;">
+      <div class="threat-id">${t.id}</div>
+      <div class="threat-name">${t.name}</div>
+      <span class="threat-risk risk-${t.risk}">${t.risk.toUpperCase()}</span>
+    </div>`).join('');
+}
+function selectThreat(id){
+  const t=threats.find(x=>x.id===id);if(!t)return;
+  document.querySelectorAll('.threat-card').forEach(c=>c.classList.remove('selected'));
+  document.getElementById('tc-'+id).classList.add('selected');
+  const d=document.getElementById('threat-detail');
+  d.style.display='block';
+  d.innerHTML=`<h3>${t.id} — ${t.name}</h3>
+    <div class="detail-row"><div class="detail-lbl">Risk Level</div><div class="detail-val"><span class="threat-risk risk-${t.risk}">${t.risk.toUpperCase()}</span></div></div>
+    <div class="detail-row"><div class="detail-lbl">Impact</div><div class="detail-val">${t.impact}</div></div>
+    <div class="detail-row"><div class="detail-lbl">Mitigation</div><div class="detail-val">${t.mitigation}</div></div>
+    <div class="detail-row"><div class="detail-lbl">Residual Risk</div><div class="detail-val">${t.residual}</div></div>
+    <button class="attack-sim-btn" onclick="simulateAttack('${t.id}')">⚡ Simulate Attack</button>
+    <div id="alog-${t.id}" class="attack-log" style="display:none;"></div>`;
+  gsap.fromTo(d,{opacity:0,y:10},{opacity:1,y:0,duration:.3});
+}
+const attackSims={
+  'T-01':['[attacker] Setting up traffic analysis across 4 relay nodes...','[attacker] Capturing timing signatures on 89.167.84.13:9001...','[attacker] Attempting correlation between ingress/egress timing...','[defense] Poisson cover traffic injecting 25 pkt/s noise...','[defense] Multipath: flows split across 3 parallel circuits...','[attacker] Correlation confidence: 12% — attack failed','[result] ✓ MITIGATED — Cover traffic disrupts timing correlation'],
+  'T-02':['[attacker] Capturing Sphinx cell from wire...','[attacker] Replaying captured cell to guard node...','[defense] Replay window check: 65536-entry FIFO window...','[defense] Nonce 0xdeadbeef found in window!','[defense] Cell DROPPED — duplicate nonce detected','[result] ✓ MITIGATED — Replay window prevents duplicate processing'],
+  'T-04':['[attacker] Crafting Sphinx cell with forged routing header...','[attacker] Injecting forged cell to guard node...','[defense] Guard verifying BLAKE2b MAC over alpha+beta...','[defense] k_mac = BLAKE2b(shared_secret, "zero-sphinx-v1-mac")','[defense] MAC mismatch — cell DROPPED silently','[result] ✓ MITIGATED — Header forgery detected and dropped'],
+  'T-06':['[attacker] Injecting fake MSG_SPHINX_REPLY packet...','[attacker] Payload: malicious data without k_reply MAC...','[defense] Client verifying reply MAC (32 bytes BLAKE2b)...','[defense] k_reply = BLAKE2b(shared_secret, "zero-sphinx-v1-reply")','[defense] MAC verification FAILED — cell rejected before TUN','[result] ✓ MITIGATED — CRYPTO-01 closed: k_reply MAC required'],
+  'T-08':['[attacker] Attempting to connect to /tmp/zero.sock...','[defense] IPC socket permissions: 0o600 (owner-only)','[attacker] Running as UID 1001, daemon UID 1000...','[defense] SO_PEERCRED check: peer UID 1001 ≠ daemon UID 1000','[defense] Connection REJECTED: Unauthorized','[result] ✓ MITIGATED — AUTH-03 closed: UID check enforced'],
+};
+function simulateAttack(id){
+  const log=document.getElementById('alog-'+id);
+  log.style.display='block';log.innerHTML='';
+  const msgs=attackSims[id]||['[attacker] Attempting attack...','[defense] Mitigation active...','[result] ✓ MITIGATED'];
+  msgs.forEach((m,i)=>{
+    setTimeout(()=>{
+      const cls=m.startsWith('[result]')?'alog-ok':m.startsWith('[defense]')?'alog-block':'alog-warn';
+      log.innerHTML+=`<div class="${cls}">${m}</div>`;
+      log.scrollTop=log.scrollHeight;
+    },i*480);
+  });
+}
+initThreats();
+
+// ══════════════════════════════════════════════════════
+// DASHBOARD
+// ══════════════════════════════════════════════════════
+const metricDefs=[
+  {key:'sphinx_cells',lbl:'Sphinx Cells',base:18420,d:12,p:60},
+  {key:'bytes_relayed',lbl:'Bytes Relayed (MB)',base:1247,d:2,p:45},
+  {key:'active_circuits',lbl:'Active Circuits',base:3,d:0,p:30},
+  {key:'cover_packets',lbl:'Cover Packets',base:45230,d:25,p:55},
+  {key:'replay_pct',lbl:'Replay Window %',base:1.5,d:.01,p:1.5},
+  {key:'rep_score',lbl:'Node Rep Score',base:48.2,d:.01,p:96},
+  {key:'dht_peers',lbl:'DHT Peers',base:4,d:0,p:40},
+  {key:'earned_units',lbl:'Earned Units',base:2840,d:10,p:35},
+];
+const doctorChecks=['Keys','Config','Ports','DNS','DHT','Hidden Services','Directory','Reputation','Accounting','Release','Backup','Signatures','Admission','PQ Routing','Bootstrap','Peer Discovery','Network Validation'];
+const logLines=['[sphinx] forwarded cell cid=0x3a7f hop=1 ok','[cover] sent cover packet to mix1 seq=18421','[gossip] heartbeat to 89.167.84.13:9001 ok','[replay] nonce 0xab3f4c accepted window=1527/65536','[circuit] health check: 3/3 circuits healthy','[doh] resolved api.example.com → 93.184.216.34 (cached)','[ratchet] key rotation at cell 100, lookahead=8','[accounting] uptime tick: +1 unit (100/hr)','[rep] decay tick: score 48.2 → 48.2 (no traffic)','[pq] ML-KEM-768 ct decap ok, routing_secret derived'];
+let dashInterval,logIdx=0;
+const mv={};metricDefs.forEach(m=>mv[m.key]=m.base);
+function initDashboard(){
+  if(dashInterval)return;
+  const mg=document.getElementById('metrics');
+  mg.innerHTML=metricDefs.map(m=>`
+    <div class="metric-card">
+      <div class="metric-val" id="mv-${m.key}">${mv[m.key]}</div>
+      <div class="metric-lbl">${m.lbl}</div>
+      <div class="metric-delta">+${m.d}/s</div>
+      <div class="progress-bar"><div class="progress-fill" id="mf-${m.key}" style="width:${m.p}%"></div></div>
+    </div>`).join('');
+  document.getElementById('doctor-checks').innerHTML=doctorChecks.map((c,i)=>`
+    <div class="syscheck">
+      <span style="color:var(--text2)">Check ${String(i+1).padStart(2,'0')} — ${c}</span>
+      <span style="color:var(--accent3);font-size:.75rem;font-family:SF Mono,monospace">✓ PASS</span>
+    </div>`).join('');
+  const ll=document.getElementById('live-log');
+  dashInterval=setInterval(()=>{
+    metricDefs.forEach(m=>{
+      mv[m.key]+=m.d+(Math.random()-.3)*m.d*.5;
+      const el=document.getElementById('mv-'+m.key);
+      if(el)el.textContent=m.lbl.includes('MB')||m.lbl.includes('%')?mv[m.key].toFixed(1):Math.round(mv[m.key]).toLocaleString();
+    });
+    const line=logLines[logIdx%logLines.length];logIdx++;
+    const d=new Date(),ts=`${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+    ll.innerHTML+=`<div class="log-line"><span style="color:var(--muted)">${ts}</span> <span style="color:var(--accent3)">${line}</span></div>`;
+    ll.scrollTop=ll.scrollHeight;
+    if(ll.children.length>45)ll.removeChild(ll.firstChild);
+  },1000);
+}
+
+// ══════════════════════════════════════════════════════
+// GLOBE SECTION (Three.js with orbit controls)
+// ══════════════════════════════════════════════════════
+let globeInited=false;
+function initGlobe(){
+  if(globeInited)return;globeInited=true;
+  if(typeof THREE==='undefined')return init2DGlobe();
+
+  const canvas=document.getElementById('globe-section-canvas');
+  const W=canvas.offsetWidth,H=canvas.offsetHeight;
+  canvas.width=W;canvas.height=H;
+
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:true});
+  renderer.setSize(W,H);renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+
+  const scene=new THREE.Scene();
+  const camera=new THREE.PerspectiveCamera(40,W/H,.1,500);
+  camera.position.set(0,0,2.8);
+
+  // Stars
+  const sg=new THREE.BufferGeometry();
+  const sp=new Float32Array(2500*3);
+  for(let i=0;i<2500;i++){sp[i*3]=(Math.random()-.5)*150;sp[i*3+1]=(Math.random()-.5)*150;sp[i*3+2]=(Math.random()-.5)*150;}
+  sg.setAttribute('position',new THREE.BufferAttribute(sp,3));
+  scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:0xffffff,size:.09,transparent:true,opacity:.5})));
+
+  // Globe group for rotation
+  const globeGroup=new THREE.Group();scene.add(globeGroup);
+
+  // Main sphere
+  globeGroup.add(new THREE.Mesh(
+    new THREE.SphereGeometry(1,64,64),
+    new THREE.MeshPhongMaterial({color:0x020c1b,shininess:25,transparent:true,opacity:.95})
+  ));
+  // Wireframe
+  globeGroup.add(new THREE.Mesh(
+    new THREE.SphereGeometry(1.002,36,36),
+    new THREE.MeshBasicMaterial({color:0x38bdf8,wireframe:true,transparent:true,opacity:.045})
+  ));
+
+  // Atmosphere
+  [[1.1,0x38bdf8,.06],[1.18,0x818cf8,.03],[1.28,0x000830,.12]].forEach(([r,c,o])=>{
+    scene.add(new THREE.Mesh(
+      new THREE.SphereGeometry(r,32,32),
+      new THREE.MeshBasicMaterial({color:c,transparent:true,opacity:o,side:THREE.BackSide,blending:THREE.AdditiveBlending,depthWrite:false})
+    ));
+  });
+
+  // Lighting
+  scene.add(new THREE.AmbientLight(0x1e3a5f,1.2));
+  const dl=new THREE.DirectionalLight(0x38bdf8,.9);dl.position.set(3,3,3);scene.add(dl);
+  const pl=new THREE.PointLight(0x818cf8,.7,10);pl.position.set(-2,2,2);scene.add(pl);
+
+  function ll3(lat,lng,r){
+    const phi=(90-lat)*Math.PI/180,theta=(lng+180)*Math.PI/180;
+    return new THREE.Vector3(-r*Math.sin(phi)*Math.cos(theta),r*Math.cos(phi),r*Math.sin(phi)*Math.sin(theta));
+  }
+  function arcPts(p1,p2,seg,h){
+    const pts=[];
+    for(let i=0;i<=seg;i++){
+      const t=i/seg,pt=new THREE.Vector3().lerpVectors(p1,p2,t);
+      pt.normalize().multiplyScalar(1.02+Math.sin(Math.PI*t)*h);pts.push(pt.clone());
+    }return pts;
+  }
+
+  const nodeData=[
+    {lat:51,lng:10,col:0x38bdf8,label:'Guard'},
+    {lat:39,lng:-77,col:0x818cf8,label:'Mix1'},
+    {lat:40,lng:-74,col:0x818cf8,label:'Mix2'},
+    {lat:37,lng:-79,col:0x34d399,label:'Exit'}
+  ];
+  const nodePts=nodeData.map(n=>ll3(n.lat,n.lng,1.03));
+
+  nodeData.forEach((n,i)=>{
+    const nm=new THREE.Mesh(new THREE.SphereGeometry(.028,12,12),new THREE.MeshBasicMaterial({color:n.col,blending:THREE.AdditiveBlending}));
+    nm.position.copy(nodePts[i]);globeGroup.add(nm);
+    // ring
+    const rm=new THREE.Mesh(new THREE.RingGeometry(.038,.054,32),new THREE.MeshBasicMaterial({color:n.col,transparent:true,opacity:.6,side:THREE.DoubleSide,blending:THREE.AdditiveBlending,depthWrite:false}));
+    rm.position.copy(nodePts[i]);rm.lookAt(0,0,0);globeGroup.add(rm);
+  });
+
+  // Arcs
+  const arcDefs=[[0,1],[0,2],[1,3],[2,3],[0,3]];
+  const arcLines=[];
+  arcDefs.forEach(([a,b])=>{
+    const pts=arcPts(nodePts[a],nodePts[b],70,.3);
+    const geo=new THREE.BufferGeometry().setFromPoints(pts);
+    const line=new THREE.Line(geo,new THREE.LineBasicMaterial({color:0xfbbf24,transparent:true,opacity:.4,blending:THREE.AdditiveBlending}));
+    globeGroup.add(line);arcLines.push({pts,line});
+  });
+
+  // Packets along arcs
+  const pkts=[];
+  function spawnGlobePkt(){
+    const arc=arcDefs[Math.floor(Math.random()*arcDefs.length)];
+    const pts=arcPts(nodePts[arc[0]],nodePts[arc[1]],70,.3);
+    const m=new THREE.Mesh(new THREE.SphereGeometry(.016,8,8),new THREE.MeshBasicMaterial({color:0xfbbf24,blending:THREE.AdditiveBlending}));
+    globeGroup.add(m);pkts.push({pts,m,t:0,speed:.006+Math.random()*.004});
+  }
+  setInterval(spawnGlobePkt,800);
+
+  // Manual orbit controls
+  let drag=false,prev={x:0,y:0},rot={x:.2,y:0},targetRot={x:.2,y:0},zoom=2.8,autoRot=true;
+  canvas.addEventListener('mousedown',e=>{drag=true;autoRot=false;prev={x:e.clientX,y:e.clientY};});
+  window.addEventListener('mousemove',e=>{
+    if(!drag)return;
+    targetRot.y+=(e.clientX-prev.x)*.006;
+    targetRot.x+=(e.clientY-prev.y)*.004;
+    targetRot.x=Math.max(-.8,Math.min(.8,targetRot.x));
+    prev={x:e.clientX,y:e.clientY};
+  });
+  window.addEventListener('mouseup',()=>{drag=false;});
+  canvas.addEventListener('wheel',e=>{zoom=Math.max(1.8,Math.min(4.5,zoom+e.deltaY*.004));});
+  // Touch support
+  let touchPrev={x:0,y:0};
+  canvas.addEventListener('touchstart',e=>{drag=true;autoRot=false;touchPrev={x:e.touches[0].clientX,y:e.touches[0].clientY};});
+  canvas.addEventListener('touchmove',e=>{
+    if(!drag)return;e.preventDefault();
+    targetRot.y+=(e.touches[0].clientX-touchPrev.x)*.006;
+    targetRot.x+=(e.touches[0].clientY-touchPrev.y)*.004;
+    touchPrev={x:e.touches[0].clientX,y:e.touches[0].clientY};
+  },{passive:false});
+  canvas.addEventListener('touchend',()=>{drag=false;});
+
+  function animate(){
+    requestAnimationFrame(animate);
+    if(autoRot)targetRot.y+=.003;
+    rot.x+=(targetRot.x-rot.x)*.06;
+    rot.y+=(targetRot.y-rot.y)*.06;
+    globeGroup.rotation.x=rot.x;globeGroup.rotation.y=rot.y;
+    camera.position.z+=(zoom-camera.position.z)*.08;
+    // move packets
+    pkts.forEach((p,i)=>{
+      p.t+=p.speed;
+      if(p.t>=1){globeGroup.remove(p.m);pkts.splice(i,1);return;}
+      const idx=Math.min(Math.floor(p.t*(p.pts.length-1)),p.pts.length-2);
+      const fr=p.t*(p.pts.length-1)-idx;
+      p.m.position.lerpVectors(p.pts[idx],p.pts[idx+1],fr);
+    });
+    renderer.render(scene,camera);
+  }animate();
+
+  window.addEventListener('resize',()=>{
+    const w=canvas.offsetWidth,h=canvas.offsetHeight;
+    renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix();
+  });
+}
+
+function init2DGlobe(){
+  const c=document.getElementById('globe-section-canvas');
+  const ctx=c.getContext('2d');
+  c.width=c.offsetWidth;c.height=c.offsetHeight;
+  const W=c.width,H=c.height,cx=W/2,cy=H/2,R=Math.min(W,H)*.35;
+  const geoNodes=[
+    {lbl:'Guard\nDE',lat:51,lng:10,col:'#38bdf8'},
+    {lbl:'Mix1\nUS-E',lat:39,lng:-77,col:'#818cf8'},
+    {lbl:'Mix2\nUS-E',lat:40,lng:-74,col:'#818cf8'},
+    {lbl:'Exit\nUS-E',lat:37,lng:-79,col:'#34d399'},
+  ];
+  function ll2(lat,lng){
+    const phi=(90-lat)*Math.PI/180,theta=(lng+180)*Math.PI/180;
+    return{x:cx+R*Math.sin(phi)*Math.cos(theta)*1.5,y:cy-R*Math.cos(phi)*.9};
+  }
+  let t=0;
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+    ctx.beginPath();ctx.ellipse(cx,cy,R*1.5,R*.9,0,0,Math.PI*2);
+    ctx.strokeStyle='rgba(56,189,248,.1)';ctx.lineWidth=1;ctx.stroke();
+    for(let la=-60;la<=60;la+=30){
+      const p=ll2(la,0);
+      ctx.beginPath();ctx.ellipse(cx,p.y,R*1.5,4,0,0,Math.PI*2);
+      ctx.strokeStyle='rgba(56,189,248,.05)';ctx.stroke();
+    }
+    geoNodes.forEach((a,i)=>geoNodes.forEach((b,j)=>{
+      if(i>=j)return;
+      const pa=ll2(a.lat,a.lng),pb=ll2(b.lat,b.lng);
+      ctx.beginPath();ctx.moveTo(pa.x,pa.y);ctx.lineTo(pb.x,pb.y);
+      ctx.strokeStyle='rgba(251,191,36,.25)';ctx.lineWidth=1;ctx.stroke();
+      const fr=(t*.01+i*.4)%1;
+      const px=pa.x+(pb.x-pa.x)*fr,py=pa.y+(pb.y-pa.y)*fr;
+      ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);
+      ctx.fillStyle='#fbbf24';ctx.shadowBlur=10;ctx.shadowColor='#fbbf24';ctx.fill();ctx.shadowBlur=0;
+    }));
+    geoNodes.forEach(n=>{
+      const p=ll2(n.lat,n.lng);
+      ctx.beginPath();ctx.arc(p.x,p.y,12,0,Math.PI*2);
+      ctx.fillStyle=n.col+'33';ctx.strokeStyle=n.col;ctx.lineWidth=2;ctx.fill();ctx.stroke();
+      ctx.beginPath();ctx.arc(p.x,p.y,16+Math.sin(t*.05)*4,0,Math.PI*2);
+      ctx.strokeStyle=n.col+'44';ctx.lineWidth=1;ctx.stroke();
+      ctx.fillStyle=n.col;ctx.font='bold 10px system-ui';ctx.textAlign='center';
+      n.lbl.split('\n').forEach((l,li)=>ctx.fillText(l,p.x,p.y+22+li*13));
+    });
+    t++;requestAnimationFrame(draw);
+  }draw();
+}
+
+// Hero is initially hidden so the loading screen animation can reveal it cleanly.
+</script>
+</body>
+</html>

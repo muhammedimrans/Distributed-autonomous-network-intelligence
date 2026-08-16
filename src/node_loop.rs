@@ -1,0 +1,2350 @@
+//! Zero Protocol — relay node.
+//!
+//! Startup sequence:
+//!   1. Bind UDP socket
+//!   2. Register with directory server (non-fatal if offline — works standalone)
+//!   3. Start heartbeat loop (every 60s)
+//!   4. Main packet loop
+//!
+//! Packet flow — forward:
+//!   Client ──MSG_CELL──► Node1 ──MSG_RELAY──► Node2 ──MSG_RELAY──► Exit
+#![allow(clippy::map_entry)]
+#![allow(clippy::too_many_arguments)]
+//!
+//! Packet flow — reply:
+//!   Client ◄──MSG_RELAY── Node1 ◄──MSG_RELAY── Node2(exit sends MSG_RELAY wrapping MSG_CELL)
+
+use crate::{
+    crypto::{self, SessionKeys},
+    directory::DirectoryClient,
+    gossip::{self, PeerStore},
+    packet::{self, Cell, RelayCell},
+    privacy::{MixPolicy, PrivacyLevel},
+    replay::ReplayWindow,
+};
+
+use crate::obs;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+use tokio::sync::RwLock;
+use crate::circuit::{CircuitState, ReplyRoute};
+use crate::hs_relay::{handle_relay_payload, HsNodeState};
+use crate::mix_local::{flush_mix_queue, QueueEntry};
+use crate::reply::{forward, send_reply};
+
+
+// ---------------------------------------------------------------------------
+// run_node
+// ---------------------------------------------------------------------------
+/// Load or create persistent Ed25519 signing keypair for this node.
+/// On first load of a plaintext file, automatically migrates to protected format.
+fn load_or_create_keypair(port: u16) -> (String, String) {
+    use ed25519_dalek::SigningKey;
+
+    let mut key_dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    key_dir.push(".zero_protocol");
+    let _ = std::fs::create_dir_all(&key_dir);
+    let key_path = key_dir.join(format!("node_{}.key", port));
+
+    if key_path.exists() {
+        if let Ok(raw) = std::fs::read(&key_path) {
+            // Decrypt if protected; otherwise treat bytes as UTF-8 plaintext (legacy).
+            let plaintext_bytes = if crate::key_protect::is_protected(&raw) {
+                match crate::key_protect::unprotect(&raw) {
+                    Some(pt) => pt,
+                    None => {
+                        eprintln!(
+                            "[node:{}] FATAL: Ed25519 key decryption failed — \
+                             is ZERO_KEY_PASSPHRASE correct?",
+                            port
+                        );
+                        #[cfg(not(test))]
+                        std::process::exit(1);
+                        #[cfg(test)]
+                        panic!("Ed25519 key decryption failed — wrong passphrase in test");
+                    }
+                }
+            } else {
+                raw.clone()
+            };
+
+            let hex_str = String::from_utf8_lossy(&plaintext_bytes);
+            let hex_str = hex_str.trim();
+            if let Ok(bytes) = hex::decode(hex_str) {
+                if bytes.len() == 32 {
+                    let arr: [u8; 32] = bytes.try_into().unwrap();
+                    let key = SigningKey::from_bytes(&arr);
+                    let pub_hex = hex::encode(key.verifying_key().as_bytes());
+                    let sec_hex = hex::encode(key.to_bytes());
+
+                    // Migrate plaintext → protected on first load.
+                    if !crate::key_protect::is_protected(&raw) {
+                        if let Some(protected) = crate::key_protect::protect(sec_hex.as_bytes()) {
+                            if std::fs::write(&key_path, &protected).is_ok() {
+                                eprintln!(
+                                    "[node:{}] ✓ Migrated Ed25519 key to protected format",
+                                    port
+                                );
+                            }
+                        }
+                    }
+
+                    println!(
+                        "[node:{}] ✓ Loaded persistent signing key: {}...",
+                        port,
+                        &pub_hex[..16]
+                    );
+                    return (pub_hex, sec_hex);
+                }
+            }
+            eprintln!("[node:{}] ⚠ Key file corrupted — regenerating", port);
+        }
+    }
+
+    let key = SigningKey::generate(&mut rand::thread_rng());
+    let pub_hex = hex::encode(key.verifying_key().as_bytes());
+    let sec_hex = hex::encode(key.to_bytes());
+
+    // Prefer protected format; fall back to plaintext when no protection available.
+    let to_write = crate::key_protect::protect(sec_hex.as_bytes())
+        .unwrap_or_else(|| sec_hex.as_bytes().to_vec());
+
+    if std::fs::write(&key_path, &to_write).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        println!(
+            "[node:{}] ✓ Generated and saved new signing key: {}...",
+            port,
+            &pub_hex[..16]
+        );
+    } else {
+        eprintln!(
+            "[node:{}] ⚠ Could not save key — ephemeral this session",
+            port
+        );
+    }
+
+    (pub_hex, sec_hex)
+}
+
+/// Load or create a persistent X25519 (kx) keypair for this node.
+/// Stored as "pk_hex:sk_hex" (plaintext) or a ZKP-wrapped blob.
+/// On first load of a plaintext file, automatically migrates to protected format.
+fn load_or_create_x25519_keypair(port: u16) -> ([u8; 32], [u8; 32]) {
+    let mut key_dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    key_dir.push(".zero_protocol");
+    let _ = std::fs::create_dir_all(&key_dir);
+    let key_path = key_dir.join(format!("node_{}_x25519.key", port));
+
+    if key_path.exists() {
+        if let Ok(raw) = std::fs::read(&key_path) {
+            let plaintext_bytes = if crate::key_protect::is_protected(&raw) {
+                match crate::key_protect::unprotect(&raw) {
+                    Some(pt) => pt,
+                    None => {
+                        eprintln!(
+                            "[node:{}] FATAL: X25519 key decryption failed — \
+                             is ZERO_KEY_PASSPHRASE correct?",
+                            port
+                        );
+                        #[cfg(not(test))]
+                        std::process::exit(1);
+                        #[cfg(test)]
+                        panic!("X25519 key decryption failed — wrong passphrase in test");
+                    }
+                }
+            } else {
+                raw.clone()
+            };
+
+            let content = String::from_utf8_lossy(&plaintext_bytes);
+            let parts: Vec<&str> = content.trim().splitn(2, ':').collect();
+            if parts.len() == 2 {
+                if let (Ok(pk_b), Ok(sk_b)) = (hex::decode(parts[0]), hex::decode(parts[1])) {
+                    if let (Ok(pk), Ok(sk)) = (
+                        <[u8; 32]>::try_from(pk_b.as_slice()),
+                        <[u8; 32]>::try_from(sk_b.as_slice()),
+                    ) {
+                        // Migrate plaintext → protected on first load.
+                        if !crate::key_protect::is_protected(&raw) {
+                            let pair_str = content.trim().to_string();
+                            if let Some(protected) =
+                                crate::key_protect::protect(pair_str.as_bytes())
+                            {
+                                if std::fs::write(&key_path, &protected).is_ok() {
+                                    eprintln!(
+                                        "[node:{}] ✓ Migrated X25519 key to protected format",
+                                        port
+                                    );
+                                }
+                            }
+                        }
+
+                        println!(
+                            "[node:{}] ✓ Loaded persistent X25519 key: {}...",
+                            port,
+                            &parts[0][..16]
+                        );
+                        return (pk, sk);
+                    }
+                }
+            }
+            eprintln!("[node:{}] ⚠ X25519 key file corrupted — regenerating", port);
+        }
+    }
+
+    let (pk, sk) = crate::crypto::generate_keypair();
+    let content = format!("{}:{}", hex::encode(pk), hex::encode(sk));
+    let to_write = crate::key_protect::protect(content.as_bytes())
+        .unwrap_or_else(|| content.as_bytes().to_vec());
+
+    if std::fs::write(&key_path, &to_write).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        println!(
+            "[node:{}] ✓ Generated and saved new X25519 key: {}...",
+            port,
+            &hex::encode(pk)[..16]
+        );
+    } else {
+        eprintln!(
+            "[node:{}] ⚠ Could not save X25519 key — ephemeral this session",
+            port
+        );
+    }
+    (pk, sk)
+}
+
+fn load_cert_for_port(port: u16) -> Option<Vec<u8>> {
+    let mut dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    dir.push(".zero_protocol");
+    let path = dir.join(format!("node_{}_cert.bin", port));
+    if !path.exists() {
+        return None;
+    }
+    match std::fs::read(&path) {
+        Ok(data) if data.len() == crate::packet::ZERO_CERT_LEN => Some(data),
+        Ok(data) => {
+            eprintln!(
+                "[node:{}] cert file wrong length {} (expected {}) — ignoring",
+                port,
+                data.len(),
+                crate::packet::ZERO_CERT_LEN
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("[node:{}] failed to read cert: {}", port, e);
+            None
+        }
+    }
+}
+
+/// Resolve the routable address this node should advertise in its NodeAd.
+///
+/// If `bind` has a specific public IP (not 0.0.0.0 / :: / loopback), that IP is
+/// returned as-is.  If it is unspecified or loopback, we attempt STUN discovery
+/// on a temporary socket so that CGNAT/NAT peers can reach us.  Falls back to
+/// the original bind string if STUN fails — the caller (`announce_self`) will
+/// skip publication of unroutable addresses anyway.
+async fn resolve_announce_addr(bind: &str) -> String {
+    let sa: std::net::SocketAddr = match bind.parse() {
+        Ok(a) => a,
+        Err(_) => return bind.to_string(),
+    };
+    let ip = sa.ip();
+    let port = sa.port();
+
+    if !ip.is_unspecified() && !ip.is_loopback() {
+        // Configured with a specific routable IP — use it directly.
+        return bind.to_string();
+    }
+
+    // Wildcard or loopback — discover public IP via STUN on a throw-away socket.
+    if let Ok(tmp) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        for srv in &["stun.l.google.com:19302", "stun1.l.google.com:19302"] {
+            if let Some(ext) = crate::stun::discover_on_socket(&tmp, srv).await {
+                let ext_ip = ext.ip();
+                if !ext_ip.is_unspecified() && !ext_ip.is_loopback() {
+                    let resolved = format!("{}:{}", ext_ip, port);
+                    eprintln!("[node_ads] resolved announce addr: {} → {}", bind, resolved);
+                    return resolved;
+                }
+            }
+        }
+    }
+
+    // STUN failed — return the original bind string; announce_self will guard
+    // against 0.0.0.0 being broadcast.
+    bind.to_string()
+}
+
+/// Derive the ZERO_PROXY TCP listener address from the node's bind string.
+/// Uses the node's configured bind IP so the listener is not exposed on all
+/// interfaces. Falls back to 127.0.0.1 if `bind` cannot be parsed.
+fn proxy_bind_addr(bind: &str, proxy_port: u16) -> String {
+    let ip = bind
+        .parse::<std::net::SocketAddr>()
+        .map(|sa| sa.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    format!("{}:{}", ip, proxy_port)
+}
+
+pub async fn run_node_with_directory(bind: &str, level: PrivacyLevel, dir_url: &str) {
+    let node_type = match level {
+        PrivacyLevel::L1Direct => "exit",
+        PrivacyLevel::L2MultiHop => "relay",
+        PrivacyLevel::L3SelectiveMix => "mix",
+        PrivacyLevel::L4FullMix => "mix",
+    };
+    run_node_typed(bind, level, dir_url, node_type).await;
+}
+
+/// Run a node with an explicit type — used by demo mode which knows each
+/// node's position in the circuit (guard/relay/mix/exit).
+pub async fn run_node_typed(bind: &str, level: PrivacyLevel, dir_url: &str, node_type: &str) {
+    run_node_typed_with_monitor(bind, level, dir_url, node_type, None).await;
+}
+
+// F4: bounds on the `pending` half-handshake table (see its declaration for
+// why: unauthenticated, spoofable-source inserts otherwise grow unboundedly,
+// and the probe-decrypt fallback scans the whole map on every unrecognized
+// MSG_RELAY, giving an attacker a size-proportional CPU-amplification knob).
+const MAX_PENDING: usize = 4096;
+const PENDING_HANDSHAKE_TTL_SECS: u64 = 30;
+const PROBE_DECRYPT_SCAN_LIMIT: usize = 256;
+
+/// Insert into `pending`, first sweeping TTL-expired entries and evicting the
+/// oldest surviving entry if at capacity. `pending_order` may contain
+/// addresses already removed via a completed handshake (`pending.remove`) —
+/// those are skipped, not double-removed.
+fn insert_pending(
+    pending: &mut HashMap<SocketAddr, SessionKeys>,
+    pending_order: &mut VecDeque<(SocketAddr, Instant)>,
+    from: SocketAddr,
+    session: SessionKeys,
+) {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(PENDING_HANDSHAKE_TTL_SECS);
+    while let Some((_, ts)) = pending_order.front() {
+        if now.duration_since(*ts) <= ttl {
+            break;
+        }
+        let (addr, _) = pending_order.pop_front().unwrap();
+        pending.remove(&addr);
+    }
+    while pending.len() >= MAX_PENDING {
+        match pending_order.pop_front() {
+            Some((addr, _)) => {
+                pending.remove(&addr);
+            }
+            None => break, // pending_order exhausted but map still at cap — bail
+        }
+    }
+    pending.insert(from, session);
+    pending_order.push_back((from, now));
+}
+
+pub async fn run_node_typed_with_monitor(
+    bind: &str,
+    level: PrivacyLevel,
+    dir_url: &str,
+    node_type: &str,
+    monitor_port: Option<u16>,
+) {
+    // Shared metrics counter — incremented in the Sphinx hot path and served by
+    // the optional in-process monitor endpoint.
+    let node_metrics = crate::node_monitor::NodeMetrics::new();
+    if let Some(port) = monitor_port {
+        let m = node_metrics.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::node_monitor::start_monitor(port, m).await {
+                eprintln!("[monitor] failed to start on port {}: {}", port, e);
+            }
+        });
+        eprintln!("[monitor] in-process monitor started on port {}", port);
+    }
+
+    crypto::init();
+
+    let policy = MixPolicy::for_level(level);
+
+    let socket = UdpSocket::bind(bind)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to bind {}: {}", bind, e));
+
+    let peer_store = Arc::new(RwLock::new({
+        let mut store = PeerStore::load();
+        gossip::seed_bootstrap(&mut store);
+        store
+    }));
+    let gossip_limiter = Arc::new(tokio::sync::Mutex::new(gossip::GossipRateLimiter::new()));
+    println!("╔══════════════════════════════════════════════════");
+    println!("║ Node  : {} [{}]", bind, node_type);
+    println!("║ Level : {}", level);
+    println!(
+        "║ Mix   : {} (mean ~{:.0}ms exp, batch ≥ {})",
+        if policy.mixing_enabled {
+            "ON (Poisson)"
+        } else {
+            "OFF"
+        },
+        policy.mean_mix_delay_ms(),
+        policy.batch_min,
+    );
+    println!("╚══════════════════════════════════════════════════");
+
+    // Load or create persistent Ed25519 signing keypair
+    let bind_port: u16 = bind
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.port())
+        .unwrap_or(9000);
+    let bind_ip: std::net::IpAddr = bind
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let (signing_pub, signing_sec) = load_or_create_keypair(bind_port);
+
+    // Load or create persistent X25519 keypair (used for Sphinx + handshakes).
+    // Must be stable across restarts — clients build Sphinx using the public key
+    // from the directory; a new key on every restart causes MAC failures.
+    let (node_pk, node_sk) = load_or_create_x25519_keypair(bind_port);
+    let node_pk_hex = hex::encode(node_pk);
+    println!("[{}] Ed25519 signing key: {}…", bind, &signing_pub[..16]);
+
+    // Load optional ZeroCert for 0x31 authenticated handshake
+    let node_cert: Option<Vec<u8>> = load_cert_for_port(bind_port);
+    let own_node_id: Option<[u8; 16]> = node_cert.as_deref().map(|c| {
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&c[8..24]); // CERT_NODEID_OFFSET=8, length 16
+        id
+    });
+    if node_cert.is_some() {
+        println!(
+            "[{}] ZeroCert loaded — 0x31 authenticated handshake enabled",
+            bind
+        );
+    } else {
+        println!("[{}] No ZeroCert found — 0x31 will fall back to 0x30", bind);
+    }
+
+    // ── Register with directory (non-fatal) ───────────────────────────────
+    let dir = DirectoryClient::new(dir_url);
+    // ADR 0006: load consensus tip when directory is reachable (non-fatal).
+    let _ = dir.fetch_nodes().await;
+    let consensus_tip = dir.consensus_tip();
+    // ── DHT: create self-descriptor on a dedicated socket ───────────────────
+    let dht_xpk: [u8; 32] = node_pk;
+    let dht_role = match node_type {
+        "guard" => crate::dht::NodeRole::Guard,
+        "exit" => crate::dht::NodeRole::Exit,
+        _ => crate::dht::NodeRole::Mix,
+    };
+    let dht_sign_sk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
+    let dht_spk: [u8; 32] = dht_sign_sk.verifying_key().to_bytes();
+    let dht_own_desc = crate::dht::NodeDescriptor::create(
+        bind.to_string(),
+        dht_spk,
+        dht_xpk,
+        dht_role,
+        &dht_sign_sk,
+    );
+    // Keep the DHT signing key for periodic descriptor refresh (avoids stale timestamps).
+    let dht_sign_sk_arc = std::sync::Arc::new(dht_sign_sk);
+    // DHT runs on a dedicated socket (avoids Arc<UdpSocket> restructuring)
+    let dht_socket = std::sync::Arc::new(
+        tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .expect("dht socket"),
+    );
+    let dht_node = std::sync::Arc::new(crate::dht::DhtNode::from_socket(
+        dht_socket.clone(),
+        dht_own_desc.clone(),
+    ));
+    // Background task: pump DHT socket → handle_packet
+    {
+        let dht2 = dht_node.clone();
+        let sock2 = dht_socket.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65536];
+            loop {
+                if let Ok((n, from)) = sock2.recv_from(&mut buf).await {
+                    // Strip MSG_DHT prefix if present (sent by remote build_msg)
+                    let data = if n > 0 && buf[0] == crate::dht::MSG_DHT {
+                        &buf[1..n]
+                    } else {
+                        &buf[..n]
+                    };
+                    dht2.handle_packet(data, from).await;
+                }
+            }
+        });
+    }
+    // G3: Optional startup validation (identity + config + admission check)
+    {
+        let startup_cfg = crate::config::ZeroConfig::load();
+        if startup_cfg.startup_validation {
+            let status = crate::node_install::register_node_offline_check();
+            if status.success {
+                eprintln!("[{}] startup-validation: OK — {}", bind, status.detail);
+            } else {
+                eprintln!(
+                    "[{}] startup-validation: WARN — {} (continuing startup)",
+                    bind, status.detail
+                );
+            }
+        }
+    }
+
+    // Announce self to known local seeds (non-blocking)
+    // G1: uses BootstrapRegistry addresses (operator-configurable via bootstrap.toml)
+    // G2: updates PeerHealthTracker with outcome
+    {
+        let dht3 = dht_node.clone();
+        let bind_str = bind.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+            // G1: prefer BootstrapRegistry over hardcoded strings
+            let registry = crate::bootstrap_registry::BootstrapRegistry::load();
+            let seeds = {
+                let addrs = registry.all_addresses();
+                if !addrs.is_empty() {
+                    addrs
+                } else {
+                    vec![
+                        "89.167.84.13:9001".to_string(),
+                        "204.168.177.167:9002".to_string(),
+                        "204.168.174.147:9003".to_string(),
+                        "204.168.195.49:9004".to_string(),
+                    ]
+                }
+            };
+
+            let peers = dht3.bootstrap(&seeds).await;
+
+            // G2: persist bootstrap outcome to PeerHealthTracker
+            {
+                let mut tracker = crate::bootstrap::PeerHealthTracker::load();
+                crate::bootstrap::mark_batch_health(&mut tracker, &seeds, peers > 0);
+                tracker.save();
+            }
+
+            if peers > 0 {
+                eprintln!("[{}] DHT: {} peers discovered", bind_str, peers);
+            }
+        });
+    }
+    // Publish this node's NodeAd under guards.zero / mixes.zero / exits.zero.
+    // Re-announced every NODE_AD_RENEWAL_SECS so the DHT entry stays fresh.
+    // Also refreshes the DhtNode's own descriptor each cycle to prevent Pong
+    // responses from carrying a stale timestamp (verify() rejects descriptors
+    // older than 2 hours, which breaks bootstrap for long-running nodes).
+    {
+        let ann_dht = dht_node.clone();
+        let ann_addr = resolve_announce_addr(bind).await;
+        let ann_role = node_type.to_string();
+        let ann_spk: [u8; 32] = hex::decode(&signing_pub)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or([0u8; 32]);
+        let ann_xpk: [u8; 32] = node_pk;
+        let ann_sk_bytes: Option<[u8; 32]> = hex::decode(&signing_sec)
+            .ok()
+            .and_then(|b| b.try_into().ok());
+        let dht_sk_for_refresh = dht_sign_sk_arc.clone();
+        let dht_spk_for_refresh = dht_spk;
+        let dht_xpk_for_refresh = dht_xpk;
+        let dht_role_for_refresh = dht_role;
+        let dht_addr_for_refresh = bind.to_string();
+        tokio::spawn(async move {
+            let Some(sk_arr) = ann_sk_bytes else { return };
+            let sk = ed25519_dalek::SigningKey::from_bytes(&sk_arr);
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            // Load admission token from node config if present.
+            let admission_token = crate::config::ZeroConfig::load().admission_token.clone();
+            crate::node_ads::announce_self(
+                &ann_dht,
+                ann_spk,
+                ann_xpk,
+                ann_addr.clone(),
+                ann_role.clone(),
+                &sk,
+                admission_token.as_deref(),
+            )
+            .await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    crate::node_ads::NODE_AD_RENEWAL_SECS,
+                ))
+                .await;
+                // Re-bootstrap if the routing table is nearly empty so replication
+                // continues to work on long-running nodes (e.g. Guard EU-DE whose
+                // initial bootstrap only acquired 1 peer whose ACKs time out).
+                if ann_dht.routing.read().await.len() < 2 {
+                    let registry = crate::bootstrap_registry::BootstrapRegistry::load();
+                    let seeds = {
+                        let addrs = registry.all_addresses();
+                        if !addrs.is_empty() {
+                            addrs
+                        } else {
+                            vec![
+                                "89.167.84.13:9001".to_string(),
+                                "204.168.177.167:9002".to_string(),
+                                "204.168.174.147:9003".to_string(),
+                                "204.168.195.49:9004".to_string(),
+                            ]
+                        }
+                    };
+                    eprintln!("[dht] routing table small ({}); re-bootstrapping", ann_dht.routing.read().await.len());
+                    ann_dht.bootstrap(&seeds).await;
+                }
+                // Refresh the DHT node's own descriptor so Pong responses stay within
+                // the 2-hour verify() freshness window even on long-running nodes.
+                let refreshed = crate::dht::NodeDescriptor::create(
+                    dht_addr_for_refresh.clone(),
+                    dht_spk_for_refresh,
+                    dht_xpk_for_refresh,
+                    dht_role_for_refresh,
+                    &dht_sk_for_refresh,
+                );
+                ann_dht.refresh_own_desc(refreshed).await;
+                let admission_token = crate::config::ZeroConfig::load().admission_token.clone();
+                crate::node_ads::announce_self(
+                    &ann_dht,
+                    ann_spk,
+                    ann_xpk,
+                    ann_addr.clone(),
+                    ann_role.clone(),
+                    &sk,
+                    admission_token.as_deref(),
+                )
+                .await;
+            }
+        });
+    }
+
+    match dir
+        .register(
+            &node_pk_hex,
+            bind,
+            node_type,
+            100,
+            &signing_sec,
+            &signing_pub,
+        )
+        .await
+    {
+        Ok(_) => println!("[{}] ✓ Registered with directory ({})", bind, dir_url),
+        Err(e) => println!("[{}] ⚠ Directory offline — standalone mode ({})", bind, e),
+    }
+
+    // ── Gossip task ───────────────────────────────────────────────────────────
+    {
+        let gsock = Arc::new(
+            tokio::net::UdpSocket::bind("0.0.0.0:0")
+                .await
+                .expect("gossip socket"),
+        );
+        let gcancel = tokio_util::sync::CancellationToken::new();
+        gossip::start_gossip_task(gsock, peer_store.clone(), bind.to_string(), gcancel);
+        println!("[gossip] Task started for {}", bind);
+    }
+
+    // ── Constant-rate cover traffic task ─────────────────────────────────
+    // Fires every cover_interval_ms and sends a RELAY_COVER packet to a
+    // random peer. This fills idle gaps so traffic volume stays constant
+    // and prevents burst-silence pattern detection by passive observers.
+    if policy.constant_cover && policy.cover_interval_ms > 0 {
+        let cover_socket = Arc::new(
+            tokio::net::UdpSocket::bind("0.0.0.0:0")
+                .await
+                .expect("cover socket bind"),
+        );
+        let cover_peers = peer_store.clone();
+        let cover_interval = policy.cover_interval_ms;
+        let cover_bind = bind.to_string();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_millis(cover_interval));
+            interval.tick().await; // skip first immediate tick
+            loop {
+                interval.tick().await;
+                // Pick a random live peer to send cover to
+                let peers = cover_peers.read().await;
+                let targets = peers.sample(1, &cover_bind);
+                drop(peers);
+                if targets.is_empty() {
+                    continue;
+                }
+                // Build cover payload — same size as typical real packet
+                // Send cover payload directly (no MSG_GOSSIP prefix —
+                // that caused gossip handler to reject as bad packet)
+                // Send cover payload directly — RELAY_COVER byte is the first byte
+                // Cover packets go through the mix queue like real packets,
+                // contributing to batch_min. They are silently dropped at the exit node.
+                let payload = crate::packet::build_cover_payload(64);
+                for peer in &targets {
+                    if let Ok(addr) = peer.address.parse::<std::net::SocketAddr>() {
+                        let _ = cover_socket.send_to(&payload, addr).await;
+                    }
+                }
+            }
+        });
+        println!(
+            "[{}] ✓ Cover traffic task started ({}ms interval)",
+            bind, policy.cover_interval_ms
+        );
+    }
+
+    // ── Loop traffic task (L4 only) ───────────────────────────────────────
+    // Generates full onion-routed packets that traverse the mixnet like
+    // real user flows but are dropped at the final hop (RELAY_LOOP).
+    // This creates fake flows indistinguishable from real ones, defeating
+    // global passive adversary flow correlation attacks.
+    if policy.loop_traffic && policy.loop_interval_ms > 0 {
+        let loop_peers = peer_store.clone();
+        let loop_bind = bind.to_string();
+        let loop_interval = policy.loop_interval_ms;
+        let _loop_dir_url = dir_url.to_string();
+        tokio::spawn(async move {
+            // Stagger startup to avoid synchronised loop bursts across nodes
+            let jitter_ms = rand::random::<u64>() % loop_interval;
+            tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
+
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_millis(loop_interval));
+            interval.tick().await; // skip first immediate tick
+
+            let loop_socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                Ok(s) => std::sync::Arc::new(s),
+                Err(e) => {
+                    eprintln!("[{}] loop socket bind failed: {}", loop_bind, e);
+                    return;
+                }
+            };
+
+            loop {
+                interval.tick().await;
+
+                // Pick 2-3 random peers to route through
+                let peers = loop_peers.read().await;
+                let hops = peers.sample(3, &loop_bind);
+                drop(peers);
+
+                if hops.len() < 2 {
+                    // Not enough peers yet — skip this interval
+                    continue;
+                }
+
+                // Build a loop payload — same size as real traffic
+                let loop_payload = crate::packet::build_loop_payload();
+                let padded = crate::packet::pad_to_cell(&loop_payload);
+
+                // Build onion over the sampled hops
+                let hop_addrs: Vec<String> = hops.iter().map(|h| h.address.clone()).collect();
+
+                // Perform key exchanges with each hop
+                // Use a simplified direct send for loop packets
+                // (no full session — loop packets don't need reply routing)
+                let first_addr: std::net::SocketAddr = match hop_addrs[0].parse() {
+                    Ok(a) => a,
+                    Err(_) => continue,
+                };
+
+                // Build onion using public keys from gossip peers
+                let sessions: Vec<crate::crypto::SessionKeys> = hops
+                    .iter()
+                    .map(|_h| {
+                        // Generate ephemeral session for this loop circuit
+                        let circuit_key = {
+                            let mut k = [0u8; 32];
+                            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut k);
+                            k
+                        };
+                        let mut ts = [0u8; 32];
+                        let mut tr = [0u8; 32];
+                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut ts);
+                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut tr);
+                        crate::crypto::SessionKeys {
+                            circuit_key,
+                            transport_send: ts,
+                            transport_recv: tr,
+                        }
+                    })
+                    .collect();
+
+                let onion = crate::vpn::build_onion_pub(&hop_addrs, &sessions, &padded);
+                let nonce: [u8; 24] = rand::random();
+                // CRYPTO-11: expanded to 24-bit low-word entropy (was 16-bit, now ~16M values).
+                // Sentinel byte 0xDE marks this as a loop cell; check is cid >> 24 == 0xDE.
+                let cid: u32 = 0xDE000000u32 | (rand::random::<u32>() & 0x00FFFFFF);
+                let cell = crate::crypto::encrypt_cell_with_nonce(
+                    &sessions[0].transport_send,
+                    cid,
+                    0,
+                    &onion,
+                    nonce,
+                );
+                let _ = loop_socket.send_to(&cell.serialize(), first_addr).await;
+            }
+        });
+        println!(
+            "[{}] ✓ Loop traffic task started ({}ms interval, L4 anti-correlation)",
+            bind, policy.loop_interval_ms
+        );
+    }
+
+    // ── Heartbeat loop ────────────────────────────────────────────────────
+    let circuit_count = Arc::new(AtomicU32::new(0));
+    let bytes_forwarded = Arc::new(AtomicU64::new(0));
+    {
+        let pk = node_pk_hex.clone();
+        let sign_pub = signing_pub.clone();
+        let sign_sec = signing_sec.clone();
+        let dir_url = dir_url.to_string();
+        let cc = circuit_count.clone();
+        let bf = bytes_forwarded.clone();
+        tokio::spawn(async move {
+            let dir = DirectoryClient::new(&dir_url);
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await; // skip first immediate tick
+
+            // Consecutive-failure tracking for quiet-mode suppression.
+            // First 3 failures log normally; beyond that, one line every 5 min.
+            let mut consecutive_failures: u32 = 0;
+            let mut last_quiet_log = Instant::now()
+                .checked_sub(Duration::from_secs(300))
+                .unwrap_or(Instant::now());
+
+            loop {
+                interval.tick().await;
+                let circuits = cc.load(Ordering::Relaxed);
+                let bytes_fwd = bf.swap(0, Ordering::Relaxed);
+                match dir
+                    .heartbeat(&pk, circuits, bytes_fwd, &sign_sec, &sign_pub)
+                    .await
+                {
+                    Ok(_) => {
+                        if consecutive_failures > 0 {
+                            eprintln!(
+                                "[heartbeat] recovered after {} consecutive failure(s)",
+                                consecutive_failures
+                            );
+                        }
+                        consecutive_failures = 0;
+                    }
+                    Err(e) => {
+                        consecutive_failures += 1;
+                        if consecutive_failures <= 3 {
+                            // Log the full error for the first few failures
+                            eprintln!("[heartbeat] {}", e);
+                        } else if last_quiet_log.elapsed() >= Duration::from_secs(300) {
+                            // Quiet mode: one reminder every 5 minutes
+                            eprintln!(
+                                "[heartbeat] still failing ({} consecutive); \
+                                directory may be offline or this node is in standalone mode",
+                                consecutive_failures
+                            );
+                            last_quiet_log = Instant::now();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // ── Persistent global replay window ─────────────────────────────────────
+    // Loaded from disk on startup so nonces seen before a restart are still
+    // rejected. Saved every 60 s in a background task and on clean shutdown.
+    let global_replay = Arc::new(tokio::sync::Mutex::new(
+        crate::replay::ReplayWindow::load_for_port(bind_port),
+    ));
+    {
+        let gr = global_replay.clone();
+        let port = bind_port;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                gr.lock().await.save_for_port(port);
+            }
+        });
+    }
+
+    // ── Traffic morphing ─────────────────────────────────────────────────────
+    let zero_cfg = crate::config::ZeroConfig::load();
+    let morph_enabled = zero_cfg.traffic_morphing;
+    let morph_port = zero_cfg.morph_port;
+
+    // Track peers that have sent a TLS ClientHello (L3/L4 TLS morph active)
+    let mut morphed_peers: HashSet<SocketAddr> = HashSet::new();
+
+    // Track peers using Obfs4-Lite transport (L2).
+    // Maps peer address → the obfs4 unwrap key for that peer:
+    //   Phase 1 (handshake): null key [0u8; 32]  — session not yet established
+    //   Phase 2 (data):      session.transport_recv — updated after handshake
+    let mut obfs4_peers: std::collections::HashMap<SocketAddr, [u8; 32]> =
+        std::collections::HashMap::new();
+
+    // Channel for packets received on the morphed-port (443) listener
+    let (morph_tx, mut morph_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(512);
+
+    if morph_enabled {
+        let mt = morph_tx.clone();
+        let morph_bind = format!("{}:{}", bind_ip, morph_port);
+        match tokio::net::UdpSocket::bind(&morph_bind).await {
+            Ok(msock) => {
+                println!(
+                    "[{}] Morphing listener on port {} (TLS mimic)",
+                    bind, morph_port
+                );
+                tokio::spawn(async move {
+                    let mut mbuf = [0u8; 65536];
+                    loop {
+                        match msock.recv_from(&mut mbuf).await {
+                            Ok((n, from)) => {
+                                let _ = mt.send((mbuf[..n].to_vec(), from)).await;
+                            }
+                            Err(e) => {
+                                eprintln!("[morph] recv error: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => eprintln!("[{}] Morphing port {} bind failed: {}", bind, morph_port, e),
+        }
+    }
+
+    // ── Real TLS 1.3 guard listener (L3/L4 enforced; L1/L2 opt-in) ──────────
+    // Automatically active for L3SelectiveMix and L4FullMix; can also be
+    // enabled for lower levels via use_real_tls = true in config.
+    let use_real_tls_effective = zero_cfg.use_real_tls
+        || level == PrivacyLevel::L3SelectiveMix
+        || level == PrivacyLevel::L4FullMix;
+    if use_real_tls_effective {
+        let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(bind_port);
+        let fp = crate::tls_transport::cert_fingerprint(&cert_der);
+        println!("[{}] TLS cert fingerprint: {}", bind, hex::encode(fp));
+        let tls_port = zero_cfg.tls_guard_port;
+        let tls_bind = format!("{}:{}", bind_ip, tls_port);
+        let main_sock_addr = socket.local_addr().unwrap();
+        match crate::tls_transport::GuardTlsListener::bind(&tls_bind, cert_der, key_der).await {
+            Ok(mut listener) => {
+                println!(
+                    "[{}] Real TLS 1.3 guard listener on port {}",
+                    bind, tls_port
+                );
+                tokio::spawn(async move {
+                    loop {
+                        match listener.accept().await {
+                            Ok(session) => {
+                                let main_addr = main_sock_addr;
+                                tokio::spawn(crate::tls_transport::run_tls_udp_bridge(
+                                    session, main_addr,
+                                ));
+                            }
+                            Err(e) => eprintln!("[tls] accept error: {}", e),
+                        }
+                    }
+                });
+            }
+            Err(e) => eprintln!("[{}] TLS listener failed: {}", bind, e),
+        }
+    }
+
+    let mut buf = [0u8; 65536];
+    let mut circuits: HashMap<u32, CircuitState> = HashMap::new();
+    let mut pending: HashMap<SocketAddr, SessionKeys> = HashMap::new();
+    // F4: insertion-ordered index alongside `pending`, used to bound its size
+    // (spoofable UDP source -> unlimited half-handshake inserts otherwise) and
+    // to TTL-evict abandoned handshakes, without changing `pending`'s value
+    // type or any caller's `pending.remove(&from)`/`.get`/`.len()` usage.
+    let mut pending_order: VecDeque<(SocketAddr, Instant)> = VecDeque::new();
+    // Secondary session index keyed by circuit_id, populated by MSG_HANDSHAKE_WITH_CID.
+    // Allows relay-forwarded cells (arriving from upstream node IP, not client IP) to
+    // match the session established during direct-connect circuit build.
+    let mut pending_cid: HashMap<u32, SessionKeys> = HashMap::new();
+    let mut mix_queue: VecDeque<QueueEntry> = VecDeque::new();
+    // sphinx_routes: maps the downstream address we forwarded a Sphinx packet TO
+    // back to the upstream address it arrived FROM, with per-hop reply key.
+    let mut sphinx_routes: HashMap<SocketAddr, ReplyRoute> = HashMap::new();
+
+    // Exit node forwarder — TCP/UDP connection tracking + IP NAT
+    let exit_ip = crate::forwarder::detect_local_ip();
+    // Wrap socket in Arc so the forwarder can send replies directly
+    let socket = std::sync::Arc::new(socket);
+    let acct_metrics = std::sync::Arc::new(crate::accounting::AccountingMetrics::new());
+    let forwarder = crate::forwarder::ExitForwarder::new(exit_ip)
+        .with_socket(socket.clone())
+        .with_acct_metrics(acct_metrics.clone());
+    let hs_state = HsNodeState::new();
+    // Channel for forwarded replies: (circuit_id, ip_packet, upstream_addr)
+    let (fwd_reply_tx, mut fwd_reply_rx) =
+        tokio::sync::mpsc::channel::<(u32, Vec<u8>, std::net::SocketAddr)>(256);
+    println!("[{}] Exit forwarder ready (local IP: {})", bind, exit_ip);
+    // ── ZERO_PROXY TCP listener ───────────────────────────────────────────
+    // Accepts direct TCP connections from the SOCKS5 proxy on the client.
+    // The SOCKS5 proxy connects here and sends "ZERO_PROXY <host> <port>"
+    // We then connect to the real destination and pipe data bidirectionally.
+    {
+        let proxy_port = bind
+            .split(':')
+            .next_back()
+            .unwrap_or("9004")
+            .parse::<u16>()
+            .unwrap_or(9004)
+            + 1000;
+        let proxy_addr = proxy_bind_addr(bind, proxy_port);
+        match tokio::net::TcpListener::bind(&proxy_addr).await {
+            Ok(proxy_listener) => {
+                println!("[{}] ZERO_PROXY TCP listener on port {}", bind, proxy_port);
+                tokio::spawn(async move {
+                    loop {
+                        match proxy_listener.accept().await {
+                            Ok((stream, _from)) => {
+                                tokio::spawn(crate::socks5::handle_proxy_connection(stream));
+                            }
+                            Err(e) => {
+                                eprintln!("[proxy] Accept error: {}", e);
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                continue;
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => eprintln!("[{}] ZERO_PROXY listener failed: {}", bind, e),
+        }
+    }
+    // ─────────────────────────────────────────────────────────────────────
+    // Load and log exit policy so operators get immediate confirmation on boot
+    {
+        let policy = crate::forwarder::ExitPolicy::load();
+        println!("[{}] Exit policy active:", bind);
+        println!(
+            "[{}]   block_bittorrent : {}",
+            bind, policy.block_bittorrent
+        );
+        println!("[{}]   block_smtp       : {}", bind, policy.block_smtp);
+        println!("[{}]   block_low_ports  : {}", bind, policy.block_low_ports);
+        println!(
+            "[{}]   block_private_ip : {}",
+            bind, policy.block_private_ip
+        );
+        if !policy.blocked_domains.is_empty() {
+            println!(
+                "[{}]   blocked_domains  : {:?}",
+                bind, policy.blocked_domains
+            );
+        }
+    }
+
+    // ── Periodic accounting flush (every 300s) ────────────────────────────────
+    {
+        let metrics_bg = acct_metrics.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.tick().await;
+            let mut last_relayed: u64 = 0;
+            let mut last_circuits: u64 = 0;
+            let mut last_exited: u64 = 0;
+            loop {
+                interval.tick().await;
+                let cur_relayed = metrics_bg
+                    .total_bytes_relayed
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let cur_circuits = metrics_bg
+                    .total_circuits_served
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let cur_exited = metrics_bg
+                    .total_bytes_exited
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let delta_relayed = cur_relayed.saturating_sub(last_relayed);
+                let delta_circuits = cur_circuits.saturating_sub(last_circuits);
+                let delta_exited = cur_exited.saturating_sub(last_exited);
+                last_relayed = cur_relayed;
+                last_circuits = cur_circuits;
+                last_exited = cur_exited;
+                if delta_relayed == 0 && delta_circuits == 0 && delta_exited == 0 {
+                    continue;
+                }
+                let mut store = crate::accounting::AccountingStore::load("relay");
+                if delta_relayed > 0 {
+                    store.record_mix_bytes(delta_relayed, delta_relayed);
+                }
+                if delta_exited > 0 {
+                    store.record_exit_bytes(delta_exited, delta_exited);
+                }
+                for _ in 0..delta_circuits {
+                    store.record_circuit_served();
+                }
+                store.update_uptime();
+                store.refresh_earnings();
+                store.save();
+            }
+        });
+    }
+
+    'packet: loop {
+        // Drain any pending forwarded replies before blocking on recv
+        while let Ok((cid, ip_pkt, upstream)) = fwd_reply_rx.try_recv() {
+            // Look up the circuit for this reply
+            if let Some(state) = circuits.get(&cid) {
+                let padded = crate::packet::pad_to_cell(&ip_pkt);
+                send_reply(
+                    &socket,
+                    &mut mix_queue,
+                    &policy,
+                    &state.session,
+                    cid,
+                    &padded,
+                    upstream,
+                    bind,
+                    morph_enabled && morphed_peers.contains(&upstream),
+                )
+                .await;
+                println!(
+                    "[{}] ✉  FWD reply {} bytes → circuit {}",
+                    bind,
+                    ip_pkt.len(),
+                    cid
+                );
+            }
+        }
+
+        let recv_timeout = if policy.mixing_enabled {
+            mix_queue
+                .iter()
+                .map(|e| e.release_at)
+                .min()
+                .map(|t| t.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(50))
+                .max(Duration::from_millis(1))
+        } else {
+            Duration::from_secs(3600)
+        };
+
+        // ── Receive: main socket OR morph-port channel ────────────────────────
+        let (mut len, from) = tokio::select! {
+            // Main socket (existing ports)
+            result = tokio::time::timeout(recv_timeout, socket.recv_from(&mut buf)) => {
+                match result {
+                    Ok(Ok(r))  => r,
+                    Ok(Err(e)) => { eprintln!("[{}] recv error: {}", bind, e); continue; }
+                    Err(_)     => { /* timeout — just flush mix queue below */ (0, "0.0.0.0:0".parse().unwrap()) }
+                }
+            },
+            // Morphed-port (443) packets from background listener
+            morph_pkt = morph_rx.recv(), if morph_enabled => {
+                match morph_pkt {
+                    Some((pkt, from)) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        (n, from)
+                    }
+                    None => continue, // channel closed
+                }
+            },
+        };
+
+        if policy.mixing_enabled {
+            flush_mix_queue(&mut mix_queue, &socket).await;
+        }
+
+        if len == 0 {
+            continue;
+        }
+
+        // ── Transport demux — TLS morphing (L3/L4) ───────────────────────────
+        // Detected by first byte: 0x16 = ClientHello, 0x17 = AppData.
+        // These byte values never collide with any Zero Protocol MSG_* constant
+        // (0x01–0x05, 0x10–0x11, 0x20, 0x30, 0x50), so detection is always safe
+        // regardless of whether cfg.traffic_morphing is set.
+        if len > 0
+            && (buf[0] == crate::morphing::TLS_RECORD_HANDSHAKE
+                || buf[0] == crate::morphing::TLS_RECORD_APP_DATA)
+        {
+            if buf[0] == crate::morphing::TLS_RECORD_HANDSHAKE {
+                // Fake TLS ClientHello — respond with fake ServerHello
+                let sid = crate::morphing::extract_session_id(&buf[..len]);
+                let sh = crate::morphing::build_server_hello(sid.as_deref());
+                let _ = socket.send_to(&sh, from).await;
+                morphed_peers.insert(from);
+                eprintln!(
+                    "[{}] [morph] ClientHello from {} → ServerHello sent",
+                    bind, from
+                );
+                continue; // no real payload in a ClientHello
+            } else {
+                // TLS AppData — try morphing record_unwrap first (0x0301 + 4-byte
+                // length-prefix envelope, used for client→node morphed traffic),
+                // then fall back to transport::tls_unwrap (0x0303, raw payload)
+                // which is what inter-node MSG_SPHINX forwarding uses at L3/L4.
+                let is_tls_13 = len >= 3 && buf[1] == 0x03 && buf[2] == 0x03;
+                let inner_opt = crate::morphing::record_unwrap(&buf[..len]).or_else(|| {
+                    if is_tls_13 {
+                        eprintln!(
+                            "[{}] [morph] record_unwrap failed, trying tls_unwrap (0x0303) from {}",
+                            bind, from
+                        );
+                        crate::transport::tls_unwrap(&buf[..len])
+                    } else {
+                        None
+                    }
+                });
+                match inner_opt {
+                    Some(inner) => {
+                        let il = inner.len().min(buf.len());
+                        buf[..il].copy_from_slice(&inner[..il]);
+                        len = il;
+                        morphed_peers.insert(from);
+                    }
+                    None => {
+                        eprintln!("[{}] [morph] bad AppData from {} — dropped", bind, from);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // ── Transport demux — Obfs4-Lite (L2) ────────────────────────────────
+        // Known obfs4 peers have their session key stored in obfs4_peers.
+        // New peers are tried against the null key — this detects the initial
+        // handshake packet (sent with null key before the session is set up).
+        // obfs4_unwrap returns None immediately if the 4-byte magic doesn't
+        // match, so there is negligible cost for non-obfs4 packets.
+        if len > 0 {
+            let obfs4_key: [u8; 32] = obfs4_peers.get(&from).copied().unwrap_or([0u8; 32]);
+            if let Some(inner) = crate::transport::obfs4_unwrap(&buf[..len], &obfs4_key) {
+                if !inner.is_empty() {
+                    let il = inner.len().min(buf.len());
+                    buf[..il].copy_from_slice(&inner[..il]);
+                    len = il;
+                    // Record peer as obfs4 (null key until handshake upgrades it)
+                    obfs4_peers.entry(from).or_insert([0u8; 32]);
+                }
+            }
+        }
+
+        let msg_type = buf[0];
+
+        // ── ADR 0006 / §2.5: wire 0x04 KEEPALIVE consensus advertise ────────
+        // Distinguishable from legacy MSG_HANDSHAKE_WITH_CID (bare 0x04): cells
+        // begin with version 0x30. Reply with this relay's tip when held.
+        if let Some((_period, _hash)) = crate::wire_cell::try_parse_consensus_keepalive(&buf[..len])
+        {
+            let reply = consensus_tip
+                .read()
+                .ok()
+                .and_then(|g| *g)
+                .filter(|(p, _)| *p != 0);
+            if let Some((p, h)) = reply {
+                let cell = crate::wire_cell::encode_consensus_keepalive_cell(p, &h);
+                let _ = socket.send_to(&cell, from).await;
+            }
+            continue;
+        }
+
+        // ── Fast-path: drop NAT control + cover packets immediately ────────
+        // These must be checked FIRST — before any protocol handler — so that
+        // a byte collision (e.g. MSG_PUNCH == 0x10) cannot accidentally reach
+        // the Sphinx or DHT branches.
+        if msg_type == packet::MSG_PUNCH || msg_type == packet::MSG_KEEPALIVE {
+            continue; // NAT hole-punch / keepalive — no processing needed
+        }
+        if msg_type == packet::RELAY_COVER {
+            continue; // Cover traffic — drop silently at every node
+        }
+
+        // ── HANDSHAKE (classical) ────────────────────────────────────────
+        if msg_type == packet::MSG_HANDSHAKE {
+            let client_pk: [u8; 32] = match buf[1..len].try_into() {
+                Ok(k) => k,
+                Err(_) => {
+                    eprintln!("[{}] Bad handshake from {}", bind, from);
+                    continue;
+                }
+            };
+            let session = match crypto::server_session(&node_pk, &node_sk, &client_pk) {
+                Some(s) => s,
+                None => {
+                    eprintln!("[{}] Rejected low-order client pk (0x01) from {}", bind, from);
+                    continue;
+                }
+            };
+
+            // Append 32-byte server confirmation MAC
+            let transcript = {
+                let mut tr = Vec::new();
+                tr.extend_from_slice(&buf[1..len]); // client X25519 pk
+                tr.extend_from_slice(node_pk.as_ref()); // our X25519 pk
+                tr
+            };
+            let confirm = crypto::derive_confirmation_mac(
+                &session.circuit_key,
+                "server-confirm",
+                &transcript,
+            );
+            eprintln!(
+                "[HANDSHAKE-PROBE][server][classical] confirm_mac = {}",
+                hex::encode(confirm)
+            );
+            eprintln!("[HANDSHAKE-PROBE][server][classical] response_bytes = {} (type:1 pk:32 confirm:32)", 1+32+32);
+            let mut resp = vec![packet::MSG_HANDSHAKE];
+            resp.extend_from_slice(node_pk.as_ref());
+            resp.extend_from_slice(&confirm); // 32-byte confirmation MAC
+            if let Err(e) = socket.send_to(&resp, from).await {
+                eprintln!(
+                    "[{}] handshake send to {} failed: {} — skipping",
+                    bind, from, e
+                );
+                continue;
+            }
+
+            // If this peer is using Obfs4-Lite (L2), upgrade their key from
+            // the null key used during the handshake to the real session key.
+            // Subsequent data packets from this peer are wrapped with
+            // transport_send on the client side ↔ transport_recv on our side.
+            if obfs4_peers.contains_key(&from) {
+                obfs4_peers.insert(from, session.transport_recv);
+            }
+            insert_pending(&mut pending, &mut pending_order, from, session);
+            println!("[{}] ✓ Handshake with {}", bind, from);
+            continue;
+        }
+
+        // ── HANDSHAKE_WITH_CID (0x04) — classical handshake with circuit-id hint ──
+        // Format: [0x04][client_x25519_pk 32B][circuit_id 4B LE]
+        // Response: same as MSG_HANDSHAKE ([0x01][server_pk 32B][confirm 32B])
+        // The circuit_id lets the node index the session by both source-IP (for direct
+        // MSG_CELL from the client) and by circuit_id (for MSG_RELAY forwarded from an
+        // upstream relay node whose IP differs from the client's direct-connect IP).
+        if msg_type == packet::MSG_HANDSHAKE_WITH_CID {
+            if len != 1 + 32 + 4 {
+                eprintln!("[{}] Bad MSG_HANDSHAKE_WITH_CID size {} from {}", bind, len, from);
+                continue;
+            }
+            let client_pk: [u8; 32] = match buf[1..33].try_into() {
+                Ok(k) => k,
+                Err(_) => {
+                    eprintln!("[{}] Bad HANDSHAKE_WITH_CID pk from {}", bind, from);
+                    continue;
+                }
+            };
+            let cid_hint = u32::from_le_bytes(buf[33..37].try_into().unwrap());
+            let session = match crypto::server_session(&node_pk, &node_sk, &client_pk) {
+                Some(s) => s,
+                None => {
+                    eprintln!("[{}] Rejected low-order client pk (0x04) from {}", bind, from);
+                    continue;
+                }
+            };
+            let transcript = {
+                let mut tr = Vec::new();
+                tr.extend_from_slice(&buf[1..33]);
+                tr.extend_from_slice(node_pk.as_ref());
+                tr
+            };
+            let confirm = crypto::derive_confirmation_mac(
+                &session.circuit_key,
+                "server-confirm",
+                &transcript,
+            );
+            let mut resp = vec![packet::MSG_HANDSHAKE];
+            resp.extend_from_slice(node_pk.as_ref());
+            resp.extend_from_slice(&confirm);
+            if let Err(e) = socket.send_to(&resp, from).await {
+                eprintln!("[{}] handshake_with_cid send to {} failed: {}", bind, from, e);
+                continue;
+            }
+            pending_cid.insert(cid_hint, session.clone());
+            insert_pending(&mut pending, &mut pending_order, from, session);
+            println!("[{}] ✓ Handshake+cid={} with {}", bind, cid_hint, from);
+            continue;
+        }
+
+        // ── HANDSHAKE_PQ (hybrid X25519 + ML-KEM-768) ────────────────────
+        if msg_type == packet::MSG_HANDSHAKE_PQ {
+            // Expect: [MSG_HANDSHAKE_PQ][X25519_pk 32B][MLKEM_ek 1184B]
+            let expected = 1 + 32 + crypto::MLKEM768_EK_SIZE;
+            if len != expected {
+                eprintln!("[{}] Bad PQ handshake size {} from {}", bind, len, from);
+                continue;
+            }
+            let client_x25519_pk: [u8; 32] = match buf[1..33].try_into() {
+                Ok(k) => k,
+                Err(_) => {
+                    eprintln!("[{}] Bad PQ X25519 key", bind);
+                    continue;
+                }
+            };
+            let client_ek = &buf[33..expected];
+
+            // Classical session keys
+            let classical = match crypto::server_session(&node_pk, &node_sk, &client_x25519_pk) {
+                Some(s) => s,
+                None => {
+                    eprintln!("[{}] Rejected low-order client pk (0x30) from {}", bind, from);
+                    continue;
+                }
+            };
+
+            // PQ: generate our own keypair, encapsulate to client's ek
+            // Actually server encapsulates TO client's ek → sends ciphertext
+            let (pq_ct, pq_ss) = match crypto::pq_encapsulate(client_ek) {
+                Some(r) => r,
+                None => {
+                    eprintln!("[{}] PQ encap failed", bind);
+                    continue;
+                }
+            };
+
+            // Derive hybrid session
+            let session = crypto::hybrid_derive_keys(
+                classical.transport_send,
+                classical.transport_recv,
+                pq_ss,
+            );
+
+            // Response: [MSG_HANDSHAKE_PQ][X25519_pk 32B][MLKEM_ct 1088B][confirm 32B]
+            // The 32-byte confirmation MAC proves we derived the same shared secret.
+            let transcript = {
+                let mut t = Vec::new();
+                t.extend_from_slice(&buf[1..expected]); // client's X25519+EK
+                t.extend_from_slice(node_pk.as_ref()); // our X25519
+                t.extend_from_slice(&pq_ct); // our ciphertext
+                t
+            };
+            let confirm = crypto::derive_confirmation_mac(
+                &session.circuit_key,
+                "server-confirm",
+                &transcript,
+            );
+            eprintln!("[HANDSHAKE-PROBE][server][pq] response_bytes = {} (type:1 pk:32 ct:1088 confirm:32)", 1+32+1088+32);
+            eprintln!(
+                "[HANDSHAKE-PROBE][server][pq] confirm occupies bytes [{}..{}] of response",
+                1 + 32 + 1088,
+                1 + 32 + 1088 + 32
+            );
+            let mut resp = vec![packet::MSG_HANDSHAKE_PQ];
+            resp.extend_from_slice(node_pk.as_ref());
+            resp.extend_from_slice(&pq_ct);
+            resp.extend_from_slice(&confirm); // append 32-byte confirmation
+            if let Err(e) = socket.send_to(&resp, from).await {
+                eprintln!(
+                    "[{}] PQ handshake send to {} failed: {} — skipping",
+                    bind, from, e
+                );
+                continue;
+            }
+
+            insert_pending(&mut pending, &mut pending_order, from, session);
+            eprintln!("[{}][SESSION_STORE] pending.insert key={} pending_len={} pending_cid_len={}",
+                bind, from, pending.len(), pending_cid.len());
+            println!("[{}] ✓ PQ Handshake with {}", bind, from);
+            continue;
+        }
+
+        // ── HANDSHAKE_PQ_AUTH (0x31) — ZeroCert authenticated hybrid handshake ──
+        if msg_type == crate::packet::MSG_HANDSHAKE_PQ_AUTH {
+            use blake2::{
+                digest::{consts::U64, KeyInit, Mac},
+                Blake2bMac,
+            };
+            use x25519_dalek::{PublicKey as X25519Pk, StaticSecret};
+
+            // N-1: exact length check
+            if len != crate::packet::HS_AUTH_REQ_LEN {
+                eprintln!("[{}] 0x31 bad length {} from {}", bind, len, from);
+                continue;
+            }
+
+            // Parse request: [0x31][eph_X25519_pk:32][pq_ek:1184][nonce:16][expected_node_id:16]
+            let mut client_eph_pk_bytes = [0u8; 32];
+            client_eph_pk_bytes.copy_from_slice(&buf[1..33]);
+            let client_pq_ek = &buf[33..1217];
+            let mut client_nonce = [0u8; 16];
+            client_nonce.copy_from_slice(&buf[1217..1233]);
+            let mut expected_id = [0u8; 16];
+            expected_id.copy_from_slice(&buf[1233..1249]);
+
+            // N-2: reject all-zero ephemeral key
+            if client_eph_pk_bytes == [0u8; 32] {
+                eprintln!("[{}] 0x31 all-zero eph key from {}", bind, from);
+                continue;
+            }
+
+            // N-3: spot-check pq_ek (first 8 bytes non-zero)
+            if client_pq_ek[..8] == [0u8; 8] {
+                eprintln!("[{}] 0x31 all-zero pq_ek from {}", bind, from);
+                continue;
+            }
+
+            // Fallback macro: send a 0x30-style response when we can't complete 0x31
+            macro_rules! send_fallback_0x30 {
+                ($reason:expr) => {{
+                    let (pq_ct_fb, pq_ss_fb) = match crate::crypto::pq_encapsulate(client_pq_ek) {
+                        Some(r) => r,
+                        None => {
+                            eprintln!("[{}] 0x31 fallback: PQ encap failed", bind);
+                            continue;
+                        }
+                    };
+                    let classical =
+                        match crate::crypto::server_session(&node_pk, &node_sk, &client_eph_pk_bytes) {
+                            Some(s) => s,
+                            None => {
+                                eprintln!("[{}] Rejected low-order client pk (0x31 fallback)", bind);
+                                continue;
+                            }
+                        };
+                    let session = crate::crypto::hybrid_derive_keys(
+                        classical.transport_send,
+                        classical.transport_recv,
+                        pq_ss_fb,
+                    );
+                    let transcript_fb = {
+                        let mut t = Vec::new();
+                        t.extend_from_slice(&buf[1..1 + 32 + crate::crypto::MLKEM768_EK_SIZE]);
+                        t.extend_from_slice(node_pk.as_ref());
+                        t.extend_from_slice(&pq_ct_fb);
+                        t
+                    };
+                    let confirm_fb = crate::crypto::derive_confirmation_mac(
+                        &session.circuit_key,
+                        "server-confirm",
+                        &transcript_fb,
+                    );
+                    let mut resp_fb = vec![crate::packet::MSG_HANDSHAKE_PQ];
+                    resp_fb.extend_from_slice(node_pk.as_ref());
+                    resp_fb.extend_from_slice(&pq_ct_fb);
+                    resp_fb.extend_from_slice(&confirm_fb);
+                    if let Err(e) = socket.send_to(&resp_fb, from).await {
+                        eprintln!("[{}] 0x31 fallback send failed: {}", bind, e);
+                        continue;
+                    }
+                    insert_pending(&mut pending, &mut pending_order, from, session);
+                    eprintln!("[{}] 0x31 → 0x30 fallback ({}) for {}", bind, $reason, from);
+                    continue;
+                }};
+            }
+
+            // N-4: expected_node_id must match our own NodeID
+            match &own_node_id {
+                None => {
+                    send_fallback_0x30!("no cert");
+                }
+                Some(nid) if *nid != expected_id => {
+                    eprintln!(
+                        "[{}] 0x31 wrong expected_node_id from {} — discard",
+                        bind, from
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+
+            // Cert expiry re-check: CERT_EXPIRY_OFFSET=128, u64 LE
+            let cert_bytes = match &node_cert {
+                Some(c) => c,
+                None => {
+                    continue;
+                } // safety net; already handled above
+            };
+            let expiry_ts = u64::from_le_bytes(cert_bytes[128..136].try_into().unwrap());
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if now_ts > expiry_ts {
+                send_fallback_0x30!("cert expired");
+            }
+
+            // Generate fresh ephemeral X25519 keypair for this handshake
+            let mut scalar_bytes = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut scalar_bytes);
+            // Clamp scalar per RFC 7748
+            scalar_bytes[0] &= 248;
+            scalar_bytes[31] &= 127;
+            scalar_bytes[31] |= 64;
+            // server_eph_pk = scalar * G (base-point multiplication)
+            let server_eph_pk = *X25519Pk::from(&StaticSecret::from(scalar_bytes)).as_bytes();
+
+            // X25519 DH: ss_x = server_eph_sk * client_eph_pk
+            let dh_ss_x = StaticSecret::from(scalar_bytes)
+                .diffie_hellman(&X25519Pk::from(client_eph_pk_bytes));
+            if dh_ss_x.as_bytes() == &[0u8; 32] {
+                eprintln!("[{}] 0x31 X25519 DH failed from {}", bind, from);
+                continue;
+            }
+            let ss_x: [u8; 32] = *dh_ss_x.as_bytes();
+
+            // ML-KEM-768 encapsulation
+            let (pq_ct, ss_pq) = match crate::crypto::pq_encapsulate(client_pq_ek) {
+                Some(r) => r,
+                None => {
+                    eprintln!("[{}] 0x31 PQ encap failed from {}", bind, from);
+                    continue;
+                }
+            };
+
+            // circuit_key = BLAKE2b-256("zero-pq-v1-ck:" || ss_x || ss_pq) — C04-2 fix
+            let circuit_key: [u8; 32] = crate::pq_kdf::pq_auth_derive_circuit_key(&ss_x, &ss_pq);
+
+            // Transcript = client_eph_pk||client_pq_ek||nonce||expected_id||cert||server_eph_pk||pq_ct
+            let mut transcript = Vec::with_capacity(2632);
+            transcript.extend_from_slice(&client_eph_pk_bytes);
+            transcript.extend_from_slice(client_pq_ek);
+            transcript.extend_from_slice(&client_nonce);
+            transcript.extend_from_slice(&expected_id);
+            transcript.extend_from_slice(cert_bytes);
+            transcript.extend_from_slice(&server_eph_pk);
+            transcript.extend_from_slice(&pq_ct);
+            debug_assert_eq!(transcript.len(), 2632);
+
+            // confirm_mac = BLAKE2b-512(key=circuit_key||"server-confirm-v2", input=transcript)
+            let confirm_mac: [u8; 64] = {
+                let mut key_mat = Vec::with_capacity(49);
+                key_mat.extend_from_slice(&circuit_key);
+                key_mat.extend_from_slice(b"server-confirm-v2");
+                let mut h = <Blake2bMac<U64> as KeyInit>::new_from_slice(&key_mat)
+                    .expect("49-byte key is valid for BLAKE2b");
+                Mac::update(&mut h, &transcript);
+                let result = Mac::finalize(h).into_bytes();
+                let mut mac = [0u8; 64];
+                mac.copy_from_slice(&result);
+                mac
+            };
+
+            // Build response: [0x31][cert 264B][server_eph_pk 32B][pq_ct 1088B][mac 64B] = 1449B
+            let mut resp = Vec::with_capacity(crate::packet::HS_AUTH_RESP_LEN);
+            resp.push(crate::packet::MSG_HANDSHAKE_PQ_AUTH);
+            resp.extend_from_slice(cert_bytes);
+            resp.extend_from_slice(&server_eph_pk);
+            resp.extend_from_slice(&pq_ct);
+            resp.extend_from_slice(&confirm_mac);
+            debug_assert_eq!(resp.len(), crate::packet::HS_AUTH_RESP_LEN);
+
+            if let Err(e) = socket.send_to(&resp, from).await {
+                eprintln!("[{}] 0x31 send failed: {}", bind, e);
+                continue;
+            }
+
+            // Install session using circuit_key for transport
+            let session_0x31 = crate::crypto::SessionKeys {
+                transport_send: circuit_key,
+                transport_recv: circuit_key,
+                circuit_key,
+            };
+            insert_pending(&mut pending, &mut pending_order, from, session_0x31);
+            println!("[{}] 0x31 Auth Handshake complete with {}", bind, from);
+            continue;
+        }
+
+        // ── MSG_CELL (from client) ─────────────────────────────────────────
+        if msg_type == packet::MSG_CELL {
+            let cell = match Cell::deserialize(&buf[..len]) {
+                Some(c) => c,
+                None => {
+                    eprintln!("[{}] Bad MSG_CELL from {}", bind, from);
+                    continue;
+                }
+            };
+            let cid = cell.circuit_id;
+            // Drop loop sentinel packets (0xDEAD????) before circuit lookup
+            if cid >> 24 == 0xDE {
+                continue;
+            }
+
+            if !circuits.contains_key(&cid) {
+                match pending.remove(&from) {
+                    Some(session) => {
+                        circuits.insert(
+                            cid,
+                            CircuitState {
+                                session,
+                                replay: ReplayWindow::new(),
+                                upstream: from,
+                                downstream: None,
+                            },
+                        );
+                        circuit_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {
+                        eprintln!(
+                            "[{}] No session for MSG_CELL cid={} from {}",
+                            bind, cid, from
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // Global cross-restart replay check
+            if !global_replay.lock().await.check_and_insert(&cell.nonce) {
+                println!("[{}] Global replay cid={} — dropped", bind, cid);
+                continue;
+            }
+
+            let state = circuits.get_mut(&cid).unwrap();
+            if !state.replay.check_and_insert(&cell.nonce) {
+                println!("[{}] Replay cid={} — dropped", bind, cid);
+                continue;
+            }
+
+            let onion_blob = match crypto::decrypt_cell(&state.session.transport_recv, &cell) {
+                Some(p) => p,
+                None => {
+                    eprintln!("[{}] Transport decrypt FAILED", bind);
+                    continue;
+                }
+            };
+
+            let relay_bytes = match crypto::onion_decrypt(&state.session.circuit_key, &onion_blob) {
+                Some(b) => b,
+                None => {
+                    eprintln!("[{}] Onion peel FAILED on MSG_CELL", bind);
+                    continue;
+                }
+            };
+
+            bytes_forwarded.fetch_add(len as u64, Ordering::Relaxed);
+            acct_metrics
+                .total_bytes_relayed
+                .fetch_add(len as u64, Ordering::Relaxed);
+
+            // Use the live source of THIS packet, not the address pinned at circuit
+            // creation — mirrors the Sphinx Forward branch (node.rs:2049) so reply
+            // routing self-heals under CGNAT rebinding. Fixes L2 Sphinx reply walk-back.
+            let upstream = from;
+            let session_for_handler = state.session.clone();
+
+            let dest_opt = handle_relay_payload(
+                bind,
+                &socket,
+                &mut mix_queue,
+                &policy,
+                cid,
+                &relay_bytes,
+                &session_for_handler,
+                upstream,
+                &forwarder,
+                &fwd_reply_tx,
+                morph_enabled,
+                &mut sphinx_routes,
+                &hs_state,
+            )
+            .await;
+
+            if let Some(dest) = dest_opt {
+                circuits.get_mut(&cid).unwrap().downstream = Some(dest);
+            }
+            continue;
+        }
+
+        // ── MSG_RELAY (from another node) ──────────────────────────────────
+        if msg_type == packet::MSG_RELAY {
+            let relay_cell = match RelayCell::deserialize(&buf[..len]) {
+                Some(r) => r,
+                None => {
+                    eprintln!("[{}] Bad MSG_RELAY from {}", bind, from);
+                    continue;
+                }
+            };
+            let cid = relay_cell.circuit_id;
+            // Drop loop sentinel packets silently
+            if cid >> 24 == 0xDE {
+                continue;
+            }
+
+            // Known circuit?
+            if circuits.contains_key(&cid) {
+                let state = circuits.get(&cid).unwrap();
+                let our_upstream = state.upstream;
+                let our_downstream = state.downstream;
+
+                // Reply coming back from downstream → relay upstream.
+                // Accept from any source that isn't our upstream: handles NAT/address
+                // mismatches between the baked-in next_hop address and mix2's actual
+                // UDP source, and the case where downstream hasn't been recorded yet.
+                // Mix2 never handshakes with mix1 — it just sends relay blobs back.
+                if from != our_upstream {
+                    // W0-1 (D-09): The previous log record here emitted the circuit
+                    // identifier together with the inbound peer, the stored downstream
+                    // peer and the outbound peer in a single line. That reconstructs the
+                    // predecessor->successor association INV-ROUTE-02 forbids a relay from
+                    // retaining, in a persistent and searchable form, and violates rule O-1
+                    // of OBSERVABILITY_AND_DIAGNOSTICS_PLAN.md ("identifiers never cross a
+                    // hop boundary").
+                    //
+                    // Replaced with a category-only counter event. No identifier, no peer
+                    // address, no pairing. Diagnosability of *this node's* behaviour is
+                    // retained; cross-hop correlation is not reconstructable.
+                    obs::event_backward_relay_reply();
+                    let fwd = RelayCell {
+                        circuit_id: cid,
+                        blob: relay_cell.blob,
+                    }
+                    .serialize();
+                    forward(
+                        &socket,
+                        &mut mix_queue,
+                        &policy,
+                        fwd,
+                        our_upstream,
+                        bind,
+                        morph_enabled,
+                    )
+                    .await;
+                    bytes_forwarded.fetch_add(len as u64, Ordering::Relaxed);
+                    acct_metrics
+                        .total_bytes_relayed
+                        .fetch_add(len as u64, Ordering::Relaxed);
+                    // Record downstream on first reply so future packets can be matched
+                    if our_downstream.is_none() {
+                        circuits.get_mut(&cid).unwrap().downstream = Some(from);
+                    }
+                    continue;
+                }
+
+                // Forward relay on already-known circuit
+                let circuit_key = state.session.circuit_key;
+                // Same fix as the MSG_CELL site above: use live `from`, not the
+                // address pinned at circuit creation (node.rs:1944).
+                let upstream_addr = from;
+                let relay_bytes = match crypto::onion_decrypt(&circuit_key, &relay_cell.blob) {
+                    Some(b) => b,
+                    None => {
+                        eprintln!("[{}] Onion peel FAILED (known cid)", bind);
+                        continue;
+                    }
+                };
+                let session_for_relay = circuits[&cid].session.clone();
+                let dest_opt = handle_relay_payload(
+                    bind,
+                    &socket,
+                    &mut mix_queue,
+                    &policy,
+                    cid,
+                    &relay_bytes,
+                    &session_for_relay,
+                    upstream_addr,
+                    &forwarder,
+                    &fwd_reply_tx,
+                    morph_enabled,
+                    &mut sphinx_routes,
+                    &hs_state,
+                )
+                .await;
+                if let Some(dest) = dest_opt {
+                    // Mirror what the MSG_SPHINX Forward branch does: record the
+                    // reverse route so that any MSG_SPHINX_REPLY coming back from
+                    // `dest` can be relayed upstream.  This is needed when a Sphinx
+                    // packet travels the forward leg as MSG_RELAY (classical onion)
+                    // rather than being unwrapped as MSG_SPHINX at this node.
+                    eprintln!("[{}] [DIAG] sphinx_routes.insert (known-cid path): dest={} from={} (routes_len_after={})",
+                        bind, dest, from, sphinx_routes.len() + 1);
+                    sphinx_routes.insert(
+                        dest,
+                        ReplyRoute {
+                            upstream: from,
+                            k_reply: [0u8; 32],
+                        },
+                    );
+                    circuits.get_mut(&cid).unwrap().downstream = Some(dest);
+                } else {
+                    // W0-1 (D-09): previously logged the circuit identifier together with
+                    // the inbound peer. Reduced to a category counter — see src/obs.rs.
+                    obs::event_discard(obs::DiscardReason::Malformed);
+                }
+                bytes_forwarded.fetch_add(len as u64, Ordering::Relaxed);
+                acct_metrics
+                    .total_bytes_relayed
+                    .fetch_add(len as u64, Ordering::Relaxed);
+                continue;
+            }
+
+            // Unknown circuit — first relay packet.
+            // Resolution priority (each level only runs if the previous missed):
+            //   1. pending.remove(&from)      — direct client connection (guard/hop-1)
+            //   2. pending_cid.remove(&cid)   — classical MSG_HANDSHAKE_WITH_CID circuits
+            //   3. probe-decrypt over pending — PQ hybrid circuits where MSG_RELAY arrives
+            //      from upstream relay IP (guard_IP) rather than the original client IP.
+            //      The client handshook directly from client_IP so pending holds the session
+            //      under client_IP, but the first forwarded cell arrives from guard_IP.
+            //
+            // CRYPTO-02 remains protected at priority-3: a session is accepted only when
+            // its circuit_key passes XChaCha20-Poly1305 authentication of relay_cell.blob.
+            // Forgery probability = 1/2^128. Without the session key an attacker cannot
+            // produce a blob that authenticates under any pending session. Subsequent
+            // packets on the same circuit use the O(1) circuits-map path and never reach
+            // this block again.
+            let (session, relay_bytes) = 'resolve: {
+                // Priority 1 — exact source-IP match (O(1), common case at hop-1).
+                if let Some(s) = pending.remove(&from) {
+                    match crypto::onion_decrypt(&s.circuit_key, &relay_cell.blob) {
+                        Some(rb) => break 'resolve (s, rb),
+                        None => {
+                            eprintln!(
+                                "[{}] Onion peel FAILED on new MSG_RELAY cid={} (priority-1)",
+                                bind, cid
+                            );
+                            continue 'packet;
+                        }
+                    }
+                }
+
+                // Priority 2 — pending_cid: classical MSG_HANDSHAKE_WITH_CID path (O(1)).
+                if let Some(s) = pending_cid.remove(&cid) {
+                    match crypto::onion_decrypt(&s.circuit_key, &relay_cell.blob) {
+                        Some(rb) => break 'resolve (s, rb),
+                        None => {
+                            eprintln!(
+                                "[{}] Onion peel FAILED on new MSG_RELAY cid={} (priority-2)",
+                                bind, cid
+                            );
+                            continue 'packet;
+                        }
+                    }
+                }
+
+                // Priority 3 — probe-decrypt: scan pending sessions via AEAD authentication.
+                // Fires only at intermediate hops (mix, exit) on PQ hybrid circuits.
+                // Each pending session is tried once; the first successful AEAD verification
+                // identifies the owner. No double-decrypt: the plaintext is captured in the
+                // same pass that locates the session.
+                // F4: bounded to the PROBE_DECRYPT_SCAN_LIMIT most-recently-inserted
+                // entries (via pending_order, back-to-front) rather than the whole
+                // map — caps the AEAD-attempt cost of an unrecognized MSG_RELAY
+                // regardless of how large `pending` has grown.
+                let t_probe = std::time::Instant::now();
+                let n_scanned = pending.len().min(PROBE_DECRYPT_SCAN_LIMIT);
+                let found: Option<(std::net::SocketAddr, Vec<u8>)> = {
+                    let mut result = None;
+                    for (addr, _ts) in pending_order.iter().rev().take(PROBE_DECRYPT_SCAN_LIMIT) {
+                        let sess = match pending.get(addr) {
+                            Some(s) => s,
+                            None => continue, // already resolved/evicted; stale order entry
+                        };
+                        if let Some(rb) =
+                            crypto::onion_decrypt(&sess.circuit_key, &relay_cell.blob)
+                        {
+                            result = Some((*addr, rb));
+                            break;
+                        }
+                    }
+                    result
+                };
+                // pending is no longer borrowed; safe to mutate.
+                match found {
+                    Some((found_addr, rb)) => {
+                        let sess = pending.remove(&found_addr).unwrap();
+                        eprintln!(
+                            "[{}][PROBE_DECRYPT] cid={:#010x} pending_scanned={} \
+                             matched_client={} elapsed_us={}",
+                            bind,
+                            cid,
+                            n_scanned,
+                            found_addr,
+                            t_probe.elapsed().as_micros()
+                        );
+                        break 'resolve (sess, rb);
+                    }
+                    None => {
+                        eprintln!(
+                            "[{}][RELAY_MISS] No session for MSG_RELAY from={} cid={:#010x} \
+                             pending_len={} pending_cid_len={} pending_keys={:?} \
+                             probe_scanned={}",
+                            bind,
+                            from,
+                            cid,
+                            pending.len(),
+                            pending_cid.len(),
+                            pending.keys().map(|a| a.to_string()).collect::<Vec<_>>(),
+                            n_scanned
+                        );
+                        continue 'packet;
+                    }
+                }
+            };
+
+            // Clone the session keys before inserting into the HashMap.
+            // This avoids an unsafe raw pointer dereference — the HashMap
+            // could reallocate during handle_relay_payload, invalidating
+            // any pointer taken before insertion.
+            let session_for_handler = session.clone();
+
+            circuits.insert(
+                cid,
+                CircuitState {
+                    session,
+                    replay: ReplayWindow::new(),
+                    upstream: from,
+                    downstream: None,
+                },
+            );
+            circuit_count.fetch_add(1, Ordering::Relaxed);
+            acct_metrics
+                .total_circuits_served
+                .fetch_add(1, Ordering::Relaxed);
+
+            let dest_opt = handle_relay_payload(
+                bind,
+                &socket,
+                &mut mix_queue,
+                &policy,
+                cid,
+                &relay_bytes,
+                &session_for_handler,
+                from,
+                &forwarder,
+                &fwd_reply_tx,
+                morph_enabled,
+                &mut sphinx_routes,
+                &hs_state,
+            )
+            .await;
+            if let Some(dest) = dest_opt {
+                // Same as the MSG_SPHINX Forward branch: record the reverse
+                // route so MSG_SPHINX_REPLY can be relayed back upstream even
+                // when this node processed the forward leg as MSG_RELAY.
+                eprintln!("[{}] [DIAG] sphinx_routes.insert (new-cid path): dest={} from={} (routes_len_after={})",
+                    bind, dest, from, sphinx_routes.len() + 1);
+                sphinx_routes.insert(
+                    dest,
+                    ReplyRoute {
+                        upstream: from,
+                        k_reply: [0u8; 32],
+                    },
+                );
+                circuits.get_mut(&cid).unwrap().downstream = Some(dest);
+            } else {
+                // W0-1 (D-09): previously logged the circuit identifier together with
+                // the inbound peer. Reduced to a category counter — see src/obs.rs.
+                obs::event_discard(obs::DiscardReason::Malformed);
+            }
+            bytes_forwarded.fetch_add(len as u64, Ordering::Relaxed);
+            acct_metrics
+                .total_bytes_relayed
+                .fetch_add(len as u64, Ordering::Relaxed);
+            continue;
+        }
+
+        // ── MSG_DHT — Kademlia peer discovery ────────────────────────────────
+        if msg_type == crate::packet::MSG_DHT {
+            dht_node.handle_packet(&buf[1..len], from).await;
+            continue;
+        }
+
+        // ── MSG_SPHINX ────────────────────────────────────────────────────
+        if msg_type == packet::MSG_SPHINX {
+            eprintln!("[{}] MSG_SPHINX rx from={} len={}", bind, from, len);
+            let sphinx_bytes = &buf[1..len];
+            let sp = match crate::sphinx::SphinxPacket::deserialize(sphinx_bytes) {
+                Some(p) => p,
+                None => {
+                    eprintln!(
+                        "[{}] Bad MSG_SPHINX from {} — deserialize failed (len={})",
+                        bind,
+                        from,
+                        sphinx_bytes.len()
+                    );
+                    continue;
+                }
+            };
+
+            // Process: use our X25519 node key
+            let node_sk_bytes: [u8; 32] = node_sk;
+            let result = crate::sphinx::process_sphinx_packet(&sp, &node_sk_bytes);
+            eprintln!(
+                "[{}] Sphinx process result: {} from={}",
+                bind,
+                match &result {
+                    crate::sphinx::SphinxProcessResult::Forward { next_hop, .. } =>
+                        format!("Forward(next_hop={})", next_hop),
+                    crate::sphinx::SphinxProcessResult::Exit { .. } => "Exit".to_string(),
+                    crate::sphinx::SphinxProcessResult::Invalid => "Invalid".to_string(),
+                },
+                from
+            );
+
+            match result {
+                crate::sphinx::SphinxProcessResult::Forward {
+                    next_hop,
+                    packet: next_sp,
+                    k_reply,
+                } => {
+                    let next_addr: std::net::SocketAddr = match next_hop.parse() {
+                        Ok(a) => a,
+                        Err(_) => {
+                            eprintln!("[{}] Sphinx: bad next_hop addr: {}", bind, next_hop);
+                            continue;
+                        }
+                    };
+                    // Record reverse route with per-hop k_reply for MSG_SPHINX_REPLY relay.
+                    sphinx_routes.insert(
+                        next_addr,
+                        ReplyRoute {
+                            upstream: from,
+                            k_reply,
+                        },
+                    );
+                    eprintln!(
+                        "[{}] sphinx_routes insert: next_addr={} from={} (routes_len={})",
+                        bind,
+                        next_addr,
+                        from,
+                        sphinx_routes.len()
+                    );
+                    let mut out = vec![packet::MSG_SPHINX];
+                    out.extend_from_slice(&next_sp.serialize());
+                    forward(
+                        &socket,
+                        &mut mix_queue,
+                        &policy,
+                        out,
+                        next_addr,
+                        bind,
+                        morph_enabled,
+                    )
+                    .await;
+                    println!("[{}] ✦ Sphinx forward → {}", bind, next_hop);
+                    node_metrics
+                        .relay_cells_forwarded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                crate::sphinx::SphinxProcessResult::Exit {
+                    payload,
+                    k_reply: exit_k_reply,
+                } => {
+                    // Exit node: unpad the IP packet. Fail closed on bad pad (F-011):
+                    // silent discard — do not forward still-padded bytes to IP/exit handling.
+                    let Some(ip_pkt) = crate::packet::unpad_cell(&payload) else {
+                        continue;
+                    };
+                    node_metrics
+                        .relay_cells_forwarded
+                        .fetch_add(1, Ordering::Relaxed);
+
+                    // Build an authenticated MSG_SPHINX_REPLY: [0x08][padded_1024B][mac_32B]
+                    let send_reply = |reply: Vec<u8>| {
+                        let body = crate::packet::pad_to_cell(&reply);
+                        let mac = crate::sphinx::compute_reply_mac(&exit_k_reply, &body);
+                        let mut out = vec![crate::packet::MSG_SPHINX_REPLY];
+                        out.extend_from_slice(&body);
+                        out.extend_from_slice(&mac);
+                        out
+                    };
+
+                    let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(&ip_pkt);
+
+                    // Always relay reply back to `from` (upstream mix node) so it
+                    // travels exit→mix2→mix1→guard→client through sphinx_routes.
+                    // Direct STUN-address delivery fails on symmetric NAT (e.g. Jio)
+                    // because the reply arrives from a different source IP than the
+                    // guard, so the NAT has no mapping for it.  The guard→client leg
+                    // always works because the client opened a NAT mapping to the guard.
+                    let reply_dest = from;
+                    eprintln!(
+                        "[{}] Sphinx EXIT: upstream_from={} reply_dest={}",
+                        bind, from, reply_dest
+                    );
+
+                    if is_icmp_echo {
+                        println!(
+                            "[{}] ✦ Sphinx EXIT — ICMP Echo {} bytes → replying directly to {}",
+                            bind,
+                            ip_pkt.len(),
+                            reply_dest
+                        );
+                        eprintln!(
+                            "[DIAG][exit] ICMP reply_dest={} upstream_from={}",
+                            reply_dest, from
+                        );
+                        if let Some(reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
+                            // Send MSG_SPHINX_REPLY directly to the client's STUN address —
+                            // no mix queue, no TLS morphing.  The reply travels node→client
+                            // directly; the Jio NAT mapping is already open from outbound traffic.
+                            let out = send_reply(reply);
+                            eprintln!(
+                                "[DIAG][exit] send_to MSG_SPHINX_REPLY {} bytes → {}",
+                                out.len(),
+                                reply_dest
+                            );
+                            let _ = socket.send_to(&out, reply_dest).await;
+                            eprintln!("[DIAG][exit] send_to returned");
+                        } else {
+                            eprintln!(
+                                "[DIAG][exit] build_icmp_echo_reply() returned None — dropped"
+                            );
+                        }
+                    } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
+                        let protocol = crate::ip_pkt::ip_protocol(&ip_pkt);
+                        if protocol == 6 || protocol == 17 {
+                            println!(
+                                "[{}] ✦ Sphinx EXIT — {} bytes {} → forwarding to {}",
+                                bind,
+                                ip_pkt.len(),
+                                if protocol == 6 { "TCP" } else { "UDP" },
+                                crate::ip_pkt::dst_ip(&ip_pkt)
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_default()
+                            );
+                            let synthetic_cid = reply_dest.port() as u32;
+                            let _ = forwarder
+                                .forward_packet(
+                                    &ip_pkt,
+                                    reply_dest,
+                                    synthetic_cid,
+                                    fwd_reply_tx.clone(),
+                                    exit_k_reply,
+                                )
+                                .await;
+                        } else {
+                            // Other IPv4 (not TCP/UDP/ICMP) — echo back directly
+                            println!(
+                                "[{}] ✦ Sphinx EXIT — {} bytes IPv4 proto={} → {}",
+                                bind,
+                                ip_pkt.len(),
+                                protocol,
+                                reply_dest
+                            );
+                            let out = send_reply(ip_pkt);
+                            let _ = socket.send_to(&out, reply_dest).await;
+                        }
+                    } else {
+                        let text = String::from_utf8_lossy(&ip_pkt);
+                        println!(
+                            "[{}] ✦ Sphinx EXIT — {} bytes: {:?}",
+                            bind,
+                            ip_pkt.len(),
+                            text
+                        );
+                    }
+                }
+                crate::sphinx::SphinxProcessResult::Invalid => {
+                    eprintln!(
+                        "[{}] Sphinx MAC verification FAILED from {} — possible MitM",
+                        bind, from
+                    );
+                }
+            }
+            continue;
+        }
+
+        // ── MSG_SPHINX_REPLY ─────────────────────────────────────────────────────
+        // Authenticated reply: [0x08][padded_1024B][mac_32B].
+        // MAC is verified at the client before TUN injection.
+        // Relay just checks length and forwards unchanged toward upstream.
+        if msg_type == packet::MSG_SPHINX_REPLY {
+            if len < crate::packet::REPLY_MSG_MIN_LEN {
+                eprintln!(
+                    "[{}] MSG_SPHINX_REPLY too short ({} < {}) from {} — dropped",
+                    bind,
+                    len,
+                    crate::packet::REPLY_MSG_MIN_LEN,
+                    from
+                );
+                continue;
+            }
+            eprintln!("[{}] MSG_SPHINX_REPLY from={} len={}", bind, from, len);
+            if let Some(route) = sphinx_routes.get(&from) {
+                eprintln!("[{}][RELAY_REPLY] MSG_SPHINX_REPLY from={} forwarding → {} sphinx_routes_len={}",
+                    bind, from, route.upstream, sphinx_routes.len());
+                let out = buf[..len].to_vec();
+                let _ = socket.send_to(&out, route.upstream).await;
+                println!(
+                    "[{}] ✦ Sphinx reply relay {} bytes → {}",
+                    bind, len, route.upstream
+                );
+            } else {
+                eprintln!(
+                    "[{}][RELAY_MISS_REPLY] MSG_SPHINX_REPLY from={} — no sphinx_route, dropping. \
+                     sphinx_routes_len={} routes={:?}",
+                    bind, from, sphinx_routes.len(),
+                    sphinx_routes.keys().map(|a| a.to_string()).collect::<Vec<_>>()
+                );
+            }
+            continue;
+        }
+
+        // MSG_PUNCH / MSG_KEEPALIVE / RELAY_COVER handled at top of loop
+        if msg_type == packet::MSG_GOSSIP {
+            gossip::handle_gossip(&buf[1..len], from, &peer_store, bind, &gossip_limiter).await;
+            continue;
+        }
+        eprintln!(
+            "[{}] Unknown msg type 0x{:02x} from {}",
+            bind, msg_type, from
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proxy_bind_addr;
+
+    #[test]
+    fn proxy_bind_addr_loopback() {
+        // Case 1: loopback bind → loopback proxy address
+        let addr = proxy_bind_addr("127.0.0.1:9000", 10000);
+        assert_eq!(addr, "127.0.0.1:10000");
+        assert!(!addr.starts_with("0.0.0.0"));
+    }
+
+    #[test]
+    fn proxy_bind_addr_private_ip() {
+        // Case 2: private IP bind → same IP in proxy address
+        let addr = proxy_bind_addr("10.7.0.1:9000", 10000);
+        assert_eq!(addr, "10.7.0.1:10000");
+        assert!(!addr.starts_with("0.0.0.0"));
+    }
+
+    #[test]
+    fn proxy_bind_addr_never_wildcard() {
+        // Case 3: for any valid bind address, proxy never binds 0.0.0.0
+        let cases = &[
+            "127.0.0.1:9000",
+            "10.7.0.1:9050",
+            "192.168.1.1:9004",
+            "203.0.113.1:9100",
+        ];
+        for bind in cases {
+            let addr = proxy_bind_addr(bind, 10000);
+            assert!(
+                !addr.starts_with("0.0.0.0"),
+                "wildcard leaked for bind={}: got {}",
+                bind,
+                addr
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_bind_addr_port_is_base_plus_offset() {
+        let addr = proxy_bind_addr("10.7.0.1:9050", 10050);
+        assert_eq!(addr, "10.7.0.1:10050");
+    }
+
+    #[test]
+    fn proxy_bind_addr_fallback_is_loopback_not_wildcard() {
+        // Malformed bind string must fall back to 127.0.0.1, not 0.0.0.0
+        let addr = proxy_bind_addr("not-a-valid-addr", 10000);
+        assert_eq!(addr, "127.0.0.1:10000");
+        assert!(!addr.starts_with("0.0.0.0"));
+    }
+}

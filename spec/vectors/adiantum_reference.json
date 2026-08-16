@@ -1,0 +1,62 @@
+{
+  "_meta": {
+    "construction": "Adiantum(XChaCha12, AES-256)",
+    "key_bytes": 32,
+    "source": "github.com/google/adiantum — test_vectors/ours/Adiantum/Adiantum_XChaCha12_32_AES256.json",
+    "source_author": "Google (Crowley & Biggers, Adiantum paper reference implementation)",
+    "fetched": "2026-08-05",
+    "verified_against": "vlad9486/adiantum 0.2.0",
+    "verification_tool": "tools/adiantum-verify/src/main.rs",
+    "result": "ALL 4 VECTORS PASS",
+    "note": "All vectors use empty tweak. Google's file contains 50 vectors total; vlad9486/adiantum bundles the same file as its test suite (180 vectors, first 50 identical to Google's). These 4 are a spot-check at positions 1, 2, 3, 10."
+  },
+  "vectors": [
+    {
+      "description": "Random ( 1) — pos 1 of 50",
+      "key_hex":        "7fc7152ae1f5fda4176769aec92bba82a314e7cfadfd8540da7b7d24bdf17d07",
+      "tweak_hex":      "",
+      "plaintext_hex":  "9be382c65ac19fad4659b80bacc857a0",
+      "ciphertext_hex": "820ae44477dd9a186f80288b25070e85"
+    },
+    {
+      "description": "Random ( 2) — pos 2 of 50",
+      "key_hex":        "9ff6e84bbad280cc49422b42195853821933646a5aad93ac95ee31fb53165600",
+      "tweak_hex":      "",
+      "plaintext_hex":  "3bedc0f0c90bbf8aebe68f68a05e8a03",
+      "ciphertext_hex": "d7bf412a04cc875c6b43b5aee732ec7a"
+    },
+    {
+      "description": "Random ( 3) — pos 3 of 50",
+      "key_hex":        "586d5db534ac4db4f2adab82aba67703cb45b873fc1294f1637197b0068ec82c",
+      "tweak_hex":      "",
+      "plaintext_hex":  "3a80b3a0ddddbe14e806a6ffda1fbcb9",
+      "ciphertext_hex": "efc73dafd12eeafa687823ab08a3c8cf"
+    },
+    {
+      "description": "Random ( 5) — pos 10 of 50",
+      "key_hex":        "701393230ebdec43d29a60ae6d2776736c6d6d418f4dea37e57aa18842d9aeea",
+      "tweak_hex":      "",
+      "plaintext_hex":  "c84cea71d1c59e09591a097806157bd4",
+      "ciphertext_hex": "f184198c68bc8015ddca145c9eefbca0"
+    }
+  ],
+  "_tweak_sanity_check": {
+    "WARNING": "NOT a reference-vector match. Evidentiary weight is materially weaker than the vectors above. Records only that the tweak input is wired through to the cipher output and is not silently discarded. No independent source for expected ciphertext values — these were produced by vlad9486/adiantum 0.2.0 itself.",
+    "rationale": "No published reference vectors with non-empty tweaks exist anywhere in github.com/google/adiantum (all 50 vectors in each of the 3 XChaCha variant files use tweak_hex: ''). Self-constructed distinguishability check only.",
+    "construction": "Adiantum(XChaCha12, AES-256)",
+    "verified_against": "vlad9486/adiantum 0.2.0",
+    "run_date": "2026-08-05",
+    "check": "same key + plaintext, two distinct 16-byte tweaks → ciphertexts must differ; both must decrypt to original plaintext",
+    "key_hex":       "7fc7152ae1f5fda4176769aec92bba82a314e7cfadfd8540da7b7d24bdf17d07",
+    "plaintext_hex": "9be382c65ac19fad4659b80bacc857a0",
+    "case_a": {
+      "tweak_hex":      "01010101010101010101010101010101",
+      "ciphertext_hex": "ab5db10a48e9839105f6755fdb979977"
+    },
+    "case_b": {
+      "tweak_hex":      "02020202020202020202020202020202",
+      "ciphertext_hex": "4a817dfe2748b2624f8d3e19f04f9408"
+    },
+    "result": "PASS — ciphertexts differ and both decrypt correctly"
+  }
+}

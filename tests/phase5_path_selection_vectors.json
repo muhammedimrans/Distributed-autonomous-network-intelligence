@@ -1,0 +1,200 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Phase 5 Path Selection & Diversity Test Vectors",
+  "description": "Deterministic test vectors for ADR 0013 / Architecture §4 Path Selection, 5-point diversity checks, sublinear stake weighting, and guard set lifecycle.",
+  "version": "3.0.0",
+  "test_cases": [
+    {
+      "id": "TC-DIV-01-FP-COLLISION",
+      "category": "5_point_diversity",
+      "description": "Candidate shares fingerprint with an already selected hop",
+      "chosen_hops": [
+        {
+          "address": "198.51.100.1:9001",
+          "fingerprint": "b2:aaaa1111",
+          "family": [],
+          "network_attribution": { "as_number": 13335, "provider": "Cloudflare", "country": "US" }
+        }
+      ],
+      "candidate": {
+        "address": "203.0.113.1:9001",
+        "fingerprint": "b2:aaaa1111",
+        "family": [],
+        "network_attribution": { "as_number": 15169, "provider": "Google", "country": "DE" }
+      },
+      "expected": {
+        "valid": false,
+        "error_type": "fingerprint collision"
+      }
+    },
+    {
+      "id": "TC-DIV-02-FAMILY-COLLISION",
+      "category": "5_point_diversity",
+      "description": "Candidate fingerprint is declared in hop's family list",
+      "chosen_hops": [
+        {
+          "address": "198.51.100.1:9001",
+          "fingerprint": "b2:guard001",
+          "family": ["b2:exit002"],
+          "network_attribution": { "as_number": 13335, "provider": "Cloudflare", "country": "US" }
+        }
+      ],
+      "candidate": {
+        "address": "203.0.113.1:9001",
+        "fingerprint": "b2:exit002",
+        "family": [],
+        "network_attribution": { "as_number": 15169, "provider": "Google", "country": "DE" }
+      },
+      "expected": {
+        "valid": false,
+        "error_type": "family"
+      }
+    },
+    {
+      "id": "TC-DIV-03-IPV4-16-COLLISION",
+      "category": "5_point_diversity",
+      "description": "Two hops share the same IPv4 /16 prefix",
+      "chosen_hops": [
+        {
+          "address": "198.51.10.1:9001",
+          "fingerprint": "b2:node001",
+          "family": [],
+          "network_attribution": { "as_number": 13335, "provider": "Cloudflare", "country": "US" }
+        }
+      ],
+      "candidate": {
+        "address": "198.51.99.2:9001",
+        "fingerprint": "b2:node002",
+        "family": [],
+        "network_attribution": { "as_number": 15169, "provider": "Google", "country": "DE" }
+      },
+      "expected": {
+        "valid": false,
+        "error_type": "subnet collision"
+      }
+    },
+    {
+      "id": "TC-DIV-04-ASN-COLLISION",
+      "category": "5_point_diversity",
+      "description": "Two hops share the same Autonomous System Number (ASN)",
+      "chosen_hops": [
+        {
+          "address": "198.51.10.1:9001",
+          "fingerprint": "b2:node001",
+          "family": [],
+          "network_attribution": { "as_number": 13335, "provider": "Cloudflare", "country": "US" }
+        }
+      ],
+      "candidate": {
+        "address": "203.0.113.20:9001",
+        "fingerprint": "b2:node002",
+        "family": [],
+        "network_attribution": { "as_number": 13335, "provider": "Hetzner", "country": "DE" }
+      },
+      "expected": {
+        "valid": false,
+        "error_type": "AS collision"
+      }
+    },
+    {
+      "id": "TC-DIV-05-PROVIDER-COLLISION",
+      "category": "5_point_diversity",
+      "description": "Two hops share the same hosting provider",
+      "chosen_hops": [
+        {
+          "address": "198.51.10.1:9001",
+          "fingerprint": "b2:node001",
+          "family": [],
+          "network_attribution": { "as_number": 13335, "provider": "Cloudflare", "country": "US" }
+        }
+      ],
+      "candidate": {
+        "address": "203.0.113.30:9001",
+        "fingerprint": "b2:node003",
+        "family": [],
+        "network_attribution": { "as_number": 24940, "provider": "Cloudflare", "country": "DE" }
+      },
+      "expected": {
+        "valid": false,
+        "error_type": "hosting provider collision"
+      }
+    },
+    {
+      "id": "TC-ISO-01-GUARD-EXIT-COUNTRY",
+      "category": "guard_exit_isolation",
+      "description": "Guard and Exit located in the same country",
+      "guard": {
+        "address": "198.51.10.1:9001",
+        "fingerprint": "b2:guard001",
+        "network_attribution": { "as_number": 13335, "provider": "Cloudflare", "country": "US" }
+      },
+      "exit": {
+        "address": "203.0.113.20:9001",
+        "fingerprint": "b2:exit002",
+        "network_attribution": { "as_number": 15169, "provider": "Google", "country": "US" }
+      },
+      "client_asn": null,
+      "expected": {
+        "valid": false,
+        "error_type": "GuardExitCountryCollusion"
+      }
+    },
+    {
+      "id": "TC-ISO-02-CLIENT-ASN-COLLUSION",
+      "category": "guard_exit_isolation",
+      "description": "Guard or Exit shares the client Autonomous System",
+      "guard": {
+        "address": "198.51.10.1:9001",
+        "fingerprint": "b2:guard001",
+        "network_attribution": { "as_number": 13335, "provider": "Cloudflare", "country": "US" }
+      },
+      "exit": {
+        "address": "203.0.113.20:9001",
+        "fingerprint": "b2:exit002",
+        "network_attribution": { "as_number": 15169, "provider": "Google", "country": "DE" }
+      },
+      "client_asn": 13335,
+      "expected": {
+        "valid": false,
+        "error_type": "ClientAsnCollusion"
+      }
+    },
+    {
+      "id": "TC-STAKE-01-SUBLINEAR-CURVE",
+      "category": "stake_weighting",
+      "description": "Sublinear stake curve factor: min(1.0, sqrt(stake / s_min))",
+      "vectors": [
+        { "role": "guard", "s_min": 1000, "stake": "0", "expected_factor": 0.0 },
+        { "role": "guard", "s_min": 1000, "stake": "250", "expected_factor": 0.5 },
+        { "role": "guard", "s_min": 1000, "stake": "1000", "expected_factor": 1.0 },
+        { "role": "guard", "s_min": 1000, "stake": "4000", "expected_factor": 1.0 }
+      ]
+    },
+    {
+      "id": "TC-PATH-01-4NODE-L3-TOPOLOGY",
+      "category": "circuit_path_selection",
+      "description": "L3 high-privacy 4-node topology path selection with strict 5-point diversity",
+      "profile": "L3HighPrivacy",
+      "required_hops": 4,
+      "directory": {
+        "guards": [
+          { "address": "198.51.10.1:9001", "role": "guard", "fingerprint": "b2:g1", "family": [], "network_attribution": { "as_number": 1001, "provider": "Prov1", "country": "US" } }
+        ],
+        "relays": [
+          { "address": "198.52.20.1:9001", "role": "relay", "fingerprint": "b2:r1", "family": [], "network_attribution": { "as_number": 2001, "provider": "Prov2", "country": "CA" } }
+        ],
+        "mixes": [
+          { "address": "198.53.30.1:9001", "role": "mix", "fingerprint": "b2:m1", "family": [], "network_attribution": { "as_number": 3001, "provider": "Prov3", "country": "NL" } }
+        ],
+        "exits": [
+          { "address": "198.54.40.1:9001", "role": "exit", "fingerprint": "b2:e1", "family": [], "network_attribution": { "as_number": 4001, "provider": "Prov4", "country": "DE" } }
+        ]
+      },
+      "expected": {
+        "valid": true,
+        "hops_count": 4,
+        "hop_roles": ["guard", "relay", "mix", "exit"]
+      }
+    }
+  ]
+}

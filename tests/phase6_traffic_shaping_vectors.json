@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Phase 6 Traffic Shaping & Rate Ladder Test Vectors",
+  "description": "Deterministic test vectors for ADR 0014 / Architecture §12 Link-level Constant-rate Shaping, Poisson Delay, Loop Scheduling, and Privacy Profiles.",
+  "version": "3.0.0",
+  "test_cases": [
+    {
+      "id": "TC-RATE-01-LADDER-STEPS",
+      "category": "rate_ladder",
+      "description": "4-step rate ladder parameters and slot intervals",
+      "steps": [
+        { "step": 0, "cells_per_sec": 50, "slot_interval_us": 20000, "nominal_mbps": 0.528 },
+        { "step": 1, "cells_per_sec": 200, "slot_interval_us": 5000, "nominal_mbps": 2.112 },
+        { "step": 2, "cells_per_sec": 800, "slot_interval_us": 1250, "nominal_mbps": 8.448 },
+        { "step": 3, "cells_per_sec": 3200, "slot_interval_us": 312.5, "nominal_mbps": 33.792 }
+      ]
+    },
+    {
+      "id": "TC-RATE-02-MIN-HOLD-TIME",
+      "category": "rate_ladder",
+      "description": "60-second minimum hold time enforcement between rate step changes",
+      "initial_step": 1,
+      "transitions": [
+        { "target_step": 2, "elapsed_seconds": 10, "expected_success": false },
+        { "target_step": 2, "elapsed_seconds": 59, "expected_success": false },
+        { "target_step": 2, "elapsed_seconds": 60, "expected_success": true },
+        { "target_step": 3, "elapsed_seconds": 30, "expected_success": false },
+        { "target_step": 3, "elapsed_seconds": 65, "expected_success": true }
+      ]
+    },
+    {
+      "id": "TC-POISSON-01-INVERSE-SAMPLING",
+      "category": "poisson_delay",
+      "description": "Mathematical validation of inverse transform sampling: Delta_t = -ln(U) * mean_ms",
+      "vectors": [
+        { "mean_ms": 20.0, "u": 0.5, "max_clamp_ms": 50.0, "expected_delay_ms": 13.8629 },
+        { "mean_ms": 20.0, "u": 0.1, "max_clamp_ms": 50.0, "expected_delay_ms": 46.0517 },
+        { "mean_ms": 20.0, "u": 0.001, "max_clamp_ms": 50.0, "expected_delay_ms": 50.0 },
+        { "mean_ms": 200.0, "u": 0.5, "max_clamp_ms": 400.0, "expected_delay_ms": 138.6294 },
+        { "mean_ms": 200.0, "u": 0.01, "max_clamp_ms": 400.0, "expected_delay_ms": 400.0 }
+      ]
+    },
+    {
+      "id": "TC-CHAFF-01-WIRE-GEOMETRY",
+      "category": "chaff_generator",
+      "description": "Dummy and loop cell 1320-byte wire geometry and type byte verification",
+      "cell_total_len": 1320,
+      "dummy_type_byte": 7,
+      "loop_type_byte": 6,
+      "return_tag_len": 16
+    },
+    {
+      "id": "TC-PROFILE-01-TOPOLOGY-MAPPING",
+      "category": "privacy_profiles",
+      "description": "Canonical 3-profile mapping to hop counts and path topologies",
+      "profiles": [
+        { "level": 1, "name": "L1Fast", "hops": 2, "topology": "Guard -> Exit", "default_rate_step": 1 },
+        { "level": 2, "name": "L2Standard", "hops": 3, "topology": "Guard -> Mix -> Exit", "default_rate_step": 1 },
+        { "level": 3, "name": "L3Maximum", "hops": 4, "topology": "Guard -> Mix 1 -> Mix 2 -> Exit", "default_rate_step": 1, "loop_rate_per_min": 4 }
+      ]
+    }
+  ]
+}

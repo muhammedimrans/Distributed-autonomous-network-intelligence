@@ -1,0 +1,11 @@
+[package]
+name = "adiantum-verify"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+adiantum = "0.2"
+aes = { version = "0.9", default-features = false }
+chacha20 = { version = "0.10", features = ["xchacha"], default-features = false }
+hex = "0.4"

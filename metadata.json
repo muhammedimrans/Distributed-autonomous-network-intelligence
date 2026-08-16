@@ -1,0 +1,6 @@
+{
+  "name": "Zero Protocol",
+  "description": "Interactive web dashboard, 3D network visualizer, and protocol explorer for Zero Protocol private internet infrastructure",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

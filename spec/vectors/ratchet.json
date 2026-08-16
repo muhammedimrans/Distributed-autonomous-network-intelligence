@@ -1,0 +1,20 @@
+{
+  "_meta": {
+    "spec": "architecture \u00a79.6 Rekey ratchet",
+    "generator": "tools/gen-ratchet-vectors.py",
+    "backends": [
+      "hmac.HMAC(SHA-512)",
+      "hashlib"
+    ],
+    "note": "INFO epoch = e+1 (addendum); salt = TH \u2016 u16(e+1)"
+  },
+  "MS_e": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "TH": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+  "hop_index": 2,
+  "epoch": 0,
+  "next_epoch": 1,
+  "INFO": "7a65726f2f76332e302f7261746368657400020001a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+  "IKM": "e837bd84b1e9274ee8a773b6f4ba71d6e53538a5b69e83e73d37a17aed18dc48",
+  "salt": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50001",
+  "MS_e_plus_1": "3af0a61698c07c70ccd0381bd6911b5ad93342049498bead2b464bf57ee885053d0dec143850e1f5c8fb54a9ad47876cdf6fc4a1966e4bf6037d0460b23752b2"
+}

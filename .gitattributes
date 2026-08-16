@@ -1,0 +1,29 @@
+# Normalise line endings on commit; checkout uses platform native
+* text=auto eol=lf
+
+# Shell scripts always LF
+*.sh text eol=lf
+
+# Windows scripts keep CRLF on Windows checkouts
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Rust source — LF
+*.rs text eol=lf
+
+# Configs / TOML / YAML — LF
+*.toml text eol=lf
+*.yaml text eol=lf
+*.yml  text eol=lf
+*.json text eol=lf
+
+# Markdown — LF
+*.md text eol=lf
+
+# Binary files — no line-ending conversion
+*.dll binary
+*.exe binary
+*.png binary
+*.jpg binary
+*.pptx binary

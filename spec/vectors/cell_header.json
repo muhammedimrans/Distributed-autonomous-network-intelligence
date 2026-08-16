@@ -1,0 +1,64 @@
+{
+  "_meta": {
+    "spec": "spec/wire.md \u00a72 header_mac",
+    "generator": "tools/gen-cell-header-vectors.py",
+    "mac": "Blake2b-64 keyed (hashlib.blake2b digest_size=8 key=K_hdr)",
+    "covered": "transport[0..8] \u2016 routing[0..24]"
+  },
+  "cases": [
+    {
+      "name": "baseline",
+      "k_hdr": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "transport_prefix": "3003000000000000",
+      "routing_header": "010203040506070800000000000000010001000000000000",
+      "version": 48,
+      "packet_type": 3,
+      "flags": 0,
+      "reserved_u32": 0,
+      "cid": "0102030405060708",
+      "sequence": 1,
+      "epoch": 1,
+      "header_mac": "9ff8ebc2a6637be4",
+      "_note": "DATA cell, K_A, seq=1 epoch=1"
+    },
+    {
+      "name": "key_changes_mac",
+      "k_hdr": "2020202020202020202020202020202020202020202020202020202020202020",
+      "transport_prefix": "3003000000000000",
+      "routing_header": "010203040506070800000000000000010001000000000000",
+      "header_mac": "08f489aaf10c995f",
+      "differs_from": "baseline",
+      "_note": "Identical header bytes as baseline; only K_hdr differs. MAC MUST differ."
+    },
+    {
+      "name": "header_changes_mac_packet_type",
+      "k_hdr": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "transport_prefix": "3002000000000000",
+      "routing_header": "010203040506070800000000000000010001000000000000",
+      "packet_type": 2,
+      "header_mac": "9a36bd4920fd1c73",
+      "differs_from": "baseline",
+      "_note": "Same K_hdr as baseline; packet_type DATA\u2192EXTEND. MAC MUST differ."
+    },
+    {
+      "name": "header_changes_mac_flags",
+      "k_hdr": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "transport_prefix": "3003000200000000",
+      "routing_header": "010203040506070800000000000000010001000000000000",
+      "flags": 2,
+      "header_mac": "36bb59f1063827ad",
+      "differs_from": "baseline",
+      "_note": "Same K_hdr; flags cover-bit set. MAC MUST differ."
+    },
+    {
+      "name": "header_changes_mac_sequence",
+      "k_hdr": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "transport_prefix": "3003000000000000",
+      "routing_header": "010203040506070800000000000000630001000000000000",
+      "sequence": 99,
+      "header_mac": "3f09b9449faebe4a",
+      "differs_from": "baseline",
+      "_note": "Same K_hdr; sequence 1\u219299. MAC MUST differ."
+    }
+  ]
+}

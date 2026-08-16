@@ -1,0 +1,298 @@
+//! Client-side CONSENSUS_REQ/RESP accept rules — ADR 0008 §4.
+//!
+//! Protocol encode/serve primitives live in [`crate::wire_cell`]. This module
+//! is the client accept path only: verify on `FULL_DOCUMENT`, refuse to trust
+//! `UNCHANGED` without a locally held verified `(period, hash)` pair.
+//!
+//! Not wired into `bootstrap.rs` yet (additive primitive).
+
+use crate::dirauth::{
+    verify_consensus_raw, ConsensusDocument, ConsensusVerifyError, TrustedAuthoritySet,
+};
+use crate::wire_cell::ConsensusRespBody;
+use subtle::ConstantTimeEq;
+
+/// A consensus the client has already successfully verified and retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldVerifiedConsensus {
+    pub period: u64,
+    pub hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsensusFetchAcceptError {
+    /// No RESP cells / timeout — silence is non-answer, never UNCHANGED.
+    Silence,
+    /// `UNCHANGED` but client holds no verified document for that pair.
+    UnchangedWithoutHeldDocument,
+    /// `UNCHANGED` but held tip does not match the REQ's (period, hash).
+    UnchangedHeldMismatch,
+    /// Status byte missing / unknown.
+    BadStatus,
+    /// `FULL_DOCUMENT` failed `verify_consensus_raw`.
+    Verify(ConsensusVerifyError),
+}
+
+impl std::fmt::Display for ConsensusFetchAcceptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Silence => write!(f, "consensus fetch: silence (non-answer)"),
+            Self::UnchangedWithoutHeldDocument => {
+                write!(f, "UNCHANGED rejected: no held verified document")
+            }
+            Self::UnchangedHeldMismatch => {
+                write!(f, "UNCHANGED rejected: held (period,hash) mismatch")
+            }
+            Self::BadStatus => write!(f, "consensus RESP: bad status"),
+            Self::Verify(e) => write!(f, "FULL_DOCUMENT verify failed: {e}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ConsensusFetchOutcome {
+    /// Responder confirmed the client's already-verified tip.
+    Unchanged,
+    /// New document passed `verify_consensus_raw`.
+    Accepted(ConsensusDocument),
+}
+
+/// Apply a parsed RESP under ADR 0008 §4.
+///
+/// - `None` body (caller saw silence) → [`ConsensusFetchAcceptError::Silence`].
+/// - `UNCHANGED` → accept only if `held` is `Some` and equals `req_held_*`.
+/// - `FULL_DOCUMENT` → always [`verify_consensus_raw`] before accept.
+pub fn accept_consensus_resp(
+    body: Option<&ConsensusRespBody>,
+    held: Option<&HeldVerifiedConsensus>,
+    req_held_period: u64,
+    req_held_hash: &[u8; 32],
+    trusted: &TrustedAuthoritySet,
+    current_period: u64,
+    prev_hash: Option<&[u8; 32]>,
+    now_unix: u64,
+) -> Result<ConsensusFetchOutcome, ConsensusFetchAcceptError> {
+    let body = body.ok_or(ConsensusFetchAcceptError::Silence)?;
+    match body {
+        ConsensusRespBody::Unchanged => {
+            let held = held.ok_or(ConsensusFetchAcceptError::UnchangedWithoutHeldDocument)?;
+            let period_ok = held.period == req_held_period;
+            let hash_ok: bool = held.hash.ct_eq(req_held_hash).into();
+            if !period_ok || !hash_ok {
+                return Err(ConsensusFetchAcceptError::UnchangedHeldMismatch);
+            }
+            Ok(ConsensusFetchOutcome::Unchanged)
+        }
+        ConsensusRespBody::FullDocument(raw) => {
+            let doc = verify_consensus_raw(raw, trusted, current_period, prev_hash, now_unix)
+                .map_err(ConsensusFetchAcceptError::Verify)?;
+            Ok(ConsensusFetchOutcome::Accepted(doc))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire_cell::{
+        encode_consensus_resp_unchanged_cell, reassemble_consensus_resp, serve_consensus_req,
+        ConsensusServeCache, CELL_TOTAL_LEN,
+    };
+    use serde_json::Value;
+
+    fn load_verify() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/spec/vectors/consensus_verify.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn load_fetch() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/spec/vectors/consensus_fetch.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn trust(v: &Value) -> TrustedAuthoritySet {
+        serde_json::from_value(v["trusted_authorities"].clone()).unwrap()
+    }
+
+    fn hex_to_arr(s: &str) -> [u8; 32] {
+        let b = hex::decode(s).unwrap();
+        b.as_slice().try_into().unwrap()
+    }
+
+    /// Negative: client with NO prior verified document receives UNCHANGED
+    /// and MUST reject — not silently accept as valid.
+    #[test]
+    fn unchanged_rejected_without_held_verified_document() {
+        let cell = encode_consensus_resp_unchanged_cell();
+        let body = reassemble_consensus_resp(&[cell]).unwrap();
+        assert!(matches!(body, ConsensusRespBody::Unchanged));
+
+        let v = load_verify();
+        let trusted = trust(&v);
+        let req_period = 918342u64;
+        let req_hash = [0x22u8; 32];
+
+        let err = accept_consensus_resp(
+            Some(&body),
+            None, // ← no held document
+            req_period,
+            &req_hash,
+            &trusted,
+            0,
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConsensusFetchAcceptError::UnchangedWithoutHeldDocument
+        );
+    }
+
+    #[test]
+    fn unchanged_accepted_when_held_matches_req_pair() {
+        let cell = encode_consensus_resp_unchanged_cell();
+        let body = reassemble_consensus_resp(&[cell]).unwrap();
+        let v = load_verify();
+        let trusted = trust(&v);
+        let period = 918342u64;
+        let hash = [0x22u8; 32];
+        let held = HeldVerifiedConsensus { period, hash };
+        let out = accept_consensus_resp(
+            Some(&body),
+            Some(&held),
+            period,
+            &hash,
+            &trusted,
+            0,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(out, ConsensusFetchOutcome::Unchanged));
+    }
+
+    #[test]
+    fn silence_is_not_unchanged() {
+        let v = load_verify();
+        let trusted = trust(&v);
+        let err = accept_consensus_resp(
+            None,
+            Some(&HeldVerifiedConsensus {
+                period: 1,
+                hash: [0u8; 32],
+            }),
+            1,
+            &[0u8; 32],
+            &trusted,
+            0,
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err, ConsensusFetchAcceptError::Silence);
+    }
+
+    #[test]
+    fn full_document_calls_verify_consensus_raw() {
+        let fetch = load_fetch();
+        let case = fetch["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some("resp_full_document_stale_hash"))
+            .unwrap();
+        let verify = load_verify();
+        let trusted = trust(&verify);
+        let baseline = verify["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some("baseline_pass"))
+            .unwrap();
+
+        let tip_period = case["server_cache"]["period"].as_u64().unwrap();
+        let tip_hash = hex_to_arr(case["server_cache"]["hash_hex"].as_str().unwrap());
+        let doc = hex::decode(case["server_cache"]["document_hex"].as_str().unwrap()).unwrap();
+        let held_hash = hex_to_arr(case["req"]["held_hash_hex"].as_str().unwrap());
+        let frag_id = case["frag_id"].as_u64().unwrap() as u32;
+
+        let cache = ConsensusServeCache {
+            period: tip_period,
+            hash: tip_hash,
+            document: doc,
+        };
+        let cells = serve_consensus_req(
+            Some(&cache),
+            tip_period,
+            &held_hash,
+            frag_id,
+        )
+        .expect("RESP");
+        let body = reassemble_consensus_resp(
+            &cells
+                .iter()
+                .copied()
+                .collect::<Vec<[u8; CELL_TOTAL_LEN]>>(),
+        )
+        .unwrap();
+
+        let current = baseline["current_period"].as_u64().unwrap();
+        let now = baseline["now_unix"].as_u64().unwrap();
+        let prev = hex_to_arr(baseline["prev_hash_hex"].as_str().unwrap());
+
+        let out = accept_consensus_resp(
+            Some(&body),
+            None,
+            tip_period,
+            &held_hash,
+            &trusted,
+            current,
+            Some(&prev),
+            now,
+        )
+        .expect("FULL_DOCUMENT must verify");
+        match out {
+            ConsensusFetchOutcome::Accepted(doc) => {
+                assert_eq!(doc.period, tip_period);
+            }
+            ConsensusFetchOutcome::Unchanged => panic!("expected Accepted"),
+        }
+    }
+
+    #[test]
+    fn full_document_tampered_body_rejected_by_verify() {
+        let verify = load_verify();
+        let trusted = trust(&verify);
+        let baseline = verify["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some("baseline_pass"))
+            .unwrap();
+        let mut raw = serde_json::to_vec(&baseline["document"]).unwrap();
+        // Flip a byte inside the JSON so signatures fail dual_verify.
+        if let Some(b) = raw.last_mut() {
+            *b ^= 0xff;
+        }
+        let body = ConsensusRespBody::FullDocument(raw);
+        let err = accept_consensus_resp(
+            Some(&body),
+            None,
+            0,
+            &[0u8; 32],
+            &trusted,
+            baseline["current_period"].as_u64().unwrap(),
+            Some(&hex_to_arr(baseline["prev_hash_hex"].as_str().unwrap())),
+            baseline["now_unix"].as_u64().unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConsensusFetchAcceptError::Verify(_)));
+    }
+}

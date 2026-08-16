@@ -1,0 +1,92 @@
+{
+  "_meta": {
+    "spec": "spec/wire.md \u00a711 Transport Adaptation and Bridges (ADR 0012)",
+    "version": "3.0",
+    "description": "Deterministic test vectors for Phase 4 transports, framing, obfuscation, bridge authentication, and fallback state transitions."
+  },
+  "transports": [
+    {
+      "id": 1,
+      "name": "RAW_UDP",
+      "wire_overhead_bytes": 0,
+      "is_stream": false,
+      "test_cell_hex": "30030000000000000102030405060708000000000000000100010000000000009ff8ebc2a6637be4"
+    },
+    {
+      "id": 2,
+      "name": "OBFS",
+      "wire_overhead_bytes": 16,
+      "k_obfs_node": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "session_nonce": "a1b2c3d4e5f60718",
+      "k_mask_expected": "e4a7d3b2f901c8e6532049ba187f620de3b71c45098fa2163b8214de501234ac",
+      "sample_padding_bytes": 16,
+      "expected_frame_length": 1344
+    },
+    {
+      "id": 3,
+      "name": "TLS13",
+      "wire_overhead_bytes": 2,
+      "is_stream": true,
+      "record_header_hex": "0528",
+      "expected_record_payload_length": 1320,
+      "alpn": ["h2", "http/1.1"],
+      "default_sni": "cdn.zero-relay-mesh.net"
+    },
+    {
+      "id": 4,
+      "name": "QUIC",
+      "wire_overhead_bytes": 3,
+      "is_stream": false,
+      "datagram_frame_type": "0x30",
+      "expected_datagram_size": 1320
+    }
+  ],
+  "bridge_verification_cases": [
+    {
+      "name": "valid_signed_bridge_descriptor",
+      "bridge_id": "9b1e4c7a2d8f01b3",
+      "doc_canonical_hash_hex": "5a8e2b9c1d3f7408e2a1b94c0382d56ef198a234bc6719ef84a123bc0912d345",
+      "auth_id": "auth-01-berlin",
+      "dirauth_ed25519_pubkey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "expected_valid": true
+    },
+    {
+      "name": "tampered_bridge_descriptor",
+      "bridge_id": "9b1e4c7a2d8f01b3",
+      "doc_canonical_hash_hex": "deadbeef1d3f7408e2a1b94c0382d56ef198a234bc6719ef84a123bc0912d345",
+      "auth_id": "auth-01-berlin",
+      "dirauth_ed25519_pubkey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "expected_valid": false
+    }
+  ],
+  "probing_state_machine_cases": [
+    {
+      "step": 0,
+      "state": "IDLE",
+      "action": "CONNECT_REQUEST",
+      "next_state": "TRYING_RAW_UDP",
+      "timeout_ms": 2000
+    },
+    {
+      "step": 1,
+      "state": "TRYING_RAW_UDP",
+      "action": "TIMEOUT",
+      "next_state": "TRYING_QUIC",
+      "timeout_ms": 3000
+    },
+    {
+      "step": 2,
+      "state": "TRYING_QUIC",
+      "action": "TIMEOUT",
+      "next_state": "TRYING_TLS13",
+      "timeout_ms": 4000
+    },
+    {
+      "step": 3,
+      "state": "TRYING_TLS13",
+      "action": "TIMEOUT",
+      "next_state": "FALLBACK_BRIDGE",
+      "timeout_ms": 5000
+    }
+  ]
+}

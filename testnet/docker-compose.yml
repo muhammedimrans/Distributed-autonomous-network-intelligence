@@ -1,0 +1,86 @@
+# Zero Protocol local test network.
+#
+# Addresses blocker S-C1 and technical debt TD-11 (the repository contained 0 Dockerfiles).
+#
+# Topology — 8 processes, per DEVELOPER_PLATFORM_GUIDE.md §2:
+#
+#   authority-1  authority-2  authority-3      <- threshold set, C19 requires 3
+#         \___________|___________/
+#                     |
+#   client -> guard -> relay -> mix -> exit -> sink
+#
+# THREE AUTHORITIES ARE MANDATORY, including locally. A conforming client refuses to
+# bootstrap below the threshold (C19 / INV-TRUST-06), so a single-authority development
+# environment is testing a non-conforming build.
+#
+# The exit forwards to a local sink only. There is no public egress from this topology.
+
+version: "3.8"
+
+x-node-base: &node-base
+  build:
+    context: ..
+    dockerfile: testnet/Dockerfile
+  networks: [zpnet]
+  restart: "no"
+  # Health and metrics endpoints bind to loopback inside the container only (OBS-C3).
+  # They are deliberately NOT published to the host.
+
+services:
+  authority-1:
+    <<: *node-base
+    container_name: zp-authority-1
+    command: ["authority", "--bind", "0.0.0.0:9101", "--id", "authority-1"]
+
+  authority-2:
+    <<: *node-base
+    container_name: zp-authority-2
+    command: ["authority", "--bind", "0.0.0.0:9102", "--id", "authority-2"]
+
+  authority-3:
+    <<: *node-base
+    container_name: zp-authority-3
+    command: ["authority", "--bind", "0.0.0.0:9103", "--id", "authority-3"]
+
+  guard:
+    <<: *node-base
+    container_name: zp-guard
+    command: ["node", "--role", "guard", "--bind", "0.0.0.0:9001"]
+    depends_on: [authority-1, authority-2, authority-3]
+
+  relay:
+    <<: *node-base
+    container_name: zp-relay
+    command: ["node", "--role", "relay", "--bind", "0.0.0.0:9002"]
+    depends_on: [authority-1, authority-2, authority-3]
+
+  mix:
+    <<: *node-base
+    container_name: zp-mix
+    command: ["node", "--role", "mix", "--bind", "0.0.0.0:9003"]
+    depends_on: [authority-1, authority-2, authority-3]
+
+  exit:
+    <<: *node-base
+    container_name: zp-exit
+    # Sink-only. No route to the public internet exists from this network.
+    command: ["node", "--role", "exit", "--bind", "0.0.0.0:9004", "--sink", "sink:8080"]
+    depends_on: [authority-1, authority-2, authority-3]
+
+  sink:
+    image: hashicorp/http-echo:latest
+    container_name: zp-sink
+    command: ["-listen=:8080", "-text=zero-protocol-testnet-sink"]
+    networks: [zpnet]
+
+  client:
+    <<: *node-base
+    container_name: zp-client
+    command: ["client", "--level", "3"]
+    depends_on: [guard, relay, mix, exit, sink]
+
+networks:
+  # internal: true — no route out of the topology. The exit reaches `sink` and nothing else.
+  zpnet:
+    driver: bridge
+    internal: true

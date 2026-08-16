@@ -1,0 +1,43 @@
+{
+  "comment": "ADR 0006 Part A observation store vectors. Same period + different hashes => EquivocationDetected; identical re-observe OK.",
+  "cases": [
+    {
+      "id": "idempotent_reobserve",
+      "steps": [
+        {
+          "op": "observe",
+          "period": 100,
+          "hash_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source": "DirectoryHttp",
+          "expect": "Ok"
+        },
+        {
+          "op": "observe",
+          "period": 100,
+          "hash_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source": "KeepalivePeer",
+          "expect": "Ok"
+        }
+      ]
+    },
+    {
+      "id": "equivocation_same_period",
+      "steps": [
+        {
+          "op": "observe",
+          "period": 100,
+          "hash_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source": "DirectoryHttp",
+          "expect": "Ok"
+        },
+        {
+          "op": "observe",
+          "period": 100,
+          "hash_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "source": "KeepalivePeer",
+          "expect": "EquivocationDetected"
+        }
+      ]
+    }
+  ]
+}

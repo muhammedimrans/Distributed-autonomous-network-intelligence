@@ -1,0 +1,534 @@
+% ============================================================================
+%  Zero Protocol: A Decentralized, Post-Quantum Sphinx Mixnet VPN with Hidden
+%  Services, Decentralized Naming, and a Contribution-Accounting Layer
+%
+%  IEEE S&P / USENIX Security style — IEEEtran conference format
+%  Compile:  pdflatex zero_protocol_paper
+%            bibtex   zero_protocol_paper
+%            pdflatex zero_protocol_paper  (x2)
+%
+%  This revision was regenerated from the source tree on branch `windows-native`
+%  and treats the CODE as the source of truth. Constants, wire sizes, and the
+%  feature set have been reconciled against the implementation; see the
+%  companion README.md (Appendix B) for the list of corrections to earlier drafts.
+% ============================================================================
+
+\documentclass[conference]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{algorithm2e}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{microtype}
+\usepackage{balance}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{definition}{Definition}
+\newtheorem{claim}{Claim}
+
+\newcommand{\KEM}{\mathsf{KEM}}
+\newcommand{\Encap}{\mathsf{Encap}}
+\newcommand{\Decap}{\mathsf{Decap}}
+\newcommand{\BLAKE}{\mathsf{BLAKE2b}}
+\newcommand{\ChaCha}{\mathsf{ChaCha20}}
+\newcommand{\XChaCha}{\mathsf{XChaCha20\text{-}Poly1305}}
+\newcommand{\negl}{\mathsf{negl}}
+\newcommand{\getsr}{\mathrel{\overset{\$}{\leftarrow}}}
+\newcommand{\adv}{\mathcal{A}}
+\newcommand{\secp}{\lambda}
+
+\begin{document}
+
+\title{Zero Protocol: A Decentralized, Post-Quantum Sphinx Mixnet VPN\\
+       with Hidden Services, Decentralized Naming,\\
+       and a Contribution-Accounting Layer}
+
+\author{%
+  \IEEEauthorblockN{Muhammed Imran}
+  \IEEEauthorblockA{Zero Protocol Project\\
+  \texttt{github.com/muhammedimrans/Zero\_VPN}}
+}
+
+\maketitle
+
+% ============================================================================
+\begin{abstract}
+% ============================================================================
+Encrypted traffic is not private traffic: an adversary observing both ends of a
+channel can de-anonymise users by correlating packet timing without breaking any
+cryptographic primitive, and traffic captured today can be decrypted once a
+quantum computer exists. We present \emph{Zero Protocol}, a Rust implementation of
+a \emph{decentralized, post-quantum anonymity network} that combines seven
+defensive systems in a single deployable daemon: (1) a hybrid
+X25519 $\oplus$ ML-KEM-768 key exchange on every hop, with an optional per-hop
+post-quantum Sphinx header; (2) fixed-size Sphinx onion routing with per-hop key
+blinding; (3) Poisson mixing with per-level exponential hold times; (4)
+constant-rate cover traffic and L4 loop traffic; (5) transport obfuscation
+(raw, Obfs4-Lite, TLS-1.3 morphing, and a real TLS-1.3 guard channel); (6) a
+decentralized directory over a Kademlia DHT with gossip, signed self-certified
+node advertisements, TOFU-pinned directory consensus, reputation-weighted path
+selection, a \texttt{.zero} naming system, and onion-style hidden services; and
+(7) a local, deterministic contribution-accounting layer for relay operators
+(no blockchain, no token). The system exposes four privacy levels, tunnels
+full IP via a userspace TCP stack, and runs on Linux, macOS, and Windows. The
+tree is $\approx$45{,}000 lines of memory-safe Rust on the RustCrypto stack, with
+a test suite the project reports at 2{,}294 passing cases. We give a formal
+threat model and a layer-by-layer security analysis, and we characterise the
+system's limitations honestly, including a four-node reference deployment that
+does not yet provide meaningful anonymity sets and several open hardening gaps.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}\label{sec:intro}
+% ============================================================================
+The assumption that ``encrypted'' implies ``anonymous'' is demonstrably false. A
+\emph{global passive adversary} (GPA) observing traffic at internet-exchange
+scale can correlate the timing and volume of packets entering and leaving an
+encrypted tunnel to link source and destination~\cite{murdoch2005,danezis2003statistical}.
+Independently, the prospect of quantum computation threatens a
+\emph{harvest-now, decrypt-later} attack: traffic recorded today under classical
+Diffie--Hellman can be decrypted once Shor's algorithm becomes
+practical~\cite{pqcrypto2017}.
+
+\paragraph{Limitations of existing systems.}
+Tor~\cite{tor2004} provides low-latency onion routing and hidden services but
+omits mixing, so it is vulnerable to end-to-end timing correlation by a
+GPA~\cite{murdoch2005}. Loopix and Nym~\cite{loopix2017,nym2020} add Poisson
+delays and cover traffic but sacrifice the throughput needed for general VPN
+use. WireGuard~\cite{wireguard2017} is fast and simple but offers no anonymity.
+None of these combines full IP-level tunnelling, a mixnet, post-quantum key
+exchange, a decentralized naming/directory substrate, and an operator-incentive
+layer in one system.
+
+\paragraph{Our approach.}
+Zero Protocol composes: hybrid post-quantum handshakes (X25519~\cite{curve25519,rfc7748}
+$\oplus$ ML-KEM-768~\cite{fips203}), including a certificate-authenticated variant
+and a per-hop post-quantum Sphinx header; Sphinx onion routing~\cite{sphinx2009};
+Poisson mixing~\cite{loopix2017}; cover and loop traffic; transport obfuscation
+including TLS-1.3 morphing~\cite{rfc8446}; a Kademlia DHT~\cite{kademlia2002}
+carrying signed node advertisements; TOFU-pinned signed directory consensus;
+reputation-weighted path selection; a \texttt{.zero} naming system related to the
+GNU Name System~\cite{gns2014}; Tor-style hidden services with rendezvous points
+and vanguards~\cite{vanguards2018}; and a local contribution-accounting layer.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item We design and implement, to our knowledge, the first system to combine
+    post-quantum Sphinx onion routing, Poisson mixing, cover traffic, TLS
+    morphing, a DHT-backed decentralized directory and naming layer, onion-style
+    hidden services, and an operator-accounting layer in one full-tunnel VPN
+    daemon.
+  \item We give a formal threat model and a layer-by-layer security analysis, and
+    document the exact wire formats, domain-separated KDF labels, and constants
+    of every subsystem so the design is independently reviewable.
+  \item We report an implementation of $\approx$45k lines of memory-safe Rust on
+    the RustCrypto stack, with $\approx$2{,}294 tests, CI gating, and a four-node
+    cloud reference deployment.
+  \item We honestly characterise the current limitations, including open
+    hardening gaps in this branch, and the fact that a four-node deployment
+    cannot provide meaningful anonymity sets.
+\end{itemize}
+
+% ============================================================================
+\section{Background and Related Work}\label{sec:background}
+% ============================================================================
+\textbf{Mix networks and onion routing.} Chaum's mix~\cite{chaum1981} breaks the
+input--output link by collecting, re-encrypting, and reordering messages. Tor~\cite{tor2004}
+made onion routing practical but omits batching, exposing it to statistical
+traffic analysis~\cite{murdoch2005,shmatikov2006}.
+
+\textbf{Sphinx.} Danezis and Goldberg~\cite{sphinx2009} introduced a compact,
+provably secure mix format whose header carries a blinded group element
+re-randomised per hop, with a per-hop MAC preventing tampering, giving bitwise
+unlinkability under DDH and a header size independent of path length. Zero
+Protocol realises Sphinx with X25519, a keyed BLAKE2b~\cite{blake2,rfc7693} MAC,
+a ChaCha20~\cite{rfc8439} keystream, and XChaCha20-Poly1305 payload layers.
+
+\textbf{Poisson mixing.} Loopix~\cite{loopix2017} delays each message by an
+$\mathrm{Exp}(\lambda)$ hold, achieving the memoryless property, and adds loop
+traffic. Zero Protocol adopts this at L3/L4.
+
+\textbf{Post-quantum KEM.} ML-KEM-768~\cite{fips203,kyber2020} is the
+NIST-standardised lattice KEM; in a hybrid with X25519 the adversary must break
+both primitives.
+
+\textbf{DPI evasion, DHT, naming, vanguards.} Beyond pluggable transports such as
+obfs4~\cite{obfs4}, Zero Protocol emits byte-level TLS-1.3~\cite{rfc8446} records
+so dissectors classify flows as HTTPS; it stores signed records in a Kademlia
+DHT~\cite{kademlia2002}; its \texttt{.zero} names are self-certified and
+first-come-owned, in the spirit of GNS~\cite{gns2014}; and it defends
+hidden-service circuits with vanguards~\cite{vanguards2018} against guard
+discovery~\cite{overlier2006}. Sybil attacks~\cite{sybil2002} are partially
+diluted by reputation-weighted selection and gossip rate caps.
+
+% ============================================================================
+\section{Threat Model}\label{sec:threat}
+% ============================================================================
+\subsection{Participants}
+A network of $n$ nodes takes roles \emph{Guard/Entry} (first hop; learns the
+client IP), \emph{Relay/Mix} (intermediate; blind to both endpoints; mix nodes
+additionally delay), and \emph{Exit} (last hop; learns the destination). A client
+routes traffic through $k$ nodes chosen with reputation-weighted randomness.
+
+\subsection{Adversary classes}
+We consider a passive observer $\adv_{PO}$ (one link); a traffic correlator
+$\adv_{TC}$ (entry and exit links); a compromised-node adversary $\adv_{CN}$
+($c<k$ nodes); a quantum adversary $\adv_Q$ (Shor's algorithm against recorded
+traffic); an active MITM $\adv_{MITM}$; a global passive adversary $\adv_{GPA}$;
+and a Sybil adversary $\adv_{Syb}$ registering many nodes or gossip peers.
+
+\subsection{Goals and non-goals}
+\textbf{Goals.} G1 confidentiality vs.\ $\adv_{PO}$; G2 routing unlinkability
+vs.\ $\adv_{CN}$ for $c\le k-2$; G3 timing-correlation resistance vs.\ $\adv_{TC}$;
+G4 silence elimination vs.\ $\adv_{TC}$; G5 post-quantum confidentiality vs.\
+$\adv_Q$; G6 integrity + replay resistance vs.\ $\adv_{MITM}$; G7 directory
+integrity (signed consensus + TOFU, self-certified records); G8 partial
+Sybil-dilution.
+
+\textbf{Non-goals.} N1 full GPA resistance (a four-node deployment has trivially
+small anonymity sets); N2 formal intersection-attack
+resistance~\cite{danezis2003statistical}; N3 guard-level anonymity without
+sufficient vanguard rotation; N4 strong Sybil resistance (admission control is
+off by default; gossip is unauthenticated).
+
+\subsection{Trust assumptions}
+Primitives (X25519, ML-KEM-768, XChaCha20-Poly1305, BLAKE2b, Ed25519, Argon2id~\cite{rfc9106})
+are assumed secure. The directory server is trusted for liveness, not privacy;
+its \texttt{/consensus} response is Ed25519-signed and TOFU-pinned. Node
+advertisements, DHT records, and hidden-service descriptors are self-certified
+and verified by every recipient.
+
+% ============================================================================
+\section{System Architecture}\label{sec:design}
+% ============================================================================
+The \texttt{zero} binary is both client and relay. The client daemon
+(\texttt{daemon.rs}, $\approx$4.6k LoC) intercepts IP packets via a TUN interface
+(\texttt{10.7.0.2}/\texttt{fd00::2}), splits TCP to a userspace stack and
+ICMP/UDP to the Sphinx path, pads to 1024 bytes, wraps in Sphinx cells, and
+routes them through a $k$-hop circuit. Relays (\texttt{node.rs}, $\approx$2.9k
+LoC) process one onion layer each; the exit (\texttt{forwarder.rs}) NATs plaintext
+to the internet and returns MAC-authenticated replies.
+
+\subsection{Privacy levels}
+Table~\ref{tab:levels} gives the four levels as defined authoritatively in
+\texttt{privacy.rs}. L3 is the default and carries the strongest transport
+disguise. L3/L4 build three parallel circuits and assign each flow round-robin.
+
+\begin{table}[t]
+\centering
+\caption{Zero Protocol privacy levels (from \texttt{privacy.rs}).}
+\label{tab:levels}
+\renewcommand{\arraystretch}{1.15}
+\footnotesize
+\begin{tabular}{@{}clccccl@{}}
+\toprule
+\textbf{L} & \textbf{Route} & \textbf{Hops} & \textbf{Circ.} &
+\textbf{$\lambda^{-1}$} & \textbf{Cover} & \textbf{Transport} \\
+\midrule
+1 & $C\!\to\!X$                 & 1 & 1 & ---   & ---   & Raw        \\
+2 & $C\!\to\!E\!\to\!R\!\to\!X$ & 3 & 1 & ---   & ---   & Obfs4-Lite \\
+3 & $C\!\to\!E\!\to\!R\!\to\!M\!\to\!X$ & 4 & 3 & 20\,ms  & 40\,ms  & TLS-morph  \\
+4 & $C\!\to\!M\!\to\!M\!\to\!M\!\to\!X$ & 4 & 3 & 200\,ms & 200\,ms & TLS-morph  \\
+\bottomrule
+\end{tabular}
+\vspace{2pt}
+{\scriptsize $C$=Client, $E$=Entry/Guard, $R$=Relay, $M$=Mix, $X$=Exit. L4 adds
+loop traffic (200\,ms) and a 3:1 client cover ratio; max mix delay is 50\,ms (L3)
+and 400\,ms (L4).}
+\end{table}
+
+% ============================================================================
+\section{Cryptographic Design}\label{sec:crypto}
+% ============================================================================
+All cryptography uses the RustCrypto/dalek stack (the migration off
+\texttt{sodiumoxide} is complete): X25519 (\texttt{x25519-dalek}), Ed25519
+(\texttt{ed25519-dalek}), ML-KEM-768 (\texttt{ml-kem}; EK 1184\,B, CT 1088\,B,
+SS 32\,B), ChaCha20 and XChaCha20-Poly1305, BLAKE2b, SHA-256, and Argon2id.
+
+\subsection{Hop handshakes}
+Four handshake types coexist, all establishing per-hop session keys:
+classical \texttt{0x01} (X25519, keys via a role-symmetric BLAKE2b derivation),
+\texttt{0x04} (classical with a circuit-id hint), \texttt{0x30} (PQ hybrid, no
+certificate; $K = \BLAKE(\text{``hybrid\_key: ''}\,\|\,ck_{\text{cls}}\,\|\,s_{pq})$),
+and \texttt{0x31} (PQ hybrid, ZeroCert-authenticated; request 1249\,B, response
+1449\,B, $K = \BLAKE(\text{``zero-pq-v1-ck:''}\,\|\,s_x\,\|\,s_{pq})$ with a
+64-byte confirmation MAC over a 2632-byte transcript, and the node's ZeroCert
+verified against the directory's Ed25519 key).
+
+\subsection{Sphinx cell format}
+Algorithm-critical constants (\texttt{sphinx.rs}, verified against the
+size-assertion test) are $\texttt{MAX\_HOPS}=4$, $\texttt{SLOT\_LEN}=64$
+(32-byte address $+$ 32-byte next-MAC), $\texttt{BETA\_LEN}=256$,
+$\texttt{HEADER\_LEN}=320$ (\texttt{alpha} 32 $+$ \texttt{gamma} 32 $+$
+\texttt{beta} 256), $\texttt{PAYLOAD\_LEN}=1024$, and
+$\texttt{SPHINX\_LEN}=1344$ (base wire size, growing 16\,B per onion layer as
+AEAD tags accumulate).\footnote{The inline size comments in \texttt{sphinx.rs}
+(``512''/``576''/``1600'') are stale; the compiled constants and the passing
+test \texttt{sphinx\_packet\_size\_constants} give 256/320/1344. Earlier drafts
+(1600\,B) are incorrect.}
+
+Per-hop keys are a BLAKE2b KDF tree: five independent 32-byte outputs
+$\BLAKE(s\,\|\,\ell)$ with prefix-free labels
+$\ell \in \{$\texttt{zero-sphinx-v1-\{enc,mac,blind,pay,reply\}}$\}$. Processing
+at hop $i$: $s = \mathrm{X25519}(sk_i,\alpha)$ (reject if zero); verify
+$\gamma = \BLAKE_{k_{\text{mac}}}(\alpha\,\|\,\beta)$; \ChaCha{}-decrypt
+$\beta$ under $k_{\text{enc}}$ (nonce is 12 zero bytes---safe because
+$k_{\text{enc}}$ is per-packet unique); read the next-hop slot; shift $\beta$ and
+filler-pad; blind $\alpha' = \mathrm{X25519}(k_{\text{blind}},\alpha)$;
+\XChaCha-decrypt one payload layer under $k_{\text{pay}}$ with a deterministic
+nonce $\BLAKE_{24}(k_{\text{pay}}\,\|\,\text{``sphinx-v1-payload-nonce''})$.
+Backward replies (\texttt{MSG\_SPHINX\_REPLY}) carry a 32-byte reply MAC
+$\BLAKE(k_{\text{reply}}\,\|\,\text{``sphinx-v1-reply-mac''}\,\|\,\text{body})$
+verified constant-time by the client before TUN injection.
+
+\subsection{Post-quantum Sphinx v2}
+An optional versioned header (\texttt{pq\_sphinx.rs}) carries a per-hop
+ML-KEM-768 ciphertext array of $\texttt{PQ\_CT\_ARRAY\_LEN}=4\times1088=4352$
+bytes, giving $\texttt{PQ\_SPHINX\_V2\_HEADER\_LEN}=1+32+32+256+4352=4673$ (a
+test asserts 4673). Unused slots hold random bytes; the routing secret is a
+hybrid $\BLAKE(s_x\,\|\,s_{pq})$ under label \texttt{zero-pq-sphinx-v2-routing};
+capability is advertised by the \texttt{pq\_routing\_supported} flag in
+NodeAd~v2.
+
+\subsection{Ratchet, replay, key-at-rest, PKI}
+The classical transport ratchets its cell key every 100 packets with an
+8-epoch lookahead. Replay protection uses a 65{,}536-entry sliding window
+(\texttt{HashSet}$+$\texttt{VecDeque}, FIFO), per-circuit and global, persisted
+across restarts. Long-term node keys are wrapped at rest via Argon2id
+(64\,MiB/$t{=}3$/$p{=}1$) $+$ XChaCha20-Poly1305 (Unix) or DPAPI (Windows) under a
+\texttt{ZKP\textbackslash x01} on-disk format. A full node PKI (264-byte ZeroCert,
+193-byte ZeroCSR, \texttt{NodeId}$=\BLAKE_{128}(pk_{\text{ed}})$, with an ML-DSA
+placeholder for a future PQ signature~\cite{fips204}) is implemented and tested
+but not yet wired into general handshakes.
+
+% ============================================================================
+\section{Mixing, Cover Traffic, and Transports}\label{sec:mix}
+% ============================================================================
+At L3/L4 a mix node holds each cell for $d\sim\mathrm{Exp}(\lambda)$
+($\mathbb{E}[d]=\lambda^{-1}$); the memoryless property means an observer who
+knows a cell has waited $s$ learns nothing about the remaining delay. Across $m$
+mix hops the delay is Erlang-$m$. Nodes emit constant-rate \texttt{RELAY\_COVER}
+cells (40\,ms at L3, 200\,ms at L4) that are dropped at the exit; L4 adds
+\texttt{RELAY\_LOOP} full-circuit dummies and a 3:1 client cover ratio.
+
+Transport framings are: Raw (L1); Obfs4-Lite (L2), an XChaCha20 keystream XOR with
+a transmitted per-packet nonce and a BLAKE2b magic; TLS-1.3 morphing (L3/L4), a
+\emph{cosmetic} framing that wraps cells in TLS Application-Data records
+(\texttt{0x17 0x03 0x01}) with size/record jitter and a ClientHello/ServerHello
+mimic advertising \texttt{supported\_versions}$=$\texttt{0x0304}; and a
+\emph{real} TLS-1.3 channel (\texttt{tokio-rustls}) used for circuit[0] to the
+guard at L3/L4, TLS-1.3-only, with a self-signed \texttt{zero-guard} certificate
+pinned by TOFU. NAT traversal uses a 4\,s keepalive, a 5-packet hole-punch, and
+RFC-5389 STUN~\cite{rfc5389}.\footnote{In the compiled build the morphing mimic
+emits ClientHello and ServerHello only; EncryptedExtensions/KeyUpdate are
+test-only. Flows are still classified as TLS 1.3, but JA3/JA4 do not match any
+real browser.}
+
+% ============================================================================
+\section{Decentralized Infrastructure}\label{sec:infra}
+% ============================================================================
+\textbf{Bootstrap.} Peers resolve in tiers: DHT-first from a peer-health tracker,
+then a 24\,h bootstrap cache, then an operator-editable registry
+(\texttt{bootstrap.toml}), then four hardcoded seeds; $\texttt{MIN\_NODES}=3$
+gates each tier.
+
+\textbf{Kademlia DHT.} \texttt{dht.rs} uses $K{=}8$, $\alpha{=}3$, 256-bit IDs
+($\BLAKE_{256}(pk\,\|\,\text{``zero-dht-id''})$), and replication factor 16.
+Records ($\texttt{NodeDescriptor}$, \texttt{.zero} records, HS descriptors) are
+Ed25519 self-certified and verified on receipt within a 2\,h freshness window.
+
+\textbf{Gossip.} An unauthenticated UDP peer-exchange every 30\,s to fanout 3,
+with per-message and per-source Sybil caps.
+
+\textbf{Directory.} \texttt{directory.rs} fetches an Ed25519-signed
+\texttt{/consensus}, TOFU-pins the directory key, and verifies the body;
+registration/heartbeat messages are domain-separated and carry a cross-key
+binding of the Ed25519 and X25519 keys. \texttt{directory\_mode} defaults to
+\texttt{legacy}.
+
+\textbf{Reputation.} Scores in $[0,100]$ start at 25, adjust on
+handshake/circuit/reply/timeout events, decay toward 50, and blacklist below 10;
+they are keyed by Ed25519 pubkey and drive weighted path selection.
+
+% ============================================================================
+\section{Naming and Hidden Services}\label{sec:hs}
+% ============================================================================
+\textbf{\texttt{.zero} naming.} \texttt{zero\_dns.rs} stores Ed25519
+self-certified records in the DHT under
+$\text{SHA-256}(\text{``zero-dns-v1:''}\,\|\,\text{domain})$; user domains lock to
+the first pubkey that stores them; TTLs are bounded per type. A DoH proxy on
+\texttt{127.0.0.1:5354} races three IP-pinned resolvers over HTTPS and routes
+\texttt{.zero} queries to the DHT, preventing cleartext DNS leaks.
+
+\textbf{Hidden services.} A Tor-style protocol provides two-sided anonymity. The
+onion address is $\mathrm{hex}(\BLAKE_{80}(\text{``zero-hs-v1-addr''}\,\|\,pk))
+{+}\text{``.zero''}$. The service publishes a v3 descriptor (XChaCha20-Poly1305
+intro-point encryption, 16-byte replay nonce, monotonic sequence, Ed25519
+signature, replay cache) plus a name pointer; a client performs a two-step DHT
+lookup, builds a rendezvous circuit, sends INTRODUCE1 through an introduction
+point, and the service and client meet at a rendezvous point that splices their
+circuits (directional keys $k_{cs}$, $k_{sc}$). Hidden-service circuits use two
+vanguard layers (4 nodes, 1--3\,d; 8 nodes, 1--7\,d) and namespace their circuit
+ids with the high bit. Rate limits, single-use cookies, and a 65{,}536-entry
+INTRODUCE2 replay window bound abuse. The SOCKS5 proxy intercepts \texttt{.zero}
+CONNECTs and drives this flow transparently.
+
+% ============================================================================
+\section{Contribution-Accounting Layer}\label{sec:acct}
+% ============================================================================
+Relay operators accrue deterministic ``units'' locally---\emph{no blockchain, no
+token, no staking}. Earnings are
+$\text{units} = \lfloor \text{relay\_MB}\rfloor\cdot1 + \text{circuits}\cdot10 +
+\text{hours}\cdot100 + \text{HS\_conns}\cdot50$, with guard bytes deliberately
+excluded (guards learn the client IP). A separate 0--100 contribution score blends
+reputation (0.35), uptime (0.30), bandwidth (0.25), and service (0.10). State
+persists to \texttt{accounting.db} (schema v1). This is a measurement and
+future-settlement scaffold, not a live payment system.
+
+% ============================================================================
+\section{Client Datapath and Node Operations}\label{sec:impl-runtime}
+% ============================================================================
+The client builds its circuits in parallel; circuit[0]'s guard is pinned and, at
+L3/L4, reached over real TLS. Outbound: jitter, pad, round-robin circuit, Sphinx
+(L3/L4) or classical onion (L1/L2), UDP or TLS. Inbound: fan-in across sockets,
+strip TLS-cover framing, verify the reply MAC against each circuit's reply-key
+window (needed under CGNAT), unpad, inject. Background tasks include a 5\,s health
+monitor (rebuild after 3 missed pings), 10-minute/10\,MB circuit rotation,
+random 10--20-minute session-key rotation, accounting flush (300\,s), reputation
+decay (3600\,s), the DHT client, cover emission, and the SOCKS5/DoH servers. A
+userspace TCP stack answers SYNs with synthetic SYN-ACKs so arbitrary TCP apps
+tunnel without a proxy. The exit NATs flows through ephemeral ports and enforces
+an exit policy (blocking BitTorrent, SMTP, low ports, and a broad private/SSRF/
+IMDS IP set). IPC is a \texttt{0600} Unix socket with a peer-UID check or a
+Windows TCP endpoint gated by a DPAPI-sealed token. Node operators get
+\texttt{zero node install} (hardened systemd unit $+$ timers), a 17-check
+\texttt{doctor}, encrypted backup/restore/recover, atomic upgrade/rollback,
+Prometheus endpoints, and Ed25519-signed releases.
+
+% ============================================================================
+\section{Security Analysis}\label{sec:security}
+% ============================================================================
+\subsection{Routing unlinkability}
+\begin{claim}[Sphinx unlinkability]
+Under DDH in the X25519 group, no PPT $\adv_{CN}$ observing a Sphinx packet at
+hops $i$ and $j>i$ links them with advantage significantly above $1/2$.
+\end{claim}
+This follows from~\cite{sphinx2009}: the re-randomised
+$\alpha_{i+1}=\mathrm{X25519}(k_{\text{blind}},\alpha_i)$ is uniform conditioned
+on $\alpha_i$, and the keyed BLAKE2b MAC prevents path truncation. No single node
+sees both the client IP and the destination for $c\le k-2$.
+
+\subsection{Timing-correlation resistance}
+Across $m$ mix hops the mixing delay is Erlang-$m$,
+$f_D(t)=\lambda^m t^{m-1}e^{-\lambda t}/(m-1)!$; a likelihood-ratio correlator's
+per-packet advantage is bounded by
+$\epsilon_{\text{corr}}(\Delta t)\le\max_t|f_D(t+\Delta t)/f_D(t)-1|$, shrinking
+as $\lambda^{-1}$ grows (L4's 200\,ms $\gg$ L3's 20\,ms). Cover traffic enlarges
+the exit-link candidate pool. This is a per-packet, single-vantage argument; it is
+\emph{not} a GPA-resistance claim at four nodes (N1).
+
+\subsection{Silence elimination}
+\begin{theorem}[Silence elimination]
+With fixed-rate cover cells identical in size and encryption to real cells, an
+idle window of length $W$ still carries $\lfloor W/\Delta_{\text{cover}}\rfloor$
+indistinguishable cells, so $\adv_{TC}$'s idle-detection advantage is $\approx 0$.
+\end{theorem}
+
+\subsection{Post-quantum confidentiality}
+Every hop key mixes the classical and ML-KEM shared secrets under BLAKE2b;
+recovering it requires breaking X25519 \emph{and} ML-KEM-768, so a quantum
+adversary who breaks X25519 via Shor still faces a hard MLWE instance and
+harvested traffic stays confidential.
+
+\subsection{Closed findings and open gaps}
+The original 30-finding internal audit is tracked to closure on this branch
+(authenticated Sphinx replies, strict session lookup, ChaCha20 keystream/derived
+nonce/keyed MAC/prefix-free labels, 65{,}536-entry replay window, keys wrapped at
+rest, return-tag migration, DPAPI IPC token $+$ socket \texttt{0600}/PEERCRED,
+directory-URL HTTPS enforcement, SOCKS5 auth, loopback proxy bind $+$ IPv6 SSRF
+mask, CI $+$ \texttt{cargo-audit}/\texttt{cargo-deny} $+$ SBOM). Reading the code
+on \texttt{windows-native}, the following remain \emph{open} and are stated
+plainly: an unsigned-consensus downgrade path in the directory client;
+unauthenticated gossip; DHT records replayable within their freshness window;
+the Sphinx raw-IP exit path applying the SSRF IP filter but not the port policy;
+a no-op kill switch on Linux/macOS; a panic (\texttt{assert\_ne!}) rather than a
+graceful error on low-order transport-handshake keys; the hidden-service identity
+key stored in plaintext; a dormant (unwired) certificate PKI; and placeholder
+release keys/URLs and an unpinned committed \texttt{wintun.dll}.
+
+% ============================================================================
+\section{Implementation and Evaluation}\label{sec:impl}
+% ============================================================================
+Zero Protocol is $\approx$45{,}000 lines of Rust across $\approx$65 modules plus
+84 integration-test files. The suite has $\approx$1{,}990 in-tree test functions;
+the project reports 2{,}294 passing cases at tag PC2, with \texttt{cargo fmt},
+\texttt{clippy -D warnings}, \texttt{cargo audit} (0 CVEs), and an SBOM of 249
+packages. CI gates fmt, clippy, dev/release build, tests on Linux and Windows,
+\texttt{cargo-audit}, and \texttt{cargo-deny}.
+
+The reference deployment is four Hetzner VPS nodes in Helsinki (guard, two mixes,
+exit). Table~\ref{tab:perf} gives prototype figures from the project's live
+measurements on that co-located cluster; they are prototype numbers on a tiny
+topology, not steady-state guarantees. L4 overhead is lower than L3 only because
+the nodes are co-located, so the 200\,ms Poisson mean rarely dominates network
+RTT. Commodity dissectors classify L3/L4 flows as TLS 1.3.
+
+\begin{table}[t]
+\centering
+\caption{Prototype performance on the 4-node Helsinki reference deployment.}
+\label{tab:perf}
+\renewcommand{\arraystretch}{1.15}
+\footnotesize
+\begin{tabular}{@{}crrrl@{}}
+\toprule
+\textbf{L} & \textbf{Hops} & \textbf{Overhead RTT} & \textbf{Throughput} & \textbf{Transport} \\
+\midrule
+1 & 1 & $\approx$5\,ms  & $\approx$482\,KB/s & Raw \\
+2 & 3 & $\approx$96\,ms & $\approx$195\,KB/s & Obfs4-Lite \\
+3 & 4 & $\approx$76\,ms & $\approx$576\,KB/s & TLS-morph \\
+4 & 4 & $\approx$43\,ms & $\approx$566\,KB/s & TLS-morph \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Limitations and Future Work}\label{sec:limits}
+% ============================================================================
+A four-node deployment yields trivially small anonymity sets; meaningful anonymity
+needs $n\gg k$~\cite{loopix2017}. There is no formal GPA resistance at this scale,
+JA3/JA4 fingerprints are unmatched, Sybil resistance is partial, and intersection
+attacks are only partly mitigated by rotation. Future work: deploy 50+ diverse
+relays; enforce signed consensus and authenticate gossip; wire the ZeroCert PKI
+into handshakes; make the kill switch real on Linux/macOS; enforce the full exit
+policy on the raw-IP path; extend PQ Sphinx v2 to the default datapath;
+Loopix-style batching; JA3/JA4 spoofing and real TLS fronting; an ML-DSA signature
+option; and an external audit.
+
+% ============================================================================
+\section{Conclusion}\label{sec:conclusion}
+% ============================================================================
+Zero Protocol shows that a post-quantum, decentralized, anonymity-preserving
+full-tunnel VPN---with a Sphinx mixnet, onion-style hidden services, a DHT-backed
+\texttt{.zero} naming system, reputation-weighted path selection, and an
+operator-accounting layer---is implementable today in memory-safe Rust. Its
+principle is layered defence: encryption hides content but not metadata; onion
+routing hides routing but not timing; Poisson mixing hides timing but not silence;
+cover traffic hides silence but not fingerprints; and Sphinx hides sizes but not
+replay---so the system composes all of them. The implementation is comprehensive
+and tested, but remains pre-alpha: the reference deployment is too small for real
+anonymity and several hardening gaps documented here must close before it is fit
+for high-stakes use. We release the full implementation for independent review.
+
+\balance
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

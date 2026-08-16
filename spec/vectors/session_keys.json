@@ -1,0 +1,20 @@
+{
+  "_spec": "spec/handshake.md \u00a76",
+  "_source": "spec/vectors/handshake_full.json",
+  "_note": "MS and TH are read from spec/vectors/handshake_full.json (network_id=1, hop_index=0, epoch=0), which was independently verified before this script was written.  These are the 9 V3SessionKeys fields \u2014 auth_tag (10th label in spec \u00a76 table) is a handshake-verification value, not a session-key field; it is absent here and present in handshake_full.json instead.  Field names match V3SessionKeys struct fields exactly.",
+  "MS": "03162249398d4b47231f74bbe484dc0ce456eb5c814f4baade14583d55227e53276eec5aa6f471c5137cd7c3c90d22b5b0ca217e8a72c7a745ef0601c3aa808d",
+  "TH": "c9378defe579e3eaf9f12868bcd60306e50c0870be7b98500a5519e1afa33a4a",
+  "hop_index": 0,
+  "epoch": 0,
+  "session_keys": {
+    "fwd": "beac95047105e613c2717ade4ea329df3b05f99823c7e0a8a8c741762074c765",
+    "bwd": "5d474be5356982279482cb932db89a2200757eee7c07534594f33b3ca7084712",
+    "hdr": "dc52de7aabd204cfd46d920d54ce14a5487828891fe6890fcd46785147050036",
+    "replay": "66e55caca2e0a61b416f24a781ac552ea77ca5e6b5f1af43eb867da847f707a3",
+    "keepalive": "17087f59b01d135b606a1b1518996a315f725afb55b6800f5a9a8c8aa5fd344f",
+    "e2e": "42c8240ca1d45bed8a2a5dafb0abcb96a706cedee8999c4c582a164995cc4f1a",
+    "pad": "5a61ae7d9ed46e2fcb295d48020d7f6ba206f3385ddb97e1676ae177724a4b87",
+    "loop": "305368e8197807b531772c47405b9191b287d039b854c43773fe40247b3aa35c",
+    "ratchet": "d9633e1ce27eda586dac035562b61e89b5c41b39dd8b17073c005c899b00927d"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "_spec": "spec/handshake.md \u00a78",
+  "_note": "src_ip is serialized as 4-byte packed IPv4 (socket.inet_aton / inet_pton AF_INET \u2014 cb 00 71 07 for 203.0.113.7), NOT as the ASCII string. The spec's no-length-prefix concatenation requires fixed-length encoding for every field; packed binary is the only fixed-length IPv4 form. src_port is u16 big-endian (2 bytes). time_slot is u32 big-endian (4 bytes). K_cookie is 32 bytes, CSPRNG-generated (spec \u00a78). Total BLAKE2b input: 32+4+2+4 = 42 bytes \u2192 16-byte cookie. src_ip is from RFC 5737 TEST-NET-3 (203.0.113.0/24) \u2014 documentation range, not a real routable address.",
+  "K_cookie": "99926dde886f264d5d4deddd35d2ca43127d6803c4233240ffc63d749eb512bb",
+  "src_ip": "203.0.113.7",
+  "src_ip_bytes": "cb007107",
+  "src_port": 51820,
+  "time_slot": 169552957,
+  "cookie_1": {
+    "_desc": "base case: K_cookie, src_ip, src_port, time_slot",
+    "cookie": "c5840336cd5eb8caaf0d39acaf2349d7"
+  },
+  "cookie_2": {
+    "_desc": "time_slot+1: next rotation window \u2014 must differ from cookie_1",
+    "time_slot": 169552958,
+    "cookie": "3290db850ebd6871822a39126ee94583"
+  },
+  "cookie_3": {
+    "_desc": "src_port+1: different source port \u2014 must differ from cookie_1",
+    "src_port": 51821,
+    "cookie": "3e94f41f44bc74475c05052a5eb670ec"
+  }
+}

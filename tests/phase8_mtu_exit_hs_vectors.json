@@ -1,0 +1,64 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Phase 8 MTU, Exit Hardening, and Hidden Services Test Vectors",
+  "description": "Deterministic test vectors for MTU 1220B clamping, Exit Operator anti-abuse policies, Hidden Service v3 .zero addressing, and Proof-of-Work puzzles (ADR 0016 / Architecture §10, §13, §14, §16.6).",
+  "version": "3.0.0",
+  "test_cases": [
+    {
+      "id": "TC-MTU-01-TARGETS",
+      "category": "mtu_targets",
+      "description": "Inner MTU and TCP MSS Clamp dimensions",
+      "inner_mtu_bytes": 1220,
+      "tcp_mss_clamp_ipv4_bytes": 1180,
+      "tcp_mss_clamp_ipv6_bytes": 1160,
+      "max_inner_segments": 8,
+      "reassembly_timeout_seconds": 5
+    },
+    {
+      "id": "TC-EXIT-02-HARDENED-RULES",
+      "category": "exit_policy",
+      "description": "Default safe exit policy port classifications",
+      "blocked_ports": [
+        { "port": 25, "name": "SMTP", "reason": "Spam mitigation" },
+        { "port": 465, "name": "SMTPS", "reason": "Spam mitigation" },
+        { "port": 587, "name": "Submission", "reason": "Spam mitigation" },
+        { "port": 135, "name": "NetBIOS", "reason": "Malware mitigation" },
+        { "port": 139, "name": "NetBIOS Session", "reason": "Malware mitigation" },
+        { "port": 445, "name": "SMB", "reason": "Worm / ransomware mitigation" },
+        { "port": 119, "name": "NNTP", "reason": "Abuse vector" },
+        { "port_range": "6881-6999", "name": "BitTorrent", "reason": "P2P tracker / copyright abuse" }
+      ],
+      "allowed_ports": [
+        { "port": 80, "name": "HTTP" },
+        { "port": 443, "name": "HTTPS / QUIC" },
+        { "port": 53, "name": "DNS" },
+        { "port": 853, "name": "DoT" },
+        { "port": 22, "name": "SSH" },
+        { "port": 5222, "name": "XMPP" }
+      ]
+    },
+    {
+      "id": "TC-HS-03-V3-ADDRESS-GEOMETRY",
+      "category": "hs_v3_addressing",
+      "description": "Self-authenticating .zero address field offsets and sizes",
+      "raw_address_bytes": 67,
+      "version_byte": 3,
+      "ml_dsa_65_pk_hash_bytes": 32,
+      "ed25519_pk_bytes": 32,
+      "checksum_bytes": 2,
+      "tld": ".zero",
+      "checksum_prefix": "zero-hs-addr-v3"
+    },
+    {
+      "id": "TC-HS-04-VANGUARD-TOPOLOGY",
+      "category": "vanguard_topology",
+      "description": "Vanguard protection pool sizes and rotation lifetimes",
+      "l2_pool_size": 4,
+      "l2_rotation_lifetime_seconds_min": 86400,
+      "l2_rotation_lifetime_seconds_max": 259200,
+      "l3_pool_size": 8,
+      "l3_rotation_lifetime_seconds_min": 86400,
+      "l3_rotation_lifetime_seconds_max": 604800
+    }
+  ]
+}

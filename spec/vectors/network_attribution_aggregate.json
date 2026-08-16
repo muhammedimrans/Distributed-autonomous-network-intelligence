@@ -1,0 +1,2665 @@
+{
+  "comment": "ADR 0010 SS4/SS5 network_attribution aggregation vectors. expected_* computed by tools/gen-network-attribution-vectors.py (independent Python), not by dirauth/consensus.rs. Signatures empty, same convention as consensus_aggregate.json -- these exercise the network_attribution aggregation rule specifically, not full Aggregate() body construction or dual-sign.",
+  "period": 918342,
+  "k": 3,
+  "cases": [
+    {
+      "id": "unanimous_5",
+      "hand_check": "5/5 voters propose the identical tuple for FP_A; k=3; included as-is.",
+      "k": 3,
+      "votes": [
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-01",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-02",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-03",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-04",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-05",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        }
+      ],
+      "expected_network_attribution": [
+        {
+          "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "as_number": 64512,
+          "provider": "example-hosting",
+          "country": "DE"
+        }
+      ],
+      "expected_relays_admitted": [
+        "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    {
+      "id": "sub_k_omitted",
+      "hand_check": "Only 2 of 5 voters propose any network_attribution entry for FP_A (others simply haven't looked it up yet, \u00a76) \u2014 below k=3, omitted from network_attribution. FP_A is still admitted to relays (5/5 list it) \u2014 proves omission is scoped to the attribution axis, not relay admission.",
+      "k": 3,
+      "votes": [
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-01",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-02",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-03",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-04",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-05",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [],
+          "signatures": []
+        }
+      ],
+      "expected_network_attribution": [],
+      "expected_relays_admitted": [
+        "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    {
+      "id": "disagreement_below_quorum",
+      "hand_check": "5 voters propose entries for FP_A but split 2/2/1 across three distinct tuples at k=3 \u2014 no tuple reaches k-way agreement, so FP_A's network_attribution entry is omitted. Critically, FP_A remains in expected_relays_admitted (5/5 still list the relay itself) \u2014 proves ADR 0010 \u00a75's axis-only-omission property: a relay is never dropped from consensus over network_attribution disagreement, only disqualified from the AS/provider/country diversity axis for that period.",
+      "k": 3,
+      "votes": [
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-01",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "host-x",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-02",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "host-x",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-03",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64513,
+              "provider": "host-y",
+              "country": "FR"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-04",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64513,
+              "provider": "host-y",
+              "country": "FR"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-05",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "host-x",
+              "country": "NL"
+            }
+          ],
+          "signatures": []
+        }
+      ],
+      "expected_network_attribution": [],
+      "expected_relays_admitted": [
+        "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    {
+      "id": "partial_agreement_reaches_k",
+      "hand_check": "5 voters propose entries for FP_A; exactly 3 (da-01..03) agree on tuple_a, da-04/da-05 each propose a distinct disagreeing tuple. 3 >= k=3 is sufficient \u2014 included with tuple_a. Proves the rule is 'at least k agree', not 'every including voter must agree'.",
+      "k": 3,
+      "votes": [
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-01",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-02",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-03",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-04",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "host-x",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-05",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64513,
+              "provider": "host-y",
+              "country": "FR"
+            }
+          ],
+          "signatures": []
+        }
+      ],
+      "expected_network_attribution": [
+        {
+          "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "as_number": 64512,
+          "provider": "example-hosting",
+          "country": "DE"
+        }
+      ],
+      "expected_relays_admitted": [
+        "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    {
+      "id": "mixed_relays_independent",
+      "hand_check": "Two fingerprints in the same vote set and the same aggregate() call: FP_A has unanimous agreement (included), FP_B has only 1 vote proposing any entry plus 2 disagreeing ones from da-01/da-02 (never reaches k, omitted). Both relays are fully admitted either way. Proves per-fingerprint independence within one aggregation.",
+      "k": 3,
+      "votes": [
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-01",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            },
+            {
+              "fingerprint": "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "bbbbbbbbbbbbbbbb"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            },
+            {
+              "fingerprint": "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "as_number": 64512,
+              "provider": "host-x",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-02",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            },
+            {
+              "fingerprint": "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "bbbbbbbbbbbbbbbb"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            },
+            {
+              "fingerprint": "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "as_number": 64513,
+              "provider": "host-y",
+              "country": "FR"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-03",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            },
+            {
+              "fingerprint": "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "bbbbbbbbbbbbbbbb"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-04",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            },
+            {
+              "fingerprint": "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "bbbbbbbbbbbbbbbb"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        },
+        {
+          "doc_type": "zero-consensus-vote",
+          "schema": 3,
+          "period": 918342,
+          "voter": "da-05",
+          "protocol_versions": [
+            "3.0"
+          ],
+          "min_client_version": "3.0.0",
+          "params": {
+            "path_len_l2": 3,
+            "path_len_l3": 4,
+            "link_pad_rate": 200,
+            "loop_rate_l3": 4,
+            "mix_delay_max_ms": 0,
+            "guard_lifetime_days": 60,
+            "circuit_max_lifetime_s": 3600,
+            "rekey_interval_s": 600,
+            "replay_window": 8192
+          },
+          "relays": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "aaaaaaaaaaaaaaaa"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            },
+            {
+              "fingerprint": "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "roles": [
+                "mix"
+              ],
+              "identity": [
+                {
+                  "alg": "ml-dsa-65",
+                  "key": "bbbbbbbbbbbbbbbb"
+                },
+                {
+                  "alg": "ed25519",
+                  "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                }
+              ],
+              "onion_keys": {
+                "x25519": "1111111111111111111111111111111111111111111111111111111111111111",
+                "ml_kem_768": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "endpoints": [
+                {
+                  "transport": "raw-udp",
+                  "ip": "203.0.113.10",
+                  "port": 9001,
+                  "family": "v4"
+                }
+              ],
+              "capabilities": [
+                "CAP_MIX",
+                "CAP_PQ_V3"
+              ],
+              "exit_policy": {
+                "allow": [
+                  "443"
+                ],
+                "deny": [
+                  "25"
+                ]
+              },
+              "bandwidth": {
+                "advertised_mbps": 100,
+                "measured_mbps": 100
+              },
+              "family": [],
+              "contact": "op@example.org",
+              "stake": {
+                "amount": "1000",
+                "locked_until": "2027-01-01T00:00:00Z",
+                "proof": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "version": "3.0.0",
+              "published": "2026-08-02T09:14:00Z"
+            }
+          ],
+          "families": [],
+          "bandwidth_weights": {
+            "Wgg": 1,
+            "Wmg": 1,
+            "Wed": 1
+          },
+          "revocations": [],
+          "shared_random_commit": null,
+          "network_attribution": [
+            {
+              "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "as_number": 64512,
+              "provider": "example-hosting",
+              "country": "DE"
+            }
+          ],
+          "signatures": []
+        }
+      ],
+      "expected_network_attribution": [
+        {
+          "fingerprint": "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "as_number": 64512,
+          "provider": "example-hosting",
+          "country": "DE"
+        }
+      ],
+      "expected_relays_admitted": [
+        "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ]
+    }
+  ]
+}

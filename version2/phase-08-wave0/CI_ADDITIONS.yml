@@ -1,0 +1,114 @@
+# Wave 0 CI additions — APPLY MANUALLY
+#
+# These five jobs could not be committed by this session: the GitHub Personal Access
+# Token in use lacks the `workflow` scope, and GitHub refuses PAT-driven updates to
+# `.github/workflows/**`. That is a credential restriction, not a defect in the jobs.
+#
+# To apply: append the content below to `.github/workflows/ci.yml` and push with a token
+# carrying `workflow` scope, or commit it through the web UI.
+#
+# Takes CI from 7 jobs to 12:
+#   architecture-guard  — closes PRs touching frozen architecture (TD-12, governance §2)
+#   conformance         — compliance registry integrity (blocker B-1)
+#   regression-anchors  — anchors still detect the confirmed defects (blocker B-2)
+#   log-field-scan      — static OBS-C1 gate against cross-hop identifier pairing
+#   fuzz-scaffold       — all five fuzz targets present (blocker B-4)
+#
+# Verified: the merged file parses as valid YAML with all 12 jobs.
+
+
+  # ── architecture guard ──────────────────────────────────────────────────────
+  # Wave 0: the frozen architecture is read-only. A PR touching it is closed, not
+  # reviewed. Bypass requires an ARB-ratified superseding ADR (governance guide §2).
+  architecture-guard:
+    name: Architecture Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reject changes to frozen architecture documents
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+          CHANGED=$(git diff --name-only "$BASE"...HEAD || true)
+          PROTECTED='^version2/(adr/|phase-02-architecture/|phase-02-arb/|phase-04-freeze/|phase-03-engineering/EDS-)'
+          if echo "$CHANGED" | grep -Eq "$PROTECTED"; then
+            echo "::error::Frozen architecture documents modified:"
+            echo "$CHANGED" | grep -E "$PROTECTED"
+            echo "These are READ ONLY. Change requires a superseding ADR and ARB ratification."
+            exit 1
+          fi
+          echo "No frozen architecture document modified."
+
+  # ── conformance ─────────────────────────────────────────────────────────────
+  # Wave 0 blocker B-1: registers all 125 compliance tests and reports a verdict per test.
+  # An unwritten test reports NOT-IMPLEMENTED and never a pass.
+  conformance:
+    name: Conformance Registry
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compliance registry integrity
+        run: cargo test --test conformance -- --nocapture
+
+  # ── regression anchors ──────────────────────────────────────────────────────
+  # Wave 0 blocker B-2. Eleven non-waivable anchors: ten protocol + one operational.
+  #
+  # Ten protocol anchors are EXPECTED TO FAIL until their remediation lands. The gate is
+  # therefore `anchor_suite_is_currently_failing`, which asserts the anchors still detect
+  # the confirmed defects. OBS-T01 (operational) is expected to PASS — D-09 was remediated
+  # in Wave 0 — and regressing it fails the build.
+  regression-anchors:
+    name: Regression Anchors
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Anchors still detect the confirmed defects
+        run: cargo test --test regression_anchors anchor_suite_is_currently_failing -- --nocapture
+      - name: OBS-T01 must not regress (D-09 remediated in Wave 0)
+        run: cargo test --test regression_anchors anchor_obs_t01 -- --nocapture
+      - name: Full anchor status (informational until remediation)
+        run: cargo test --test regression_anchors -- --nocapture || true
+
+  # ── prohibited log fields ───────────────────────────────────────────────────
+  # OBS-C1 static gate. A log record pairing two peers, or a circuit identifier with a
+  # peer, reconstructs the predecessor->successor association INV-ROUTE-02 forbids.
+  log-field-scan:
+    name: Prohibited Log Fields
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan for cross-hop identifier pairing in log statements
+        run: |
+          set -euo pipefail
+          if grep -rnE '(println!|eprintln!)' src/ \
+             | grep -E '(from=.*upstream=|upstream=.*from=|cid=.*(from=|upstream=))'; then
+            echo "::error::Log record pairs a circuit identifier or two peer references."
+            echo "This reconstructs predecessor->successor linkage (INV-ROUTE-02, OBS-C1)."
+            exit 1
+          fi
+          echo "No prohibited log field pairing found."
+
+  # ── fuzzing ─────────────────────────────────────────────────────────────────
+  # Wave 0 blocker B-4 / TD-03. Scaffolding gate: verifies targets are present and the
+  # fuzz workspace is well-formed. Execution is enabled once the *_fuzz_entry shims land
+  # (see fuzz/README.md).
+  fuzz-scaffold:
+    name: Fuzz Scaffold
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: All declared fuzz targets exist
+        run: |
+          set -euo pipefail
+          for t in sphinx_process packet_parse ip_packet_parse morphing_unwrap replay_window; do
+            test -f "fuzz/fuzz_targets/$t.rs" || { echo "::error::missing fuzz target $t"; exit 1; }
+          done
+          echo "All 5 fuzz targets present."

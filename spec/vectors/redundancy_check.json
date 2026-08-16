@@ -1,0 +1,46 @@
+[
+  {
+    "_note": "Baseline: direction=0 hop=0 epoch=1 seq=1, 20-byte ip_packet.",
+    "direction": 0,
+    "hop_index": 0,
+    "epoch": 1,
+    "sequence": 1,
+    "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "inner_len": 20,
+    "ip_packet": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "check": "66b185af8e7748e4"
+  },
+  {
+    "_note": "Different tweak \u2014 direction=1 hop=2 epoch=3 seq=4.",
+    "direction": 1,
+    "hop_index": 2,
+    "epoch": 3,
+    "sequence": 4,
+    "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "inner_len": 4,
+    "ip_packet": "cafebabe",
+    "check": "346def15fadc3bb7"
+  },
+  {
+    "_note": "KEY_B \u2014 same message as case 0, different key.  check MUST differ.",
+    "direction": 0,
+    "hop_index": 0,
+    "epoch": 1,
+    "sequence": 1,
+    "key": "2020202020202020202020202020202020202020202020202020202020202020",
+    "inner_len": 20,
+    "ip_packet": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "check": "4ee88b56878b24ca"
+  },
+  {
+    "_note": "KEY_C \u2014 same message as case 0, third key.  check MUST differ from cases 0 and 2.",
+    "direction": 0,
+    "hop_index": 0,
+    "epoch": 1,
+    "sequence": 1,
+    "key": "4242424242424242424242424242424242424242424242424242424242424242",
+    "inner_len": 20,
+    "ip_packet": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "check": "92ecc6597dd1c3cd"
+  }
+]

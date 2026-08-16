@@ -1,0 +1,350 @@
+{
+  "comment": "ADR 0007 shared_random vectors. BLAKE2b-256. Hand-computed independently of Aggregate. k=3, n=5.",
+  "domain": "zero-shared-random",
+  "k": 3,
+  "placeholder": "0000000000000000000000000000000000000000000000000000000000000000",
+  "periods": {
+    "P": 1000,
+    "P1": 1001,
+    "P2": 1002,
+    "period_start_P1": 3603600,
+    "period_start_P2": 3607200
+  },
+  "materials_target_P1": {
+    "da-01": {
+      "rn_hex": "05eca757f913c927804269352414ce2152eb66c22a6d5a6625b3c594732129ad",
+      "r_hash_hex": "b989ab452752592f243097be5b36d7c264d4429a412102c3c241ddfb43806627",
+      "reveal_hex": "000000000036fc90b989ab452752592f243097be5b36d7c264d4429a412102c3c241ddfb43806627",
+      "commit_hex": "eb97806d99a8a01b8d41d14678668ebed8407f90ca87a42ab50f12c68a939080",
+      "timestamp": 3603600
+    },
+    "da-02": {
+      "rn_hex": "cd3420cdc116df2cb19fc566626cd0a180198d6992fcc9352703586747053e54",
+      "r_hash_hex": "32aacc1efc33bd71501b4c3f8c2ae1ef766f3298278bbd9fa320b57d1d4674c9",
+      "reveal_hex": "000000000036fc9032aacc1efc33bd71501b4c3f8c2ae1ef766f3298278bbd9fa320b57d1d4674c9",
+      "commit_hex": "628b3c11c9da80732fc71a2fdbb054b5f813ca20b98b004a8d92f60114057c6c",
+      "timestamp": 3603600
+    },
+    "da-03": {
+      "rn_hex": "a5ae3ea5e80b10a4fbc64f510fda24ecf20fde61000d3b15270a2746e5316ae7",
+      "r_hash_hex": "013ecfeae6e401b7c21d83c93d6670cb3b5b6789e2d529e5219e1ea9df3c35cc",
+      "reveal_hex": "000000000036fc90013ecfeae6e401b7c21d83c93d6670cb3b5b6789e2d529e5219e1ea9df3c35cc",
+      "commit_hex": "d6c8383dd45430b79b2d4b25c9271b626fd0df838f3eeb49c5c4909e0ed872bb",
+      "timestamp": 3603600
+    },
+    "da-04": {
+      "rn_hex": "45d0e5d817800d6d049e28793de11f36bbd18443fa1c35dfa7cec272cfda0103",
+      "r_hash_hex": "b380d39f5f46b813b90bd7ba67df3419744bf8cb60937c99f83bdda04eebaa6a",
+      "reveal_hex": "000000000036fc90b380d39f5f46b813b90bd7ba67df3419744bf8cb60937c99f83bdda04eebaa6a",
+      "commit_hex": "32359a71f6ea26b855f6ddf8a04bd919cf7ba98a5dca1800383f0af23c861756",
+      "timestamp": 3603600
+    },
+    "da-05": {
+      "rn_hex": "67c9ac370a87bd7f9216179a5f2fca64219c23b7a46f4a29159395db5d2fa4aa",
+      "r_hash_hex": "1b53ffbada6316b6969f9683c8ec05c50e15d277a1470ddd20265712c9558400",
+      "reveal_hex": "000000000036fc901b53ffbada6316b6969f9683c8ec05c50e15d277a1470ddd20265712c9558400",
+      "commit_hex": "6265918830bfa3a2b2ae4fd48c02e76bf7d8f11ee5fc0d55f3ec3c187b2888e7",
+      "timestamp": 3603600
+    }
+  },
+  "materials_target_P2": {
+    "da-01": {
+      "r_hash_hex": "e92bd5ecc0ca2eefd75c9a816e47af9ab0e42f2d25d4278a478f6497839679cd",
+      "reveal_hex": "0000000000370aa0e92bd5ecc0ca2eefd75c9a816e47af9ab0e42f2d25d4278a478f6497839679cd",
+      "commit_hex": "2ddca1a37bf68b138a88805002ad2518537c8c4086d09978524d1803f5289093",
+      "timestamp": 3607200
+    },
+    "da-02": {
+      "r_hash_hex": "f8a8d9ce9aa8b914adb546f75c0fc8a8804f8b188d135838a5913cffbcf3950e",
+      "reveal_hex": "0000000000370aa0f8a8d9ce9aa8b914adb546f75c0fc8a8804f8b188d135838a5913cffbcf3950e",
+      "commit_hex": "f31cd09ab25895c01a79746e89b27d0655ab3b05b559eb079eb281906df3feb2",
+      "timestamp": 3607200
+    },
+    "da-03": {
+      "r_hash_hex": "7d8461722fa396f09376bfcbd8bbe631e7f845a88e4a27beba2bcbc7a5eb58fb",
+      "reveal_hex": "0000000000370aa07d8461722fa396f09376bfcbd8bbe631e7f845a88e4a27beba2bcbc7a5eb58fb",
+      "commit_hex": "093f70887083b9bfb5c0ca6c1f33b2d8fa18d5fd0b459bc12703f1bd08ee410a",
+      "timestamp": 3607200
+    },
+    "da-04": {
+      "r_hash_hex": "af4de7fe3f34e57786525593b3d7ec2c7e2a377bc8f5576ea9413aa5429e353b",
+      "reveal_hex": "0000000000370aa0af4de7fe3f34e57786525593b3d7ec2c7e2a377bc8f5576ea9413aa5429e353b",
+      "commit_hex": "744b36f042dc9f6e0ce993b89f364886ee343cc975341d35ce5409f0b0fa3eb9",
+      "timestamp": 3607200
+    },
+    "da-05": {
+      "r_hash_hex": "cd7d46b8f20143b6bfb2a8f7c0e50e49ef55b8e68a57f309220b2e94c5b9078d",
+      "reveal_hex": "0000000000370aa0cd7d46b8f20143b6bfb2a8f7c0e50e49ef55b8e68a57f309220b2e94c5b9078d",
+      "commit_hex": "ac39fdcc7dcb2c6addade87bdcd71279eb08ce8234be11575f6f5cac2badf868",
+      "timestamp": 3607200
+    }
+  },
+  "cases": [
+    {
+      "id": "genesis_p0_placeholder",
+      "aggregate_period": 1000,
+      "prior_commits": {},
+      "reveals_in_votes": {},
+      "trusted": [
+        "da-01",
+        "da-02",
+        "da-03",
+        "da-04",
+        "da-05"
+      ],
+      "previous_shared_random_hex": null,
+      "expect_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hand_check": "P0: no P-1 commits \u2192 S empty \u2192 |S|<k \u2192 placeholder"
+    },
+    {
+      "id": "simple_k_reveals_combine",
+      "aggregate_period": 1001,
+      "prior_commits": {
+        "da-01": {
+          "timestamp": 3603600,
+          "commit_hex": "eb97806d99a8a01b8d41d14678668ebed8407f90ca87a42ab50f12c68a939080"
+        },
+        "da-02": {
+          "timestamp": 3603600,
+          "commit_hex": "628b3c11c9da80732fc71a2fdbb054b5f813ca20b98b004a8d92f60114057c6c"
+        },
+        "da-03": {
+          "timestamp": 3603600,
+          "commit_hex": "d6c8383dd45430b79b2d4b25c9271b626fd0df838f3eeb49c5c4909e0ed872bb"
+        },
+        "da-04": {
+          "timestamp": 3603600,
+          "commit_hex": "32359a71f6ea26b855f6ddf8a04bd919cf7ba98a5dca1800383f0af23c861756"
+        },
+        "da-05": {
+          "timestamp": 3603600,
+          "commit_hex": "6265918830bfa3a2b2ae4fd48c02e76bf7d8f11ee5fc0d55f3ec3c187b2888e7"
+        }
+      },
+      "reveals_in_votes": {
+        "da-01": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "b989ab452752592f243097be5b36d7c264d4429a412102c3c241ddfb43806627"
+        },
+        "da-02": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "32aacc1efc33bd71501b4c3f8c2ae1ef766f3298278bbd9fa320b57d1d4674c9"
+        },
+        "da-03": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "013ecfeae6e401b7c21d83c93d6670cb3b5b6789e2d529e5219e1ea9df3c35cc"
+        }
+      },
+      "trusted": [
+        "da-01",
+        "da-02",
+        "da-03",
+        "da-04",
+        "da-05"
+      ],
+      "previous_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expect_shared_random_hex": "42b62456b953c8cad3f6fd6bb467b3cf7285b82debe058e9ae0e600bf7040659",
+      "sorted_voter_order_by_reveal": [
+        "da-03",
+        "da-02",
+        "da-01"
+      ],
+      "hand_check": "S={da-01,02,03}; PREVIOUS=0; sorted_by_reveal=['da-03', 'da-02', 'da-01']; SRV=42b62456b953c8cad3f6fd6bb467b3cf7285b82debe058e9ae0e600bf7040659"
+    },
+    {
+      "id": "revoked_authority_excluded",
+      "aggregate_period": 1001,
+      "prior_commits": {
+        "da-01": {
+          "timestamp": 3603600,
+          "commit_hex": "eb97806d99a8a01b8d41d14678668ebed8407f90ca87a42ab50f12c68a939080"
+        },
+        "da-02": {
+          "timestamp": 3603600,
+          "commit_hex": "628b3c11c9da80732fc71a2fdbb054b5f813ca20b98b004a8d92f60114057c6c"
+        },
+        "da-03": {
+          "timestamp": 3603600,
+          "commit_hex": "d6c8383dd45430b79b2d4b25c9271b626fd0df838f3eeb49c5c4909e0ed872bb"
+        },
+        "da-04": {
+          "timestamp": 3603600,
+          "commit_hex": "32359a71f6ea26b855f6ddf8a04bd919cf7ba98a5dca1800383f0af23c861756"
+        },
+        "da-05": {
+          "timestamp": 3603600,
+          "commit_hex": "6265918830bfa3a2b2ae4fd48c02e76bf7d8f11ee5fc0d55f3ec3c187b2888e7"
+        }
+      },
+      "reveals_in_votes": {
+        "da-01": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "b989ab452752592f243097be5b36d7c264d4429a412102c3c241ddfb43806627"
+        },
+        "da-02": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "32aacc1efc33bd71501b4c3f8c2ae1ef766f3298278bbd9fa320b57d1d4674c9"
+        },
+        "da-03": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "013ecfeae6e401b7c21d83c93d6670cb3b5b6789e2d529e5219e1ea9df3c35cc"
+        },
+        "da-04": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "b380d39f5f46b813b90bd7ba67df3419744bf8cb60937c99f83bdda04eebaa6a"
+        }
+      },
+      "trusted": [
+        "da-02",
+        "da-03",
+        "da-04",
+        "da-05"
+      ],
+      "previous_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expect_shared_random_hex": "cd081a41737c35429599bf8c3e600be90795c2f65650974a61df6e7ba27b9696",
+      "hand_check": "da-01 reveal presented but revoked \u2192 S={02,03,04}; SRV=cd081a41737c35429599bf8c3e600be90795c2f65650974a61df6e7ba27b9696"
+    },
+    {
+      "id": "multi_period_late_reveal_leakage",
+      "steps": [
+        {
+          "aggregate_period": 1001,
+          "prior_commits": {
+            "da-01": {
+              "timestamp": 3603600,
+              "commit_hex": "eb97806d99a8a01b8d41d14678668ebed8407f90ca87a42ab50f12c68a939080"
+            },
+            "da-02": {
+              "timestamp": 3603600,
+              "commit_hex": "628b3c11c9da80732fc71a2fdbb054b5f813ca20b98b004a8d92f60114057c6c"
+            },
+            "da-03": {
+              "timestamp": 3603600,
+              "commit_hex": "d6c8383dd45430b79b2d4b25c9271b626fd0df838f3eeb49c5c4909e0ed872bb"
+            },
+            "da-04": {
+              "timestamp": 3603600,
+              "commit_hex": "32359a71f6ea26b855f6ddf8a04bd919cf7ba98a5dca1800383f0af23c861756"
+            },
+            "da-05": {
+              "timestamp": 3603600,
+              "commit_hex": "6265918830bfa3a2b2ae4fd48c02e76bf7d8f11ee5fc0d55f3ec3c187b2888e7"
+            }
+          },
+          "reveals_in_votes": {},
+          "trusted": [
+            "da-01",
+            "da-02",
+            "da-03",
+            "da-04",
+            "da-05"
+          ],
+          "previous_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "expect_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "hand_check": "no reveals in P1 \u2192 S empty \u2192 placeholder"
+        },
+        {
+          "aggregate_period": 1002,
+          "prior_commits": {
+            "da-01": {
+              "timestamp": 3607200,
+              "commit_hex": "2ddca1a37bf68b138a88805002ad2518537c8c4086d09978524d1803f5289093"
+            },
+            "da-02": {
+              "timestamp": 3607200,
+              "commit_hex": "f31cd09ab25895c01a79746e89b27d0655ab3b05b559eb079eb281906df3feb2"
+            },
+            "da-03": {
+              "timestamp": 3607200,
+              "commit_hex": "093f70887083b9bfb5c0ca6c1f33b2d8fa18d5fd0b459bc12703f1bd08ee410a"
+            },
+            "da-04": {
+              "timestamp": 3607200,
+              "commit_hex": "744b36f042dc9f6e0ce993b89f364886ee343cc975341d35ce5409f0b0fa3eb9"
+            },
+            "da-05": {
+              "timestamp": 3607200,
+              "commit_hex": "ac39fdcc7dcb2c6addade87bdcd71279eb08ce8234be11575f6f5cac2badf868"
+            }
+          },
+          "reveals_in_votes": {
+            "da-01": {
+              "timestamp": 3603600,
+              "reveal_hash_hex": "b989ab452752592f243097be5b36d7c264d4429a412102c3c241ddfb43806627"
+            },
+            "da-02": {
+              "timestamp": 3607200,
+              "reveal_hash_hex": "f8a8d9ce9aa8b914adb546f75c0fc8a8804f8b188d135838a5913cffbcf3950e"
+            },
+            "da-03": {
+              "timestamp": 3607200,
+              "reveal_hash_hex": "7d8461722fa396f09376bfcbd8bbe631e7f845a88e4a27beba2bcbc7a5eb58fb"
+            },
+            "da-04": {
+              "timestamp": 3607200,
+              "reveal_hash_hex": "af4de7fe3f34e57786525593b3d7ec2c7e2a377bc8f5576ea9413aa5429e353b"
+            }
+          },
+          "trusted": [
+            "da-01",
+            "da-02",
+            "da-03",
+            "da-04",
+            "da-05"
+          ],
+          "previous_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "expect_shared_random_hex": "ba489804b7915b06097b647f1fbf462c1c5ddfc1fb3d3c8675da2981a3302279",
+          "wrong_if_stale_da01_included_hex": "f31a51ecbcf382e62cd8d91e78dd0bccde9c5d72ab59b7c1777a4f46a86ae059",
+          "hand_check": "stale da-01 P1 reveal excluded; S={02,03,04}; SRV=ba489804b7915b06097b647f1fbf462c1c5ddfc1fb3d3c8675da2981a3302279"
+        }
+      ],
+      "hand_check": "Late P1 reveal in P2 vote excluded; P1 had placeholder; P2 with only 2 valid reveals \u2192 placeholder"
+    },
+    {
+      "id": "insufficient_reveals_below_k",
+      "aggregate_period": 1001,
+      "prior_commits": {
+        "da-01": {
+          "timestamp": 3603600,
+          "commit_hex": "eb97806d99a8a01b8d41d14678668ebed8407f90ca87a42ab50f12c68a939080"
+        },
+        "da-02": {
+          "timestamp": 3603600,
+          "commit_hex": "628b3c11c9da80732fc71a2fdbb054b5f813ca20b98b004a8d92f60114057c6c"
+        },
+        "da-03": {
+          "timestamp": 3603600,
+          "commit_hex": "d6c8383dd45430b79b2d4b25c9271b626fd0df838f3eeb49c5c4909e0ed872bb"
+        },
+        "da-04": {
+          "timestamp": 3603600,
+          "commit_hex": "32359a71f6ea26b855f6ddf8a04bd919cf7ba98a5dca1800383f0af23c861756"
+        },
+        "da-05": {
+          "timestamp": 3603600,
+          "commit_hex": "6265918830bfa3a2b2ae4fd48c02e76bf7d8f11ee5fc0d55f3ec3c187b2888e7"
+        }
+      },
+      "reveals_in_votes": {
+        "da-01": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "b989ab452752592f243097be5b36d7c264d4429a412102c3c241ddfb43806627"
+        },
+        "da-02": {
+          "timestamp": 3603600,
+          "reveal_hash_hex": "32aacc1efc33bd71501b4c3f8c2ae1ef766f3298278bbd9fa320b57d1d4674c9"
+        }
+      },
+      "trusted": [
+        "da-01",
+        "da-02",
+        "da-03",
+        "da-04",
+        "da-05"
+      ],
+      "previous_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expect_shared_random_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hand_check": "|S|=2 < k=3 \u2192 placeholder, not a 2-of-n partial SRV"
+    }
+  ]
+}
