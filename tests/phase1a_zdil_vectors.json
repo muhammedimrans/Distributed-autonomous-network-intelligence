@@ -1,0 +1,68 @@
+{
+  "description": "Zero Distributed Intelligence Layer (ZDIL) Phase 1A Canonical Serialization Test Vectors",
+  "rfc": "RFC 8785 JSON Canonicalization Scheme (JCS)",
+  "vectors": {
+    "knowledge_delta": {
+      "input": {
+        "protocol_version": "3.0.0",
+        "node_id": "04a1f93b8e",
+        "epoch": 14028,
+        "timestamp_bucket": 1786953600,
+        "transport_observations": [
+          {
+            "asn": 13335,
+            "transport_id": "quic",
+            "success_rate_dp": 0.88,
+            "sample_count_bucket": "50_to_200"
+          },
+          {
+            "asn": 13335,
+            "transport_id": "tls13",
+            "success_rate_dp": 0.99,
+            "sample_count_bucket": "200_plus"
+          }
+        ],
+        "poisson_observations": {
+          "observed_p50_latency_ms": 38,
+          "observed_p95_latency_ms": 62,
+          "recommended_lambda_inv_ms": 42
+        },
+        "signature": "3045022100mldsa65"
+      },
+      "canonical_jcs": "{\"epoch\":14028,\"node_id\":\"04a1f93b8e\",\"poisson_observations\":{\"observed_p50_latency_ms\":38,\"observed_p95_latency_ms\":62,\"recommended_lambda_inv_ms\":42},\"protocol_version\":\"3.0.0\",\"signature\":\"3045022100mldsa65\",\"timestamp_bucket\":1786953600,\"transport_observations\":[{\"asn\":13335,\"sample_count_bucket\":\"50_to_200\",\"success_rate_dp\":0.88,\"transport_id\":\"quic\"},{\"asn\":13335,\"sample_count_bucket\":\"200_plus\",\"success_rate_dp\":0.99,\"transport_id\":\"tls13\"}]}"
+    },
+    "merkle_knowledge_state": {
+      "input": {
+        "protocol_version": "3.0.0",
+        "epoch": 14028,
+        "timestamp_bucket": 1786953600,
+        "transport_rankings": [
+          {
+            "asn": 13335,
+            "ranking": [
+              "tls13",
+              "quic",
+              "raw_udp"
+            ]
+          }
+        ],
+        "poisson_parameters": {
+          "recommended_lambda_inv_ms": 42
+        },
+        "merkle_root": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "canonical_jcs": "{\"epoch\":14028,\"merkle_root\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"poisson_parameters\":{\"recommended_lambda_inv_ms\":42},\"protocol_version\":\"3.0.0\",\"timestamp_bucket\":1786953600,\"transport_rankings\":[{\"asn\":13335,\"ranking\":[\"tls13\",\"quic\",\"raw_udp\"]}]}"
+    },
+    "canary_state": {
+      "input": {
+        "epoch": 14028,
+        "phase": "evaluating",
+        "evaluation_start_timestamp": 1786953600,
+        "circuit_build_success_rate": 0.992,
+        "cell_drop_ratio": 0.005,
+        "handshake_latency_regression": 1.02
+      },
+      "canonical_jcs": "{\"cell_drop_ratio\":0.005,\"circuit_build_success_rate\":0.992,\"epoch\":14028,\"evaluation_start_timestamp\":1786953600,\"handshake_latency_regression\":1.02,\"phase\":\"evaluating\"}"
+    }
+  }
+}

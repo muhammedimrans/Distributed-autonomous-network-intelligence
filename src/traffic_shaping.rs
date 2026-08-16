@@ -121,6 +121,22 @@ impl PoissonDelay {
         let u = ((rng.next_u64() as f64) + 1.0) / ((u64::MAX as f64) + 2.0);
         Self::sample_delay(mean_ms, max_clamp, u)
     }
+
+    /// Sample delay using a strongly-typed, bounded ZDIL Poisson parameter.
+    pub fn sample_with_bounded_lambda(
+        lambda: crate::zdil::params::BoundedPoissonLambda,
+        max_clamp: Duration,
+    ) -> Duration {
+        Self::sample_from_os(lambda.as_f64(), max_clamp)
+    }
+
+    /// Sample delay directly from active ZDIL runtime parameter snapshot.
+    pub fn sample_with_zdil_params(
+        params: &crate::zdil::params::ActiveZdilParameters,
+        max_clamp: Duration,
+    ) -> Duration {
+        Self::sample_from_os(params.poisson_mean_delay_f64(), max_clamp)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -104,6 +104,9 @@ pub struct ConsensusDocument {
     /// consensus document fixtures predate it.
     #[serde(default)]
     pub network_attribution: Vec<RelayNetworkInfo>,
+    /// ADR 0023 — 32-byte Blake2b-256 Merkle root of the active ZDIL knowledge state for this epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_knowledge_root: Option<String>,
     pub signatures: Vec<SignatureEntry>,
 }
 
@@ -144,6 +147,8 @@ impl ConsensusDocument {
             shared_random: &'a str,
             revocations: &'a [String],
             network_attribution: &'a [RelayNetworkInfo],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            merkle_knowledge_root: Option<&'a str>,
         }
         let b = Body {
             doc_type: &body.doc_type,
@@ -161,6 +166,7 @@ impl ConsensusDocument {
             shared_random: &body.shared_random,
             revocations: &body.revocations,
             network_attribution: &body.network_attribution,
+            merkle_knowledge_root: body.merkle_knowledge_root.as_deref(),
         };
         serde_json_canonicalizer::to_vec(&b).map_err(|e| format!("JCS: {e}"))
     }

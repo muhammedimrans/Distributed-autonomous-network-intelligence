@@ -65,6 +65,7 @@ pub mod proof_of_relay;
 pub mod observability;
 pub mod url_validation;
 pub mod zero_dns;
+pub mod zdil;
 
 pub use zero_dns::{
     DescriptorReplayCache, HiddenServiceDescriptor, IntroductionPoint, RendezvousCookie,

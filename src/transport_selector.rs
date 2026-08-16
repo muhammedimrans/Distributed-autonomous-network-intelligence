@@ -122,6 +122,18 @@ impl TransportSelector {
         }
     }
 
+    /// Determine candidate transport probing sequence, respecting learned ASN ranking if available.
+    pub fn select_order_for_asn(
+        &self,
+        target_asn: Option<u32>,
+        params: Option<&crate::zdil::params::ActiveZdilParameters>,
+    ) -> Vec<TransportId> {
+        match (target_asn, params) {
+            (Some(asn), Some(p)) => p.get_transport_order_for_asn(asn),
+            _ => FALLBACK_ORDER.to_vec(),
+        }
+    }
+
     /// Connect to a target node, probing through fallback tiers with persistent memory.
     pub async fn connect(
         &mut self,
@@ -129,6 +141,19 @@ impl TransportSelector {
         target_addr: SocketAddr,
         sni: Option<&str>,
         node_secret: Option<[u8; 32]>,
+    ) -> Result<(Box<dyn TransportConn>, TransportId), TransportError> {
+        self.connect_with_asn(node_id, target_addr, sni, node_secret, None, None).await
+    }
+
+    /// Connect to a target node with optional ASN and active ZDIL parameters for learned transport ordering.
+    pub async fn connect_with_asn(
+        &mut self,
+        node_id: &str,
+        target_addr: SocketAddr,
+        sni: Option<&str>,
+        node_secret: Option<[u8; 32]>,
+        target_asn: Option<u32>,
+        params: Option<&crate::zdil::params::ActiveZdilParameters>,
     ) -> Result<(Box<dyn TransportConn>, TransportId), TransportError> {
         // 1. Check persistent cache: if a transport worked recently, try it first
         if let Some(cached) = self.cache.nodes.get(node_id) {
@@ -144,8 +169,9 @@ impl TransportSelector {
             }
         }
 
-        // 2. Sequential probing through fallback order
-        for &transport_id in &FALLBACK_ORDER {
+        // 2. Sequential probing through ASN-ranked or standard fallback order
+        let probe_order = self.select_order_for_asn(target_asn, params);
+        for &transport_id in &probe_order {
             for attempt in 0..MAX_PROBE_ATTEMPTS_PER_TIER {
                 if attempt > 0 {
                     tokio::time::sleep(Self::calculate_backoff(attempt)).await;
