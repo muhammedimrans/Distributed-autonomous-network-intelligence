@@ -2904,6 +2904,66 @@ async fn start_vpn(
                     continue;
                 }
 
+                // ── Zero Protocol V3 Return WireCell (Data Plane Phase 3) ───
+                if raw.len() == crate::wire_cell::CELL_TOTAL_LEN && (raw[0] == 0x03 || raw[0] == 0x30) {
+                    if let Ok(cell) = crate::wire_cell::WireCell::parse(raw) {
+                        if cell.transport.packet_type == crate::wire_cell::WirePacketType::Data {
+                            let c = core.read().await;
+                            // Match circuit by CID or recv_cidx
+                            let matching_circ = c.circuits.iter().find(|circ| {
+                                circ.is_v3_ready() && circ.v3_cid == cell.routing.cid
+                            }).or_else(|| {
+                                let circ = c.get(recv_cidx);
+                                if circ.is_v3_ready() { Some(circ) } else { None }
+                            });
+
+                            if let Some(circ) = matching_circ {
+                                if let Some(v3_sess) = circ.v3_sessions() {
+                                    let guard_hdr_key = &v3_sess[0].hdr;
+                                    if !crate::wire_cell::verify_header_mac(guard_hdr_key, &cell.transport, &cell.routing) {
+                                        eprintln!("[daemon→v3] Header MAC verification FAILED for return cell (seq={})", cell.routing.sequence);
+                                        continue;
+                                    }
+
+                                    match crate::onion_bwd::client_peel_and_open_return_cell(v3_sess, &cell) {
+                                        Ok((_hdr, ip_pkt)) => {
+                                            if crate::ip_pkt::is_ip_packet(&ip_pkt) {
+                                                br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
+                                                crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
+                                                eprintln!(
+                                                    "[daemon→v3] V3 return packet recovered: {} bytes (seq={}) → injecting into TUN",
+                                                    ip_pkt.len(), cell.routing.sequence
+                                                );
+                                                if inject_tx.send(ip_pkt).await.is_err() {
+                                                    eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                                }
+                                            } else {
+                                                eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[daemon→v3] V3 return peel/open FAILED — {:?}", e);
+                                        }
+                                    }
+
+                                    // Update liveness timestamp for circuit health monitor
+                                    if let Some(ts) = last_pong_ms_inbound.get(recv_cidx) {
+                                        ts.store(
+                                            std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_millis() as u64,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                        eprintln!("[health] circuit[{}] V3 return liveness timestamp updated", recv_cidx);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // MSG_SPHINX_REPLY only: exit sends MAC-authenticated reply backward.
                 // Legacy unauthenticated MSG_SPHINX (0x05) inbound accept deleted (F-012).
                 // A datagram whose type byte is still 0x05 falls through to the

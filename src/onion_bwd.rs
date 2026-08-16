@@ -214,6 +214,105 @@ pub fn exit_open(
     Ok((hdr, pt[..inner_len].to_vec()))
 }
 
+/// Convenience builder with explicit nonce for test deterministic vectors.
+pub fn build_exit_return_cell_with_nonce(
+    exit_session: &crate::handshake_engine::V3SessionKeys,
+    header_mac_key: &[u8; 32],
+    exit_hop_index: u8,
+    cid: [u8; 8],
+    epoch: u16,
+    sequence: u64,
+    ip_packet: &[u8],
+    nonce192: &[u8; EXIT_NONCE_LEN],
+) -> Result<crate::wire_cell::WireCell, OnionBwdError> {
+    let mut payload = exit_seal(&exit_session.e2e, nonce192, ip_packet, 0, 0)?;
+    apply_layer(&exit_session.bwd, exit_hop_index, epoch, sequence, &mut payload)?;
+
+    let routing = crate::wire_cell::RoutingHeader {
+        cid,
+        sequence,
+        epoch,
+        reserved: [0u8; 6],
+    };
+    let mut transport = crate::wire_cell::TransportHeader {
+        version: crate::wire_cell::PROTOCOL_VERSION,
+        packet_type: crate::wire_cell::WirePacketType::Data,
+        flags: 0,
+        reserved: 0,
+        header_mac: [0u8; 8],
+    };
+    transport.header_mac = crate::wire_cell::compute_header_mac(header_mac_key, &transport, &routing);
+
+    Ok(crate::wire_cell::WireCell {
+        transport,
+        routing,
+        payload,
+    })
+}
+
+/// Convenience builder: transforms exit IP packet into a backward 1320-byte WireCell ready for transmission.
+pub fn build_exit_return_cell(
+    exit_session: &crate::handshake_engine::V3SessionKeys,
+    header_mac_key: &[u8; 32],
+    exit_hop_index: u8,
+    cid: [u8; 8],
+    epoch: u16,
+    sequence: u64,
+    ip_packet: &[u8],
+) -> Result<crate::wire_cell::WireCell, OnionBwdError> {
+    use rand_core::{OsRng, RngCore};
+    let mut nonce192 = [0u8; EXIT_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce192);
+    build_exit_return_cell_with_nonce(
+        exit_session,
+        header_mac_key,
+        exit_hop_index,
+        cid,
+        epoch,
+        sequence,
+        ip_packet,
+        &nonce192,
+    )
+}
+
+/// Apply one backward onion layer at a relay hop (Mix2, Mix1, Guard).
+pub fn apply_relay_backward_layer(
+    relay_session: &crate::handshake_engine::V3SessionKeys,
+    hop_index: u8,
+    cell: &mut crate::wire_cell::WireCell,
+) -> Result<(), OnionBwdError> {
+    apply_layer(
+        &relay_session.bwd,
+        hop_index,
+        cell.routing.epoch,
+        cell.routing.sequence,
+        &mut cell.payload,
+    )
+}
+
+/// Client (receives WireCell from Guard): peels all hop layers and opens Exit AEAD.
+pub fn client_peel_and_open_return_cell(
+    v3_sessions: &[crate::handshake_engine::V3SessionKeys],
+    cell: &crate::wire_cell::WireCell,
+) -> Result<(RedundancyHeader, Vec<u8>), OnionBwdError> {
+    if v3_sessions.is_empty() {
+        return Err(OnionBwdError::OpenFailed);
+    }
+    let mut payload = cell.payload;
+    // Peel backward layers in forward order (hop 0 -> hop 1 -> hop 2 -> hop 3)
+    for (hop_idx, hop_keys) in v3_sessions.iter().enumerate() {
+        apply_layer(
+            &hop_keys.bwd,
+            hop_idx as u8,
+            cell.routing.epoch,
+            cell.routing.sequence,
+            &mut payload,
+        )?;
+    }
+    let exit_idx = v3_sessions.len() - 1;
+    exit_open(&v3_sessions[exit_idx].e2e, &payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +517,148 @@ mod tests {
             apply_layer(&k, 0, 0, 0, &mut buf),
             Err(OnionBwdError::InvalidPayloadLength { .. })
         ));
+    }
+
+    fn make_test_session(seed: u8) -> crate::handshake_engine::V3SessionKeys {
+        crate::handshake_engine::V3SessionKeys {
+            fwd: [seed; 32],
+            bwd: [seed.wrapping_add(1); 32],
+            hdr: [seed.wrapping_add(2); 32],
+            e2e: [seed.wrapping_add(3); 32],
+            replay: [seed.wrapping_add(4); 32],
+            keepalive: [seed.wrapping_add(5); 32],
+            pad: [seed.wrapping_add(6); 32],
+            loop_cover: [seed.wrapping_add(7); 32],
+            ratchet: [seed.wrapping_add(8); 32],
+        }
+    }
+
+    #[test]
+    fn test_four_hop_backward_roundtrip() {
+        let guard_keys = make_test_session(0x10);
+        let mix1_keys = make_test_session(0x20);
+        let mix2_keys = make_test_session(0x30);
+        let exit_keys = make_test_session(0x40);
+        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+
+        let cid = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
+        let epoch = 5u16;
+        let seq = 42u64;
+        let original_ip = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nHello Return";
+
+        // Exit builds 1320-byte WireCell
+        let mut cell = build_exit_return_cell(
+            &exit_keys,
+            &guard_keys.hdr, // or mix2 header key
+            3,
+            cid,
+            epoch,
+            seq,
+            original_ip,
+        ).expect("Exit return cell build failed");
+
+        assert_eq!(cell.serialize().len(), crate::wire_cell::CELL_TOTAL_LEN);
+
+        // Mix2 (hop 2) applies backward layer
+        apply_relay_backward_layer(&mix2_keys, 2, &mut cell).expect("Mix2 apply layer failed");
+
+        // Mix1 (hop 1) applies backward layer
+        apply_relay_backward_layer(&mix1_keys, 1, &mut cell).expect("Mix1 apply layer failed");
+
+        // Guard (hop 0) applies backward layer
+        apply_relay_backward_layer(&guard_keys, 0, &mut cell).expect("Guard apply layer failed");
+
+        // Client peels and opens
+        let (hdr, recovered_ip) = client_peel_and_open_return_cell(&sessions, &cell)
+            .expect("Client peel and open failed");
+
+        assert_eq!(recovered_ip, original_ip);
+        assert_eq!(hdr.inner_len as usize, original_ip.len());
+        assert_eq!(hdr.flags, 0);
+        assert_eq!(hdr.segment_id, 0);
+    }
+
+    #[test]
+    fn test_four_hop_backward_negative_tampered_payload() {
+        let guard_keys = make_test_session(0x10);
+        let mix1_keys = make_test_session(0x20);
+        let mix2_keys = make_test_session(0x30);
+        let exit_keys = make_test_session(0x40);
+        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+
+        let cid = [1u8; 8];
+        let mut cell = build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
+        apply_relay_backward_layer(&mix2_keys, 2, &mut cell).unwrap();
+        apply_relay_backward_layer(&mix1_keys, 1, &mut cell).unwrap();
+        apply_relay_backward_layer(&guard_keys, 0, &mut cell).unwrap();
+
+        // Tamper payload byte
+        cell.payload[200] ^= 0x01;
+
+        assert_eq!(
+            client_peel_and_open_return_cell(&sessions, &cell),
+            Err(OnionBwdError::OpenFailed)
+        );
+    }
+
+    #[test]
+    fn test_four_hop_backward_negative_wrong_sequence() {
+        let guard_keys = make_test_session(0x10);
+        let mix1_keys = make_test_session(0x20);
+        let mix2_keys = make_test_session(0x30);
+        let exit_keys = make_test_session(0x40);
+        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+
+        let cid = [1u8; 8];
+        let mut cell = build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
+        apply_relay_backward_layer(&mix2_keys, 2, &mut cell).unwrap();
+        apply_relay_backward_layer(&mix1_keys, 1, &mut cell).unwrap();
+        apply_relay_backward_layer(&guard_keys, 0, &mut cell).unwrap();
+
+        // Wrong sequence in routing header
+        cell.routing.sequence = 999;
+
+        assert_eq!(
+            client_peel_and_open_return_cell(&sessions, &cell),
+            Err(OnionBwdError::OpenFailed)
+        );
+    }
+
+    #[test]
+    fn test_four_hop_backward_negative_wrong_epoch() {
+        let guard_keys = make_test_session(0x10);
+        let mix1_keys = make_test_session(0x20);
+        let mix2_keys = make_test_session(0x30);
+        let exit_keys = make_test_session(0x40);
+        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+
+        let cid = [1u8; 8];
+        let mut cell = build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
+        apply_relay_backward_layer(&mix2_keys, 2, &mut cell).unwrap();
+        apply_relay_backward_layer(&mix1_keys, 1, &mut cell).unwrap();
+        apply_relay_backward_layer(&guard_keys, 0, &mut cell).unwrap();
+
+        // Wrong epoch in routing header
+        cell.routing.epoch = 99;
+
+        assert_eq!(
+            client_peel_and_open_return_cell(&sessions, &cell),
+            Err(OnionBwdError::OpenFailed)
+        );
+    }
+
+    #[test]
+    fn test_exit_return_rejects_oversized_payload() {
+        let exit_keys = make_test_session(0x40);
+        let hdr_key = [0x50; 32];
+        let oversized = vec![0x99u8; MAX_BWD_IP_LEN + 1];
+        let res = build_exit_return_cell(&exit_keys, &hdr_key, 3, [0u8; 8], 1, 1, &oversized);
+        assert_eq!(
+            res,
+            Err(OnionBwdError::IpTooLong {
+                got: MAX_BWD_IP_LEN + 1,
+                max: MAX_BWD_IP_LEN,
+            })
+        );
     }
 }

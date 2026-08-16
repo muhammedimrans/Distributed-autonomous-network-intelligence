@@ -408,6 +408,43 @@ fn insert_pending(
     pending_order.push_back((from, now));
 }
 
+const V3_SESSION_IDLE_TIMEOUT_SECS: u64 = 600; // 10 minutes idle
+const MAX_V3_SESSIONS: usize = 4096;
+
+pub(crate) fn evict_stale_v3_relay_sessions(
+    v3_relay_sessions: &mut HashMap<[u8; 8], crate::circuit::V3RelaySession>,
+    v3_sessions: &mut HashMap<SocketAddr, std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
+    v3_sessions_cid: &mut HashMap<[u8; 8], std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
+    now: Instant,
+) {
+    let ttl = Duration::from_secs(V3_SESSION_IDLE_TIMEOUT_SECS);
+
+    // 1. Evict idle sessions
+    v3_relay_sessions.retain(|cid, sess| {
+        let is_active = now.duration_since(sess.last_active) <= ttl;
+        if !is_active {
+            v3_sessions.remove(&sess.upstream);
+            v3_sessions_cid.remove(cid);
+        }
+        is_active
+    });
+
+    // 2. Bound maximum capacity (LRU by last_active)
+    if v3_relay_sessions.len() > MAX_V3_SESSIONS {
+        let mut entries: Vec<([u8; 8], Instant, SocketAddr)> = v3_relay_sessions
+            .iter()
+            .map(|(cid, sess)| (*cid, sess.last_active, sess.upstream))
+            .collect();
+        entries.sort_by_key(|e| e.1);
+        let excess = v3_relay_sessions.len() - MAX_V3_SESSIONS;
+        for (cid, _, upstream) in entries.into_iter().take(excess) {
+            v3_relay_sessions.remove(&cid);
+            v3_sessions.remove(&upstream);
+            v3_sessions_cid.remove(&cid);
+        }
+    }
+}
+
 pub async fn run_node_typed_with_monitor(
     bind: &str,
     level: PrivacyLevel,
@@ -1380,6 +1417,12 @@ pub async fn run_node_typed_with_monitor(
                                 last_active: Instant::now(),
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
+                            evict_stale_v3_relay_sessions(
+                                &mut v3_relay_sessions,
+                                &mut v3_sessions,
+                                &mut v3_sessions_cid,
+                                Instant::now(),
+                            );
 
                             // Transitional SessionKeys for compatibility with intermediate routing
                             let transitional_session = crypto::SessionKeys {
@@ -1409,7 +1452,7 @@ pub async fn run_node_typed_with_monitor(
                     }
                 }
 
-                // ── Zero Protocol V3 Forward Data Cell ─────────────────────────
+                // ── Zero Protocol V3 Data Cell (Forward & Backward) ────────────
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Data {
                     let mut cell = cell;
                     if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
@@ -1425,6 +1468,27 @@ pub async fn run_node_typed_with_monitor(
                         }
                         sess.last_active = Instant::now();
 
+                        let is_backward = sess.downstream.map(|d| d == from).unwrap_or(false);
+
+                        if is_backward {
+                            // BACKWARD RETURN PATH: (Exit -> Mix2 -> Mix1 -> Guard -> Client)
+                            if let Err(e) = crate::onion_bwd::apply_relay_backward_layer(&sess.keys, sess.hop_index, &mut cell) {
+                                eprintln!("[{}] ⚠ V3 apply_relay_backward_layer failed: {:?}", bind, e);
+                                continue;
+                            }
+                            cell.transport.header_mac = crate::wire_cell::compute_header_mac(
+                                &sess.keys.hdr,
+                                &cell.transport,
+                                &cell.routing,
+                            );
+                            let cell_bytes = cell.serialize();
+                            let _ = socket.send_to(&cell_bytes, sess.upstream).await;
+                            node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                            println!("[{}] ✦ V3 backward cell (hop={}) → {}", bind, sess.hop_index, sess.upstream);
+                            continue;
+                        }
+
+                        // FORWARD DATA PATH: (Client -> Guard -> Mix1 -> Mix2 -> Exit)
                         // 3. Peel one forward layer
                         if let Err(e) = crate::onion_fwd::peel_forward_layer(&sess.keys, sess.hop_index, &mut cell) {
                             eprintln!("[{}] ⚠ V3 peel_forward_layer failed: {:?}", bind, e);
@@ -1441,8 +1505,32 @@ pub async fn run_node_typed_with_monitor(
                                         "[{}] ✦ V3 EXIT — ICMP Echo {} bytes → replying directly",
                                         bind, ip_pkt.len()
                                     );
-                                    if let Some(_reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
-                                        // Echo reply generation
+                                    if let Some(reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
+                                        if reply.len() <= crate::onion_bwd::MAX_BWD_IP_LEN {
+                                            match crate::onion_bwd::build_exit_return_cell(
+                                                &sess.keys,
+                                                &sess.keys.hdr,
+                                                sess.hop_index,
+                                                sess.cid,
+                                                cell.routing.epoch,
+                                                cell.routing.sequence,
+                                                &reply,
+                                            ) {
+                                                Ok(ret_cell) => {
+                                                    let ret_bytes = ret_cell.serialize();
+                                                    let _ = socket.send_to(&ret_bytes, sess.upstream).await;
+                                                    println!(
+                                                        "[{}] ✦ V3 EXIT — sent V3 return cell (1320 bytes, seq={}) to {}",
+                                                        bind, cell.routing.sequence, sess.upstream
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    eprintln!("[{}] ⚠ V3 EXIT return cell build failed: {:?}", bind, e);
+                                                }
+                                            }
+                                        } else {
+                                            eprintln!("[{}] ⚠ V3 EXIT ICMP reply too large ({} > {})", bind, reply.len(), crate::onion_bwd::MAX_BWD_IP_LEN);
+                                        }
                                     }
                                 } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
                                     println!(
