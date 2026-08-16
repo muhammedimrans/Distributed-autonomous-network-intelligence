@@ -12,6 +12,7 @@ pub mod transcript;
 pub mod kdf;
 pub mod handshake_codec;
 pub mod handshake_engine;
+pub mod handshake_runtime;
 pub mod dht;
 pub mod directory;
 pub mod hidden_service;

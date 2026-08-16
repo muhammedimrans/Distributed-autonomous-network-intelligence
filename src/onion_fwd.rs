@@ -12,6 +12,11 @@ use chacha20::XChaCha12;
 use subtle::ConstantTimeEq;
 
 use crate::handshake_codec::CELL_PAYLOAD_LEN;
+use crate::handshake_engine::V3SessionKeys;
+use crate::wire_cell::{
+    compute_header_mac, RoutingHeader, TransportHeader, WireCell, PROTOCOL_VERSION,
+    WirePacketType,
+};
 
 // --- §9.2 tweak constants (frozen) ---
 pub const TWEAK_LEN: usize = 12;
@@ -236,6 +241,116 @@ pub fn verify_payload(
     }
 
     Ok(hdr)
+}
+
+/// Build multi-layer encrypted forward payload for a client sending an IP packet.
+/// Encrypts from exit hop (last hop in `v3_sessions`) down to guard hop (index 0).
+pub fn build_client_forward_payload(
+    v3_sessions: &[V3SessionKeys],
+    epoch: u16,
+    sequence: u64,
+    ip_packet: &[u8],
+) -> Result<[u8; CELL_PAYLOAD_LEN], RedundancyError> {
+    if v3_sessions.is_empty() {
+        return Err(RedundancyError::Invalid);
+    }
+    if ip_packet.len() > MAX_IP_PACKET_LEN {
+        return Err(RedundancyError::Invalid);
+    }
+
+    let exit_hop_index = (v3_sessions.len() - 1) as u8;
+    let tweak_exit = build_tweak(DIRECTION_FORWARD, exit_hop_index, epoch, sequence);
+    let check = compute_check(
+        &v3_sessions[exit_hop_index as usize].fwd,
+        &tweak_exit,
+        ip_packet.len() as u16,
+        ip_packet,
+    );
+
+    let hdr = RedundancyHeader {
+        inner_len: ip_packet.len() as u16,
+        flags: 0,
+        segment_id: 0,
+        check,
+    };
+
+    let mut payload = [0u8; CELL_PAYLOAD_LEN];
+    payload[..REDUNDANCY_HEADER_LEN].copy_from_slice(&serialize_header(&hdr));
+    payload[REDUNDANCY_HEADER_LEN..REDUNDANCY_HEADER_LEN + ip_packet.len()]
+        .copy_from_slice(ip_packet);
+
+    // Layered encryption: Exit (hop N-1) -> Mix2 -> Mix1 -> Guard (hop 0)
+    for i in (0..v3_sessions.len()).rev() {
+        let tweak = build_tweak(DIRECTION_FORWARD, i as u8, epoch, sequence);
+        encrypt(&v3_sessions[i].fwd, &tweak, &mut payload)
+            .map_err(|_| RedundancyError::Invalid)?;
+    }
+
+    Ok(payload)
+}
+
+/// Wrap a 1280-byte payload into a 1320-byte WireCell with Data packet type and valid header_mac.
+pub fn build_forward_data_cell(
+    guard_session: &V3SessionKeys,
+    cid: [u8; 8],
+    epoch: u16,
+    sequence: u64,
+    payload: [u8; CELL_PAYLOAD_LEN],
+) -> WireCell {
+    let routing = RoutingHeader {
+        cid,
+        sequence,
+        epoch,
+        reserved: [0u8; 6],
+    };
+    let mut transport = TransportHeader {
+        version: PROTOCOL_VERSION,
+        packet_type: WirePacketType::Data,
+        flags: 0,
+        reserved: 0,
+        header_mac: [0u8; 8],
+    };
+    transport.header_mac = compute_header_mac(&guard_session.hdr, &transport, &routing);
+
+    WireCell {
+        transport,
+        routing,
+        payload,
+    }
+}
+
+/// Convenience builder: transforms client IP packet into a fully encrypted 1320-byte WireCell ready for transmission.
+pub fn build_client_forward_cell(
+    v3_sessions: &[V3SessionKeys],
+    guard_cid: [u8; 8],
+    epoch: u16,
+    sequence: u64,
+    ip_packet: &[u8],
+) -> Result<WireCell, RedundancyError> {
+    let payload = build_client_forward_payload(v3_sessions, epoch, sequence, ip_packet)?;
+    Ok(build_forward_data_cell(&v3_sessions[0], guard_cid, epoch, sequence, payload))
+}
+
+/// Peel one forward onion layer at a relay hop.
+pub fn peel_forward_layer(
+    relay_session: &V3SessionKeys,
+    hop_index: u8,
+    cell: &mut WireCell,
+) -> Result<(), OnionError> {
+    let tweak = build_tweak(DIRECTION_FORWARD, hop_index, cell.routing.epoch, cell.routing.sequence);
+    decrypt(&relay_session.fwd, &tweak, &mut cell.payload)
+}
+
+/// Attempt to recover inner IP packet at the Exit hop.
+pub fn recover_exit_payload(
+    exit_session: &V3SessionKeys,
+    exit_hop_index: u8,
+    cell: &WireCell,
+) -> Result<(RedundancyHeader, Vec<u8>), RedundancyError> {
+    let tweak = build_tweak(DIRECTION_FORWARD, exit_hop_index, cell.routing.epoch, cell.routing.sequence);
+    let hdr = verify_payload(&exit_session.fwd, &tweak, &cell.payload)?;
+    let ip_packet = cell.payload[REDUNDANCY_HEADER_LEN..REDUNDANCY_HEADER_LEN + hdr.inner_len as usize].to_vec();
+    Ok((hdr, ip_packet))
 }
 
 #[cfg(test)]
@@ -488,5 +603,89 @@ mod tests {
                 direction, hop_index, epoch, sequence, &key_hex[..8],
             );
         }
+    }
+
+    // --- Forward Cell Builder and Multi-hop Peeling Pipeline Tests ---
+
+    #[test]
+    fn forward_builder_and_multihop_peeling_roundtrip() {
+        use crate::wire_cell::verify_header_mac;
+
+        // 4 hops: Guard (0), Mix1 (1), Mix2 (2), Exit (3)
+        let keys_hop0 = V3SessionKeys {
+            fwd: [0x10; 32],
+            bwd: [0x11; 32],
+            hdr: [0x12; 32],
+            seq: [0x13; 32],
+            salt: [0x14; 32],
+            cover: [0x15; 32],
+        };
+        let keys_hop1 = V3SessionKeys {
+            fwd: [0x20; 32],
+            bwd: [0x21; 32],
+            hdr: [0x22; 32],
+            seq: [0x23; 32],
+            salt: [0x24; 32],
+            cover: [0x25; 32],
+        };
+        let keys_hop2 = V3SessionKeys {
+            fwd: [0x30; 32],
+            bwd: [0x31; 32],
+            hdr: [0x32; 32],
+            seq: [0x33; 32],
+            salt: [0x34; 32],
+            cover: [0x35; 32],
+        };
+        let keys_hop3 = V3SessionKeys {
+            fwd: [0x40; 32],
+            bwd: [0x41; 32],
+            hdr: [0x42; 32],
+            seq: [0x43; 32],
+            salt: [0x44; 32],
+            cover: [0x45; 32],
+        };
+
+        let session_keys = vec![keys_hop0.clone(), keys_hop1.clone(), keys_hop2.clone(), keys_hop3.clone()];
+        let cid: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let epoch: u16 = 1;
+        let sequence: u64 = 42;
+
+        let original_ip = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+        // Client builds forward cell
+        let mut cell = build_client_forward_cell(&session_keys, cid, epoch, sequence, original_ip)
+            .expect("cell build must succeed");
+
+        // Verify cell structure
+        assert_eq!(cell.transport.version, PROTOCOL_VERSION);
+        assert_eq!(cell.transport.packet_type, WirePacketType::Data);
+        assert_eq!(cell.routing.cid, cid);
+        assert_eq!(cell.routing.epoch, epoch);
+        assert_eq!(cell.routing.sequence, sequence);
+        assert_eq!(cell.serialize().len(), crate::wire_cell::CELL_TOTAL_LEN);
+
+        // Guard verifies header MAC
+        assert!(verify_header_mac(&keys_hop0.hdr, &cell.transport, &cell.routing));
+
+        // Guard (hop 0) peels
+        peel_forward_layer(&keys_hop0, 0, &mut cell).expect("peel hop 0 ok");
+        // Intermediate node (hop 0) cannot recover exit payload
+        assert!(recover_exit_payload(&keys_hop0, 0, &cell).is_err());
+
+        // Mix 1 (hop 1) peels
+        peel_forward_layer(&keys_hop1, 1, &mut cell).expect("peel hop 1 ok");
+        assert!(recover_exit_payload(&keys_hop1, 1, &cell).is_err());
+
+        // Mix 2 (hop 2) peels
+        peel_forward_layer(&keys_hop2, 2, &mut cell).expect("peel hop 2 ok");
+        assert!(recover_exit_payload(&keys_hop2, 2, &cell).is_err());
+
+        // Exit (hop 3) peels and recovers
+        peel_forward_layer(&keys_hop3, 3, &mut cell).expect("peel hop 3 ok");
+        let (hdr, recovered_ip) = recover_exit_payload(&keys_hop3, 3, &cell)
+            .expect("exit recovery must succeed");
+
+        assert_eq!(hdr.inner_len as usize, original_ip.len());
+        assert_eq!(recovered_ip, original_ip);
     }
 }

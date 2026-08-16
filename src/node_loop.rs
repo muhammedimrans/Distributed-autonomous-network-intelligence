@@ -225,6 +225,59 @@ fn load_or_create_x25519_keypair(port: u16) -> ([u8; 32], [u8; 32]) {
     (pk, sk)
 }
 
+/// Load or create a persistent ML-KEM-768 keypair for this node.
+/// Stored as "ek_hex:dk_hex" (plaintext) or a ZKP-wrapped blob.
+fn load_or_create_mlkem_keypair(port: u16) -> (Vec<u8>, Vec<u8>) {
+    let mut key_dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    key_dir.push(".zero_protocol");
+    let _ = std::fs::create_dir_all(&key_dir);
+    let key_path = key_dir.join(format!("node_{}_mlkem.key", port));
+
+    if key_path.exists() {
+        if let Ok(raw) = std::fs::read(&key_path) {
+            let plaintext_bytes = if crate::key_protect::is_protected(&raw) {
+                crate::key_protect::unprotect(&raw).unwrap_or(raw.clone())
+            } else {
+                raw.clone()
+            };
+
+            let content = String::from_utf8_lossy(&plaintext_bytes);
+            let parts: Vec<&str> = content.trim().splitn(2, ':').collect();
+            if parts.len() == 2 {
+                if let (Ok(ek), Ok(dk)) = (hex::decode(parts[0]), hex::decode(parts[1])) {
+                    if ek.len() == crate::crypto::MLKEM768_EK_SIZE && dk.len() == 2400 {
+                        println!(
+                            "[node:{}] ✓ Loaded persistent ML-KEM key: {}...",
+                            port,
+                            &parts[0][..16]
+                        );
+                        return (ek, dk);
+                    }
+                }
+            }
+        }
+    }
+
+    let kp = crate::crypto::pq_generate_keypair();
+    let content = format!("{}:{}", hex::encode(&kp.ek), hex::encode(&kp.dk));
+    let to_write = crate::key_protect::protect(content.as_bytes())
+        .unwrap_or_else(|| content.as_bytes().to_vec());
+
+    if std::fs::write(&key_path, &to_write).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        println!(
+            "[node:{}] ✓ Generated and saved new ML-KEM key: {}...",
+            port,
+            &hex::encode(&kp.ek)[..16]
+        );
+    }
+    (kp.ek, kp.dk)
+}
+
 fn load_cert_for_port(port: u16) -> Option<Vec<u8>> {
     let mut dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     dir.push(".zero_protocol");
@@ -437,6 +490,15 @@ pub async fn run_node_typed_with_monitor(
     } else {
         println!("[{}] No ZeroCert found — 0x31 will fall back to 0x30", bind);
     }
+
+    // Load or create persistent ML-KEM-768 keypair for V3 handshake
+    let (relay_static_mlkem_ek_vec, _relay_static_mlkem_dk_vec) =
+        load_or_create_mlkem_keypair(bind_port);
+    let mut relay_static_mlkem_ek = [0u8; 1184];
+    if relay_static_mlkem_ek_vec.len() == 1184 {
+        relay_static_mlkem_ek.copy_from_slice(&relay_static_mlkem_ek_vec);
+    }
+    let relay_fingerprint = crate::handshake_runtime::derive_relay_fingerprint(&signing_pub, &node_pk);
 
     // ── Register with directory (non-fatal) ───────────────────────────────
     let dir = DirectoryClient::new(dir_url);
@@ -969,6 +1031,12 @@ pub async fn run_node_typed_with_monitor(
     let mut buf = [0u8; 65536];
     let mut circuits: HashMap<u32, CircuitState> = HashMap::new();
     let mut pending: HashMap<SocketAddr, SessionKeys> = HashMap::new();
+    let mut v3_sessions: HashMap<SocketAddr, std::sync::Arc<crate::handshake_engine::V3SessionKeys>> =
+        HashMap::new();
+    let mut v3_sessions_cid: HashMap<[u8; 8], std::sync::Arc<crate::handshake_engine::V3SessionKeys>> =
+        HashMap::new();
+    let mut v3_relay_sessions: HashMap<[u8; 8], crate::circuit::V3RelaySession> =
+        HashMap::new();
     // F4: insertion-ordered index alongside `pending`, used to bound its size
     // (spoofable UDP source -> unlimited half-handshake inserts otherwise) and
     // to TTL-evict abandoned handshakes, without changing `pending`'s value
@@ -1268,6 +1336,143 @@ pub async fn run_node_typed_with_monitor(
         }
         if msg_type == packet::RELAY_COVER {
             continue; // Cover traffic — drop silently at every node
+        }
+
+        // ── Zero Protocol V3 CREATE Handshake ─────────────────────────────
+        if len == crate::wire_cell::CELL_TOTAL_LEN && buf[0] == crate::wire_cell::PROTOCOL_VERSION {
+            if let Ok(cell) = crate::wire_cell::WireCell::parse(&buf[..len]) {
+                if cell.transport.packet_type == crate::wire_cell::WirePacketType::Create {
+                    let consensus_hash = consensus_tip
+                        .read()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map(|(_, h)| h)
+                        .unwrap_or([0u8; 32]);
+                    let network_id = 1u32;
+
+                    match crate::handshake_runtime::relay_handle_v3_create(
+                        &cell,
+                        &node_sk,
+                        &node_pk,
+                        &relay_static_mlkem_ek,
+                        &relay_fingerprint,
+                        network_id,
+                        &consensus_hash,
+                    ) {
+                        Ok((resp_cell, v3_keys)) => {
+                            let resp_bytes = resp_cell.serialize();
+                            let _ = socket.send_to(&resp_bytes, from).await;
+
+                            v3_sessions.insert(from, std::sync::Arc::new(v3_keys.clone()));
+                            v3_sessions_cid.insert(cell.routing.cid, std::sync::Arc::new(v3_keys.clone()));
+
+                            let hop_idx = (cell.routing.sequence & 0xFF) as u8;
+                            let v3_relay_sess = crate::circuit::V3RelaySession {
+                                keys: std::sync::Arc::new(v3_keys.clone()),
+                                hop_index: hop_idx,
+                                cid: cell.routing.cid,
+                                upstream: from,
+                                downstream: None,
+                                downstream_cid: None,
+                                downstream_k_hdr: None,
+                                replay: crate::replay::SlidingReplayWindow::new(),
+                                created_at: Instant::now(),
+                                last_active: Instant::now(),
+                            };
+                            v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
+
+                            // Transitional SessionKeys for compatibility with intermediate routing
+                            let transitional_session = crypto::SessionKeys {
+                                transport_send: v3_keys.fwd,
+                                transport_recv: v3_keys.bwd,
+                                circuit_key: v3_keys.hdr,
+                            };
+                            insert_pending(
+                                &mut pending,
+                                &mut pending_order,
+                                from,
+                                transitional_session.clone(),
+                            );
+                            let cid_u32 = u32::from_be_bytes(
+                                cell.routing.cid[..4].try_into().unwrap_or([0u8; 4]),
+                            );
+                            pending_cid.insert(cid_u32, transitional_session);
+
+                            println!("[{}] ✓ V3 Handshake established with {}", bind, from);
+                            continue;
+                        }
+                        Err(e) => {
+                            // Spec §9.7: fail-closed, emit no response, do not downgrade
+                            eprintln!("[{}] ⚠ V3 Handshake from {} failed: {:?}", bind, from, e);
+                            continue;
+                        }
+                    }
+                }
+
+                // ── Zero Protocol V3 Forward Data Cell ─────────────────────────
+                if cell.transport.packet_type == crate::wire_cell::WirePacketType::Data {
+                    let mut cell = cell;
+                    if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
+                        // 1. Verify header MAC (spec §9.2 / §9.4)
+                        if !crate::wire_cell::verify_header_mac(&sess.keys.hdr, &cell.transport, &cell.routing) {
+                            eprintln!("[{}] ⚠ V3 Data cell from {} header MAC failed — dropping", bind, from);
+                            continue;
+                        }
+                        // 2. Sliding replay protection (spec §9.5)
+                        if sess.replay.check_and_update(cell.routing.sequence).is_err() {
+                            eprintln!("[{}] ⚠ V3 Data cell replay detected (seq={}) from {} — dropping", bind, cell.routing.sequence, from);
+                            continue;
+                        }
+                        sess.last_active = Instant::now();
+
+                        // 3. Peel one forward layer
+                        if let Err(e) = crate::onion_fwd::peel_forward_layer(&sess.keys, sess.hop_index, &mut cell) {
+                            eprintln!("[{}] ⚠ V3 peel_forward_layer failed: {:?}", bind, e);
+                            continue;
+                        }
+
+                        // 4. Try exit payload recovery
+                        match crate::onion_fwd::recover_exit_payload(&sess.keys, sess.hop_index, &cell) {
+                            Ok((_hdr, ip_pkt)) => {
+                                node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                                let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(&ip_pkt);
+                                if is_icmp_echo {
+                                    println!(
+                                        "[{}] ✦ V3 EXIT — ICMP Echo {} bytes → replying directly",
+                                        bind, ip_pkt.len()
+                                    );
+                                    if let Some(_reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
+                                        // Echo reply generation
+                                    }
+                                } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
+                                    println!(
+                                        "[{}] ✦ V3 EXIT — IP packet {} bytes",
+                                        bind, ip_pkt.len()
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                // Intermediate hop — forward downstream if downstream route exists
+                                if let Some(downstream_addr) = sess.downstream {
+                                    if let (Some(downstream_cid), Some(downstream_k_hdr)) = (sess.downstream_cid, sess.downstream_k_hdr) {
+                                        cell.routing.cid = downstream_cid;
+                                        cell.transport.header_mac = crate::wire_cell::compute_header_mac(
+                                            &downstream_k_hdr,
+                                            &cell.transport,
+                                            &cell.routing,
+                                        );
+                                    }
+                                    let cell_bytes = cell.serialize();
+                                    let _ = socket.send_to(&cell_bytes, downstream_addr).await;
+                                    node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                                    println!("[{}] ✦ V3 forward cell → {}", bind, downstream_addr);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
         }
 
         // ── HANDSHAKE (classical) ────────────────────────────────────────

@@ -62,7 +62,7 @@ pub enum HandshakeError {
 /// consumed during the handshake and not retained as session key material.
 /// `r#loop` uses a raw identifier because `loop` is a Rust reserved word;
 /// the semantic field name is `loop`.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct V3SessionKeys {
     pub fwd:       [u8; 32],
     pub bwd:       [u8; 32],

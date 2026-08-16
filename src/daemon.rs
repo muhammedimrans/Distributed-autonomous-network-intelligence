@@ -31,6 +31,11 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct CircuitCore {
     sessions: Arc<Vec<crate::crypto::SessionKeys>>,
+    pub(crate) v3_sessions: Option<Arc<Vec<crate::handshake_engine::V3SessionKeys>>>,
+    pub(crate) v3_ready: bool,
+    pub(crate) v3_cid: [u8; 8],
+    pub(crate) v3_sequence: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) v3_epoch: u16,
     path: Arc<crate::directory::CircuitPath>,
     socket: Arc<tokio::net::UdpSocket>,
     /// Optional TLS write-half for a real TLS 1.3 guard connection.
@@ -53,10 +58,21 @@ pub(crate) struct CircuitCore {
     cert_verified_hops: Vec<bool>,
 }
 
+impl CircuitCore {
+    pub fn is_v3_ready(&self) -> bool {
+        self.v3_ready
+    }
+
+    pub fn v3_sessions(&self) -> Option<&[crate::handshake_engine::V3SessionKeys]> {
+        self.v3_sessions.as_deref().map(|v| v.as_slice())
+    }
+}
+
 impl std::fmt::Debug for CircuitCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CircuitCore")
             .field("cid", &self.cid)
+            .field("v3_ready", &self.v3_ready)
             .finish()
     }
 }
@@ -2479,6 +2495,46 @@ async fn start_vpn(
                                 first_addr);
                         }
 
+                        // ── Zero Protocol V3 Forward Data Path ──────────────────────────────
+                        if circ.is_v3_ready() {
+                            if let Some(v3_sess) = circ.v3_sessions() {
+                                let seq = circ.v3_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let cid = circ.v3_cid;
+                                let epoch = circ.v3_epoch;
+                                match crate::onion_fwd::build_client_forward_cell(v3_sess, cid, epoch, seq, &ip_pkt) {
+                                    Ok(cell) => {
+                                        let cell_bytes = cell.serialize();
+                                        crate::tun::log_ip_packet("[daemon→v3]", &ip_pkt);
+                                        if is_icmp || is_icmpv6 {
+                                            eprintln!(
+                                                "[daemon→circuit] ICMP V3 WireCell built OK (1320 bytes, seq={}) → sending to {}",
+                                                seq, first_addr
+                                            );
+                                        }
+                                        if let Some(ref tw) = circ.tls_write {
+                                            let data_clone = cell_bytes.to_vec();
+                                            let tw_clone = tw.clone();
+                                            tokio::spawn(async move {
+                                                let mut w = tw_clone.lock().await;
+                                                let _ = crate::tls_transport::send_cell_to_write_half(
+                                                    &mut *w, &data_clone,
+                                                )
+                                                .await;
+                                            });
+                                        } else {
+                                            let _ = circ.socket.send_to(&cell_bytes, first_addr).await;
+                                        }
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        // FAIL CLOSED: V3 forward cell build failure MUST NOT fall back to legacy
+                                        eprintln!("[daemon] V3 forward cell build FAILED circuit[{}] — {:?}", sphinx_idx, e);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
                         // L3/L4: use Sphinx for unlinkability + fixed header size
                         // L1/L2: use classical onion (faster, no mixing overhead)
                         if (level as u8) >= 3 { // L3/L4 use Sphinx
@@ -3215,6 +3271,11 @@ async fn start_vpn(
                     let mut mc = core.write().await;
                     mc.circuits[0] = CircuitCore {
                         sessions: std::sync::Arc::new(new_sessions),
+                        v3_sessions: None,
+                        v3_ready: false,
+                        v3_cid: [0u8; 8],
+                        v3_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                        v3_epoch: 0,
                         path: std::sync::Arc::new(new_path),
                         socket: new_sock,
                         tls_write: None,
@@ -3626,7 +3687,9 @@ async fn build_one_circuit(
     );
     let mut buf = [0u8; 65536];
     let mut sessions: Vec<crate::crypto::SessionKeys> = Vec::new();
+    let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
     let mut cert_verified_hops: Vec<bool> = Vec::new();
+    let mut guard_v3_cid = [0u8; 8];
 
     // L3/L4 use Sphinx onion routing and must embed the client's public return
     // address in each payload — so we run STUN + NAT hole-punching.
@@ -3655,9 +3718,70 @@ async fn build_one_circuit(
         let t_hop = std::time::Instant::now();
         let hop_addr = path.hops[i].address;
         let hop_addr_str = hop_addr.to_string();
+        let hop = &path.hops[i];
+
+        // ── Zero Protocol V3 Handshake Opt-In ──────────────────────────────
+        let use_v3 = !hop.ml_kem_768.is_empty();
+        if use_v3 {
+            let (static_x25519, static_mlkem, fp) = crate::handshake_runtime::extract_hop_v3_keys(hop);
+            let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
+            let epoch = 0u16;
+            let network_id = 1u32;
+            let consensus_hash = [0u8; 32];
+
+            eprintln!(
+                "[TIMING][boc] +{}ms hop{} V3 CREATE HS send -> {}",
+                t_boc.elapsed().as_millis(),
+                i + 1,
+                hop_addr
+            );
+
+            match crate::handshake_runtime::client_handshake_v3(
+                &socket,
+                hop_addr,
+                i as u8,
+                cid_bytes,
+                epoch,
+                network_id,
+                &fp,
+                &static_x25519,
+                &static_mlkem,
+                &consensus_hash,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(v3_keys) => {
+                    rep.record_handshake_ok(&hop_addr_str);
+                    let transitional_sess = crate::crypto::SessionKeys {
+                        transport_send: v3_keys.fwd,
+                        transport_recv: v3_keys.bwd,
+                        circuit_key: v3_keys.hdr,
+                    };
+                    sessions.push(transitional_sess);
+                    v3_sessions_vec.push(v3_keys);
+                    cert_verified_hops.push(true);
+                    if i == 0 {
+                        guard_v3_cid = cid_bytes;
+                    }
+                    eprintln!(
+                        "[TIMING][boc] +{}ms hop{} V3 HS complete ({}ms total for this hop)",
+                        t_boc.elapsed().as_millis(),
+                        i + 1,
+                        t_hop.elapsed().as_millis()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    // FAIL CLOSED: V3 handshake failure MUST NOT automatically fall back to V2
+                    rep.record_handshake_err(&hop_addr_str);
+                    return Err(format!("V3 handshake failed for hop {}: {}", i + 1, e));
+                }
+            }
+        }
+
         let (pk, sk) = crate::crypto::generate_keypair();
         let pq_kp = crate::crypto::pq_generate_keypair();
-        let hop = &path.hops[i];
 
         // 0x31 opt-in: send authenticated handshake if directory provided ed25519_pk
         let use_auth = !hop.ed25519_pk.is_empty();
@@ -3897,10 +4021,117 @@ async fn build_one_circuit(
     }
     eprintln!("[TIMING][boc] +{}ms all hops done — circuit built", t_boc.elapsed().as_millis());
 
+    let is_v3 = !v3_sessions_vec.is_empty() && v3_sessions_vec.len() == path.hops.len();
+    let v3_sessions_arc = if is_v3 {
+        Some(Arc::new(v3_sessions_vec))
+    } else {
+        None
+    };
+
     let path_arc = Arc::new(path);
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         sessions: Arc::new(sessions),
+        v3_sessions: v3_sessions_arc,
+        v3_ready: is_v3,
+        v3_cid: guard_v3_cid,
+        v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        v3_epoch: 0,
+        path: path_arc,
+        socket,
+        tls_write: None,
+        cid,
+        stun_external,
+        sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        cert_verified_hops,
+    })
+}
+
+/// Build one circuit explicitly using Zero Protocol V3 CREATE/CREATED handshakes across all hops.
+pub async fn build_one_circuit_v3(
+    mut path: crate::directory::CircuitPath,
+    rep: &mut crate::reputation::ReputationStore,
+    needs_stun: bool,
+) -> Result<CircuitCore, String> {
+    let t_boc = std::time::Instant::now();
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| format!("bind: {}", e))?,
+    );
+    let mut sessions: Vec<crate::crypto::SessionKeys> = Vec::new();
+    let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
+    let mut cert_verified_hops: Vec<bool> = Vec::new();
+    let mut guard_v3_cid = [0u8; 8];
+
+    let stun_external: Option<std::net::SocketAddr> = if needs_stun {
+        let hop_addrs: Vec<std::net::SocketAddr> = path
+            .hops
+            .iter()
+            .filter_map(|h| h.address.to_string().parse().ok())
+            .collect();
+        let ext_addr = crate::nat::punch_circuit(&socket, &hop_addrs).await;
+        Some(ext_addr)
+    } else {
+        None
+    };
+
+    for i in 0..path.hops.len() {
+        let hop = &path.hops[i];
+        let hop_addr = hop.address;
+        let hop_addr_str = hop_addr.to_string();
+
+        let (static_x25519, static_mlkem, fp) = crate::handshake_runtime::extract_hop_v3_keys(hop);
+        let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
+        let epoch = 0u16;
+        let network_id = 1u32;
+        let consensus_hash = [0u8; 32];
+
+        match crate::handshake_runtime::client_handshake_v3(
+            &socket,
+            hop_addr,
+            i as u8,
+            cid_bytes,
+            epoch,
+            network_id,
+            &fp,
+            &static_x25519,
+            &static_mlkem,
+            &consensus_hash,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(v3_keys) => {
+                rep.record_handshake_ok(&hop_addr_str);
+                let transitional_sess = crate::crypto::SessionKeys {
+                    transport_send: v3_keys.fwd,
+                    transport_recv: v3_keys.bwd,
+                    circuit_key: v3_keys.hdr,
+                };
+                sessions.push(transitional_sess);
+                v3_sessions_vec.push(v3_keys);
+                cert_verified_hops.push(true);
+                if i == 0 {
+                    guard_v3_cid = cid_bytes;
+                }
+            }
+            Err(e) => {
+                rep.record_handshake_err(&hop_addr_str);
+                return Err(format!("V3 handshake failed for hop {}: {}", i + 1, e));
+            }
+        }
+    }
+
+    let path_arc = Arc::new(path);
+    let cid: u32 = rand::random();
+    Ok(CircuitCore {
+        sessions: Arc::new(sessions),
+        v3_sessions: Some(Arc::new(v3_sessions_vec)),
+        v3_ready: true,
+        v3_cid: guard_v3_cid,
+        v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        v3_epoch: 0,
         path: path_arc,
         socket,
         tls_write: None,
@@ -4394,6 +4625,11 @@ async fn build_one_circuit_tls(
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         sessions: Arc::new(sessions),
+        v3_sessions: None,
+        v3_ready: false,
+        v3_cid: [0u8; 8],
+        v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        v3_epoch: 0,
         path: path_arc,
         socket,
         tls_write: Some(tls_write_arc),
