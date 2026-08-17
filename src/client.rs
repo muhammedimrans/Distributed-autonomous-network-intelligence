@@ -34,7 +34,6 @@ pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
     //   L1: Raw        — no wrapping
     //   L2: Obfs4-Lite — BLAKE2b-keyed XOR scrambling (hides protocol identity)
     //   L3: TLS-Cover  — full TLS 1.3 ClientHello + AppData framing (looks like HTTPS)
-    //   L4: TLS-Cover  — same as L3 (delays/loop traffic are the L4 differentiator)
     use crate::transport::TransportType;
     let transport = level.transport_type();
     let use_tls = transport == TransportType::TlsCover;
@@ -90,7 +89,7 @@ pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
     let mut sessions: Vec<crypto::SessionKeys> = Vec::new();
 
     for (i, hop) in path.hops.iter().enumerate() {
-        // TLS morphing (L3/L4): send a fake TLS 1.3 ClientHello first so the
+        // TLS morphing (L3): send a fake TLS 1.3 ClientHello first so the
         // connection opens looking like a normal HTTPS session.  The node
         // responds with a ServerHello — we consume it and continue.
         if use_tls {
@@ -216,7 +215,7 @@ pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
     let hop_addrs: Vec<String> = path.hops.iter().map(|h| h.address.to_string()).collect();
     let onion = build_onion(&hop_addrs, &sessions, &message_padded);
 
-    // ── 4. CLIENT-SIDE JITTER (L3/L4) ────────────────────────────────────
+    // ── 4. CLIENT-SIDE JITTER (L3) ───────────────────────────────────────
 
     if policy.client_delay && !policy.max_client_delay.is_zero() {
         let ms = rand::random::<u64>() % policy.max_client_delay.as_millis() as u64;
@@ -252,35 +251,7 @@ pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
         transport.name()
     );
 
-    // ── 6. COVER TRAFFIC (L4) ─────────────────────────────────────────────
-
-    if policy.cover_traffic {
-        println!("Cover traffic : {} dummy packets", policy.cover_ratio);
-        for i in 0..policy.cover_ratio {
-            let dummy: Vec<u8> = (0..64).map(|_| rand::random()).collect();
-            let cover_onion = build_onion(&hop_addrs, &sessions, &dummy);
-            let n: [u8; 24] = rand::random();
-            let cover_cell = crypto::encrypt_cell_with_nonce(
-                &sessions[0].transport_send,
-                rand::random(),
-                0,
-                &cover_onion,
-                n,
-            );
-            let cover_bytes = cover_cell.serialize();
-            let wire = match transport {
-                TransportType::TlsCover => crate::morphing::record_wrap(&cover_bytes),
-                TransportType::Obfs4Lite => {
-                    crate::transport::obfs4_wrap(&cover_bytes, &sessions[0].transport_send)
-                }
-                _ => cover_bytes,
-            };
-            socket.send_to(&wire, path.hops[0].address).await.unwrap();
-            println!("  Cover #{} sent", i + 1);
-        }
-    }
-
-    // ── 7. WAIT FOR REPLY ─────────────────────────────────────────────────
+    // ── 6. WAIT FOR REPLY ─────────────────────────────────────────────────
 
     println!("\nWaiting for reply…");
 
@@ -288,7 +259,6 @@ pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
         PrivacyLevel::L1Direct => 3,
         PrivacyLevel::L2MultiHop => 4,
         PrivacyLevel::L3SelectiveMix => 8,
-        PrivacyLevel::L4FullMix => 30,
     };
 
     match tokio::time::timeout(
@@ -371,12 +341,6 @@ fn localhost_fallback(level: PrivacyLevel) -> CircuitPath {
         PrivacyLevel::L1Direct => &["127.0.0.1:9001"],
         PrivacyLevel::L2MultiHop => &["127.0.0.1:9001", "127.0.0.1:9002", "127.0.0.1:9003"],
         PrivacyLevel::L3SelectiveMix => &[
-            "127.0.0.1:9001",
-            "127.0.0.1:9002",
-            "127.0.0.1:9003",
-            "127.0.0.1:9004",
-        ],
-        PrivacyLevel::L4FullMix => &[
             "127.0.0.1:9001",
             "127.0.0.1:9002",
             "127.0.0.1:9003",
@@ -486,7 +450,7 @@ fn build_onion(hops: &[String], sessions: &[crypto::SessionKeys], message: &[u8]
 
     blob
 }
-/// Build and send a Sphinx-routed demo packet for L3/L4.
+/// Build and send a Sphinx-routed demo packet for L3.
 pub async fn run_sphinx_demo(level: crate::privacy::PrivacyLevel) {
     use crate::directory::DirectoryClient;
     use crate::sphinx;

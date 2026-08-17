@@ -1941,7 +1941,7 @@ async fn start_vpn(
     }
 
     // ── Build multipath circuits ─────────────────────────────────────────
-    // For L3/L4: build circuit_count() parallel circuits with different exits.
+    // For L3: build circuit_count() parallel circuits with different exits.
     // For L1/L2: build a single circuit (circuit_count() == 1).
     let n_circuits = level.circuit_count();
     let mut circuit_cores: Vec<CircuitCore> = Vec::new();
@@ -2515,9 +2515,9 @@ async fn start_vpn(
                             }
                         }
 
-                        // L3/L4: use Sphinx for unlinkability + fixed header size
+                        // L3: use Sphinx for unlinkability + fixed header size
                         // L1/L2: use classical onion (faster, no mixing overhead)
-                        if (level as u8) >= 3 { // L3/L4 use Sphinx
+                        if (level as u8) >= 3 { // L3 uses Sphinx
                             // Build Sphinx packet — embed return address in last 18 bytes
                             let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
                             let mut sphinx_payload = padded.clone();
@@ -2641,7 +2641,7 @@ async fn start_vpn(
                     _ = interval.tick() => {}
                 }
 
-                // Only use Sphinx for L3/L4; classical cover for L1/L2
+                // Only use Sphinx for L3; classical cover for L1/L2
                 if (cover_level as u8) < 3 {
                     continue; // L1/L2 cover not needed — skip
                 }
@@ -2794,7 +2794,7 @@ async fn start_vpn(
                 }
 
                 // ── Transport unwrap ─────────────────────────────────────────
-                // Nodes running L3/L4 may wrap replies in TLS-Cover
+                // Nodes running L3 may wrap replies in TLS-Cover
                 // (first byte = 0x17, version = 0x03 0x03).  L1/L2 nodes send
                 // raw bytes with no transport wrapper — MSG_SPHINX_REPLY = 0x08 or
                 // MSG_CELL/MSG_RELAY = 0x02/0x03 as the first byte.
@@ -2991,7 +2991,7 @@ async fn start_vpn(
                 // Use the session from whichever circuit the packet arrived on.
                 // The exit node encrypts its reply with that circuit's session keys,
                 // so decrypting with circuit[0]'s keys when the packet came from
-                // circuit[1] or [2] always fails (L3/L4 classical fallback case).
+                // circuit[1] or [2] always fails (L3 classical fallback case).
                 let exit = c.get(recv_cidx).sessions.last().unwrap().clone();
                 let cell = match crate::packet::Cell::deserialize(cell_bytes) {
                     Some(c) => c,
@@ -3642,7 +3642,7 @@ async fn build_one_circuit(
     let mut cert_verified_hops: Vec<bool> = Vec::new();
     let mut guard_v3_cid = [0u8; 8];
 
-    // L3/L4 use Sphinx onion routing and must embed the client's public return
+    // L3 uses Sphinx onion routing and must embed the client's public return
     // address in each payload — so we run STUN + NAT hole-punching.
     // L1/L2 use classical onion routing where nodes reply to the UDP `from`
     // address automatically — STUN is not needed and would add 3.5s latency.

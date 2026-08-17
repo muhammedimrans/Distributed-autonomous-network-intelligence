@@ -225,7 +225,7 @@ async fn main() {
                 println!("Transport overview:");
                 println!("  raw        L1/L2  — no obfuscation, max performance");
                 println!("  obfs4-lite L3     — random noise, undetectable by DPI");
-                println!("  tls-cover  L4     — looks like HTTPS, passes firewalls");
+                println!("  tls-cover  L3     — looks like HTTPS, passes firewalls");
                 println!("  http-cover manual — looks like web API traffic");
             } else {
                 println!("✗ Transport self-test FAILED");
@@ -1053,7 +1053,7 @@ async fn start_local_nodes(level_str: &str, dir_url: &str) {
             ("127.0.0.1:9002", level),
             ("127.0.0.1:9003", level),
         ],
-        PrivacyLevel::L3SelectiveMix | PrivacyLevel::L4FullMix => vec![
+        PrivacyLevel::L3SelectiveMix => vec![
             ("127.0.0.1:9001", level),
             ("127.0.0.1:9002", level),
             ("127.0.0.1:9003", level),
@@ -1072,7 +1072,7 @@ async fn start_local_nodes(level_str: &str, dir_url: &str) {
             "guard"
         } else if i == n - 1 {
             "exit"
-        } else if lvl == PrivacyLevel::L3SelectiveMix || lvl == PrivacyLevel::L4FullMix {
+        } else if lvl == PrivacyLevel::L3SelectiveMix {
             "mix"
         } else {
             "relay"

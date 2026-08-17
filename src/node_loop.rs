@@ -358,7 +358,6 @@ pub async fn run_node_with_directory(bind: &str, level: PrivacyLevel, dir_url: &
         PrivacyLevel::L1Direct => "exit",
         PrivacyLevel::L2MultiHop => "relay",
         PrivacyLevel::L3SelectiveMix => "mix",
-        PrivacyLevel::L4FullMix => "mix",
     };
     run_node_typed(bind, level, dir_url, node_type).await;
 }
@@ -806,104 +805,6 @@ pub async fn run_node_typed_with_monitor(
         );
     }
 
-    // ── Loop traffic task (L4 only) ───────────────────────────────────────
-    // Generates full onion-routed packets that traverse the mixnet like
-    // real user flows but are dropped at the final hop (RELAY_LOOP).
-    // This creates fake flows indistinguishable from real ones, defeating
-    // global passive adversary flow correlation attacks.
-    if policy.loop_traffic && policy.loop_interval_ms > 0 {
-        let loop_peers = peer_store.clone();
-        let loop_bind = bind.to_string();
-        let loop_interval = policy.loop_interval_ms;
-        let _loop_dir_url = dir_url.to_string();
-        tokio::spawn(async move {
-            // Stagger startup to avoid synchronised loop bursts across nodes
-            let jitter_ms = rand::random::<u64>() % loop_interval;
-            tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
-
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_millis(loop_interval));
-            interval.tick().await; // skip first immediate tick
-
-            let loop_socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => std::sync::Arc::new(s),
-                Err(e) => {
-                    eprintln!("[{}] loop socket bind failed: {}", loop_bind, e);
-                    return;
-                }
-            };
-
-            loop {
-                interval.tick().await;
-
-                // Pick 2-3 random peers to route through
-                let peers = loop_peers.read().await;
-                let hops = peers.sample(3, &loop_bind);
-                drop(peers);
-
-                if hops.len() < 2 {
-                    // Not enough peers yet — skip this interval
-                    continue;
-                }
-
-                // Build a loop payload — same size as real traffic
-                let loop_payload = crate::packet::build_loop_payload();
-                let padded = crate::packet::pad_to_cell(&loop_payload);
-
-                // Build onion over the sampled hops
-                let hop_addrs: Vec<String> = hops.iter().map(|h| h.address.clone()).collect();
-
-                // Perform key exchanges with each hop
-                // Use a simplified direct send for loop packets
-                // (no full session — loop packets don't need reply routing)
-                let first_addr: std::net::SocketAddr = match hop_addrs[0].parse() {
-                    Ok(a) => a,
-                    Err(_) => continue,
-                };
-
-                // Build onion using public keys from gossip peers
-                let sessions: Vec<crate::crypto::SessionKeys> = hops
-                    .iter()
-                    .map(|_h| {
-                        // Generate ephemeral session for this loop circuit
-                        let circuit_key = {
-                            let mut k = [0u8; 32];
-                            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut k);
-                            k
-                        };
-                        let mut ts = [0u8; 32];
-                        let mut tr = [0u8; 32];
-                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut ts);
-                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut tr);
-                        crate::crypto::SessionKeys {
-                            circuit_key,
-                            transport_send: ts,
-                            transport_recv: tr,
-                        }
-                    })
-                    .collect();
-
-                let onion = crate::vpn::build_onion_pub(&hop_addrs, &sessions, &padded);
-                let nonce: [u8; 24] = rand::random();
-                // CRYPTO-11: expanded to 24-bit low-word entropy (was 16-bit, now ~16M values).
-                // Sentinel byte 0xDE marks this as a loop cell; check is cid >> 24 == 0xDE.
-                let cid: u32 = 0xDE000000u32 | (rand::random::<u32>() & 0x00FFFFFF);
-                let cell = crate::crypto::encrypt_cell_with_nonce(
-                    &sessions[0].transport_send,
-                    cid,
-                    0,
-                    &onion,
-                    nonce,
-                );
-                let _ = loop_socket.send_to(&cell.serialize(), first_addr).await;
-            }
-        });
-        println!(
-            "[{}] ✓ Loop traffic task started ({}ms interval, L4 anti-correlation)",
-            bind, policy.loop_interval_ms
-        );
-    }
-
     // ── Heartbeat loop ────────────────────────────────────────────────────
     let circuit_count = Arc::new(AtomicU32::new(0));
     let bytes_forwarded = Arc::new(AtomicU64::new(0));
@@ -987,7 +888,7 @@ pub async fn run_node_typed_with_monitor(
     let morph_enabled = zero_cfg.traffic_morphing;
     let morph_port = zero_cfg.morph_port;
 
-    // Track peers that have sent a TLS ClientHello (L3/L4 TLS morph active)
+    // Track peers that have sent a TLS ClientHello (L3 TLS morph active)
     let mut morphed_peers: HashSet<SocketAddr> = HashSet::new();
 
     // Track peers using Obfs4-Lite transport (L2).
@@ -1028,12 +929,11 @@ pub async fn run_node_typed_with_monitor(
         }
     }
 
-    // ── Real TLS 1.3 guard listener (L3/L4 enforced; L1/L2 opt-in) ──────────
-    // Automatically active for L3SelectiveMix and L4FullMix; can also be
-    // enabled for lower levels via use_real_tls = true in config.
-    let use_real_tls_effective = zero_cfg.use_real_tls
-        || level == PrivacyLevel::L3SelectiveMix
-        || level == PrivacyLevel::L4FullMix;
+    // ── Real TLS 1.3 guard listener (L3 enforced; L1/L2 opt-in) ─────────────
+    // Automatically active for L3SelectiveMix; can also be enabled for lower
+    // levels via use_real_tls = true in config.
+    let use_real_tls_effective =
+        zero_cfg.use_real_tls || level == PrivacyLevel::L3SelectiveMix;
     if use_real_tls_effective {
         let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(bind_port);
         let fp = crate::tls_transport::cert_fingerprint(&cert_der);
@@ -1274,7 +1174,7 @@ pub async fn run_node_typed_with_monitor(
             continue;
         }
 
-        // ── Transport demux — TLS morphing (L3/L4) ───────────────────────────
+        // ── Transport demux — TLS morphing (L3) ──────────────────────────────
         // Detected by first byte: 0x16 = ClientHello, 0x17 = AppData.
         // These byte values never collide with any Zero Protocol MSG_* constant
         // (0x01–0x05, 0x10–0x11, 0x20, 0x30, 0x50), so detection is always safe
@@ -1298,7 +1198,7 @@ pub async fn run_node_typed_with_monitor(
                 // TLS AppData — try morphing record_unwrap first (0x0301 + 4-byte
                 // length-prefix envelope, used for client→node morphed traffic),
                 // then fall back to transport::tls_unwrap (0x0303, raw payload)
-                // which is what inter-node MSG_SPHINX forwarding uses at L3/L4.
+                // which is what inter-node MSG_SPHINX forwarding uses at L3.
                 let is_tls_13 = len >= 3 && buf[1] == 0x03 && buf[2] == 0x03;
                 let inner_opt = crate::morphing::record_unwrap(&buf[..len]).or_else(|| {
                     if is_tls_13 {

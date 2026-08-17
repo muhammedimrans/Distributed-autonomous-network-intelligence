@@ -1552,7 +1552,6 @@ mod privacy_invariants {
             PrivacyLevel::L1Direct,
             PrivacyLevel::L2MultiHop,
             PrivacyLevel::L3SelectiveMix,
-            PrivacyLevel::L4FullMix,
         ];
         for window in levels.windows(2) {
             let (lo, hi) = (window[0], window[1]);
@@ -1571,7 +1570,6 @@ mod privacy_invariants {
             PrivacyLevel::L1Direct,
             PrivacyLevel::L2MultiHop,
             PrivacyLevel::L3SelectiveMix,
-            PrivacyLevel::L4FullMix,
         ];
         for window in levels.windows(2) {
             let (lo, hi) = (window[0], window[1]);
@@ -1592,13 +1590,12 @@ mod privacy_invariants {
             assert_eq!(lvl.lambda_ms(), 0.0);
             assert_eq!(lvl.mean_mix_delay_ms(), 0.0);
             assert_eq!(lvl.cover_interval_ms(), 0);
-            assert_eq!(lvl.loop_interval_ms(), 0);
         }
     }
 
     #[test]
-    fn l3_l4_all_delays_are_nonzero() {
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+    fn l3_all_delays_are_nonzero() {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             assert!(
                 lvl.max_mix_delay() > Duration::ZERO,
                 "L{} max_mix_delay must be > 0",
@@ -1614,20 +1611,18 @@ mod privacy_invariants {
     }
 
     #[test]
-    fn l1_l2_no_cover_no_loop_no_mixing() {
+    fn l1_l2_no_cover_no_mixing() {
         for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
             let n = lvl as u8;
             assert!(!lvl.mixing_enabled(), "L{} mixing must be off", n);
             assert!(!lvl.constant_cover_enabled(), "L{} cover must be off", n);
-            assert!(!lvl.loop_traffic_enabled(), "L{} loop must be off", n);
             assert!(!lvl.client_side_delay(), "L{} client delay must be off", n);
-            assert_eq!(lvl.cover_ratio(), 0, "L{} cover_ratio must be 0", n);
         }
     }
 
     #[test]
-    fn l3_l4_mixing_and_cover_enabled() {
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+    fn l3_mixing_and_cover_enabled() {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             let n = lvl as u8;
             assert!(lvl.mixing_enabled(), "L{} mixing must be on", n);
             assert!(lvl.constant_cover_enabled(), "L{} cover must be on", n);
@@ -1636,32 +1631,11 @@ mod privacy_invariants {
     }
 
     #[test]
-    fn only_l4_has_loop_and_cover_ratio() {
-        assert!(!PrivacyLevel::L3SelectiveMix.loop_traffic_enabled());
-        assert!(PrivacyLevel::L4FullMix.loop_traffic_enabled());
-        assert_eq!(PrivacyLevel::L3SelectiveMix.cover_ratio(), 0);
-        assert!(PrivacyLevel::L4FullMix.cover_ratio() > 0);
-    }
-
-    #[test]
-    fn l4_has_longer_mean_delay_than_l3() {
-        let l3_mean = PrivacyLevel::L3SelectiveMix.mean_mix_delay_ms();
-        let l4_mean = PrivacyLevel::L4FullMix.mean_mix_delay_ms();
-        assert!(
-            l4_mean > l3_mean,
-            "L4 mean delay ({}) must exceed L3 mean delay ({})",
-            l4_mean,
-            l3_mean
-        );
-    }
-
-    #[test]
     fn mix_batch_min_is_always_one() {
         for lvl in [
             PrivacyLevel::L1Direct,
             PrivacyLevel::L2MultiHop,
             PrivacyLevel::L3SelectiveMix,
-            PrivacyLevel::L4FullMix,
         ] {
             assert_eq!(lvl.mix_batch_min(), 1);
         }
@@ -1673,7 +1647,7 @@ mod privacy_invariants {
         for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
             assert!(lvl.as_u8() < 3, "L{} must not need STUN", lvl.as_u8());
         }
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             assert!(lvl.as_u8() >= 3, "L{} must need STUN", lvl.as_u8());
         }
     }
@@ -1684,7 +1658,7 @@ mod privacy_invariants {
         for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
             assert!(lvl.as_u8() < 3, "L{} must skip DHT", lvl.as_u8());
         }
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             assert!(lvl.as_u8() >= 3, "L{} must run DHT", lvl.as_u8());
         }
     }
@@ -1692,9 +1666,8 @@ mod privacy_invariants {
     #[test]
     fn connect_time_budget_l1_under_2s() {
         let lvl = PrivacyLevel::L1Direct;
-        let policy_delay_ms = lvl.max_client_delay().as_millis()
-            + lvl.cover_interval_ms() as u128
-            + lvl.loop_interval_ms() as u128;
+        let policy_delay_ms =
+            lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
         assert!(
             policy_delay_ms < 2000,
             "L1 policy delays {}ms blow 2s budget",
@@ -1706,14 +1679,23 @@ mod privacy_invariants {
     fn connect_time_budget_l2_under_3s() {
         let lvl = PrivacyLevel::L2MultiHop;
         let hops = lvl.onion_layers() as u128;
-        let policy_delay_ms = hops * lvl.max_client_delay().as_millis()
-            + lvl.cover_interval_ms() as u128
-            + lvl.loop_interval_ms() as u128;
+        let policy_delay_ms =
+            hops * lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
         assert!(
             policy_delay_ms < 3000,
             "L2 policy delays {}ms blow 3s budget",
             policy_delay_ms
         );
+    }
+
+    /// C3-1: level 4 (formerly `L4FullMix`) is no longer selectable through
+    /// any parsing path — see `docs/migration/L4_RETIREMENT_DEPENDENCY_AUDIT.md`.
+    #[test]
+    fn l4_cannot_be_selected() {
+        assert_eq!(PrivacyLevel::from_u8(4), None);
+        assert_eq!(PrivacyLevel::from_str("4"), None);
+        assert_eq!(PrivacyLevel::from_str("l4"), None);
+        assert_eq!(PrivacyLevel::from_str("full"), None);
     }
 }
 

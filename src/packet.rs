@@ -107,7 +107,7 @@ pub const RELAY_COVER: u8 = 0x07; // cover traffic — drop silently at exit
 pub const RELAY_LOOP: u8 = 0x06; // loop traffic — fake flows, drop silently at exit
 
 // Sphinx packet type (outer transport message)
-pub const MSG_SPHINX: u8 = 0x05; // Sphinx onion packet (L3/L4) — forward direction
+pub const MSG_SPHINX: u8 = 0x05; // Sphinx onion packet (L3) — forward direction
 pub const MSG_SPHINX_REPLY: u8 = 0x08; // Sphinx reply — raw IP packet relayed backward, MAC-authenticated
                                        // NOTE: 0x06 is taken by RELAY_LOOP — must not collide
 

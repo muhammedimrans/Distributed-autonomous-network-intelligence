@@ -729,7 +729,7 @@ mod tests {
         }
     }
 
-    // ── 4-hop circuit (L3/L4 — Entry + Relay + Mix + Exit) ───────────────────
+    // ── 4-hop circuit (L3 — Entry + Relay + Mix + Exit) ───────────────────────
 
     #[test]
     fn sphinx_4hop_full_circuit() {

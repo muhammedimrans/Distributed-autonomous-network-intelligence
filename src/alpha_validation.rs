@@ -671,7 +671,7 @@ fn assess_performance() -> SubsystemReport {
     ));
     evidence.push("Memory per circuit: ~32KB session keys + buffers (3 hops × ~10KB)".to_string());
     evidence.push(
-        "L3/L4 cover traffic: loop + cover cells, multipath across 3 parallel circuits".to_string(),
+        "L3 cover traffic: cover cells, multipath across 3 parallel circuits".to_string(),
     );
 
     SubsystemReport::partial(

@@ -40,7 +40,7 @@ pub async fn run_vpn(level_str: &str, dir_url: &str) {
     tun::check_route(&tun.interface_name);
     tun::print_setup_instructions(&tun.interface_name, CLIENT_TUN_IP);
 
-    // ── 2. Fetch circuit paths (multipath for L3/L4) ──────────────────
+    // ── 2. Fetch circuit paths (multipath for L3) ──────────────────────
     let circuit_count = level.circuit_count();
     let path = match fetch_path(dir_url, level).await {
         Ok(p) => p,
@@ -61,7 +61,7 @@ pub async fn run_vpn(level_str: &str, dir_url: &str) {
             .join(" → ")
     );
     if circuit_count > 1 {
-        println!("Multipath : {} circuits active (L3/L4)", circuit_count);
+        println!("Multipath : {} circuits active (L3)", circuit_count);
     }
 
     // ── 3. Handshake all hops ─────────────────────────────────────────
@@ -370,7 +370,7 @@ pub fn localhost_fallback(level: PrivacyLevel) -> CircuitPath {
     let addrs: &[&str] = match level {
         PrivacyLevel::L1Direct => &["127.0.0.1:9001"],
         PrivacyLevel::L2MultiHop => &["127.0.0.1:9001", "127.0.0.1:9002", "127.0.0.1:9003"],
-        PrivacyLevel::L3SelectiveMix | PrivacyLevel::L4FullMix => &[
+        PrivacyLevel::L3SelectiveMix => &[
             "127.0.0.1:9001",
             "127.0.0.1:9002",
             "127.0.0.1:9003",
