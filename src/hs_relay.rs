@@ -86,7 +86,7 @@ pub(crate) async fn dispatch_hs_message(
                 .intro_registry
                 .prepare_forward(&service_pubkey, cid, &encrypted_payload)
             {
-                Ok((seq, _svc_addr, svc_cid, auth_tag)) => {
+                Ok((seq, _svc_addr, _svc_cid, auth_tag)) => {
                     if let Some((circuit_key, upstream, stored_cid)) =
                         hs.intro_registry.get_circuit_info(&service_pubkey)
                     {
@@ -104,10 +104,7 @@ pub(crate) async fn dispatch_hs_message(
                             &msg_bytes,
                         )
                         .await;
-                        eprintln!(
-                            "[{}] [hs] Introduce1 → INTRODUCE2 via circuit cid={}",
-                            bind, svc_cid
-                        );
+                        eprintln!("[{}] [hs] Introduce1 → INTRODUCE2", bind);
                     } else {
                         eprintln!("[{}] [hs] Introduce1: no circuit info for service", bind);
                     }
@@ -125,11 +122,7 @@ pub(crate) async fn dispatch_hs_message(
             };
             match hs.rendezvous_table.establish(cookie, cr) {
                 Ok(()) => {
-                    eprintln!(
-                        "[{}] [hs] RendezvousEstablish cookie={}",
-                        bind,
-                        hex::encode(&cookie.0[..4])
-                    );
+                    eprintln!("[{}] [hs] RendezvousEstablish", bind);
                 }
                 Err(e) => {
                     eprintln!("[{}] [hs] RendezvousEstablish rejected: {}", bind, e);
@@ -173,44 +166,26 @@ pub(crate) async fn dispatch_hs_message(
                         &j_bytes,
                     )
                     .await;
-                    eprintln!(
-                        "[{}] [hs] Rendezvous1 spliced cookie={}",
-                        bind,
-                        hex::encode(&cookie.0[..4])
-                    );
+                    eprintln!("[{}] [hs] Rendezvous1 spliced", bind);
                 }
                 Err(e) => {
                     eprintln!("[{}] [hs] Rendezvous1 rejected: {}", bind, e);
                 }
             }
         }
-        HsMessage::Introduce2 { sequence, .. } => {
+        HsMessage::Introduce2 { .. } => {
             // Should not arrive at a relay — only at the service endpoint.
-            eprintln!(
-                "[{}] [hs] unexpected Introduce2 seq={} from {} — dropped",
-                bind, sequence, from
-            );
+            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
         }
         HsMessage::Rendezvous2 { .. } => {
-            eprintln!(
-                "[{}] [hs] Rendezvous2 from {} (client-side, relay drops)",
-                bind, from
-            );
+            // Client-side message misdirected to a relay — relay drops it.
+            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
         }
-        HsMessage::RendezvousJoined { cookie } => {
-            eprintln!(
-                "[{}] [hs] RendezvousJoined cookie={} from {}",
-                bind,
-                hex::encode(&cookie.0[..4]),
-                from
-            );
+        HsMessage::RendezvousJoined { .. } => {
+            eprintln!("[{}] [hs] RendezvousJoined", bind);
         }
-        HsMessage::IntroduceRegisterAck { service_pubkey } => {
-            eprintln!(
-                "[{}] [hs] IntroduceRegisterAck service={} (relay drops)",
-                bind,
-                hex::encode(&service_pubkey[..4])
-            );
+        HsMessage::IntroduceRegisterAck { .. } => {
+            eprintln!("[{}] [hs] IntroduceRegisterAck (relay drops)", bind);
         }
     }
 }
@@ -242,21 +217,18 @@ pub(crate) async fn handle_relay_payload(
         }) => {
             let dest: SocketAddr = match next_hop.parse() {
                 Ok(a) => a,
-                Err(e) => {
-                    eprintln!("[{}] Bad next_hop '{}': {}", bind, next_hop, e);
+                Err(_e) => {
+                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                     return None;
                 }
             };
-            println!("[{}] ▶  Forward cid={} → {}", bind, cid, dest);
+            crate::obs::event_forward_relay();
 
             // Record the reverse route NOW — before the packet enters the mix queue.
             // The mix queue flushes via send_to directly, so any sphinx_routes insert
             // that happens after forward() returns would be too late if the queue
             // flushes before the caller's dest_opt check executes.
-            eprintln!(
-                "[{}] [DIAG] sphinx_routes.insert (hop): dest={} upstream={}",
-                bind, dest, upstream
-            );
+            crate::obs::event_route_installed();
             sphinx_routes.insert(
                 dest,
                 ReplyRoute {
@@ -317,10 +289,6 @@ pub(crate) async fn handle_relay_payload(
 
             let (reply_dest, ip_pkt): (std::net::SocketAddr, &[u8]) =
                 if let Some((addr, n)) = crate::ip_pkt::decode_return_prefix(&payload) {
-                    eprintln!(
-                        "[{}] ✉  EXIT relay — extracted return_addr={} from payload prefix",
-                        bind, addr
-                    );
                     (addr, &payload[n..])
                 } else {
                     (upstream, &payload[..])
@@ -337,20 +305,6 @@ pub(crate) async fn handle_relay_payload(
                 // not directly to reply_dest extracted from the 6-byte prefix.
                 // reply_dest is unreachable for L1/L2 (STUN skipped, symmetric NAT),
                 // and sphinx_routes on upstream will route the reply back to the client.
-                eprintln!(
-                    "[{}][EXIT_REPLY] ICMP echo → building MSG_SPHINX_REPLY \
-                     relay_reply_key={:02x}{:02x}{:02x}{:02x}… upstream={} cid={:#010x}",
-                    bind,
-                    relay_reply_key[0], relay_reply_key[1],
-                    relay_reply_key[2], relay_reply_key[3],
-                    upstream, cid
-                );
-                println!(
-                    "[{}] ✉  EXIT — ICMP Echo {} bytes → relaying reply via upstream {}",
-                    bind,
-                    ip_pkt.len(),
-                    upstream
-                );
                 if let Some(reply_pkt) = crate::ip_pkt::build_icmp_echo_reply(ip_pkt) {
                     let body = crate::packet::pad_to_cell(&reply_pkt);
                     let mac = crate::sphinx::compute_reply_mac(&relay_reply_key, &body);
@@ -358,18 +312,14 @@ pub(crate) async fn handle_relay_payload(
                     out.extend_from_slice(&body);
                     out.extend_from_slice(&mac);
                     let _ = socket.send_to(&out, upstream).await;
+                    crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Icmp);
                 } else {
+                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                 }
             } else if crate::ip_pkt::is_ip_packet(ip_pkt) {
                 let protocol = crate::ip_pkt::ip_protocol(ip_pkt);
                 if protocol == 6 || protocol == 17 {
                     // TCP or UDP — forward to real internet destination
-                    println!(
-                        "[{}] ✉  EXIT — {} bytes {} → forwarding",
-                        bind,
-                        ip_pkt.len(),
-                        if protocol == 6 { "TCP" } else { "UDP" }
-                    );
                     let _ = forwarder
                         .forward_packet(
                             ip_pkt,
@@ -379,22 +329,16 @@ pub(crate) async fn handle_relay_payload(
                             relay_reply_key,
                         )
                         .await;
+                    crate::obs::event_exit_forward(if protocol == 6 {
+                        crate::obs::ExitTrafficKind::Tcp
+                    } else {
+                        crate::obs::ExitTrafficKind::Udp
+                    });
                 } else {
-                    println!(
-                        "[{}] ✉  EXIT — {} bytes IPv4 proto={} (unsupported)",
-                        bind,
-                        ip_pkt.len(),
-                        protocol
-                    );
+                    crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Other);
                 }
             } else {
-                let text = String::from_utf8_lossy(ip_pkt);
-                println!(
-                    "[{}] ✉  EXIT — {} bytes (non-IPv4): {:?}",
-                    bind,
-                    ip_pkt.len(),
-                    text
-                );
+                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
             }
             None
         }
@@ -413,7 +357,7 @@ pub(crate) async fn handle_relay_payload(
         }
 
         None => {
-            eprintln!("[{}] Bad RelayPayload ({} bytes)", bind, relay_bytes.len());
+            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
             None
         }
     }

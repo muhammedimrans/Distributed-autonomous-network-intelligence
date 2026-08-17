@@ -721,11 +721,7 @@ impl ExitForwarder {
                                             out.extend_from_slice(&padded);
                                             out.extend_from_slice(&mac);
                                             let _ = s.send_to(&out, e.reply_to).await;
-                                            println!(
-                                                "[forwarder] UDP reply {} bytes → {}",
-                                                ip_pkt.len(),
-                                                e.reply_to
-                                            );
+                                            crate::obs::event_backward_relay_reply();
                                         } else {
                                             // Fallback: use reply channel
                                             let _ = reply_tx
@@ -737,10 +733,7 @@ impl ExitForwarder {
                             }
                             Some(())
                         });
-                        println!(
-                            "[forwarder] UDP {}:{} → {}:{} (ep={})",
-                            self.exit_ip, ep, dst_ip, dst_port, ep
-                        );
+                        crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Udp);
                     }
                     Err(e) => {
                         eprintln!("[forwarder] UDP bind ep={} failed: {}", ep, e);
@@ -803,7 +796,6 @@ impl ExitForwarder {
                         .await
                         {
                             Ok(Ok(stream)) => {
-                                println!("[forwarder] TCP connected → {}", dst_sock);
                                 let stream = std::sync::Arc::new(tokio::sync::Mutex::new(stream));
                                 {
                                     let mut tc = tcp_conns.lock().unwrap();
@@ -852,20 +844,16 @@ impl ExitForwarder {
                                             out.extend_from_slice(&padded);
                                             out.extend_from_slice(&mac);
                                             let _ = s.send_to(&out, reply_addr).await;
-                                            println!(
-                                                "[forwarder] TCP reply {} bytes → {}",
-                                                ip_pkt.len(),
-                                                reply_addr
-                                            );
+                                            crate::obs::event_backward_relay_reply();
                                         }
                                     }
                                 }
                             }
-                            Ok(Err(e)) => {
-                                eprintln!("[forwarder] TCP connect {} failed: {}", dst_sock, e);
+                            Ok(Err(_e)) => {
+                                crate::obs::event_transport_send_failed();
                             }
                             Err(_) => {
-                                eprintln!("[forwarder] TCP connect {} timed out", dst_sock);
+                                crate::obs::event_transport_send_failed();
                             }
                         }
                     });
@@ -879,10 +867,7 @@ impl ExitForwarder {
                         });
                     }
                 }
-                println!(
-                    "[forwarder] TCP {}:{} → {}:{} flags=0x{:02x}",
-                    self.exit_ip, flow.src_port, dst_ip, dst_port, tcp_flags
-                );
+                crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Tcp);
             }
             _ => {}
         }

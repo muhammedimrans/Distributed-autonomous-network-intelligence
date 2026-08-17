@@ -236,21 +236,19 @@ pub fn is_ipv4_subnet_broadcast(ip: Ipv4Addr, host: Ipv4Addr, prefix_len: u8) ->
     u32::from(ip) == bcast
 }
 
-pub fn log_ip_packet(label: &str, pkt: &[u8]) {
-    let Some(src) = src_ip(pkt) else { return };
-    let Some(dst) = dst_ip(pkt) else { return };
-    let proto = match ip_protocol(pkt) {
-        1 | 58 => "ICMP",
-        6 => "TCP",
-        17 => "UDP",
+/// Record that an IP packet crossed a TUN/circuit hop, by transport protocol
+/// only. `label` (direction) is accepted for call-site readability but is
+/// deliberately unused: the previous implementation printed source IP,
+/// destination IP and byte count in one record (SEC-DOWNGRADE-02 finding —
+/// this is the internet-facing traffic's real endpoint addresses, the most
+/// sensitive case of "source+destination correlation leakage"). It now only
+/// increments a closed-enum counter; see `crate::obs::event_ip_hop_packet`.
+pub fn log_ip_packet(_label: &str, pkt: &[u8]) {
+    let kind = match ip_protocol(pkt) {
+        1 | 58 => crate::obs::IpHopTrafficKind::Icmp,
+        6 => crate::obs::IpHopTrafficKind::Tcp,
+        17 => crate::obs::IpHopTrafficKind::Udp,
         _ => return,
     };
-    println!(
-        "[{}] {} {} -> {} ({} bytes)",
-        label,
-        proto,
-        src,
-        dst,
-        pkt.len()
-    );
+    crate::obs::event_ip_hop_packet(kind);
 }

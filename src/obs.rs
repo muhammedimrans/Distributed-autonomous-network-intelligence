@@ -42,6 +42,51 @@ pub struct ObsCounters {
     pub discards_auth: AtomicU64,
     /// Discards attributable to malformed input.
     pub discards_malformed: AtomicU64,
+
+    // SEC-DOWNGRADE-02 (privacy log leakage remediation): the fields below extend
+    // Rule O-1 to the handshake/relay/exit call sites the independent audit found
+    // logging peer/circuit/destination identifiers via println!/eprintln!. Every
+    // new field here is incremented only from an argument-free or closed-enum
+    // event function — see the functions below.
+    /// A forward-direction relay/reply was sent. Forward-direction counterpart to
+    /// `backward_relay_replies`.
+    pub forward_relays: AtomicU64,
+    /// Handshakes completed successfully, by protocol generation.
+    pub handshake_ok_v3: AtomicU64,
+    pub handshake_ok_classical: AtomicU64,
+    pub handshake_ok_classical_with_cid: AtomicU64,
+    pub handshake_ok_pq: AtomicU64,
+    pub handshake_ok_pq_auth: AtomicU64,
+    /// Handshakes that failed, by protocol generation.
+    pub handshake_failed_v3: AtomicU64,
+    pub handshake_failed_classical: AtomicU64,
+    pub handshake_failed_classical_with_cid: AtomicU64,
+    pub handshake_failed_pq: AtomicU64,
+    pub handshake_failed_pq_auth: AtomicU64,
+    /// Session/route lookup misses, total and by kind.
+    pub session_misses_total: AtomicU64,
+    pub session_misses_cell: AtomicU64,
+    pub session_misses_relay: AtomicU64,
+    pub session_misses_sphinx_reply: AtomicU64,
+    /// A forwarding route/circuit-table entry was installed.
+    pub routes_installed: AtomicU64,
+    /// Exit-hop traffic forwarded, total and by kind. Never the destination itself.
+    pub exit_forwards_total: AtomicU64,
+    pub exit_forwards_icmp: AtomicU64,
+    pub exit_forwards_tcp: AtomicU64,
+    pub exit_forwards_udp: AtomicU64,
+    pub exit_forwards_other: AtomicU64,
+    /// A send on the underlying transport socket failed.
+    pub transport_send_failures: AtomicU64,
+    /// A packet was received on the client's inbound circuit-polling loop.
+    pub inbound_polls_received: AtomicU64,
+    /// An IP packet crossed a TUN/circuit hop boundary (either direction), by
+    /// protocol only. Formerly logged with source IP, destination IP and byte
+    /// count in one record (`ip_pkt::log_ip_packet`) — now a bare count.
+    pub ip_hop_packets_total: AtomicU64,
+    pub ip_hop_packets_icmp: AtomicU64,
+    pub ip_hop_packets_tcp: AtomicU64,
+    pub ip_hop_packets_udp: AtomicU64,
 }
 
 static COUNTERS: ObsCounters = ObsCounters {
@@ -51,6 +96,33 @@ static COUNTERS: ObsCounters = ObsCounters {
     discards_epoch: AtomicU64::new(0),
     discards_auth: AtomicU64::new(0),
     discards_malformed: AtomicU64::new(0),
+    forward_relays: AtomicU64::new(0),
+    handshake_ok_v3: AtomicU64::new(0),
+    handshake_ok_classical: AtomicU64::new(0),
+    handshake_ok_classical_with_cid: AtomicU64::new(0),
+    handshake_ok_pq: AtomicU64::new(0),
+    handshake_ok_pq_auth: AtomicU64::new(0),
+    handshake_failed_v3: AtomicU64::new(0),
+    handshake_failed_classical: AtomicU64::new(0),
+    handshake_failed_classical_with_cid: AtomicU64::new(0),
+    handshake_failed_pq: AtomicU64::new(0),
+    handshake_failed_pq_auth: AtomicU64::new(0),
+    session_misses_total: AtomicU64::new(0),
+    session_misses_cell: AtomicU64::new(0),
+    session_misses_relay: AtomicU64::new(0),
+    session_misses_sphinx_reply: AtomicU64::new(0),
+    routes_installed: AtomicU64::new(0),
+    exit_forwards_total: AtomicU64::new(0),
+    exit_forwards_icmp: AtomicU64::new(0),
+    exit_forwards_tcp: AtomicU64::new(0),
+    exit_forwards_udp: AtomicU64::new(0),
+    exit_forwards_other: AtomicU64::new(0),
+    transport_send_failures: AtomicU64::new(0),
+    inbound_polls_received: AtomicU64::new(0),
+    ip_hop_packets_total: AtomicU64::new(0),
+    ip_hop_packets_icmp: AtomicU64::new(0),
+    ip_hop_packets_tcp: AtomicU64::new(0),
+    ip_hop_packets_udp: AtomicU64::new(0),
 };
 
 /// Discard reason classes. Deliberately coarse: a finer taxonomy would begin to
@@ -61,6 +133,51 @@ pub enum DiscardReason {
     Epoch,
     Auth,
     Malformed,
+}
+
+/// Handshake message classes. Coarse by design (mirrors `DiscardReason`) — this
+/// distinguishes *protocol generation*, not individual peers or circuits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeKind {
+    /// V3 WireCell CREATE (spec/handshake.md).
+    V3,
+    /// Legacy classical (`MSG_HANDSHAKE`, 0x01).
+    Classical,
+    /// Legacy classical with circuit-id hint (`MSG_HANDSHAKE_WITH_CID`, 0x04).
+    ClassicalWithCid,
+    /// Legacy PQ hybrid, unauthenticated (`MSG_HANDSHAKE_PQ`, 0x30).
+    Pq,
+    /// Legacy PQ hybrid, authenticated (`MSG_HANDSHAKE_PQ_AUTH`, 0x31).
+    PqAuth,
+}
+
+/// Session/route lookup-miss classes. Coarse by design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMissKind {
+    /// No session for an inbound `MSG_CELL`.
+    Cell,
+    /// No session for an inbound `MSG_RELAY`.
+    Relay,
+    /// No sphinx_route for an inbound `MSG_SPHINX_REPLY`.
+    SphinxReply,
+}
+
+/// Exit-hop traffic classes. Coarse by design — never the destination itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitTrafficKind {
+    Icmp,
+    Tcp,
+    Udp,
+    Other,
+}
+
+/// IP-hop traffic classes. Coarse by design — never the source or destination
+/// address, and never the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpHopTrafficKind {
+    Icmp,
+    Tcp,
+    Udp,
 }
 
 /// Record a backward relay reply. Takes no arguments — by construction it cannot
@@ -86,6 +203,107 @@ pub fn event_discard(reason: DiscardReason) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Record a forward-direction relay/reply send. Forward-direction counterpart to
+/// `event_backward_relay_reply`. Takes no arguments — cannot record source or
+/// destination.
+#[inline]
+pub fn event_forward_relay() {
+    COUNTERS.forward_relays.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a successful handshake, by protocol generation only. Cannot record which
+/// peer, on which circuit.
+#[inline]
+pub fn event_handshake_ok(kind: HandshakeKind) {
+    let c = match kind {
+        HandshakeKind::V3 => &COUNTERS.handshake_ok_v3,
+        HandshakeKind::Classical => &COUNTERS.handshake_ok_classical,
+        HandshakeKind::ClassicalWithCid => &COUNTERS.handshake_ok_classical_with_cid,
+        HandshakeKind::Pq => &COUNTERS.handshake_ok_pq,
+        HandshakeKind::PqAuth => &COUNTERS.handshake_ok_pq_auth,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a failed handshake, by protocol generation only.
+#[inline]
+pub fn event_handshake_failed(kind: HandshakeKind) {
+    let c = match kind {
+        HandshakeKind::V3 => &COUNTERS.handshake_failed_v3,
+        HandshakeKind::Classical => &COUNTERS.handshake_failed_classical,
+        HandshakeKind::ClassicalWithCid => &COUNTERS.handshake_failed_classical_with_cid,
+        HandshakeKind::Pq => &COUNTERS.handshake_failed_pq,
+        HandshakeKind::PqAuth => &COUNTERS.handshake_failed_pq_auth,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a session/route lookup miss, by kind only — never the peer or circuit
+/// that was missing.
+#[inline]
+pub fn event_session_miss(kind: SessionMissKind) {
+    COUNTERS.session_misses_total.fetch_add(1, Ordering::Relaxed);
+    let c = match kind {
+        SessionMissKind::Cell => &COUNTERS.session_misses_cell,
+        SessionMissKind::Relay => &COUNTERS.session_misses_relay,
+        SessionMissKind::SphinxReply => &COUNTERS.session_misses_sphinx_reply,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record that a forwarding route/circuit-table entry was installed. Takes no
+/// arguments — cannot record the source or destination that were correlated.
+#[inline]
+pub fn event_route_installed() {
+    COUNTERS.routes_installed.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record exit-hop traffic forwarded, by transport-protocol kind only — never the
+/// destination address or the payload.
+#[inline]
+pub fn event_exit_forward(kind: ExitTrafficKind) {
+    COUNTERS.exit_forwards_total.fetch_add(1, Ordering::Relaxed);
+    let c = match kind {
+        ExitTrafficKind::Icmp => &COUNTERS.exit_forwards_icmp,
+        ExitTrafficKind::Tcp => &COUNTERS.exit_forwards_tcp,
+        ExitTrafficKind::Udp => &COUNTERS.exit_forwards_udp,
+        ExitTrafficKind::Other => &COUNTERS.exit_forwards_other,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record a failed send on the underlying transport socket. Takes no arguments —
+/// cannot record the destination that was being sent to.
+#[inline]
+pub fn event_transport_send_failed() {
+    COUNTERS
+        .transport_send_failures
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record that a packet was received on the client's inbound circuit-polling loop.
+/// Takes no arguments — cannot record the peer, the byte count, or any payload byte.
+#[inline]
+pub fn event_inbound_poll_received() {
+    COUNTERS
+        .inbound_polls_received
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record an IP packet crossing a TUN/circuit hop boundary, by transport
+/// protocol only — never the source address, destination address, or byte
+/// count of an individual packet.
+#[inline]
+pub fn event_ip_hop_packet(kind: IpHopTrafficKind) {
+    COUNTERS.ip_hop_packets_total.fetch_add(1, Ordering::Relaxed);
+    let c = match kind {
+        IpHopTrafficKind::Icmp => &COUNTERS.ip_hop_packets_icmp,
+        IpHopTrafficKind::Tcp => &COUNTERS.ip_hop_packets_tcp,
+        IpHopTrafficKind::Udp => &COUNTERS.ip_hop_packets_udp,
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Snapshot of the counters, for the loopback-bound metrics endpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ObsSnapshot {
@@ -95,6 +313,33 @@ pub struct ObsSnapshot {
     pub discards_epoch: u64,
     pub discards_auth: u64,
     pub discards_malformed: u64,
+    pub forward_relays: u64,
+    pub handshake_ok_v3: u64,
+    pub handshake_ok_classical: u64,
+    pub handshake_ok_classical_with_cid: u64,
+    pub handshake_ok_pq: u64,
+    pub handshake_ok_pq_auth: u64,
+    pub handshake_failed_v3: u64,
+    pub handshake_failed_classical: u64,
+    pub handshake_failed_classical_with_cid: u64,
+    pub handshake_failed_pq: u64,
+    pub handshake_failed_pq_auth: u64,
+    pub session_misses_total: u64,
+    pub session_misses_cell: u64,
+    pub session_misses_relay: u64,
+    pub session_misses_sphinx_reply: u64,
+    pub routes_installed: u64,
+    pub exit_forwards_total: u64,
+    pub exit_forwards_icmp: u64,
+    pub exit_forwards_tcp: u64,
+    pub exit_forwards_udp: u64,
+    pub exit_forwards_other: u64,
+    pub transport_send_failures: u64,
+    pub inbound_polls_received: u64,
+    pub ip_hop_packets_total: u64,
+    pub ip_hop_packets_icmp: u64,
+    pub ip_hop_packets_tcp: u64,
+    pub ip_hop_packets_udp: u64,
 }
 
 /// Read the current counter values.
@@ -106,6 +351,37 @@ pub fn snapshot() -> ObsSnapshot {
         discards_epoch: COUNTERS.discards_epoch.load(Ordering::Relaxed),
         discards_auth: COUNTERS.discards_auth.load(Ordering::Relaxed),
         discards_malformed: COUNTERS.discards_malformed.load(Ordering::Relaxed),
+        forward_relays: COUNTERS.forward_relays.load(Ordering::Relaxed),
+        handshake_ok_v3: COUNTERS.handshake_ok_v3.load(Ordering::Relaxed),
+        handshake_ok_classical: COUNTERS.handshake_ok_classical.load(Ordering::Relaxed),
+        handshake_ok_classical_with_cid: COUNTERS
+            .handshake_ok_classical_with_cid
+            .load(Ordering::Relaxed),
+        handshake_ok_pq: COUNTERS.handshake_ok_pq.load(Ordering::Relaxed),
+        handshake_ok_pq_auth: COUNTERS.handshake_ok_pq_auth.load(Ordering::Relaxed),
+        handshake_failed_v3: COUNTERS.handshake_failed_v3.load(Ordering::Relaxed),
+        handshake_failed_classical: COUNTERS.handshake_failed_classical.load(Ordering::Relaxed),
+        handshake_failed_classical_with_cid: COUNTERS
+            .handshake_failed_classical_with_cid
+            .load(Ordering::Relaxed),
+        handshake_failed_pq: COUNTERS.handshake_failed_pq.load(Ordering::Relaxed),
+        handshake_failed_pq_auth: COUNTERS.handshake_failed_pq_auth.load(Ordering::Relaxed),
+        session_misses_total: COUNTERS.session_misses_total.load(Ordering::Relaxed),
+        session_misses_cell: COUNTERS.session_misses_cell.load(Ordering::Relaxed),
+        session_misses_relay: COUNTERS.session_misses_relay.load(Ordering::Relaxed),
+        session_misses_sphinx_reply: COUNTERS.session_misses_sphinx_reply.load(Ordering::Relaxed),
+        routes_installed: COUNTERS.routes_installed.load(Ordering::Relaxed),
+        exit_forwards_total: COUNTERS.exit_forwards_total.load(Ordering::Relaxed),
+        exit_forwards_icmp: COUNTERS.exit_forwards_icmp.load(Ordering::Relaxed),
+        exit_forwards_tcp: COUNTERS.exit_forwards_tcp.load(Ordering::Relaxed),
+        exit_forwards_udp: COUNTERS.exit_forwards_udp.load(Ordering::Relaxed),
+        exit_forwards_other: COUNTERS.exit_forwards_other.load(Ordering::Relaxed),
+        transport_send_failures: COUNTERS.transport_send_failures.load(Ordering::Relaxed),
+        inbound_polls_received: COUNTERS.inbound_polls_received.load(Ordering::Relaxed),
+        ip_hop_packets_total: COUNTERS.ip_hop_packets_total.load(Ordering::Relaxed),
+        ip_hop_packets_icmp: COUNTERS.ip_hop_packets_icmp.load(Ordering::Relaxed),
+        ip_hop_packets_tcp: COUNTERS.ip_hop_packets_tcp.load(Ordering::Relaxed),
+        ip_hop_packets_udp: COUNTERS.ip_hop_packets_udp.load(Ordering::Relaxed),
     }
 }
 
@@ -133,6 +409,104 @@ pub fn render_prometheus() -> String {
         out.push_str(&format!(
             "zp_discards_by_reason{{reason=\"{}\"}} {}\n",
             reason, v
+        ));
+    }
+    out.push_str("# HELP zp_forward_relays_total Forward-direction relays/replies sent.\n");
+    out.push_str("# TYPE zp_forward_relays_total counter\n");
+    out.push_str(&format!("zp_forward_relays_total {}\n", s.forward_relays));
+    out.push_str("# HELP zp_handshakes_ok_total Successful handshakes by protocol generation.\n");
+    out.push_str("# TYPE zp_handshakes_ok_total counter\n");
+    for (kind, v) in [
+        ("v3", s.handshake_ok_v3),
+        ("classical", s.handshake_ok_classical),
+        ("classical_hinted", s.handshake_ok_classical_with_cid),
+        ("pq", s.handshake_ok_pq),
+        ("pq_auth", s.handshake_ok_pq_auth),
+    ] {
+        out.push_str(&format!(
+            "zp_handshakes_ok_total{{kind=\"{}\"}} {}\n",
+            kind, v
+        ));
+    }
+    out.push_str("# HELP zp_handshakes_failed_total Failed handshakes by protocol generation.\n");
+    out.push_str("# TYPE zp_handshakes_failed_total counter\n");
+    for (kind, v) in [
+        ("v3", s.handshake_failed_v3),
+        ("classical", s.handshake_failed_classical),
+        ("classical_hinted", s.handshake_failed_classical_with_cid),
+        ("pq", s.handshake_failed_pq),
+        ("pq_auth", s.handshake_failed_pq_auth),
+    ] {
+        out.push_str(&format!(
+            "zp_handshakes_failed_total{{kind=\"{}\"}} {}\n",
+            kind, v
+        ));
+    }
+    out.push_str("# HELP zp_session_misses_total Session/route lookup misses, all kinds.\n");
+    out.push_str("# TYPE zp_session_misses_total counter\n");
+    out.push_str(&format!(
+        "zp_session_misses_total {}\n",
+        s.session_misses_total
+    ));
+    for (kind, v) in [
+        ("cell", s.session_misses_cell),
+        ("relay", s.session_misses_relay),
+        ("sphinx_reply", s.session_misses_sphinx_reply),
+    ] {
+        out.push_str(&format!(
+            "zp_session_misses_by_kind{{kind=\"{}\"}} {}\n",
+            kind, v
+        ));
+    }
+    out.push_str("# HELP zp_routes_installed_total Forwarding route table entries installed.\n");
+    out.push_str("# TYPE zp_routes_installed_total counter\n");
+    out.push_str(&format!(
+        "zp_routes_installed_total {}\n",
+        s.routes_installed
+    ));
+    out.push_str("# HELP zp_exit_forwards_total Exit-hop traffic forwarded, all kinds.\n");
+    out.push_str("# TYPE zp_exit_forwards_total counter\n");
+    out.push_str(&format!(
+        "zp_exit_forwards_total {}\n",
+        s.exit_forwards_total
+    ));
+    for (kind, v) in [
+        ("icmp", s.exit_forwards_icmp),
+        ("tcp", s.exit_forwards_tcp),
+        ("udp", s.exit_forwards_udp),
+        ("other", s.exit_forwards_other),
+    ] {
+        out.push_str(&format!(
+            "zp_exit_forwards_by_kind{{kind=\"{}\"}} {}\n",
+            kind, v
+        ));
+    }
+    out.push_str("# HELP zp_transport_send_failures_total Failed sends on the transport socket.\n");
+    out.push_str("# TYPE zp_transport_send_failures_total counter\n");
+    out.push_str(&format!(
+        "zp_transport_send_failures_total {}\n",
+        s.transport_send_failures
+    ));
+    out.push_str("# HELP zp_inbound_polls_received_total Packets received on the client inbound poll loop.\n");
+    out.push_str("# TYPE zp_inbound_polls_received_total counter\n");
+    out.push_str(&format!(
+        "zp_inbound_polls_received_total {}\n",
+        s.inbound_polls_received
+    ));
+    out.push_str("# HELP zp_ip_hop_packets_total IP packets crossing a TUN/relay hop, all kinds.\n");
+    out.push_str("# TYPE zp_ip_hop_packets_total counter\n");
+    out.push_str(&format!(
+        "zp_ip_hop_packets_total {}\n",
+        s.ip_hop_packets_total
+    ));
+    for (kind, v) in [
+        ("icmp", s.ip_hop_packets_icmp),
+        ("tcp", s.ip_hop_packets_tcp),
+        ("udp", s.ip_hop_packets_udp),
+    ] {
+        out.push_str(&format!(
+            "zp_ip_hop_packets_by_kind{{kind=\"{}\"}} {}\n",
+            kind, v
         ));
     }
     out
@@ -166,6 +540,15 @@ mod tests {
     #[test]
     fn prometheus_output_carries_no_prohibited_label() {
         event_backward_relay_reply();
+        event_forward_relay();
+        event_handshake_ok(HandshakeKind::PqAuth);
+        event_handshake_failed(HandshakeKind::V3);
+        event_session_miss(SessionMissKind::Relay);
+        event_route_installed();
+        event_exit_forward(ExitTrafficKind::Tcp);
+        event_transport_send_failed();
+        event_inbound_poll_received();
+        event_ip_hop_packet(IpHopTrafficKind::Tcp);
         let out = render_prometheus();
         for forbidden in ["peer", "circuit", "cid", "destination", "addr", "upstream"] {
             assert!(
@@ -174,5 +557,88 @@ mod tests {
                 forbidden
             );
         }
+    }
+
+    // ── SEC-DOWNGRADE-02 (privacy log leakage remediation) ──────────────────
+
+    #[test]
+    fn forward_relay_event_takes_no_identifier() {
+        let before = snapshot().forward_relays;
+        event_forward_relay();
+        assert_eq!(snapshot().forward_relays, before + 1);
+    }
+
+    #[test]
+    fn handshake_outcomes_are_counted_separately_by_kind() {
+        let before = snapshot();
+        event_handshake_ok(HandshakeKind::V3);
+        event_handshake_ok(HandshakeKind::PqAuth);
+        event_handshake_failed(HandshakeKind::Classical);
+        let after = snapshot();
+        assert_eq!(after.handshake_ok_v3, before.handshake_ok_v3 + 1);
+        assert_eq!(after.handshake_ok_pq_auth, before.handshake_ok_pq_auth + 1);
+        assert_eq!(
+            after.handshake_failed_classical,
+            before.handshake_failed_classical + 1
+        );
+        // Kinds not touched must not move.
+        assert_eq!(after.handshake_ok_classical, before.handshake_ok_classical);
+        assert_eq!(after.handshake_failed_v3, before.handshake_failed_v3);
+    }
+
+    #[test]
+    fn session_miss_events_are_counted_by_kind_and_total() {
+        let before = snapshot();
+        event_session_miss(SessionMissKind::Cell);
+        event_session_miss(SessionMissKind::Relay);
+        event_session_miss(SessionMissKind::Relay);
+        let after = snapshot();
+        assert_eq!(after.session_misses_total, before.session_misses_total + 3);
+        assert_eq!(after.session_misses_cell, before.session_misses_cell + 1);
+        assert_eq!(after.session_misses_relay, before.session_misses_relay + 2);
+    }
+
+    #[test]
+    fn route_installed_event_takes_no_identifier() {
+        let before = snapshot().routes_installed;
+        event_route_installed();
+        assert_eq!(snapshot().routes_installed, before + 1);
+    }
+
+    #[test]
+    fn exit_forward_events_are_counted_by_kind_and_total() {
+        let before = snapshot();
+        event_exit_forward(ExitTrafficKind::Icmp);
+        event_exit_forward(ExitTrafficKind::Tcp);
+        let after = snapshot();
+        assert_eq!(after.exit_forwards_total, before.exit_forwards_total + 2);
+        assert_eq!(after.exit_forwards_icmp, before.exit_forwards_icmp + 1);
+        assert_eq!(after.exit_forwards_tcp, before.exit_forwards_tcp + 1);
+    }
+
+    #[test]
+    fn transport_send_failure_event_takes_no_identifier() {
+        let before = snapshot().transport_send_failures;
+        event_transport_send_failed();
+        assert_eq!(snapshot().transport_send_failures, before + 1);
+    }
+
+    #[test]
+    fn inbound_poll_received_event_takes_no_identifier() {
+        let before = snapshot().inbound_polls_received;
+        event_inbound_poll_received();
+        assert_eq!(snapshot().inbound_polls_received, before + 1);
+    }
+
+    #[test]
+    fn ip_hop_packet_events_are_counted_by_kind_and_total() {
+        let before = snapshot();
+        event_ip_hop_packet(IpHopTrafficKind::Icmp);
+        event_ip_hop_packet(IpHopTrafficKind::Tcp);
+        event_ip_hop_packet(IpHopTrafficKind::Tcp);
+        let after = snapshot();
+        assert_eq!(after.ip_hop_packets_total, before.ip_hop_packets_total + 3);
+        assert_eq!(after.ip_hop_packets_icmp, before.ip_hop_packets_icmp + 1);
+        assert_eq!(after.ip_hop_packets_tcp, before.ip_hop_packets_tcp + 2);
     }
 }

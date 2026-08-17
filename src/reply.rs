@@ -24,23 +24,9 @@ pub(crate) async fn forward(
     bind: &str,
     morph: bool,
 ) {
-    eprintln!(
-        "[{}] [TRACE][forward] dest={} len={} type=0x{:02x}",
-        bind,
-        dest,
-        data.len(),
-        data.first().copied().unwrap_or(0)
-    );
     // Wrap in TLS AppData record framing when morphing is active
     let data = if morph {
-        let wrapped = crate::morphing::record_wrap(&data);
-        eprintln!(
-            "[DIAG][forward] TLS record_wrap applied: raw_len={} → wrapped_len={} dest={}",
-            data.len(),
-            wrapped.len(),
-            dest
-        );
-        wrapped
+        crate::morphing::record_wrap(&data)
     } else {
         data
     };
@@ -75,8 +61,8 @@ pub(crate) async fn forward(
             flush_mix_queue(mix_queue, socket).await;
         }
     } else {
-        socket.send_to(&data, dest).await.unwrap_or_else(|e| {
-            eprintln!("[{}] send error → {}: {}", bind, dest, e);
+        socket.send_to(&data, dest).await.unwrap_or_else(|_e| {
+            crate::obs::event_transport_send_failed();
             0
         });
     }

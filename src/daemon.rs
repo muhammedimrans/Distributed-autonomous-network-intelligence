@@ -2467,12 +2467,6 @@ async fn start_vpn(
                             && crate::ip_pkt::ip_protocol(&ip_pkt) == 1;
                         let is_icmpv6 = crate::ip_pkt::is_ipv6(&ip_pkt)
                             && crate::ip_pkt::ip_protocol(&ip_pkt) == 58;
-                        if is_icmp || is_icmpv6 {
-                            if let Some(dst) = crate::ip_pkt::dst_ip(&ip_pkt) {
-                                eprintln!("[daemon→circuit] ICMP {} bytes dst={}",
-                                    ip_pkt.len(), dst);
-                            }
-                        }
 
                         let c = core.read().await;
                         // Round-robin across ALL circuits including circuit[0].
@@ -2487,14 +2481,6 @@ async fn start_vpn(
                         let circ = c.get(sphinx_idx);
                         let first_addr = circ.path.hops[0].address;
 
-                        if is_icmp || is_icmpv6 {
-                            eprintln!("[daemon→circuit] ICMP using circuit[{}] path={} first_hop={}",
-                                sphinx_idx,
-                                circ.path.hops.iter().map(|h| h.address.to_string())
-                                    .collect::<Vec<_>>().join("→"),
-                                first_addr);
-                        }
-
                         // ── Zero Protocol V3 Forward Data Path ──────────────────────────────
                         if circ.is_v3_ready() {
                             if let Some(v3_sess) = circ.v3_sessions() {
@@ -2505,12 +2491,6 @@ async fn start_vpn(
                                     Ok(cell) => {
                                         let cell_bytes = cell.serialize();
                                         crate::tun::log_ip_packet("[daemon→v3]", &ip_pkt);
-                                        if is_icmp || is_icmpv6 {
-                                            eprintln!(
-                                                "[daemon→circuit] ICMP V3 WireCell built OK (1320 bytes, seq={}) → sending to {}",
-                                                seq, first_addr
-                                            );
-                                        }
                                         if let Some(ref tw) = circ.tls_write {
                                             let data_clone = cell_bytes.to_vec();
                                             let tw_clone = tw.clone();
@@ -2526,9 +2506,9 @@ async fn start_vpn(
                                         }
                                         continue;
                                     }
-                                    Err(e) => {
+                                    Err(_e) => {
                                         // FAIL CLOSED: V3 forward cell build failure MUST NOT fall back to legacy
-                                        eprintln!("[daemon] V3 forward cell build FAILED circuit[{}] — {:?}", sphinx_idx, e);
+                                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                                         continue;
                                     }
                                 }
@@ -2540,21 +2520,9 @@ async fn start_vpn(
                         if (level as u8) >= 3 { // L3/L4 use Sphinx
                             // Build Sphinx packet — embed return address in last 18 bytes
                             let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                            if is_icmp || is_icmpv6 {
-                                eprintln!("[daemon→circuit] ICMP Sphinx hops: {:?}",
-                                    hops.iter().map(|(a,k)| format!("{} (key={}…)", a, &k[..8.min(k.len())]))
-                                        .collect::<Vec<_>>());
-                            }
                             let mut sphinx_payload = padded.clone();
                             sphinx_payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
                             if let Some((sp, exit_k_reply)) = crate::sphinx::build_sphinx_packet_with_exit_key(&hops, &sphinx_payload) {
-                                if is_icmp || is_icmpv6 {
-                                    eprintln!("[DIAG][sphinx-out] build_sphinx_packet_with_exit_key OK \
-                                        circuit[{}] k_reply={:02x}{:02x}{:02x}{:02x}…",
-                                        sphinx_idx,
-                                        exit_k_reply[0], exit_k_reply[1],
-                                        exit_k_reply[2], exit_k_reply[3]);
-                                }
                                 // Store k_reply so the inbound path can verify the reply MAC.
                                 {
                                     let mut win = circ.sphinx_reply_keys.lock().unwrap();
@@ -2574,10 +2542,6 @@ async fn start_vpn(
                                 let mut out = vec![crate::packet::MSG_SPHINX];
                                 out.extend_from_slice(&sp.serialize());
                                 crate::tun::log_ip_packet("[daemon→sphinx]", &ip_pkt);
-                                if is_icmp || is_icmpv6 {
-                                    eprintln!("[daemon→circuit] ICMP Sphinx built OK ({} bytes) → sending to {}",
-                                        out.len(), first_addr);
-                                }
                                 if let Some(ref tw) = circ.tls_write {
                                     let data_clone = out.clone();
                                     let tw_clone   = tw.clone();
@@ -2590,11 +2554,7 @@ async fn start_vpn(
                                     let _ = circ.socket.send_to(&out, first_addr).await;
                                 }
                             } else {
-                                eprintln!("[daemon] Sphinx build FAILED circuit[{}] — path keys invalid? hops={}",
-                                    sphinx_idx,
-                                    circ.path.hops.iter().map(|h| format!("{}(key={}…)",
-                                        h.address, &h.public_key[..h.public_key.len().min(8)]))
-                                        .collect::<Vec<_>>().join("→"));
+                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                                 // Classical fallback: only valid when all hops are real cloud nodes
                                 // with established sessions. For localhost-fallback paths this will
                                 // also fail silently — DO NOT silently drop, at least log it.
@@ -2605,7 +2565,6 @@ async fn start_vpn(
                                 let cell  = crypto::encrypt_cell_with_nonce(
                                     &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
                                 );
-                                eprintln!("[daemon] Classical fallback → sending to {}", first_addr);
                                 // BUG FIX: store relay_reply_key so inbound task can verify
                                 // MSG_SPHINX_REPLY MAC on classical-path replies.
                                 // The exit derives the same key from session.circuit_key;
@@ -2799,9 +2758,8 @@ async fn start_vpn(
                 'poll: for (cidx, sock) in sockets.iter().enumerate() {
                     let mut tmp = [0u8; 65536];
                     match sock.try_recv_from(&mut tmp) {
-                        Ok((n, from_addr)) => {
-                            eprintln!("[DIAG][inbound] circuit[{}] received {} bytes from {} first={:#02x}",
-                                cidx, n, from_addr, tmp[0]);
+                        Ok((n, _from_addr)) => {
+                            crate::obs::event_inbound_poll_received();
                             recv_result = Some((tmp[..n].to_vec(), cidx));
                             break 'poll;
                         }
@@ -2850,26 +2808,12 @@ async fn start_vpn(
                     && raw_owned.len() >= 3
                     && raw_owned[1] == 0x03
                     && (raw_owned[2] == 0x01 || raw_owned[2] == 0x03);
-                eprintln!(
-                    "[DIAG][inbound] pre-unwrap: len={} is_tls={} first={:#02x}",
-                    raw_owned.len(),
-                    is_tls,
-                    tls_first
-                );
                 let unwrapped_buf: Vec<u8> = if is_tls {
                     // Try strict 0x0303 unwrap first, then fall back to morphing unwrap (0x0301).
                     let inner = crate::transport::tls_unwrap(&raw_owned)
                         .or_else(|| crate::morphing::record_unwrap(&raw_owned));
                     match inner {
-                        Some(inner) => {
-                            eprintln!(
-                                "[DIAG][inbound] TLS unwrap OK: {} → {} bytes, first={:#02x}",
-                                raw_owned.len(),
-                                inner.len(),
-                                inner.first().copied().unwrap_or(0)
-                            );
-                            inner
-                        }
+                        Some(inner) => inner,
                         None => {
                             // Don't drop — treat as raw (belt-and-suspenders for future formats)
                             eprintln!("[DIAG][inbound] TLS unwrap FAILED — using raw bytes");
@@ -2921,7 +2865,7 @@ async fn start_vpn(
                                 if let Some(v3_sess) = circ.v3_sessions() {
                                     let guard_hdr_key = &v3_sess[0].hdr;
                                     if !crate::wire_cell::verify_header_mac(guard_hdr_key, &cell.transport, &cell.routing) {
-                                        eprintln!("[daemon→v3] Header MAC verification FAILED for return cell (seq={})", cell.routing.sequence);
+                                        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                                         continue;
                                     }
 
@@ -2930,10 +2874,6 @@ async fn start_vpn(
                                             if crate::ip_pkt::is_ip_packet(&ip_pkt) {
                                                 br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
                                                 crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
-                                                eprintln!(
-                                                    "[daemon→v3] V3 return packet recovered: {} bytes (seq={}) → injecting into TUN",
-                                                    ip_pkt.len(), cell.routing.sequence
-                                                );
                                                 if inject_tx.send(ip_pkt).await.is_err() {
                                                     eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
                                                 }
@@ -2972,17 +2912,8 @@ async fn start_vpn(
                     // W2-01: verify the 32-byte BLAKE2b MAC appended by the exit node before
                     // injecting into the TUN. Unauthenticated replies are dropped silently.
                     let msg_len = raw.len();
-                    eprintln!(
-                        "[DIAG][sphinx-in] MSG_SPHINX_REPLY arrived: {} bytes recv_cidx={} \
-                         first_raw={:#04x}",
-                        msg_len, recv_cidx, raw.get(1).copied().unwrap_or(0)
-                    );
                     let authenticated = if msg_len < crate::packet::REPLY_MSG_MIN_LEN {
-                        eprintln!(
-                            "[inbound] MSG_SPHINX_REPLY too short ({} < {}) — dropped",
-                            msg_len,
-                            crate::packet::REPLY_MSG_MIN_LEN
-                        );
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                         false
                     } else {
                         let body = &raw[1..msg_len - crate::packet::REPLY_MAC_LEN];
@@ -2992,31 +2923,12 @@ async fn start_vpn(
                         // external port, so replies from any circuit can arrive on
                         // any socket. k_reply was pushed to sphinx_idx's window at
                         // send time, which may differ from recv_cidx here.
-                        let window_sizes: Vec<usize> = reply_key_windows
-                            .iter()
-                            .map(|w| w.lock().unwrap().len())
-                            .collect();
-                        eprintln!(
-                            "[DIAG][sphinx-in] MAC search: {} windows, sizes={:?} \
-                             mac={:02x}{:02x}{:02x}{:02x}…",
-                            window_sizes.len(),
-                            window_sizes,
-                            mac.get(0).copied().unwrap_or(0),
-                            mac.get(1).copied().unwrap_or(0),
-                            mac.get(2).copied().unwrap_or(0),
-                            mac.get(3).copied().unwrap_or(0),
-                        );
                         let ok = reply_key_windows.iter().any(|win_arc| {
                             let win = win_arc.lock().unwrap();
                             win.iter().any(|k| crate::sphinx::verify_reply_mac(k, body, mac))
                         });
-                        if ok {
-                            eprintln!(
-                                "[DIAG][sphinx-in] MAC verification OK body={} bytes",
-                                body.len()
-                            );
-                        } else {
-                            eprintln!("[inbound] MSG_SPHINX_REPLY MAC verification FAILED — possible replay or tamper, dropped");
+                        if !ok {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                         }
                         ok
                     };
@@ -3034,28 +2946,12 @@ async fn start_vpn(
                         // still-padded reply_body — silent discard, same as unpad_cell None.
                         if real_len > 0 && real_len <= reply_body.len().saturating_sub(2) {
                             let unpadded = reply_body[2..2 + real_len].to_vec();
-                            eprintln!("[DIAG][inbound] MSG_SPHINX_REPLY: body={} real_len={} unpadded={} is_ip={} first={:#02x}",
-                            reply_body.len(), real_len, unpadded.len(),
-                            crate::ip_pkt::is_ip_packet(&unpadded), unpadded.first().copied().unwrap_or(0));
-                            let is_icmp_reply = unpadded.len() > 9 && unpadded[9] == 1; // proto=1
                             if crate::ip_pkt::is_ip_packet(&unpadded) {
                                 br.fetch_add(unpadded.len() as u64, Ordering::Relaxed);
                                 crate::ip_pkt::log_ip_packet("[sphinx→tun]", &unpadded);
-                                eprintln!(
-                                    "[DIAG][inbound] injecting {} bytes into TUN",
-                                    unpadded.len()
-                                );
-                                if inject_tx.send(unpadded).await.is_err() {
-                                    eprintln!("[DIAG][inbound] TUN inject FAILED — inject_tx receiver closed");
-                                } else {
-                                    eprintln!("[DIAG][inbound] TUN inject sent OK");
-                                }
-                                let _ = is_icmp_reply;
+                                let _ = inject_tx.send(unpadded).await;
                             } else {
-                                eprintln!(
-                                    "[DIAG][inbound] MSG_SPHINX_REPLY not IP — first={:#04x}",
-                                    raw[1]
-                                );
+                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                             }
                         }
                     } // end authenticated block
@@ -3124,8 +3020,7 @@ async fn start_vpn(
                         ctrl.evict_stale();
                         if let Some(rtt) = ctrl.on_pong(seq, sent_ms) {
                             println!(
-                                "[congestion] pong seq={} rtt={:.1}ms srtt={:.1}ms cwnd={}",
-                                seq,
+                                "[congestion] pong rtt={:.1}ms srtt={:.1}ms cwnd={}",
                                 rtt,
                                 ctrl.srtt_ms(),
                                 ctrl.cwnd()
@@ -3141,11 +3036,7 @@ async fn start_vpn(
                         crate::ip_pkt::log_ip_packet("[circuit→tun]", &unpadded);
                         let _ = inject_tx.send(unpadded).await;
                     } else if !ip_pkt.is_empty() {
-                        eprintln!(
-                            "[daemon inbound] not IP after unpad: first={:#x} len={}",
-                            ip_pkt[0],
-                            ip_pkt.len()
-                        );
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                     }
                 }
             }
