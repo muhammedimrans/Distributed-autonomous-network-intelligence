@@ -43,6 +43,7 @@ pub mod packet;
 pub mod pq_kdf;
 pub mod release_manager;
 pub mod release_signing;
+pub mod relay_publish;
 pub mod rendezvous;
 pub mod rendezvous_circuit;
 pub mod replay;

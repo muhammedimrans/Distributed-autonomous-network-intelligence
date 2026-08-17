@@ -107,6 +107,7 @@ mod node_ops;
 mod operational_monitor;
 mod release_manager;
 mod release_signing;
+mod relay_publish;
 mod rendezvous;
 mod rendezvous_circuit;
 
