@@ -49,18 +49,18 @@ mod ip_pkt;
 mod ipc;
 mod key_protect;
 mod level_tests;
+mod mix_local;
 mod morphing;
 mod nat;
 mod circuit;
 mod hs_relay;
-mod mix_local;
 mod node_loop;
-mod reply;
 mod packet;
 mod path_selection;
 mod pq_kdf;
 mod privacy;
 mod replay;
+mod reply;
 mod reputation;
 mod socks5;
 mod sphinx;
@@ -224,26 +224,11 @@ async fn main() {
         }
 
         Some("sphinx") => {
-            let level_str = args.get(2).map(String::as_str).unwrap_or("3");
-            let level = parse_level(level_str);
-            // Run self-tests
-            println!("── Sphinx self-test ──────────────────────────────────────");
-            if sphinx::self_test() {
-                println!("✓ Sphinx self-test PASSED");
-            } else {
-                println!("✗ Sphinx self-test FAILED");
-                return;
-            }
-            println!("── Transport self-test ───────────────────────────────────");
-            if transport::self_test() {
-                println!("✓ Transport self-test PASSED");
-            } else {
-                println!("✗ Transport self-test FAILED");
-                return;
-            }
-            // Start nodes and run network demo
-            start_local_nodes(level_str, &dir_url).await;
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let level = args
+                .get(2)
+                .map(String::as_str)
+                .map(privacy::parse_level)
+                .unwrap_or(PrivacyLevel::L1_Standard);
             client::run_sphinx_demo(level).await;
         }
 

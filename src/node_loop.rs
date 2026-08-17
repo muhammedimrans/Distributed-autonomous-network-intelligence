@@ -35,7 +35,7 @@ use crate::circuit::{CircuitState, ReplyRoute};
 use crate::hs_relay::{handle_relay_payload, HsNodeState};
 use crate::mix_local::{flush_mix_queue, QueueEntry};
 use crate::reply::{forward, send_reply};
-
+use rand::Rng;
 
 // ---------------------------------------------------------------------------
 // run_node
@@ -2345,195 +2345,69 @@ pub async fn run_node_typed_with_monitor(
 
         // ── MSG_SPHINX ────────────────────────────────────────────────────
         if msg_type == packet::MSG_SPHINX {
-            eprintln!("[{}] MSG_SPHINX rx from={} len={}", bind, from, len);
-            let sphinx_bytes = &buf[1..len];
-            let sp = match crate::sphinx::SphinxPacket::deserialize(sphinx_bytes) {
-                Some(p) => p,
-                None => {
-                    eprintln!(
-                        "[{}] Bad MSG_SPHINX from {} — deserialize failed (len={})",
-                        bind,
-                        from,
-                        sphinx_bytes.len()
-                    );
-                    continue;
-                }
-            };
-
-            // Process: use our X25519 node key
-            let node_sk_bytes: [u8; 32] = node_sk;
-            let result = crate::sphinx::process_sphinx_packet(&sp, &node_sk_bytes);
-            eprintln!(
-                "[{}] Sphinx process result: {} from={}",
-                bind,
-                match &result {
-                    crate::sphinx::SphinxProcessResult::Forward { next_hop, .. } =>
-                        format!("Forward(next_hop={})", next_hop),
-                    crate::sphinx::SphinxProcessResult::Exit { .. } => "Exit".to_string(),
-                    crate::sphinx::SphinxProcessResult::Invalid => "Invalid".to_string(),
-                },
-                from
-            );
-
-            match result {
-                crate::sphinx::SphinxProcessResult::Forward {
-                    next_hop,
-                    packet: next_sp,
-                    k_reply,
-                } => {
-                    let next_addr: std::net::SocketAddr = match next_hop.parse() {
-                        Ok(a) => a,
-                        Err(_) => {
-                            eprintln!("[{}] Sphinx: bad next_hop addr: {}", bind, next_hop);
-                            continue;
+            let sp_bytes = &buf[1..len];
+            if let Some(packet) = crate::sphinx::SphinxPacket::deserialize(sp_bytes) {
+                let res = crate::sphinx::process_sphinx_packet(&packet, &sk);
+                match res {
+                    crate::sphinx::SphinxProcessResult::Forward {
+                        next_hop,
+                        packet: next_packet,
+                        k_reply,
+                    } => {
+                        if let Ok(dest) = next_hop.parse::<SocketAddr>() {
+                            sphinx_routes.insert(
+                                dest,
+                                ReplyRoute {
+                                    upstream: from,
+                                    k_reply,
+                                },
+                            );
+                            let mut out = vec![packet::MSG_SPHINX];
+                            out.extend_from_slice(&next_packet.serialize());
+                            crate::reply::forward(
+                                &socket,
+                                &mut mix_queue,
+                                &mix_policy,
+                                out,
+                                dest,
+                                &bind,
+                                morph_enabled,
+                            )
+                            .await;
                         }
-                    };
-                    // Record reverse route with per-hop k_reply for MSG_SPHINX_REPLY relay.
-                    sphinx_routes.insert(
-                        next_addr,
-                        ReplyRoute {
-                            upstream: from,
-                            k_reply,
-                        },
-                    );
-                    eprintln!(
-                        "[{}] sphinx_routes insert: next_addr={} from={} (routes_len={})",
-                        bind,
-                        next_addr,
-                        from,
-                        sphinx_routes.len()
-                    );
-                    let mut out = vec![packet::MSG_SPHINX];
-                    out.extend_from_slice(&next_sp.serialize());
-                    forward(
-                        &socket,
-                        &mut mix_queue,
-                        &policy,
-                        out,
-                        next_addr,
-                        bind,
-                        morph_enabled,
-                    )
-                    .await;
-                    println!("[{}] ✦ Sphinx forward → {}", bind, next_hop);
-                    node_metrics
-                        .relay_cells_forwarded
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                crate::sphinx::SphinxProcessResult::Exit {
-                    payload,
-                    k_reply: exit_k_reply,
-                } => {
-                    // Exit node: unpad the IP packet. Fail closed on bad pad (F-011):
-                    // silent discard — do not forward still-padded bytes to IP/exit handling.
-                    let Some(ip_pkt) = crate::packet::unpad_cell(&payload) else {
-                        continue;
-                    };
-                    node_metrics
-                        .relay_cells_forwarded
-                        .fetch_add(1, Ordering::Relaxed);
-
-                    // Build an authenticated MSG_SPHINX_REPLY: [0x08][padded_1024B][mac_32B]
-                    let send_reply = |reply: Vec<u8>| {
-                        let body = crate::packet::pad_to_cell(&reply);
-                        let mac = crate::sphinx::compute_reply_mac(&exit_k_reply, &body);
-                        let mut out = vec![crate::packet::MSG_SPHINX_REPLY];
-                        out.extend_from_slice(&body);
-                        out.extend_from_slice(&mac);
-                        out
-                    };
-
-                    let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(&ip_pkt);
-
-                    // Always relay reply back to `from` (upstream mix node) so it
-                    // travels exit→mix2→mix1→guard→client through sphinx_routes.
-                    // Direct STUN-address delivery fails on symmetric NAT (e.g. Jio)
-                    // because the reply arrives from a different source IP than the
-                    // guard, so the NAT has no mapping for it.  The guard→client leg
-                    // always works because the client opened a NAT mapping to the guard.
-                    let reply_dest = from;
-                    eprintln!(
-                        "[{}] Sphinx EXIT: upstream_from={} reply_dest={}",
-                        bind, from, reply_dest
-                    );
-
-                    if is_icmp_echo {
-                        println!(
-                            "[{}] ✦ Sphinx EXIT — ICMP Echo {} bytes → replying directly to {}",
-                            bind,
-                            ip_pkt.len(),
-                            reply_dest
-                        );
-                        eprintln!(
-                            "[DIAG][exit] ICMP reply_dest={} upstream_from={}",
-                            reply_dest, from
-                        );
-                        if let Some(reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
-                            // Send MSG_SPHINX_REPLY directly to the client's STUN address —
-                            // no mix queue, no TLS morphing.  The reply travels node→client
-                            // directly; the Jio NAT mapping is already open from outbound traffic.
-                            let out = send_reply(reply);
-                            eprintln!(
-                                "[DIAG][exit] send_to MSG_SPHINX_REPLY {} bytes → {}",
-                                out.len(),
-                                reply_dest
-                            );
-                            let _ = socket.send_to(&out, reply_dest).await;
-                            eprintln!("[DIAG][exit] send_to returned");
-                        } else {
-                            eprintln!(
-                                "[DIAG][exit] build_icmp_echo_reply() returned None — dropped"
-                            );
-                        }
-                    } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                        let protocol = crate::ip_pkt::ip_protocol(&ip_pkt);
-                        if protocol == 6 || protocol == 17 {
-                            println!(
-                                "[{}] ✦ Sphinx EXIT — {} bytes {} → forwarding to {}",
-                                bind,
-                                ip_pkt.len(),
-                                if protocol == 6 { "TCP" } else { "UDP" },
-                                crate::ip_pkt::dst_ip(&ip_pkt)
-                                    .map(|ip| ip.to_string())
-                                    .unwrap_or_default()
-                            );
-                            let synthetic_cid = reply_dest.port() as u32;
-                            let _ = forwarder
-                                .forward_packet(
-                                    &ip_pkt,
-                                    reply_dest,
-                                    synthetic_cid,
-                                    fwd_reply_tx.clone(),
-                                    exit_k_reply,
-                                )
-                                .await;
-                        } else {
-                            // Other IPv4 (not TCP/UDP/ICMP) — echo back directly
-                            println!(
-                                "[{}] ✦ Sphinx EXIT — {} bytes IPv4 proto={} → {}",
-                                bind,
-                                ip_pkt.len(),
-                                protocol,
-                                reply_dest
-                            );
-                            let out = send_reply(ip_pkt);
-                            let _ = socket.send_to(&out, reply_dest).await;
-                        }
-                    } else {
-                        let text = String::from_utf8_lossy(&ip_pkt);
-                        println!(
-                            "[{}] ✦ Sphinx EXIT — {} bytes: {:?}",
-                            bind,
-                            ip_pkt.len(),
-                            text
-                        );
                     }
-                }
-                crate::sphinx::SphinxProcessResult::Invalid => {
-                    eprintln!(
-                        "[{}] Sphinx MAC verification FAILED from {} — possible MitM",
-                        bind, from
-                    );
+                    crate::sphinx::SphinxProcessResult::Exit { payload, k_reply } => {
+                        let ip_pkt = crate::packet::unpad_cell(&payload);
+                        if !ip_pkt.is_empty() {
+                            let relay_reply_key = k_reply;
+                            if crate::ip_pkt::is_icmp_echo_request(ip_pkt) {
+                                if let Some(reply_pkt) =
+                                    crate::ip_pkt::build_icmp_echo_reply(ip_pkt)
+                                {
+                                    let body = crate::packet::pad_to_cell(&reply_pkt);
+                                    let mac =
+                                        crate::sphinx::compute_reply_mac(&relay_reply_key, &body);
+                                    let mut out = vec![crate::packet::MSG_SPHINX_REPLY];
+                                    out.extend_from_slice(&body);
+                                    out.extend_from_slice(&mac);
+                                    let _ = socket.send_to(&out, from).await;
+                                }
+                            } else if crate::ip_pkt::is_ip_packet(ip_pkt) {
+                                let _ = forwarder
+                                    .forward_packet(
+                                        ip_pkt,
+                                        from,
+                                        0,
+                                        fwd_reply_tx.clone(),
+                                        relay_reply_key,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    crate::sphinx::SphinxProcessResult::Invalid => {
+                        eprintln!("[{}] Invalid Sphinx packet from {}", bind, from);
+                    }
                 }
             }
             continue;

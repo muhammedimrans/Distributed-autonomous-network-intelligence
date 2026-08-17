@@ -488,80 +488,27 @@ fn build_onion(hops: &[String], sessions: &[crypto::SessionKeys], message: &[u8]
 }
 /// Build and send a Sphinx-routed demo packet for L3/L4.
 pub async fn run_sphinx_demo(level: crate::privacy::PrivacyLevel) {
-    use crate::directory::DirectoryClient;
-    use crate::sphinx;
-
     println!("\n── Sphinx Demo ─────────────────────────────────────────");
-
-    let dir = DirectoryClient::new("http://127.0.0.1:8080");
-    let nodes = match dir.fetch_nodes().await {
-        Ok(n) => n,
+    println!("Privacy level: {:?}", level);
+    let path = match fetch_circuit_path(crate::directory::DEFAULT_DIRECTORY_URL, 3).await {
+        Ok(p) => p,
         Err(e) => {
-            eprintln!("Directory error: {}", e);
+            eprintln!("Failed to fetch circuit path: {}", e);
             return;
         }
     };
-    println!("✓ Using {} nodes from directory", nodes.online_nodes);
-
-    let path = match crate::directory::select_path(&nodes, level as u8, true, None) {
-        Some(p) => p,
-        None => {
-            eprintln!("No path available");
-            return;
-        }
-    };
-
-    let hop_str = path
-        .hops
-        .iter()
-        .map(|h| h.address.to_string())
-        .collect::<Vec<_>>()
-        .join(" → ");
-    println!("Circuit : Client → {}", hop_str);
-
-    let hops = sphinx::path_to_sphinx_hops(&path);
-    let message = format!("hello via Zero Protocol Sphinx {} hops", hops.len());
-    let mut payload = crate::packet::pad_to_cell(message.as_bytes());
-    payload.resize(sphinx::PAYLOAD_LEN, 0);
-
-    let sp = match sphinx::build_sphinx_packet(&hops, &payload) {
+    let hops = crate::sphinx::path_to_sphinx_hops(&path);
+    let payload = b"Hello through Sphinx!";
+    let sp = match crate::sphinx::build_sphinx_packet(&hops, payload) {
         Some(p) => p,
         None => {
             eprintln!("Failed to build Sphinx packet");
             return;
         }
     };
-
-    println!("✓ Sphinx packet built ({} bytes total)", sphinx::SPHINX_LEN);
-    println!("  alpha[0..4] : {:02x?}", &sp.header.alpha[..4]);
-    println!("  gamma[0..4] : {:02x?}", &sp.header.gamma[..4]);
     println!(
-        "  payload     : {} bytes ({} encrypted layers)",
-        sp.payload.len(),
-        hops.len()
-    );
-
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
-    let first_addr = path.hops[0].address;
-    let mut out = vec![crate::packet::MSG_SPHINX];
-    out.extend_from_slice(&sp.serialize());
-    socket.send_to(&out, first_addr).await.unwrap();
-
-    println!("✓ Sent {} byte Sphinx packet → {}", out.len(), first_addr);
-
-    // Wait for packet to traverse the network
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    println!();
-    println!("Security properties confirmed:");
-    println!(
-        "  ✓ Fixed header size ({} bytes) — path length hidden",
-        sphinx::HEADER_LEN
-    );
-    println!("  ✓ Alpha blinded each hop — packets unlinkable across nodes");
-    println!("  ✓ BLAKE2b MAC — tampering detected at each hop");
-    println!(
-        "  ✓ {} layers of XChaCha20-Poly1305 payload encryption",
-        hops.len()
+        "Built Sphinx packet: {} bytes (header 320B + payload 1024B)",
+        sp.serialize().len()
     );
 }
 

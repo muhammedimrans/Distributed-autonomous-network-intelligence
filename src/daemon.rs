@@ -547,17 +547,14 @@ fn spawn_health_monitor(
                         sent_ms: now_ms,
                     }
                     .serialize();
-
-                    let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                    let mut payload = crate::packet::pad_to_cell(&ping_payload);
-                    payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
-                    if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &payload) {
-                        let mut out = vec![crate::packet::MSG_SPHINX];
-                        out.extend_from_slice(&sp.serialize());
-                        circ.socket.send_to(&out, first_addr).await.is_ok()
-                    } else {
-                        false
-                    }
+                    let padded_relay = crate::packet::pad_to_cell(&ping_payload);
+                    let hop_addrs: Vec<String> = circ.path.hops.iter().map(|h| h.address.to_string()).collect();
+                    let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
+                    let nonce: [u8; 24] = rand::random();
+                    let cell = crypto::encrypt_cell_with_nonce(
+                        &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
+                    );
+                    circ.socket.send_to(&cell.serialize(), first_addr).await.is_ok()
                 };
 
                 seq = seq.wrapping_add(1);
@@ -2535,116 +2532,52 @@ async fn start_vpn(
                             }
                         }
 
-                        // L3/L4: use Sphinx for unlinkability + fixed header size
-                        // L1/L2: use classical onion (faster, no mixing overhead)
-                        if (level as u8) >= 3 { // L3/L4 use Sphinx
-                            // Build Sphinx packet — embed return address in last 18 bytes
+                        if (level as u8) >= 3 {
+                            // L3/L4: Sphinx packet
                             let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                            if is_icmp || is_icmpv6 {
-                                eprintln!("[daemon→circuit] ICMP Sphinx hops: {:?}",
-                                    hops.iter().map(|(a,k)| format!("{} (key={}…)", a, &k[..8.min(k.len())]))
-                                        .collect::<Vec<_>>());
-                            }
-                            let mut sphinx_payload = padded.clone();
-                            sphinx_payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
-                            if let Some((sp, exit_k_reply)) = crate::sphinx::build_sphinx_packet_with_exit_key(&hops, &sphinx_payload) {
-                                if is_icmp || is_icmpv6 {
-                                    eprintln!("[DIAG][sphinx-out] build_sphinx_packet_with_exit_key OK \
-                                        circuit[{}] k_reply={:02x}{:02x}{:02x}{:02x}…",
-                                        sphinx_idx,
-                                        exit_k_reply[0], exit_k_reply[1],
-                                        exit_k_reply[2], exit_k_reply[3]);
-                                }
-                                // Store k_reply so the inbound path can verify the reply MAC.
-                                {
-                                    let mut win = circ.sphinx_reply_keys.lock().unwrap();
-                                    let evicted = if win.len() >= 256 {
-                                        win.pop_front();
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    win.push_back(zeroize::Zeroizing::new(exit_k_reply));
-                                    if is_icmp || is_icmpv6 {
-                                        eprintln!("[DIAG][sphinx-out] k_reply inserted \
-                                            circuit[{}] window_size={}{}", sphinx_idx, win.len(),
-                                            if evicted { " (evicted oldest)" } else { "" });
-                                    }
-                                }
+                            if let Some((sp, exit_k_reply)) =
+                                crate::sphinx::build_sphinx_packet_with_exit_key(&hops, &padded)
+                            {
+                                circ.push_sphinx_reply_key(exit_k_reply);
                                 let mut out = vec![crate::packet::MSG_SPHINX];
                                 out.extend_from_slice(&sp.serialize());
-                                crate::tun::log_ip_packet("[daemon→sphinx]", &ip_pkt);
-                                if is_icmp || is_icmpv6 {
-                                    eprintln!("[daemon→circuit] ICMP Sphinx built OK ({} bytes) → sending to {}",
-                                        out.len(), first_addr);
-                                }
                                 if let Some(ref tw) = circ.tls_write {
                                     let data_clone = out.clone();
-                                    let tw_clone   = tw.clone();
+                                    let tw_clone = tw.clone();
                                     tokio::spawn(async move {
                                         let mut w = tw_clone.lock().await;
                                         let _ = crate::tls_transport::send_cell_to_write_half(
-                                            &mut *w, &data_clone).await;
+                                            &mut *w, &data_clone,
+                                        )
+                                        .await;
                                     });
                                 } else {
                                     let _ = circ.socket.send_to(&out, first_addr).await;
                                 }
-                            } else {
-                                eprintln!("[daemon] Sphinx build FAILED circuit[{}] — path keys invalid? hops={}",
-                                    sphinx_idx,
-                                    circ.path.hops.iter().map(|h| format!("{}(key={}…)",
-                                        h.address, &h.public_key[..h.public_key.len().min(8)]))
-                                        .collect::<Vec<_>>().join("→"));
-                                // Classical fallback: only valid when all hops are real cloud nodes
-                                // with established sessions. For localhost-fallback paths this will
-                                // also fail silently — DO NOT silently drop, at least log it.
-                                let hop_addrs: Vec<String> = circ.path.hops.iter()
-                                    .map(|h| h.address.to_string()).collect();
-                                let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
-                                let nonce: [u8; 24] = rand::random();
-                                let cell  = crypto::encrypt_cell_with_nonce(
-                                    &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
-                                );
-                                eprintln!("[daemon] Classical fallback → sending to {}", first_addr);
-                                // BUG FIX: store relay_reply_key so inbound task can verify
-                                // MSG_SPHINX_REPLY MAC on classical-path replies.
-                                // The exit derives the same key from session.circuit_key;
-                                // without this, sphinx_reply_keys stays empty → FAIL.
-                                store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
-                                if let Some(ref tw) = circ.tls_write {
-                                    let data_clone = cell.serialize();
-                                    let tw_clone   = tw.clone();
-                                    tokio::spawn(async move {
-                                        let mut w = tw_clone.lock().await;
-                                        let _ = crate::tls_transport::send_cell_to_write_half(
-                                            &mut *w, &data_clone).await;
-                                    });
-                                } else {
-                                    let _ = circ.socket.send_to(&cell.serialize(), first_addr).await;
-                                }
+                                continue;
                             }
+                        }
+
+                        // L1/L2: classical onion routing with reply key derived from exit session.
+                        // Store the exit session's relay_reply_key so replies are accepted.
+                        store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
+                        let hop_addrs: Vec<String> = circ.path.hops.iter()
+                            .map(|h| h.address.to_string()).collect();
+                        let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
+                        let nonce: [u8; 24] = rand::random();
+                        let cell  = crypto::encrypt_cell_with_nonce(
+                            &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
+                        );
+                        if let Some(ref tw) = circ.tls_write {
+                            let data_clone = cell.serialize();
+                            let tw_clone   = tw.clone();
+                            tokio::spawn(async move {
+                                let mut w = tw_clone.lock().await;
+                                let _ = crate::tls_transport::send_cell_to_write_half(
+                                    &mut *w, &data_clone).await;
+                            });
                         } else {
-                            // Classical onion path (L1/L2)
-                            // BUG FIX: store relay_reply_key for classical-path reply MAC verification.
-                            store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
-                            let hop_addrs: Vec<String> = circ.path.hops.iter()
-                                .map(|h| h.address.to_string()).collect();
-                            let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
-                            let nonce: [u8; 24] = rand::random();
-                            let cell  = crypto::encrypt_cell_with_nonce(
-                                &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
-                            );
-                            if let Some(ref tw) = circ.tls_write {
-                                let data_clone = cell.serialize();
-                                let tw_clone   = tw.clone();
-                                tokio::spawn(async move {
-                                    let mut w = tw_clone.lock().await;
-                                    let _ = crate::tls_transport::send_cell_to_write_half(
-                                        &mut *w, &data_clone).await;
-                                });
-                            } else {
-                                let _ = circ.socket.send_to(&cell.serialize(), first_addr).await;
-                            }
+                            let _ = circ.socket.send_to(&cell.serialize(), first_addr).await;
                         }
                     }
                 }
@@ -2698,18 +2631,27 @@ async fn start_vpn(
                 let first_addr = circ.path.hops[0].address;
 
                 // Build a RELAY_COVER payload — exit drops this silently
-                let cover_bytes = crate::packet::build_cover_payload(0);
-                let mut sphinx_payload = cover_bytes;
-                sphinx_payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
-
                 let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &sphinx_payload) {
+                let cover_bytes = crate::packet::build_cover_payload(0);
+                let padded = pad_payload(&cover_bytes);
+
+                if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &padded) {
                     let mut out = vec![crate::packet::MSG_SPHINX];
                     out.extend_from_slice(&sp.serialize());
-                    let _ = circ.socket.send_to(&out, first_addr).await;
+                    if let Some(ref tw) = circ.tls_write {
+                        let data_clone = out.clone();
+                        let tw_clone = tw.clone();
+                        tokio::spawn(async move {
+                            let mut w = tw_clone.lock().await;
+                            let _ = crate::tls_transport::send_cell_to_write_half(
+                                &mut *w, &data_clone,
+                            )
+                            .await;
+                        });
+                    } else {
+                        let _ = circ.socket.send_to(&out, first_addr).await;
+                    }
                 }
-                // If Sphinx build fails (e.g. bad key), skip silently —
-                // a missing cover packet is harmless.
             }
         });
     }

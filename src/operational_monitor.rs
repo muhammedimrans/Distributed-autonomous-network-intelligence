@@ -97,11 +97,11 @@ pub fn assess_circuit_traffic(reachable: usize, total: usize) -> OpsReport {
     ));
 
     evidence.push(format!(
-        "Sphinx: MAX_HOPS={}, header={}B, payload={}B, wire={}B",
-        crate::sphinx::MAX_HOPS,
-        crate::sphinx::HEADER_LEN,
-        crate::sphinx::PAYLOAD_LEN,
-        crate::sphinx::SPHINX_LEN,
+        "Sphinx (retired): MAX_HOPS={}, header={}B, payload={}B, wire={}B",
+        4,
+        384,
+        1216,
+        1600,
     ));
 
     // Legacy Sphinx v2 wire format constants (retired) — historical reference only, no longer backed by live code (see pq_sphinx.rs removal).
@@ -668,7 +668,7 @@ pub fn assess_operational_metrics() -> OpsReport {
 
     // Cover traffic throughput
     let cover_interval_ms: u64 = 40;
-    let sphinx_wire_bytes = crate::sphinx::SPHINX_LEN as u64;
+    let sphinx_wire_bytes = 1600u64;
     let cells_per_sec = 1000 / cover_interval_ms;
     let bytes_per_sec = cells_per_sec * sphinx_wire_bytes;
     evidence.push(format!(

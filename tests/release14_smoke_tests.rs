@@ -12,7 +12,6 @@ use zero_protocol::{
         rollback_available, run_doctor, update_available, CheckStatus, DoctorCheck,
     },
     reputation::ReputationStore,
-    sphinx::PAYLOAD_LEN,
 };
 
 // ── R14-1: Node Installation ──────────────────────────────────────────────────
