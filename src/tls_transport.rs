@@ -18,7 +18,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::transport::{
     TransportConn, TransportError, TransportId, TransportListener, ZeroTransport,
 };
-use crate::wire_cell::CELL_SIZE;
+use crate::wire_cell::CELL_TOTAL_LEN;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -27,7 +27,7 @@ pub const TLS_ALPN_H2: &[u8] = b"h2";
 pub const TLS_ALPN_HTTP11: &[u8] = b"http/1.1";
 
 /// Length prefix for fixed-size 1320 B cell framing over stream.
-pub const STREAM_FRAME_LEN: usize = CELL_SIZE; // 1320
+pub const STREAM_FRAME_LEN: usize = CELL_TOTAL_LEN; // 1320
 
 /// Minimal HTTP/2 / HTTP 1.1 Decoy Web Response served to active probers.
 pub const ACTIVE_PROBE_DECOY_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
@@ -327,8 +327,8 @@ pub struct TlsConn {
 
 #[async_trait::async_trait]
 impl TransportConn for TlsConn {
-    async fn send_cell(&mut self, cell: &[u8; CELL_SIZE]) -> Result<(), TransportError> {
-        let len_bytes = (CELL_SIZE as u16).to_be_bytes();
+    async fn send_cell(&mut self, cell: &[u8; CELL_TOTAL_LEN]) -> Result<(), TransportError> {
+        let len_bytes = (CELL_TOTAL_LEN as u16).to_be_bytes();
         match &mut self.stream {
             TlsStreamWrapper::Client(s) => {
                 s.write_all(&len_bytes).await?;
@@ -344,7 +344,7 @@ impl TransportConn for TlsConn {
         Ok(())
     }
 
-    async fn recv_cell(&mut self) -> Result<[u8; CELL_SIZE], TransportError> {
+    async fn recv_cell(&mut self) -> Result<[u8; CELL_TOTAL_LEN], TransportError> {
         let mut len_buf = [0u8; 2];
         match &mut self.stream {
             TlsStreamWrapper::Client(s) => {
@@ -356,7 +356,7 @@ impl TransportConn for TlsConn {
         }
 
         let len = u16::from_be_bytes(len_buf) as usize;
-        if len != CELL_SIZE {
+        if len != CELL_TOTAL_LEN {
             // Check for HTTP probe attempt (e.g. "GE" of "GET / HTTP/1.1")
             if &len_buf == b"GE" || &len_buf == b"PO" {
                 if let TlsStreamWrapper::Server(s) = &mut self.stream {
@@ -367,11 +367,11 @@ impl TransportConn for TlsConn {
             }
             return Err(TransportError::FramingMismatch {
                 got: len,
-                expected: CELL_SIZE,
+                expected: CELL_TOTAL_LEN,
             });
         }
 
-        let mut cell = [0u8; CELL_SIZE];
+        let mut cell = [0u8; CELL_TOTAL_LEN];
         match &mut self.stream {
             TlsStreamWrapper::Client(s) => {
                 s.read_exact(&mut cell).await?;

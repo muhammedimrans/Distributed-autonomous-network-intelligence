@@ -11,13 +11,13 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 
 use crate::kdf::{hkdf_expand, hkdf_extract_raw};
-use crate::wire_cell::{WireError, CELL_SIZE};
+use crate::wire_cell::{WireError, CELL_TOTAL_LEN};
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
 /// Minimum OBFS frame length (8 B Nonce + 1320 B Cell = 1328 B).
 pub const OBFS_NONCE_LEN: usize = 8;
-pub const OBFS_MIN_FRAME_LEN: usize = OBFS_NONCE_LEN + CELL_SIZE; // 1328
+pub const OBFS_MIN_FRAME_LEN: usize = OBFS_NONCE_LEN + CELL_TOTAL_LEN; // 1328
 pub const OBFS_MAX_PADDING: usize = 64;
 pub const OBFS_MAX_FRAME_LEN: usize = OBFS_MIN_FRAME_LEN + OBFS_MAX_PADDING; // 1392
 
@@ -154,10 +154,10 @@ impl From<WireError> for TransportError {
 #[async_trait::async_trait]
 pub trait TransportConn: Send + Sync {
     /// Send an exact 1320-byte cell across the link.
-    async fn send_cell(&mut self, cell: &[u8; CELL_SIZE]) -> Result<(), TransportError>;
+    async fn send_cell(&mut self, cell: &[u8; CELL_TOTAL_LEN]) -> Result<(), TransportError>;
 
     /// Receive an exact 1320-byte cell from the link.
-    async fn recv_cell(&mut self) -> Result<[u8; CELL_SIZE], TransportError>;
+    async fn recv_cell(&mut self) -> Result<[u8; CELL_TOTAL_LEN], TransportError>;
 
     /// Graceful teardown.
     async fn close(&mut self) -> Result<(), TransportError>;
@@ -258,28 +258,28 @@ pub struct RawUdpConn {
 
 #[async_trait::async_trait]
 impl TransportConn for RawUdpConn {
-    async fn send_cell(&mut self, cell: &[u8; CELL_SIZE]) -> Result<(), TransportError> {
+    async fn send_cell(&mut self, cell: &[u8; CELL_TOTAL_LEN]) -> Result<(), TransportError> {
         let sent = self.socket.send(cell).await?;
-        if sent != CELL_SIZE {
+        if sent != CELL_TOTAL_LEN {
             return Err(TransportError::FramingMismatch {
                 got: sent,
-                expected: CELL_SIZE,
+                expected: CELL_TOTAL_LEN,
             });
         }
         Ok(())
     }
 
-    async fn recv_cell(&mut self) -> Result<[u8; CELL_SIZE], TransportError> {
-        let mut buf = [0u8; CELL_SIZE + 64];
+    async fn recv_cell(&mut self) -> Result<[u8; CELL_TOTAL_LEN], TransportError> {
+        let mut buf = [0u8; CELL_TOTAL_LEN + 64];
         let len = self.socket.recv(&mut buf).await?;
-        if len != CELL_SIZE {
+        if len != CELL_TOTAL_LEN {
             return Err(TransportError::FramingMismatch {
                 got: len,
-                expected: CELL_SIZE,
+                expected: CELL_TOTAL_LEN,
             });
         }
-        let mut cell = [0u8; CELL_SIZE];
-        cell.copy_from_slice(&buf[..CELL_SIZE]);
+        let mut cell = [0u8; CELL_TOTAL_LEN];
+        cell.copy_from_slice(&buf[..CELL_TOTAL_LEN]);
         Ok(cell)
     }
 
@@ -335,7 +335,7 @@ impl ObfsTransport {
 
     /// Wrap a 1320-byte cell into an obfuscated frame with optional padding (0..64 bytes).
     pub fn wrap_cell(
-        cell: &[u8; CELL_SIZE],
+        cell: &[u8; CELL_TOTAL_LEN],
         node_secret: &[u8; 32],
         session_nonce: &[u8; OBFS_NONCE_LEN],
         padding_len: usize,
@@ -350,15 +350,15 @@ impl ObfsTransport {
         iv[..OBFS_NONCE_LEN].copy_from_slice(session_nonce);
 
         let capped_padding = padding_len.min(OBFS_MAX_PADDING);
-        let total_len = OBFS_NONCE_LEN + CELL_SIZE + capped_padding;
+        let total_len = OBFS_NONCE_LEN + CELL_TOTAL_LEN + capped_padding;
         let mut out = vec![0u8; total_len];
 
         // Frame: [ 8 B Nonce || 1320 B Cell || Padding ]
         out[..OBFS_NONCE_LEN].copy_from_slice(session_nonce);
-        out[OBFS_NONCE_LEN..OBFS_NONCE_LEN + CELL_SIZE].copy_from_slice(cell);
+        out[OBFS_NONCE_LEN..OBFS_NONCE_LEN + CELL_TOTAL_LEN].copy_from_slice(cell);
 
         if capped_padding > 0 {
-            rand::thread_rng().fill_bytes(&mut out[OBFS_NONCE_LEN + CELL_SIZE..]);
+            rand::thread_rng().fill_bytes(&mut out[OBFS_NONCE_LEN + CELL_TOTAL_LEN..]);
         }
 
         let mut cipher = XChaCha20::new_from_slices(&mask_key, &iv)
@@ -372,7 +372,7 @@ impl ObfsTransport {
     pub fn unwrap_frame(
         frame: &[u8],
         node_secret: &[u8; 32],
-    ) -> Result<[u8; CELL_SIZE], TransportError> {
+    ) -> Result<[u8; CELL_TOTAL_LEN], TransportError> {
         use chacha20::cipher::{KeyIvInit, StreamCipher};
         use chacha20::XChaCha20;
 
@@ -395,8 +395,8 @@ impl ObfsTransport {
             .expect("valid key/iv length for XChaCha20");
         cipher.apply_keystream(&mut scrambled);
 
-        let mut cell = [0u8; CELL_SIZE];
-        cell.copy_from_slice(&scrambled[..CELL_SIZE]);
+        let mut cell = [0u8; CELL_TOTAL_LEN];
+        cell.copy_from_slice(&scrambled[..CELL_TOTAL_LEN]);
         Ok(cell)
     }
 
@@ -464,7 +464,7 @@ pub struct ObfsConn {
 
 #[async_trait::async_trait]
 impl TransportConn for ObfsConn {
-    async fn send_cell(&mut self, cell: &[u8; CELL_SIZE]) -> Result<(), TransportError> {
+    async fn send_cell(&mut self, cell: &[u8; CELL_TOTAL_LEN]) -> Result<(), TransportError> {
         use rand::RngCore;
         let mut nonce = [0u8; OBFS_NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
@@ -474,7 +474,7 @@ impl TransportConn for ObfsConn {
         Ok(())
     }
 
-    async fn recv_cell(&mut self) -> Result<[u8; CELL_SIZE], TransportError> {
+    async fn recv_cell(&mut self) -> Result<[u8; CELL_TOTAL_LEN], TransportError> {
         let mut buf = [0u8; OBFS_MAX_FRAME_LEN + 128];
         let len = self.socket.recv(&mut buf).await?;
         ObfsTransport::unwrap_frame(&buf[..len], &self.node_secret)
@@ -781,12 +781,12 @@ mod tests {
     fn test_obfs_v3_roundtrip_exact_1320() {
         let node_secret = [0x55u8; 32];
         let session_nonce = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        let mut sample_cell = [0xAAu8; CELL_SIZE];
+        let mut sample_cell = [0xAAu8; CELL_TOTAL_LEN];
         sample_cell[0] = 0x30; // Version 3
         sample_cell[1] = 0x03; // Data cell
 
         let frame = ObfsTransport::wrap_cell(&sample_cell, &node_secret, &session_nonce, 16);
-        assert_eq!(frame.len(), OBFS_NONCE_LEN + CELL_SIZE + 16);
+        assert_eq!(frame.len(), OBFS_NONCE_LEN + CELL_TOTAL_LEN + 16);
 
         let unwrapped = ObfsTransport::unwrap_frame(&frame, &node_secret)
             .expect("OBFS v3 frame unwrap failed");
@@ -798,7 +798,7 @@ mod tests {
         // Repeated non-random cell payload
         let node_secret = [0x77u8; 32];
         let session_nonce = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let zero_cell = [0x00u8; CELL_SIZE];
+        let zero_cell = [0x00u8; CELL_TOTAL_LEN];
 
         let frame = ObfsTransport::wrap_cell(&zero_cell, &node_secret, &session_nonce, 32);
         let entropy = ObfsTransport::shannon_entropy(&frame);

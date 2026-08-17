@@ -22,7 +22,37 @@ pub struct BilateralReceipt {
     pub cells_received: u64,
     pub timestamp_epoch_sec: u64,
     /// 64-byte Ed25519 signature by reporter relay.
+    #[serde(with = "hex_sig64")]
     pub reporter_signature: [u8; 64],
+}
+
+/// Hex (de)serialization for a 64-byte array — serde's derive only covers
+/// arrays up to length 32 out of the box (same reason `credentials.rs`'s
+/// `hex_sig` module exists for its 256-byte field); this mirrors that
+/// established pattern for the 64-byte Ed25519 signature here.
+mod hex_sig64 {
+    use serde::{self, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&hex::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        let vec = hex::decode(s).map_err(serde::de::Error::custom)?;
+        if vec.len() != 64 {
+            return Err(serde::de::Error::custom("Expected 64 hex bytes for signature"));
+        }
+        let mut arr = [0u8; 64];
+        arr.copy_from_slice(&vec);
+        Ok(arr)
+    }
 }
 
 impl BilateralReceipt {
@@ -107,7 +137,7 @@ impl BilateralReceipt {
         hasher.update(&digest);
         let expected_hash = hasher.finalize();
 
-        self.reporter_signature[0..32] == expected_hash.as_slice()
+        &self.reporter_signature[0..32] == expected_hash.as_slice()
     }
 }
 

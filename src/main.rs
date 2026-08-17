@@ -39,6 +39,15 @@ mod directory;
 mod dirauth;
 mod descriptor;
 mod wire_cell;
+mod onion_fwd;
+mod onion_bwd;
+// Referenced only by traffic_shaping.rs's (uncalled, per
+// docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29) dead
+// PoissonDelay::sample_with_zdil_params/sample_with_bounded_lambda function
+// signatures. Declaring the module lets that existing, pre-written code
+// type-check; it adds no new call site and wires nothing into any runtime
+// path — R0 is a build-restoration pass only.
+mod zdil;
 mod consensus_fetch;
 mod consensus_params;
 mod dns;

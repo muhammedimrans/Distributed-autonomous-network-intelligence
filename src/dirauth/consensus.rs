@@ -540,6 +540,12 @@ pub fn aggregate(
         shared_random,
         revocations,
         network_attribution: out_network_attribution,
+        // Not computed/populated by this aggregation function (see
+        // docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29,
+        // Phase 1F) — R0 is a build-restoration pass only, and wiring ZDIL's
+        // Merkle knowledge root into consensus construction is explicitly
+        // out of scope. Preserves current (never-populated) behavior.
+        merkle_knowledge_root: None,
         signatures: vec![],
     })
 }

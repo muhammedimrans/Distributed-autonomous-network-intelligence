@@ -144,6 +144,7 @@ pub const SLIDING_BITMAP_BYTES: usize = SLIDING_WINDOW_BITS / 8;
 /// - `seq > H` → accept, advance `H`, clear-on-advance, mark `seq`.
 /// - `H − W < seq ≤ H` and unseen at `seq % W` → accept, mark seen.
 /// - otherwise → reject.
+#[derive(Clone)]
 pub struct SlidingReplayWindow {
     /// Highest accepted sequence. `None` before the first packet.
     h: Option<u64>,

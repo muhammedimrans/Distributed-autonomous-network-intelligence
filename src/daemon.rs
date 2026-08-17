@@ -3913,6 +3913,20 @@ async fn build_one_circuit(
         eprintln!("[TIMING][boc] +{}ms hop{} HS response received ({}ms round-trip)",
             t_boc.elapsed().as_millis(), i + 1, t_hop.elapsed().as_millis());
 
+        // SEC-DOWNGRADE-01: an authenticated 0x31 attempt MUST NOT accept a weaker
+        // response. Reject (hard failure, no session) rather than warn-and-continue
+        // if the response isn't exactly a well-formed 0x31 reply. No fallback to
+        // 0x30 or 0x01 for a connection that explicitly requested authentication.
+        if use_auth
+            && (buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH
+                || len != crate::packet::HS_AUTH_RESP_LEN)
+        {
+            return Err(format!(
+                "0x31 handshake downgrade rejected at hop {} (expected authenticated response, got type {:#04x} len {})",
+                i + 1, buf[0], len
+            ));
+        }
+
         let hop_label = format!("hop {}", i + 1);
         let (sess, server_pk_bytes, hop_cert_verified) = if buf[0]
             == crate::packet::MSG_HANDSHAKE_PQ_AUTH
@@ -4307,6 +4321,18 @@ async fn build_one_circuit_tls(
         let len = resp.len().min(buf.len());
         buf[..len].copy_from_slice(&resp[..len]);
 
+        // SEC-DOWNGRADE-01: see build_one_circuit — an authenticated 0x31 attempt
+        // MUST NOT accept a weaker response at the TLS guard hop either.
+        if use_auth
+            && (buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH
+                || len != crate::packet::HS_AUTH_RESP_LEN)
+        {
+            return Err(format!(
+                "0x31 handshake downgrade rejected at TLS guard (expected authenticated response, got type {:#04x} len {})",
+                buf[0], len
+            ));
+        }
+
         let (sess, guard_cert_verified) = if buf[0] == crate::packet::MSG_HANDSHAKE_PQ_AUTH
             && len == crate::packet::HS_AUTH_RESP_LEN
             && use_auth
@@ -4531,6 +4557,18 @@ async fn build_one_circuit_tls(
                 break n;
             }
         };
+
+        // SEC-DOWNGRADE-01: see build_one_circuit — an authenticated 0x31 attempt
+        // MUST NOT accept a weaker response for subsequent (post-guard) hops either.
+        if use_auth
+            && (buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH
+                || len != crate::packet::HS_AUTH_RESP_LEN)
+        {
+            return Err(format!(
+                "0x31 handshake downgrade rejected at hop {} (expected authenticated response, got type {:#04x} len {})",
+                i + 1, buf[0], len
+            ));
+        }
 
         let hop_label = format!("hop {}", i + 1);
         let (sess, hop_cert_verified) = if buf[0] == crate::packet::MSG_HANDSHAKE_PQ_AUTH

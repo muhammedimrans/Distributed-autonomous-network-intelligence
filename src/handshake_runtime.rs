@@ -35,7 +35,7 @@ use crate::wire_cell::{
 /// Derive a deterministic 32-byte relay fingerprint from the node's signing public key
 /// and X25519 public key if not explicitly configured from descriptor.
 pub fn derive_relay_fingerprint(signing_pub_hex: &str, node_pk: &[u8; 32]) -> [u8; 32] {
-    use blake2::{digest::VariableOutput, Blake2bVar};
+    use blake2::{digest::{Update, VariableOutput}, Blake2bVar};
     if let Ok(spk) = hex::decode(signing_pub_hex) {
         let mut h = Blake2bVar::new(32).expect("32 is valid output size for blake2b");
         h.update(&spk);

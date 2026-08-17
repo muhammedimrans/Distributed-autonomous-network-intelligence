@@ -15,6 +15,7 @@ pub mod handshake_engine;
 pub mod handshake_runtime;
 pub mod dht;
 pub mod directory;
+pub mod guard;
 pub mod hidden_service;
 pub mod hs_circuit;
 pub mod hs_client;

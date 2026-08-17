@@ -12,7 +12,7 @@ use tokio::net::UdpSocket;
 use crate::transport::{
     TransportConn, TransportError, TransportId, TransportListener, ZeroTransport,
 };
-use crate::wire_cell::CELL_SIZE;
+use crate::wire_cell::CELL_TOTAL_LEN;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -22,7 +22,7 @@ pub const QUIC_SHORT_HEADER_BYTE: u8 = 0x43;
 pub const QUIC_DATAGRAM_FRAME_TYPE: u8 = 0x30;
 /// Total QUIC Datagram framing overhead (1 B Header + 2 B Connection ID / Frame).
 pub const QUIC_OVERHEAD: usize = 3;
-pub const QUIC_FRAME_TOTAL: usize = QUIC_OVERHEAD + CELL_SIZE; // 1323
+pub const QUIC_FRAME_TOTAL: usize = QUIC_OVERHEAD + CELL_TOTAL_LEN; // 1323
 
 // ── QuicTransport ────────────────────────────────────────────────────────────
 
@@ -40,7 +40,7 @@ impl QuicTransport {
     }
 
     /// Encapsulate a 1320-byte cell into a QUIC datagram frame format.
-    pub fn encapsulate_datagram(cell: &[u8; CELL_SIZE]) -> [u8; QUIC_FRAME_TOTAL] {
+    pub fn encapsulate_datagram(cell: &[u8; CELL_TOTAL_LEN]) -> [u8; QUIC_FRAME_TOTAL] {
         let mut frame = [0u8; QUIC_FRAME_TOTAL];
         frame[0] = QUIC_SHORT_HEADER_BYTE;
         frame[1] = 0x01; // Connection ID short
@@ -50,7 +50,7 @@ impl QuicTransport {
     }
 
     /// Decapsulate a QUIC datagram frame back into a pristine 1320-byte cell.
-    pub fn decapsulate_datagram(frame: &[u8]) -> Result<[u8; CELL_SIZE], TransportError> {
+    pub fn decapsulate_datagram(frame: &[u8]) -> Result<[u8; CELL_TOTAL_LEN], TransportError> {
         if frame.len() != QUIC_FRAME_TOTAL {
             return Err(TransportError::FramingMismatch {
                 got: frame.len(),
@@ -60,7 +60,7 @@ impl QuicTransport {
         if frame[0] & 0x40 == 0 || frame[2] != QUIC_DATAGRAM_FRAME_TYPE {
             return Err(TransportError::Quic("invalid QUIC datagram header".into()));
         }
-        let mut cell = [0u8; CELL_SIZE];
+        let mut cell = [0u8; CELL_TOTAL_LEN];
         cell.copy_from_slice(&frame[QUIC_OVERHEAD..QUIC_FRAME_TOTAL]);
         Ok(cell)
     }
@@ -113,7 +113,7 @@ pub struct QuicConn {
 
 #[async_trait::async_trait]
 impl TransportConn for QuicConn {
-    async fn send_cell(&mut self, cell: &[u8; CELL_SIZE]) -> Result<(), TransportError> {
+    async fn send_cell(&mut self, cell: &[u8; CELL_TOTAL_LEN]) -> Result<(), TransportError> {
         let frame = QuicTransport::encapsulate_datagram(cell);
         let sent = self.socket.send(&frame).await?;
         if sent != QUIC_FRAME_TOTAL {
@@ -125,7 +125,7 @@ impl TransportConn for QuicConn {
         Ok(())
     }
 
-    async fn recv_cell(&mut self) -> Result<[u8; CELL_SIZE], TransportError> {
+    async fn recv_cell(&mut self) -> Result<[u8; CELL_TOTAL_LEN], TransportError> {
         let mut buf = [0u8; QUIC_FRAME_TOTAL + 64];
         let len = self.socket.recv(&mut buf).await?;
         QuicTransport::decapsulate_datagram(&buf[..len])
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn test_quic_datagram_roundtrip_1320() {
-        let mut sample_cell = [0xBBu8; CELL_SIZE];
+        let mut sample_cell = [0xBBu8; CELL_TOTAL_LEN];
         sample_cell[0] = 0x30;
         sample_cell[1] = 0x03;
 

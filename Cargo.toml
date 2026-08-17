@@ -29,10 +29,34 @@ dev-fixtures = []
 [dependencies]
 argon2 = "0.5"
 ml-kem           = "=0.3.0-pre"
+# ml-kem 0.3.0-pre (published) itself declares `kem = "0.3.0-pre.0"`. That
+# requirement's caret range also matches the later, API-incompatible stable
+# `kem 0.3.0` release, and since nothing else in this graph pins `kem`
+# directly, an unlocked resolve picks the newer, incompatible one (trait
+# shape changed: 0 vs 2 generic params, different Error/Decapsulate bounds).
+# Pin the exact pre-release `kem` version ml-kem-0.3.0-pre was actually
+# written against so the resolver can't drift onto the incompatible one.
+kem              = "=0.3.0-pre.0"
 ml-dsa           = { version = "0.1.1", features = ["zeroize"] }
 tokio            = { version = "1", features = ["full"] }
 rand             = "0.8"
 rand_distr       = "0.4"
+# Direct dep: several source files (hs_v3.rs, onion_bwd.rs, traffic_shaping.rs,
+# credentials.rs) `use rand_core::{OsRng, RngCore}` directly but it was never
+# declared, so those `use`s failed to resolve. Pinned to the 0.6 line to match
+# what `rand = "0.8"` itself already pulls in transitively (confirmed via
+# `cargo tree -i rand_core`) and the OsRng/fill_bytes call pattern already
+# used at each call site — not the newer, API-incompatible 0.10 line that
+# also appears transitively via the kem/crypto-common 0.2 chain.
+rand_core        = "0.6"
+# Direct dep: transport.rs/tls_transport.rs/quic_transport.rs already apply
+# `#[async_trait::async_trait]` at both trait definitions and impls (that's
+# what makes the traits object-safe / `dyn`-compatible), but the crate
+# itself was never added.
+async-trait      = "0.1"
+# Direct dep: hs_v3.rs uses `data_encoding::BASE32_NOPAD` for its onion
+# address encoding; the crate was never added.
+data-encoding    = "2"
 hex              = "0.4"
 ed25519-dalek    = { version = "2", features = ["rand_core"] }
 curve25519-dalek = "4"

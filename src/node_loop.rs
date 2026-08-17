@@ -1462,7 +1462,7 @@ pub async fn run_node_typed_with_monitor(
                             continue;
                         }
                         // 2. Sliding replay protection (spec §9.5)
-                        if sess.replay.check_and_update(cell.routing.sequence).is_err() {
+                        if !sess.replay.check_and_insert(cell.routing.sequence) {
                             eprintln!("[{}] ⚠ V3 Data cell replay detected (seq={}) from {} — dropping", bind, cell.routing.sequence, from);
                             continue;
                         }
@@ -1839,7 +1839,16 @@ pub async fn run_node_typed_with_monitor(
             // N-4: expected_node_id must match our own NodeID
             match &own_node_id {
                 None => {
-                    send_fallback_0x30!("no cert");
+                    // SEC-DOWNGRADE-01: a missing local certificate is a hard
+                    // failure for an authenticated (0x31) attempt, not a
+                    // reason to silently downgrade to an unauthenticated
+                    // (0x30-shaped) session. Discard, no response — matches
+                    // the expected_node_id-mismatch pattern immediately below.
+                    eprintln!(
+                        "[{}] 0x31 no certificate loaded — discard (no fallback) from {}",
+                        bind, from
+                    );
+                    continue;
                 }
                 Some(nid) if *nid != expected_id => {
                     eprintln!(
@@ -1864,7 +1873,14 @@ pub async fn run_node_typed_with_monitor(
                 .unwrap_or_default()
                 .as_secs();
             if now_ts > expiry_ts {
-                send_fallback_0x30!("cert expired");
+                // SEC-DOWNGRADE-01: same rationale as the missing-certificate
+                // branch above — an expired certificate is a hard failure for
+                // an authenticated attempt, never a silent downgrade.
+                eprintln!(
+                    "[{}] 0x31 certificate expired — discard (no fallback) from {}",
+                    bind, from
+                );
+                continue;
             }
 
             // Generate fresh ephemeral X25519 keypair for this handshake
