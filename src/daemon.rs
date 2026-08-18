@@ -509,6 +509,11 @@ fn spawn_health_monitor(
     // on circuit i. Health monitor compares against current time.
     last_pong_ms: Arc<Vec<std::sync::atomic::AtomicU64>>,
     state: Arc<tokio::sync::Mutex<DaemonState>>,
+    // C3-5/C3-6/C3-7 — when true, a rebuilt replacement circuit must be
+    // V3-only (select_path_require_v3 + build_one_circuit_v3) or the
+    // rebuild is skipped this cycle, exactly like the existing
+    // verification-failure branch below — never a legacy/TLS fallback.
+    require_v3: bool,
 ) {
     tokio::spawn(async move {
         let mut interval =
@@ -648,7 +653,42 @@ fn spawn_health_monitor(
                             None
                         };
 
-                        if let Some(nodes) = node_list {
+                        if require_v3 {
+                            // C3-5/C3-6/C3-7: require_v3 never falls back to
+                            // hardcoded seed nodes (they carry no authenticated
+                            // ml_kem_768 data — Step 1) and never accepts a
+                            // capability-ineligible path (Step 4). No
+                            // authenticated directory data this cycle, or no
+                            // eligible V3 path in it, means skip the rebuild
+                            // and retry next cycle — the same "skip, don't
+                            // downgrade" pattern the verification-failure arm
+                            // above already uses.
+                            match node_list {
+                                Some(nodes) => match crate::directory::select_path_require_v3(
+                                    &nodes, level, Some(&r),
+                                ) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[health] Circuit[{}] rebuild skipped this cycle — \
+                                             require_v3: {} — will retry next check",
+                                            idx, e
+                                        );
+                                        continue;
+                                    }
+                                },
+                                None => {
+                                    eprintln!(
+                                        "[health] Circuit[{}] rebuild skipped this cycle — \
+                                         require_v3: directory unavailable, refusing seed-node \
+                                         fallback (no authenticated capability data) — will \
+                                         retry next check",
+                                        idx
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else if let Some(nodes) = node_list {
                             crate::directory::select_path(&nodes, level, true, Some(&r))
                                 .unwrap_or_else(|| crate::vpn::localhost_fallback(lv))
                         } else {
@@ -676,7 +716,12 @@ fn spawn_health_monitor(
                     };
 
                     let mut r = rep.lock().await;
-                    match crate::daemon::build_one_circuit(new_path, &mut r, level >= 3).await {
+                    let rebuild_result = if require_v3 {
+                        crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await
+                    } else {
+                        crate::daemon::build_one_circuit(new_path, &mut r, level >= 3).await
+                    };
+                    match rebuild_result {
                         Ok(new_core) => {
                             eprintln!(
                                 "[health] Circuit[{}] rebuilt successfully ({} hops)",
@@ -1881,7 +1926,20 @@ async fn start_vpn(
     };
 
     // Fetch path for circuit[0] — guard node is pinned across sessions
-    let path = {
+    //
+    // C3-5/C3-6/C3-7: require_v3 bypasses guard pinning entirely.
+    // `GuardSetMember` (the persisted-guard-set record type) has no
+    // `ml_kem_768` field — C3-2 deliberately did not add one (no
+    // persisted-schema migration, per this task's Step 7) — so a pinned
+    // guard's V3 capability can never be verified. Every require_v3
+    // circuit[0] therefore re-selects fresh from `select_path_require_v3`,
+    // which filters to only authenticated, capability-verified candidates
+    // and hard-fails (propagated below) rather than falling back to a
+    // `localhost_fallback` path that could never satisfy require_v3 either.
+    let path = if zero_cfg.require_v3 {
+        crate::directory::select_path_require_v3(&node_list, level_u8, Some(&rep))
+            .map_err(|e| format!("require_v3: no eligible V3 path for circuit[0]: {e}"))?
+    } else {
         let guard_candidates: Vec<crate::directory::RemoteNode> = node_list
             .guards
             .iter()
@@ -1957,8 +2015,13 @@ async fn start_vpn(
         if n_circuits > 1 {
             for _ in 1..n_circuits {
                 // BETA-1: all multipath circuits use reputation weighting, not None.
-                let extra = crate::directory::select_path(&node_list, level_u8, true, Some(&rep))
-                    .unwrap_or_else(|| crate::vpn::localhost_fallback(level));
+                let extra = if zero_cfg.require_v3 {
+                    crate::directory::select_path_require_v3(&node_list, level_u8, Some(&rep))
+                        .map_err(|e| format!("require_v3: no eligible V3 path for a multipath circuit: {e}"))?
+                } else {
+                    crate::directory::select_path(&node_list, level_u8, true, Some(&rep))
+                        .unwrap_or_else(|| crate::vpn::localhost_fallback(level))
+                };
                 all_paths.push(extra);
             }
         }
@@ -1979,7 +2042,14 @@ async fn start_vpn(
                     let t_attempt = std::time::Instant::now();
                     eprintln!("[TIMING][circuit{}] +{}ms attempt {} start",
                         idx, t_circ.elapsed().as_millis(), attempt + 1);
-                    let build_result = if use_tls {
+                    // C3-5/C3-6/C3-7: require_v3 always uses the V3 builder,
+                    // regardless of `use_tls` — build_one_circuit_tls always
+                    // produces v3_ready:false (a permanent legacy circuit),
+                    // which require_v3 must never select (Step 5: no legacy
+                    // Sphinx, no legacy TLS circuit, no alternative builder).
+                    let build_result = if cfg_clone.require_v3 {
+                        build_one_circuit_v3(p.clone(), &mut r, needs_stun).await
+                    } else if use_tls {
                         build_one_circuit_tls(
                             p.clone(),
                             &mut r,
@@ -2054,8 +2124,15 @@ async fn start_vpn(
                     circuit_cores.push(c);
                 }
                 Err(e) => {
-                    if idx == 0 {
-                        return Err(format!("Circuit[0] failed: {}", e));
+                    // C3-5/C3-6/C3-7: require_v3 hard-fails on ANY circuit
+                    // slot failing, not just circuit[0] — a require_v3
+                    // session running with fewer circuits than requested
+                    // because a secondary V3 build failed is a silent
+                    // capacity/privacy downgrade the "continuing" path
+                    // below is correct to accept only when require_v3 is
+                    // off (existing compatibility behaviour, unchanged).
+                    if idx == 0 || zero_cfg.require_v3 {
+                        return Err(format!("Circuit[{}] failed: {}", idx, e));
                     }
                     eprintln!("[daemon] Circuit[{}] failed: {} - continuing", idx, e);
                 }
@@ -2348,6 +2425,7 @@ async fn start_vpn(
             level_u8,
             last_pong_ms.clone(),
             state.clone(),
+            zero_cfg.require_v3,
         );
         eprintln!(
             "[daemon] Circuit health monitor started ({}s interval, {} miss limit)",
@@ -3044,7 +3122,23 @@ async fn start_vpn(
     }
 
     // Rotation task — fires on 10 min timer OR 10 MB transferred
-    {
+    //
+    // C3-5/C3-6/C3-7: this task rekeys circuits in place using an inline,
+    // fully classical per-hop handshake (`crypto::generate_keypair` below)
+    // — it has no V3 concept at all, unlike `build_one_circuit_v3`/
+    // `handshake_runtime::client_handshake_v3`. Firing it on a require_v3
+    // session would silently replace a V3 circuit's session keys via a
+    // non-V3 handshake — exactly the downgrade this task exists to
+    // prevent (CLAUDE.md "never downgrade silently"; Step 5 "no alternative
+    // builder"). Rather than rewriting this task's onion-cryptography-
+    // adjacent handshake logic to be V3-aware (out of this task's scope —
+    // Step 13 "do NOT change onion cryptography"), require_v3 sessions
+    // simply never spawn it: the circuit `build_one_circuit_v3` built
+    // stays in place, unrotated by time/volume, until the health monitor
+    // (already require_v3-aware, see `spawn_health_monitor` above)
+    // rebuilds it on failure. Documented as known remaining work in
+    // docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md.
+    if !zero_cfg.require_v3 {
         const ROTATE_SECS: u64 = 600;
         const ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 

@@ -1,0 +1,481 @@
+//! C3-5/C3-6/C3-7 — client-side V3 capability validation, path eligibility,
+//! and `require_v3` enforcement.
+//!
+//! Covers `docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md`.
+//!
+//! Functional tests (items 1-10, this file's `#[test]` functions) exercise
+//! the crate's real public API: `RemoteNode::is_v3_capable`,
+//! `HopInfo::is_v3_capable`, `directory::v3_eligibility_report`,
+//! `directory::select_path_require_v3`, `config::ZeroConfig`.
+//!
+//! Items 11-16, the no-downgrade audit (Step 10), and the runtime call
+//! graph (Step 11) all concern `daemon.rs` — declared only in
+//! `src/main.rs` (the `zero` binary crate root), not `src/lib.rs` — so
+//! they are covered by source-text assertions against that file, the same
+//! precedented technique `tests/regression_anchors.rs`,
+//! `tests/sec_downgrade_01_handshake_tests.rs`, and
+//! `tests/c3_1_l4_retirement_tests.rs` already established for this
+//! codebase.
+
+use std::fs;
+use std::path::PathBuf;
+
+use zero_protocol::config::ZeroConfig;
+use zero_protocol::descriptor::Stake;
+use zero_protocol::directory::{
+    select_path_require_v3, v3_eligibility_report, HopInfo, NodeList, RemoteNode, V3ExclusionReason,
+    V3PathError,
+};
+
+fn crate_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read_src(name: &str) -> String {
+    let p = crate_root().join("src").join(name);
+    fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {}", p.display(), e))
+}
+
+fn real_ek_hex() -> String {
+    // A real ML-KEM-768 ek is 1184 bytes — this is a structurally valid
+    // (correct length, correct hex encoding) stand-in, not a claim it
+    // decodes to a usable key; is_v3_capable() only checks shape, exactly
+    // as directory::ml_kem_768_hex_is_valid documents.
+    hex::encode(vec![0xABu8; 1184])
+}
+
+fn node(fingerprint: &str, addr: &str, node_type: &str, ml_kem_768: &str) -> RemoteNode {
+    RemoteNode {
+        public_key: format!("pk-{fingerprint}"),
+        address: addr.to_string(),
+        node_type: node_type.to_string(),
+        bandwidth: 500,
+        uptime: 1.0,
+        weight: 100,
+        online: true,
+        ed25519_pk: "aa".repeat(32),
+        x25519_pk: "bb".repeat(32),
+        ml_kem_768: ml_kem_768.to_string(),
+        fingerprint: fingerprint.to_string(),
+        family: vec![],
+        stake: Stake::default(),
+        revoked: false,
+        network_attribution: None,
+    }
+}
+
+fn empty_node_list() -> NodeList {
+    NodeList {
+        guards: vec![],
+        relays: vec![],
+        mix_nodes: vec![],
+        exits: vec![],
+        online_nodes: 0,
+        total_nodes: 0,
+    }
+}
+
+/// L1 pool: one V3-capable guard, one V3-capable exit — the minimum
+/// PathProfile::L1LowLatency (2-hop) needs.
+fn l1_all_v3_capable() -> NodeList {
+    let mut nl = empty_node_list();
+    nl.guards.push(node("fp:guard1", "203.0.113.10:9001", "guard", &real_ek_hex()));
+    nl.exits.push(node("fp:exit1", "198.51.100.10:9004", "exit", &real_ek_hex()));
+    nl
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1-4: capability predicate — recognized / missing / malformed / wrong length
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn item1_v3_capable_relay_is_recognized() {
+    let n = node("fp:a", "203.0.113.1:9001", "guard", &real_ek_hex());
+    assert!(n.is_v3_capable());
+}
+
+#[test]
+fn item2_missing_capability_is_rejected() {
+    let n = node("fp:b", "203.0.113.2:9001", "guard", "");
+    assert!(!n.is_v3_capable());
+}
+
+#[test]
+fn item3_malformed_capability_is_rejected() {
+    // Not valid hex at all.
+    let n = node("fp:c", "203.0.113.3:9001", "guard", "not-hex-zzzz");
+    assert!(!n.is_v3_capable());
+}
+
+#[test]
+fn item4_invalid_length_capability_is_rejected() {
+    // Valid hex, wrong length (100 bytes, not 1184).
+    let n = node("fp:d", "203.0.113.4:9001", "guard", &hex::encode(vec![0x11u8; 100]));
+    assert!(!n.is_v3_capable());
+    // HopInfo shares the same predicate (no duplicated logic) — verify it
+    // independently agrees.
+    let hop = HopInfo {
+        address: "203.0.113.4:9001".parse().unwrap(),
+        public_key: String::new(),
+        node_type: "guard".to_string(),
+        ed25519_pk: String::new(),
+        x25519_pk: String::new(),
+        ml_kem_768: hex::encode(vec![0x11u8; 100]),
+        fingerprint: "fp:d".to_string(),
+    };
+    assert!(!hop.is_v3_capable());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5: tampered/unauthenticated capability rejected (via the eligibility
+// report's exclusion-reason classification — mirrors what a tampered wire
+// value would look like once it reaches this layer: present but invalid).
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn item5_tampered_capability_excluded_with_reason() {
+    let mut nl = empty_node_list();
+    nl.guards.push(node("fp:tampered", "203.0.113.5:9001", "guard", &hex::encode(vec![0x99u8; 3])));
+    let report = v3_eligibility_report(&nl);
+    assert!(report.eligible.is_empty());
+    assert_eq!(report.excluded.len(), 1);
+    assert_eq!(report.excluded[0].0, "fp:tampered");
+    assert_eq!(report.excluded[0].1, V3ExclusionReason::MalformedCapability);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6/9 (independent verification, Step 9): mixed pool — eligible fingerprints,
+// excluded fingerprints, and exclusion reasons, not just a boolean.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn item6_and_step9_mixed_pool_produces_exact_eligible_and_excluded_sets() {
+    let mut nl = empty_node_list();
+    nl.guards.push(node("fp:v3-guard", "203.0.113.20:9001", "guard", &real_ek_hex()));
+    nl.relays.push(node("fp:non-v3-relay", "203.0.113.21:9002", "relay", ""));
+    nl.mix_nodes.push(node("fp:malformed-mix", "203.0.113.22:9003", "mix", "zz-not-hex"));
+    nl.exits.push(node("fp:v3-exit", "203.0.113.23:9004", "exit", &real_ek_hex()));
+
+    let report = v3_eligibility_report(&nl);
+
+    let mut eligible = report.eligible.clone();
+    eligible.sort();
+    assert_eq!(eligible, vec!["fp:v3-exit".to_string(), "fp:v3-guard".to_string()]);
+
+    let excluded: std::collections::HashMap<String, V3ExclusionReason> =
+        report.excluded.into_iter().collect();
+    assert_eq!(
+        excluded.get("fp:non-v3-relay"),
+        Some(&V3ExclusionReason::MissingCapability)
+    );
+    assert_eq!(
+        excluded.get("fp:malformed-mix"),
+        Some(&V3ExclusionReason::MalformedCapability)
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7: require_v3=false preserves compatibility behavior (config default).
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn item7_require_v3_defaults_to_false() {
+    let cfg = ZeroConfig::default();
+    assert!(!cfg.require_v3, "existing compatibility behaviour must be the default");
+}
+
+#[test]
+fn item7b_pre_c3_5_config_toml_without_require_v3_still_loads() {
+    // A config.toml written before this task has no `require_v3` key at
+    // all — #[serde(default)] must let it still parse, same backward-
+    // compat treatment every prior ZeroConfig field addition got.
+    let legacy_toml = r#"
+default_level = 3
+kill_switch = true
+doh_servers = ["https://cloudflare-dns.com/dns-query"]
+
+[nodes]
+guard = "203.0.113.1:9001"
+mix1 = "203.0.113.2:9002"
+mix2 = "203.0.113.3:9003"
+exit = "203.0.113.4:9004"
+"#;
+    let cfg: ZeroConfig = toml::from_str(legacy_toml).expect("legacy config.toml must still parse");
+    assert!(!cfg.require_v3, "missing field must default to false, not fail");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8/10: require_v3=true selects only V3-capable relays; any non-V3 hop
+// causes path rejection (never silently selected).
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn item8_require_v3_selects_only_v3_capable_hops_l1() {
+    let nl = l1_all_v3_capable();
+    let path = select_path_require_v3(&nl, 1, None).expect("must select a path");
+    assert_eq!(path.hops.len(), 2);
+    for hop in &path.hops {
+        assert!(hop.is_v3_capable(), "every selected hop must be V3-capable");
+    }
+}
+
+#[test]
+fn item10_non_v3_hop_in_pool_is_never_selected() {
+    let mut nl = l1_all_v3_capable();
+    // Add a second, non-V3 exit candidate alongside the real one — if
+    // capability filtering were broken, PathSelector's own weighting could
+    // legitimately pick either.
+    nl.exits.push(node("fp:non-v3-exit", "198.51.100.11:9005", "exit", ""));
+
+    for _ in 0..25 {
+        let path = select_path_require_v3(&nl, 1, None).expect("must select a path");
+        for hop in &path.hops {
+            assert_ne!(
+                hop.fingerprint, "fp:non-v3-exit",
+                "the non-V3 exit must never be selected under require_v3, across repeated draws"
+            );
+            assert!(hop.is_v3_capable());
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9: require_v3=true fails if insufficient V3 relays exist — hard error,
+// not a silent None/fallback.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn item9_require_v3_fails_closed_when_insufficient_v3_relays() {
+    let mut nl = empty_node_list();
+    // Guard is V3-capable; exit is not — no eligible exit at all.
+    nl.guards.push(node("fp:g", "203.0.113.30:9001", "guard", &real_ek_hex()));
+    nl.exits.push(node("fp:e", "203.0.113.31:9004", "exit", ""));
+
+    let err = select_path_require_v3(&nl, 1, None).unwrap_err();
+    match err {
+        V3PathError::InsufficientV3Relays { eligible_guards, eligible_exits, .. } => {
+            assert_eq!(eligible_guards, 1);
+            assert_eq!(eligible_exits, 0);
+        }
+        other => panic!("expected InsufficientV3Relays, got {other:?}"),
+    }
+}
+
+#[test]
+fn item9b_require_v3_fails_closed_on_completely_empty_pool() {
+    let nl = empty_node_list();
+    let err = select_path_require_v3(&nl, 3, None).unwrap_err();
+    assert!(matches!(err, V3PathError::InsufficientV3Relays { .. }));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// L3 (4-hop) — a fuller, more realistic pool, still capability-filtered.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn require_v3_l3_selects_a_full_four_hop_v3_only_path() {
+    let mut nl = empty_node_list();
+    // Distinct /16s per hop — the 5-point diversity validator rejects two
+    // hops sharing an IPv4 /16, so realistic fixtures need genuinely
+    // different ranges, not just different host octets.
+    nl.guards.push(node("fp:l3-guard", "203.0.113.40:9001", "guard", &real_ek_hex()));
+    nl.mix_nodes.push(node("fp:l3-mix1", "198.51.100.41:9002", "mix", &real_ek_hex()));
+    nl.relays.push(node("fp:l3-mix2", "192.0.2.42:9003", "relay", &real_ek_hex()));
+    nl.exits.push(node("fp:l3-exit", "172.16.9.43:9004", "exit", &real_ek_hex()));
+    // Non-V3 decoy, same /16 as nothing chosen — must never be selected.
+    nl.relays.push(node("fp:l3-decoy", "203.0.113.99:9005", "relay", ""));
+
+    let path = select_path_require_v3(&nl, 3, None).expect("L3 must select a 4-hop path");
+    assert_eq!(path.hops.len(), 4);
+    let fps: Vec<&str> = path.hops.iter().map(|h| h.fingerprint.as_str()).collect();
+    assert!(!fps.contains(&"fp:l3-decoy"));
+    for hop in &path.hops {
+        assert!(hop.is_v3_capable());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integration: authenticated consensus -> V3-capable RemoteNodes ->
+// path selection -> (would feed) the V3 circuit builder. Uses the same
+// nodelist_from_consensus-shaped RemoteNode a real DirectoryClient::fetch_nodes
+// call would hand to select_path_require_v3 — proven end-to-end from real
+// key material through to path selection in directory.rs's own
+// c3_2_relay_publish_to_consensus_tests / this file's L3 test above; this
+// test is the "path selection" segment specifically.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn integration_authenticated_pool_to_eligible_v3_path() {
+    let mut nl = empty_node_list();
+    nl.guards.push(node("fp:int-guard", "203.0.113.50:9001", "guard", &real_ek_hex()));
+    nl.exits.push(node("fp:int-exit", "198.51.100.50:9004", "exit", &real_ek_hex()));
+
+    // Step 1: independent classification.
+    let report = v3_eligibility_report(&nl);
+    assert_eq!(report.eligible.len(), 2);
+    assert!(report.excluded.is_empty());
+
+    // Step 2: path selection consumes the same authenticated pool.
+    let path = select_path_require_v3(&nl, 1, None).expect("select");
+    assert_eq!(path.hops.len(), 2);
+    assert_eq!(path.hops[0].fingerprint, "fp:int-guard");
+    assert_eq!(path.hops[1].fingerprint, "fp:int-exit");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Items 11-16 + Step 10 (no-downgrade audit) + Step 11 (runtime trace
+// evidence) — daemon.rs is bin-only; verified structurally.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn item11_and_12_require_v3_circuit_dispatches_to_v3_builder_only() {
+    let src = read_src("daemon.rs");
+    assert!(
+        src.contains("if cfg_clone.require_v3 {\n                        build_one_circuit_v3(p.clone(), &mut r, needs_stun).await"),
+        "the require_v3 branch of the per-circuit builder dispatch must call build_one_circuit_v3"
+    );
+}
+
+#[test]
+fn item13_v3_handshake_failure_cannot_downgrade() {
+    let src = read_src("daemon.rs");
+    // Inside build_one_circuit_v3 itself: a handshake Err returns
+    // immediately — no fallback to a different builder from within it.
+    let boc_v3_start = src.find("pub async fn build_one_circuit_v3").unwrap();
+    let boc_v3_body = &src[boc_v3_start..boc_v3_start + 3000.min(src.len() - boc_v3_start)];
+    assert!(
+        boc_v3_body.contains("return Err(format!(\"V3 handshake failed for hop"),
+        "a per-hop V3 handshake failure must return Err directly, not fall through to \
+         a different code path"
+    );
+    assert!(
+        !boc_v3_body.contains("build_one_circuit_tls") && !boc_v3_body.contains("build_sphinx_packet"),
+        "build_one_circuit_v3 must never itself call the TLS or Sphinx builders on failure"
+    );
+    // At the call site: any circuit index failing under require_v3 is a
+    // hard `return Err`, not `continuing`.
+    assert!(
+        src.contains("if idx == 0 || zero_cfg.require_v3 {\n                        return Err(format!(\"Circuit[{}] failed: {}\", idx, e));"),
+        "any circuit failing under require_v3 must hard-fail the whole start_vpn call, \
+         not just circuit[0]"
+    );
+}
+
+#[test]
+fn item14_circuit_rotation_preserves_require_v3_semantics() {
+    let src = read_src("daemon.rs");
+    assert!(
+        src.contains("require_v3: bool,")
+            && src.contains("crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await"),
+        "the health-monitor circuit-rebuild path must be require_v3-aware and use the V3 builder"
+    );
+    assert!(
+        src.contains("if !zero_cfg.require_v3 {\n        const ROTATE_SECS"),
+        "the classical (non-V3-aware) in-place rekey rotation task must not run under require_v3"
+    );
+}
+
+#[test]
+fn item15_require_v3_path_selection_never_consults_persisted_guard_set() {
+    let src = read_src("directory.rs");
+    let fn_start = src.find("pub fn select_path_require_v3").unwrap();
+    let fn_end = src[fn_start..]
+        .find("\npub(crate) fn apply_rep_filter")
+        .map(|i| fn_start + i)
+        .unwrap_or(src.len());
+    let body = &src[fn_start..fn_end];
+    // Doc-comment prose is allowed to explain *why* (and does, at length —
+    // it names `guard::load_set()`/`GuardSet` to justify the decision);
+    // what must be absent is a live *call* to it.
+    assert!(
+        !body.contains("guard::load_set()") && !body.contains("crate::guard::"),
+        "select_path_require_v3 must never call into the guard module — \
+         GuardSetMember has no ml_kem_768 field, so its V3 capability can \
+         never be verified (Step 7: missing capability -> ineligible)"
+    );
+    assert!(
+        body.contains("None, // never trust a persisted GuardSet for require_v3"),
+        "select_path_require_v3 must pass guard_set: None to PathSelector::select_path"
+    );
+}
+
+#[test]
+fn item16_vanguard_selection_has_no_authenticated_capability_to_respect() {
+    // Step 7: "apply the same authoritative capability rules to Vanguard
+    // selection where required by the existing architecture." Vanguard
+    // selection (hs_vanguard.rs) is sourced entirely from DHT NodeAd data
+    // (`VanguardEntry::from_node_ads`), which structurally carries no
+    // ml_kem_768 field, and this task must not add one (explicit
+    // instruction: "Do NOT add ML-KEM to DHT NodeAd"). There is therefore
+    // no authenticated capability signal for Vanguard selection to
+    // consult today — confirmed, not merely assumed, and left unmodified.
+    let vanguard_src = read_src("hs_vanguard.rs");
+    assert!(
+        !vanguard_src.contains("ml_kem") && !vanguard_src.contains("RemoteNode"),
+        "hs_vanguard.rs must have no ml_kem_768/RemoteNode reference — confirms it is \
+         entirely NodeAd-sourced, with no authenticated capability data available"
+    );
+    // The NodeAd struct definition itself (not the whole file — a
+    // NodeAd -> RemoteNode conversion elsewhere in this file correctly,
+    // pre-existingly, hardcodes ml_kem_768 empty, which is expected and
+    // not a violation) must not have gained an ml_kem_768 field.
+    let node_ads_src = read_src("node_ads.rs");
+    let struct_start = node_ads_src.find("pub struct NodeAd").expect("NodeAd struct must exist");
+    let struct_end = node_ads_src[struct_start..]
+        .find('}')
+        .map(|i| struct_start + i)
+        .unwrap_or(node_ads_src.len());
+    assert!(
+        !node_ads_src[struct_start..struct_end].contains("ml_kem"),
+        "the NodeAd struct itself must not have gained an ml_kem_768 field — \
+         explicitly out of scope for this task"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Step 10 — no-downgrade audit: no path from require_v3=true to legacy
+// circuit establishment. Grep the exact terms the task lists, restricted to
+// the require_v3-gated regions this task added.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn step10_no_downgrade_terms_absent_from_require_v3_dispatch_branch() {
+    let src = read_src("daemon.rs");
+    let marker = "if cfg_clone.require_v3 {";
+    let start = src.find(marker).expect("require_v3 dispatch branch must exist");
+    // The require_v3 branch is a single `if` arm before the next `else if`.
+    let branch_end = src[start..].find("} else if use_tls {").map(|i| start + i).unwrap();
+    let branch = &src[start..branch_end];
+    for forbidden in ["build_one_circuit_tls", "build_one_circuit(", "MSG_SPHINX", "SphinxPacket"] {
+        assert!(
+            !branch.contains(forbidden),
+            "require_v3 dispatch branch must not reference {forbidden}"
+        );
+    }
+    assert!(branch.contains("build_one_circuit_v3"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Step 11 — runtime call graph evidence: every named link is a real,
+// grep-verifiable source reference, not asserted from memory.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn step11_runtime_call_graph_links_exist_in_source() {
+    let config_src = read_src("config.rs");
+    assert!(config_src.contains("pub require_v3: bool"));
+
+    let daemon_src = read_src("daemon.rs");
+    assert!(daemon_src.contains("zero_cfg.require_v3"));
+    assert!(daemon_src.contains("crate::directory::select_path_require_v3"));
+    assert!(daemon_src.contains("build_one_circuit_v3"));
+    assert!(daemon_src.contains("crate::handshake_runtime::client_handshake_v3"));
+
+    let directory_src = read_src("directory.rs");
+    assert!(directory_src.contains("pub fn select_path_require_v3"));
+    assert!(directory_src.contains("crate::path_selection::PathSelector::select_path"));
+
+    let handshake_runtime_src = read_src("handshake_runtime.rs");
+    assert!(handshake_runtime_src.contains("pub async fn client_handshake_v3"));
+    assert!(handshake_runtime_src.contains("V3SessionKeys") || read_src("handshake_engine.rs").contains("pub struct V3SessionKeys"));
+}

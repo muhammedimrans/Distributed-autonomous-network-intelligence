@@ -105,10 +105,7 @@ impl RemoteNode {
     /// re-checks length directly so it is also correct for `RemoteNode`
     /// values built by any other path (e.g. `from_dht`, tests).
     pub fn is_v3_capable(&self) -> bool {
-        !self.ml_kem_768.is_empty()
-            && hex::decode(&self.ml_kem_768)
-                .map(|b| b.len() == crate::crypto::MLKEM768_EK_SIZE)
-                .unwrap_or(false)
+        ml_kem_768_hex_is_valid(&self.ml_kem_768)
     }
 
     pub fn from_dht(desc: &crate::dht::NodeDescriptor) -> Self {
@@ -522,13 +519,26 @@ impl DirectoryClient {
 /// this codebase already takes for a relay with no `ml_kem_768` at all —
 /// not a new downgrade path.
 fn validated_ml_kem_768_hex(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
+    if ml_kem_768_hex_is_valid(raw) {
+        raw.to_string()
+    } else {
+        String::new()
     }
-    match hex::decode(raw) {
-        Ok(bytes) if bytes.len() == crate::crypto::MLKEM768_EK_SIZE => raw.to_string(),
-        _ => String::new(),
-    }
+}
+
+/// C3-5/C3-6/C3-7 — single source of truth for "is this hex string a real,
+/// correctly-encoded, correctly-length ML-KEM-768 encapsulation key",
+/// shared by `RemoteNode::is_v3_capable`, `HopInfo::is_v3_capable`, and
+/// `validated_ml_kem_768_hex` — do not reimplement this check elsewhere
+/// (path-selection modules must call the predicate, not re-derive it).
+/// Empty is deliberately `false`, not a separate case: "no capability
+/// claimed" and "capability check failed" are both "not V3-capable" from
+/// every caller's perspective.
+fn ml_kem_768_hex_is_valid(raw: &str) -> bool {
+    !raw.is_empty()
+        && hex::decode(raw)
+            .map(|b| b.len() == crate::crypto::MLKEM768_EK_SIZE)
+            .unwrap_or(false)
 }
 
 fn nodelist_from_consensus(doc: &crate::dirauth::ConsensusDocument) -> NodeList {
@@ -642,6 +652,17 @@ pub struct HopInfo {
     pub fingerprint: String,
 }
 
+impl HopInfo {
+    /// C3-5/C3-6/C3-7 — same predicate as `RemoteNode::is_v3_capable`,
+    /// shared via `ml_kem_768_hex_is_valid` (not reimplemented here). Used
+    /// by `build_one_circuit_v3`'s callers as a final, defense-in-depth
+    /// check on the already-filtered path a `select_path_require_v3` call
+    /// produced — see that function's doc comment.
+    pub fn is_v3_capable(&self) -> bool {
+        ml_kem_768_hex_is_valid(&self.ml_kem_768)
+    }
+}
+
 /// Select a circuit path for the given privacy level.
 /// Uses Phase 5 5-Point Diversity & Path Selection Engine (ADR 0013 / Architecture §4).
 pub fn select_path(
@@ -683,6 +704,211 @@ pub fn select_path(
             None
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// C3-5/C3-6/C3-7 — V3 (ML-KEM-768) capability eligibility
+// ---------------------------------------------------------------------------
+
+/// Why one candidate was excluded from a `require_v3` eligibility set —
+/// independently inspectable, not just a boolean (Step 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V3ExclusionReason {
+    /// `onion_keys.ml_kem_768` was never populated (empty string) — the
+    /// ordinary case for a pre-C3-2 relay, or one sourced from DHT/gossip/
+    /// seed data that structurally carries no capability field at all.
+    MissingCapability,
+    /// Non-empty but did not decode to exactly `MLKEM768_EK_SIZE` bytes —
+    /// malformed/corrupted/truncated data. This repository's own signing
+    /// pipeline (`relay_publish`) never produces this; seeing it means the
+    /// value did not survive the authenticated path intact.
+    MalformedCapability,
+}
+
+impl std::fmt::Display for V3ExclusionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingCapability => write!(f, "missing ml_kem_768 capability"),
+            Self::MalformedCapability => write!(f, "malformed/invalid-length ml_kem_768 capability"),
+        }
+    }
+}
+
+/// Independently inspectable classification of every candidate in a
+/// `NodeList` against the `require_v3` capability predicate — eligible
+/// fingerprints, excluded fingerprints, and *why* each was excluded
+/// (Step 9: "do not merely assert a boolean").
+#[derive(Debug, Clone, Default)]
+pub struct V3EligibilityReport {
+    /// Fingerprint (or, if empty/unknown, the address) of every candidate
+    /// that passed `is_v3_capable()`.
+    pub eligible: Vec<String>,
+    /// (identifier, reason) for every candidate that did not.
+    pub excluded: Vec<(String, V3ExclusionReason)>,
+}
+
+impl V3EligibilityReport {
+    fn record(&mut self, n: &RemoteNode) {
+        let id = if !n.fingerprint.is_empty() {
+            n.fingerprint.clone()
+        } else {
+            n.address.clone()
+        };
+        if n.is_v3_capable() {
+            self.eligible.push(id);
+        } else if n.ml_kem_768.is_empty() {
+            self.excluded.push((id, V3ExclusionReason::MissingCapability));
+        } else {
+            self.excluded.push((id, V3ExclusionReason::MalformedCapability));
+        }
+    }
+}
+
+/// Classify every candidate across all four role pools of `nodes` against
+/// the `require_v3` capability predicate. Pure, synchronous, independent
+/// of path selection itself — usable on its own to inspect exactly which
+/// relays would be eligible before (or instead of) actually building a
+/// path (Step 9 independent verification).
+pub fn v3_eligibility_report(nodes: &NodeList) -> V3EligibilityReport {
+    let mut report = V3EligibilityReport::default();
+    for n in nodes
+        .guards
+        .iter()
+        .chain(nodes.relays.iter())
+        .chain(nodes.mix_nodes.iter())
+        .chain(nodes.exits.iter())
+    {
+        report.record(n);
+    }
+    report
+}
+
+/// Error returned by `select_path_require_v3` — always a hard failure,
+/// never a signal to fall back to a non-V3 path (CLAUDE.md "never
+/// downgrade silently"; this task's Step 5 "HARD FAILURE... no alternative
+/// builder").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V3PathError {
+    /// After filtering to only V3-capable candidates, at least one required
+    /// role (guard/relay-or-mix/exit, per `profile`) had zero eligible
+    /// candidates. Carries the pre-filter eligibility counts so the caller
+    /// can report *why* (Step 9).
+    InsufficientV3Relays {
+        eligible_guards: usize,
+        eligible_relays_or_mixes: usize,
+        eligible_exits: usize,
+    },
+    /// The underlying diversity/weighting selector rejected every
+    /// combination of the (already V3-filtered) candidates — a real
+    /// diversity or count failure, not a capability failure.
+    Selection(crate::path_selection::PathSelectionError),
+    /// Defense-in-depth: `PathSelector::select_path` returned a hop that
+    /// is not `is_v3_capable()` despite every input pool having been
+    /// pre-filtered. This should be unreachable — surfaced as a hard
+    /// error rather than silently accepted if it is ever hit (Step 4:
+    /// "Do NOT select a non-V3 hop and defer failure to the handshake").
+    NonV3HopSelected { fingerprint_or_address: String },
+}
+
+impl std::fmt::Display for V3PathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsufficientV3Relays { eligible_guards, eligible_relays_or_mixes, eligible_exits } => write!(
+                f,
+                "insufficient V3-capable relays: {} eligible guards, {} eligible relays/mixes, {} eligible exits",
+                eligible_guards, eligible_relays_or_mixes, eligible_exits
+            ),
+            Self::Selection(e) => write!(f, "V3 path selection failed: {e}"),
+            Self::NonV3HopSelected { fingerprint_or_address } => write!(
+                f,
+                "internal error: selected hop {fingerprint_or_address} is not V3-capable \
+                 despite pre-filtering — refusing to return this path"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for V3PathError {}
+
+/// `require_v3` path selection (C3-5/C3-6). Identical diversity/weighting
+/// engine as `select_path` (`PathSelector::select_path`, ADR 0013,
+/// unchanged), but:
+///
+/// 1. Every candidate pool (guards/relays/mixes/exits) is filtered to only
+///    `is_v3_capable()` entries *before* selection — a non-V3 hop can
+///    never be chosen, not merely rejected after the fact (Step 4).
+/// 2. The persisted guard set (`guard::load_set()`/`GuardSet`) is never
+///    consulted — `GuardSetMember` has no `ml_kem_768` field (C3-2 did not
+///    add one, and this function does not invent a persisted-schema
+///    migration, per this task's Step 7 instruction), so a persisted
+///    guard's V3 capability can never be verified. Every `require_v3`
+///    call re-selects fresh from the filtered pool instead.
+/// 3. Failure is a `Result`, not `Option` — the caller gets a real reason
+///    (`V3PathError`), never a silent `None` that invites a
+///    `localhost_fallback`-style downgrade.
+/// 4. The chosen path is re-verified hop-by-hop after selection
+///    (defense in depth against a future change to `PathSelector`).
+///
+/// `rep` is optional exactly as in `select_path` — reputation weighting
+/// still applies on top of the capability filter, it does not replace it.
+pub fn select_path_require_v3(
+    nodes: &NodeList,
+    level: u8,
+    rep: Option<&crate::reputation::ReputationStore>,
+) -> Result<CircuitPath, V3PathError> {
+    let profile = crate::path_selection::PathProfile::from_level(level).ok_or(
+        V3PathError::Selection(crate::path_selection::PathSelectionError::EmptyPool {
+            role: format!("invalid privacy level {level}"),
+        }),
+    )?;
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let v3_guards: Vec<RemoteNode> = nodes.guards.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+    let v3_relays: Vec<RemoteNode> = nodes.relays.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+    let v3_mixes: Vec<RemoteNode> = nodes.mix_nodes.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+    let v3_exits: Vec<RemoteNode> = nodes.exits.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+
+    // L1 is a 2-hop (guard -> exit) profile and never consults the
+    // relay/mix pool at all (see PathSelector::select_path's
+    // PathProfile::L1LowLatency arm) — requiring a non-empty relay/mix
+    // pool for it would reject a perfectly satisfiable L1 path.
+    let needs_middle_hop = !matches!(profile, crate::path_selection::PathProfile::L1LowLatency);
+    if v3_guards.is_empty()
+        || v3_exits.is_empty()
+        || (needs_middle_hop && v3_relays.is_empty() && v3_mixes.is_empty())
+    {
+        return Err(V3PathError::InsufficientV3Relays {
+            eligible_guards: v3_guards.len(),
+            eligible_relays_or_mixes: v3_relays.len() + v3_mixes.len(),
+            eligible_exits: v3_exits.len(),
+        });
+    }
+
+    let hops = crate::path_selection::PathSelector::select_path(
+        profile,
+        &v3_guards,
+        &v3_relays,
+        &v3_mixes,
+        &v3_exits,
+        None, // never trust a persisted GuardSet for require_v3 — see doc comment
+        rep,
+        None,
+        now_ts,
+    )
+    .map_err(V3PathError::Selection)?;
+
+    for hop in &hops {
+        if !hop.is_v3_capable() {
+            let id = if !hop.fingerprint.is_empty() {
+                hop.fingerprint.clone()
+            } else {
+                hop.address.to_string()
+            };
+            return Err(V3PathError::NonV3HopSelected { fingerprint_or_address: id });
+        }
+    }
+
+    Ok(CircuitPath { hops })
 }
 
 pub(crate) fn apply_rep_filter(
