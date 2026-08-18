@@ -430,6 +430,50 @@ impl TransportListener for TlsListener {
 
 // ── Legacy Compatibility Helpers ────────────────────────────────────────────
 
+/// Client-side counterpart to `GuardTlsListener`/`GuardTlsSession`. Connects to
+/// a guard hop's TLS-guard-transport listener and returns the raw TLS stream
+/// (not wrapped in `TransportConn`) so callers can `tokio::io::split()` it
+/// directly, matching how `run_tls_udp_bridge` uses `GuardTlsSession::stream`
+/// on the server side. Certificate handling mirrors `TlsTransport::connect`:
+/// TOFU pin-on-first-use when `cert_der` is empty, single pinned root cert
+/// otherwise. `_server_name`'s value is not security-relevant here — the SNI
+/// carried in the ClientHello is verified against a fixed SAN
+/// (`generate_self_signed_cert`'s `"zero-guard"` entry) and `TofuVerifier`
+/// itself ignores the presented server name, pinning by peer address instead.
+#[doc(hidden)]
+pub async fn connect_tls_guard(
+    addr: SocketAddr,
+    cert_der: Vec<u8>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
+    let client_config = if cert_der.is_empty() {
+        let tofu_verifier = Arc::new(TofuVerifier::load_or_create(addr));
+        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_protocol_versions(&[
+            &tokio_rustls::rustls::version::TLS13,
+        ])
+        .dangerous()
+        .with_custom_certificate_verifier(tofu_verifier)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![TLS_ALPN_H2.to_vec(), TLS_ALPN_HTTP11.to_vec()];
+        cfg
+    } else {
+        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+        root_store.add(CertificateDer::from(cert_der).into_owned())?;
+        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_protocol_versions(&[
+            &tokio_rustls::rustls::version::TLS13,
+        ])
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![TLS_ALPN_H2.to_vec(), TLS_ALPN_HTTP11.to_vec()];
+        cfg
+    };
+
+    let connector = TlsConnector::from(Arc::new(client_config));
+    let server_name = ServerName::try_from("zero-guard")?.to_owned();
+    let tcp = TcpStream::connect(addr).await?;
+    let tls_stream = connector.connect(server_name, tcp).await?;
+    Ok(tls_stream)
+}
+
 #[doc(hidden)]
 pub struct GuardTlsListener {
     inner: TcpListener,

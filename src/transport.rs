@@ -734,6 +734,45 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Diagnostic self-test for the `zero transport` / `zero sphinx` CLI
+/// subcommands. Round-trips a sample payload through each pluggable
+/// transport wrapper (obfs4-lite, tls-cover, http-cover — raw is the
+/// identity transport and needs no round-trip check) and confirms the
+/// bytes survive intact. Never called from daemon/client runtime code.
+pub fn self_test() -> bool {
+    let sample = b"zero-protocol-transport-self-test-payload";
+
+    let obfs_key = [0x77u8; 32];
+    let wrapped = obfs4_wrap(sample, &obfs_key);
+    match obfs4_unwrap(&wrapped, &obfs_key) {
+        Some(out) if out == sample => {}
+        _ => {
+            eprintln!("[transport self_test] obfs4-lite round-trip FAILED");
+            return false;
+        }
+    }
+
+    let wrapped = tls_wrap(sample);
+    match tls_unwrap(&wrapped) {
+        Some(out) if out == sample => {}
+        _ => {
+            eprintln!("[transport self_test] tls-cover round-trip FAILED");
+            return false;
+        }
+    }
+
+    let wrapped = http_wrap(sample);
+    match http_unwrap(&wrapped) {
+        Some(out) if out == sample => {}
+        _ => {
+            eprintln!("[transport self_test] http-cover round-trip FAILED");
+            return false;
+        }
+    }
+
+    true
+}
+
 #[doc(hidden)]
 #[cfg(test)]
 pub fn wrap(payload: &[u8], transport: TransportType, key: &[u8; 32]) -> Vec<u8> {
