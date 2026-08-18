@@ -3735,6 +3735,11 @@ async fn build_one_circuit(
     let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
     let mut cert_verified_hops: Vec<bool> = Vec::new();
     let mut guard_v3_cid = [0u8; 8];
+    // Runtime-2: verified consensus hash for V3 transcript binding, fetched
+    // lazily on first V3-capable hop and reused for the rest of this circuit
+    // build so every hop's transcript binds to the same network-state
+    // snapshot (see the `if use_v3` block below for the fail-closed fetch).
+    let mut v3_consensus_hash: Option<[u8; 32]> = None;
 
     // L3 uses Sphinx onion routing and must embed the client's public return
     // address in each payload — so we run STUN + NAT hole-punching.
@@ -3772,7 +3777,27 @@ async fn build_one_circuit(
             let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
             let epoch = 0u16;
             let network_id = 1u32;
-            let consensus_hash = [0u8; 32];
+            // Runtime-2: bind the transcript to the same verified consensus
+            // state the relay reads (node_loop.rs's `consensus_tip.read()`),
+            // never a placeholder. Fail closed if no verified consensus has
+            // been fetched yet — no zero/default substitution, no silent
+            // fallback to a classical handshake for this hop.
+            let consensus_hash = match v3_consensus_hash {
+                Some(h) => h,
+                None => match crate::dirauth::live_consensus_tip().read().ok().and_then(|g| *g) {
+                    Some((_period, hash)) => {
+                        v3_consensus_hash = Some(hash);
+                        hash
+                    }
+                    None => {
+                        return Err(format!(
+                            "V3 handshake fail-closed for hop {} ({}): no verified consensus available (live_consensus_tip is empty) — refusing to bind transcript to a placeholder hash",
+                            i + 1,
+                            hop_addr
+                        ));
+                    }
+                },
+            };
 
             eprintln!(
                 "[TIMING][boc] +{}ms hop{} V3 CREATE HS send -> {}",
@@ -4123,6 +4148,21 @@ pub async fn build_one_circuit_v3(
     let mut cert_verified_hops: Vec<bool> = Vec::new();
     let mut guard_v3_cid = [0u8; 8];
 
+    // Runtime-2: bind every hop's transcript to the same verified consensus
+    // state the relay reads (node_loop.rs's `consensus_tip.read()`), fetched
+    // once so all hops in this circuit share one network-state snapshot.
+    // Fail closed if no verified consensus has been fetched yet — no
+    // zero/default substitution, no silent fallback.
+    let consensus_hash: [u8; 32] =
+        match crate::dirauth::live_consensus_tip().read().ok().and_then(|g| *g) {
+            Some((_period, hash)) => hash,
+            None => {
+                return Err(
+                    "V3 handshake fail-closed: no verified consensus available (live_consensus_tip is empty) — refusing to bind transcript to a placeholder hash".to_string(),
+                );
+            }
+        };
+
     let stun_external: Option<std::net::SocketAddr> = if needs_stun {
         let hop_addrs: Vec<std::net::SocketAddr> = path
             .hops
@@ -4144,7 +4184,7 @@ pub async fn build_one_circuit_v3(
         let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
         let epoch = 0u16;
         let network_id = 1u32;
-        let consensus_hash = [0u8; 32];
+        // consensus_hash: fetched once above this loop (fail-closed).
 
         match crate::handshake_runtime::client_handshake_v3(
             &socket,

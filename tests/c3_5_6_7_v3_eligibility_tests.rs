@@ -341,8 +341,18 @@ fn item13_v3_handshake_failure_cannot_downgrade() {
     let src = read_src("daemon.rs");
     // Inside build_one_circuit_v3 itself: a handshake Err returns
     // immediately — no fallback to a different builder from within it.
+    //
+    // Searches to the start of the next function (not a fixed byte count)
+    // so this assertion stays correct as build_one_circuit_v3 grows —
+    // e.g. Runtime-2's consensus-hash fail-closed fetch, which pushed the
+    // target string past a previous fixed 3000-byte window. Same technique
+    // item15 already uses below for select_path_require_v3.
     let boc_v3_start = src.find("pub async fn build_one_circuit_v3").unwrap();
-    let boc_v3_body = &src[boc_v3_start..boc_v3_start + 3000.min(src.len() - boc_v3_start)];
+    let boc_v3_end = src[boc_v3_start..]
+        .find("\nasync fn build_one_circuit_tls")
+        .map(|i| boc_v3_start + i)
+        .unwrap_or(src.len());
+    let boc_v3_body = &src[boc_v3_start..boc_v3_end];
     assert!(
         boc_v3_body.contains("return Err(format!(\"V3 handshake failed for hop"),
         "a per-hop V3 handshake failure must return Err directly, not fall through to \

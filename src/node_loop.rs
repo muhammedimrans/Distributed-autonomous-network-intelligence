@@ -1279,12 +1279,16 @@ pub async fn run_node_typed_with_monitor(
         if len == crate::wire_cell::CELL_TOTAL_LEN && buf[0] == crate::wire_cell::PROTOCOL_VERSION {
             if let Ok(cell) = crate::wire_cell::WireCell::parse(&buf[..len]) {
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Create {
-                    let consensus_hash = consensus_tip
-                        .read()
-                        .ok()
-                        .and_then(|g| *g)
-                        .map(|(_, h)| h)
-                        .unwrap_or([0u8; 32]);
+                    // Runtime-2 (relay mirror fix): bind the transcript to a
+                    // verified, non-zero consensus hash only. No zero/default
+                    // substitution — if this relay's own consensus_tip is not
+                    // yet populated, fail closed exactly like any other V3
+                    // handshake error (spec §9.7): emit no response, do not
+                    // downgrade, do not establish a session.
+                    let Some(consensus_hash) = consensus_tip.read().ok().and_then(|g| *g).map(|(_, h)| h) else {
+                        crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                        continue;
+                    };
                     let network_id = 1u32;
 
                     match crate::handshake_runtime::relay_handle_v3_create(
