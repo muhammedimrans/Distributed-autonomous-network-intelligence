@@ -56,6 +56,17 @@ pub(crate) struct CircuitCore {
     sphinx_reply_keys: Arc<std::sync::Mutex<std::collections::VecDeque<zeroize::Zeroizing<[u8; 32]>>>>,
     /// Per-hop cert-verification result: true if 0x31 succeeded, false for 0x30 fallback.
     cert_verified_hops: Vec<bool>,
+    /// Runtime-5: client-side replay window for the V3 backward (exit→client)
+    /// direction, keyed to this circuit only — a fresh, empty window every
+    /// time a `CircuitCore` is constructed, so circuit rebuild/rotation
+    /// resets it automatically (there is no code path that reuses an old
+    /// `CircuitCore` in place). Reuses the exact `SlidingReplayWindow` type
+    /// the relay side already uses for the forward direction
+    /// (`node_loop.rs`'s `V3RelaySession.replay`) — no new replay algorithm.
+    /// `std::sync::Mutex` for interior mutability, matching the existing
+    /// `sphinx_reply_keys` field's pattern in this same struct, since this
+    /// circuit is normally accessed through a `RwLock` read guard.
+    v3_bwd_replay: Arc<std::sync::Mutex<crate::replay::SlidingReplayWindow>>,
 }
 
 impl CircuitCore {
@@ -65,6 +76,16 @@ impl CircuitCore {
 
     pub fn v3_sessions(&self) -> Option<&[crate::handshake_engine::V3SessionKeys]> {
         self.v3_sessions.as_deref().map(|v| v.as_slice())
+    }
+
+    /// Runtime-5: check-and-insert `seq` into this circuit's V3
+    /// backward-direction replay window. Returns `true` if accepted (novel,
+    /// in-window), `false` if it must be rejected as a replay/stale sequence.
+    pub fn check_v3_bwd_replay(&self, seq: u64) -> bool {
+        self.v3_bwd_replay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_and_insert(seq)
     }
 }
 
@@ -3012,6 +3033,24 @@ async fn start_vpn(
                                         crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                                         continue;
                                     }
+                                    // Runtime-5: client-side backward-direction replay
+                                    // protection — was previously entirely absent (see
+                                    // POST_MERGE_V3_RUNTIME_CONFORMANCE_AUDIT.md §8).
+                                    // Checked after authentication (a replayed cell is
+                                    // still genuinely MAC-valid, so auth alone cannot
+                                    // reject it) but before the AEAD peel/open below,
+                                    // so a replayed cell never reaches decryption.
+                                    // Reuses the exact `SlidingReplayWindow` type the
+                                    // relay already uses for the forward direction
+                                    // (`node_loop.rs`'s `V3RelaySession.replay`) — same
+                                    // algorithm, no new primitive. Keyed per-circuit via
+                                    // `circ`'s own `v3_bwd_replay` field, which is a
+                                    // fresh, empty window on every circuit
+                                    // build/rebuild/rotation.
+                                    if !circ.check_v3_bwd_replay(cell.routing.sequence) {
+                                        crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                                        continue;
+                                    }
 
                                     match crate::onion_bwd::client_peel_and_open_return_cell(v3_sess, &cell) {
                                         Ok((hdr, chunk)) => {
@@ -3419,6 +3458,9 @@ async fn start_vpn(
                             std::collections::VecDeque::new(),
                         )),
                         cert_verified_hops: Vec::new(),
+                        v3_bwd_replay: std::sync::Arc::new(std::sync::Mutex::new(
+                            crate::replay::SlidingReplayWindow::new(),
+                        )),
                     };
                 }
                 rotations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4217,6 +4259,7 @@ async fn build_one_circuit(
         stun_external,
         sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         cert_verified_hops,
+        v3_bwd_replay: Arc::new(std::sync::Mutex::new(crate::replay::SlidingReplayWindow::new())),
     })
 }
 
@@ -4327,6 +4370,7 @@ pub async fn build_one_circuit_v3(
         stun_external,
         sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         cert_verified_hops,
+        v3_bwd_replay: Arc::new(std::sync::Mutex::new(crate::replay::SlidingReplayWindow::new())),
     })
 }
 
@@ -4849,6 +4893,7 @@ async fn build_one_circuit_tls(
         stun_external,
         sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         cert_verified_hops,
+        v3_bwd_replay: Arc::new(std::sync::Mutex::new(crate::replay::SlidingReplayWindow::new())),
     })
 }
 

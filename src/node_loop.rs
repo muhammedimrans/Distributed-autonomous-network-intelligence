@@ -36,6 +36,11 @@ use crate::hs_relay::{handle_relay_payload, HsNodeState};
 use crate::mix_local::{flush_mix_queue, QueueEntry};
 use crate::reply::{forward, send_reply};
 
+/// Runtime-5: upper bound on the shared mix queue's depth attributable to
+/// V3 relay-hop forwarding, preventing unbounded memory growth under high
+/// V3 relay load. See the call site in the V3 Data-cell intermediate-hop
+/// forward arm for the full rationale.
+const V3_MIX_QUEUE_MAX: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // run_node
@@ -1481,10 +1486,51 @@ pub async fn run_node_typed_with_monitor(
                                             &cell.routing,
                                         );
                                     }
-                                    let cell_bytes = cell.serialize();
-                                    let _ = socket.send_to(&cell_bytes, downstream_addr).await;
-                                    node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
-                                    crate::obs::event_forward_relay();
+                                    let cell_bytes = cell.serialize().to_vec();
+                                    // Runtime-5: V3 forward relay-hop traffic now goes
+                                    // through the same Poisson-mixing mechanism the
+                                    // classical L3 path already uses — no second mixing
+                                    // system. `reply::forward` (already imported above)
+                                    // is payload-agnostic: it queues `cell_bytes` (a
+                                    // serialized 1320-byte WireCell, unchanged geometry,
+                                    // still ciphertext to every hop but this one) into
+                                    // the same `mix_queue`/`MixPolicy` classical traffic
+                                    // uses, sampling the identical exponential delay
+                                    // (memoryless — timing-correlation resistant) and
+                                    // going through the same shuffle-on-flush as any
+                                    // other queued packet. When `policy.mixing_enabled`
+                                    // is false (L1/L2), `forward()` sends immediately,
+                                    // exactly matching this branch's pre-Runtime-5
+                                    // behavior for those levels — this only changes L3
+                                    // behavior, where mixing was always intended.
+                                    //
+                                    // Bounded queue: `mix_queue` has no built-in size
+                                    // cap (shared with classical traffic, which relies
+                                    // on batch_min/periodic-flush cadence alone); V3
+                                    // relay-hop volume can exceed classical Sphinx/
+                                    // RelayCell volume, so fail closed here rather than
+                                    // let a busy relay grow it unbounded — dropped
+                                    // cells produce no observable response, matching
+                                    // every other bounded structure's failure mode in
+                                    // this codebase (e.g. Runtime-4's `MAX_SEGMENTS`,
+                                    // the 256-entry `sphinx_reply_keys` window).
+                                    if mix_queue.len() >= V3_MIX_QUEUE_MAX {
+                                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                    } else {
+                                        let morph = morph_enabled && morphed_peers.contains(&downstream_addr);
+                                        crate::reply::forward(
+                                            &socket,
+                                            &mut mix_queue,
+                                            &policy,
+                                            cell_bytes,
+                                            downstream_addr,
+                                            bind,
+                                            morph,
+                                        )
+                                        .await;
+                                        node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                                        crate::obs::event_forward_relay();
+                                    }
                                 }
                             }
                         }
