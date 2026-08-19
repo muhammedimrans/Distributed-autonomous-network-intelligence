@@ -1,69 +1,97 @@
-//! Reply and forward helpers for mix routing.
-
+//! Reply and forward helpers: send_reply and forward.
 use crate::{
     crypto::{self, SessionKeys},
     packet::RelayCell,
     privacy::MixPolicy,
 };
 use crate::mix_local::{flush_mix_queue, QueueEntry};
-use rand::Rng;
+use rand_distr::{Distribution, Exp};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
-pub async fn forward(
+// ---------------------------------------------------------------------------
+// Forward helper
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn forward(
     socket: &UdpSocket,
     mix_queue: &mut VecDeque<QueueEntry>,
     policy: &MixPolicy,
-    fwd: Vec<u8>,
+    data: Vec<u8>,
     dest: SocketAddr,
-    _bind: &str,
+    bind: &str,
     morph: bool,
 ) {
-    let fwd = if morph {
-        crate::traffic_shaping::apply_morphing(&fwd)
+    // Wrap in TLS AppData record framing when morphing is active
+    let data = if morph {
+        crate::morphing::record_wrap(&data)
     } else {
-        fwd
+        data
     };
-    if policy.delay_ms == 0 && policy.batch_min == 0 {
-        let _ = socket.send_to(&fwd, dest).await;
-    } else {
-        let delay_ms = if policy.jitter_ms > 0 {
-            let mut rng = rand::thread_rng();
-            let jitter = rng.gen_range(0..=policy.jitter_ms);
-            policy.delay_ms + jitter
+
+    if policy.mixing_enabled {
+        // Exponential (Poisson) delay — memoryless property prevents
+        // timing correlation attacks. Mean delay = 1/lambda ms.
+        let delay_ms = if policy.lambda_ms > 0.0 {
+            let exp = Exp::new(policy.lambda_ms).unwrap();
+            let sample_ms = exp.sample(&mut rand::thread_rng());
+            // Cap at 5x mean to prevent extremely long outliers
+            // Cap at 1.5x mean — keeps max latency bounded for ping timeouts
+            let cap_ms = (1.5 / policy.lambda_ms) as u64;
+            (sample_ms as u64).min(cap_ms)
         } else {
-            policy.delay_ms
+            // Fallback to uniform if lambda not set
+            rand::random::<u64>() % policy.max_delay.as_millis().max(1) as u64
         };
+        let release_at = Instant::now() + Duration::from_millis(delay_ms);
         mix_queue.push_back(QueueEntry {
-            packet: fwd,
+            data,
             dest,
-            delay_ms,
-            queued_at: Instant::now(),
+            release_at,
         });
+        println!(
+            "[{}] ⏱  Queued (exp_delay={}ms, depth={})",
+            bind,
+            delay_ms,
+            mix_queue.len()
+        );
         if mix_queue.len() >= policy.batch_min {
             flush_mix_queue(mix_queue, socket).await;
         }
+    } else {
+        socket.send_to(&data, dest).await.unwrap_or_else(|_e| {
+            crate::obs::event_transport_send_failed();
+            0
+        });
     }
 }
 
-pub async fn send_reply(
+// ---------------------------------------------------------------------------
+// send_reply — shared by Data and Tun exit paths
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn send_reply(
     socket: &UdpSocket,
     mix_queue: &mut VecDeque<QueueEntry>,
     policy: &MixPolicy,
     session: &SessionKeys,
     cid: u32,
-    reply_payload: &[u8],
+    payload: &[u8],
     upstream: SocketAddr,
     bind: &str,
     morph: bool,
 ) {
-    let encrypted = crypto::onion_encrypt(&session.circuit_key, reply_payload, None);
+    let nonce: [u8; 24] = rand::random();
+    let reply_onion = crypto::onion_encrypt(&session.circuit_key, payload, Some(&nonce));
+    let reply_cell =
+        crypto::encrypt_cell_with_nonce(&session.transport_send, cid, 0, &reply_onion, nonce);
     let relay = RelayCell {
         circuit_id: cid,
-        blob: encrypted,
+        blob: reply_cell.serialize(),
     }
     .serialize();
     forward(socket, mix_queue, policy, relay, upstream, bind, morph).await;
 }
+

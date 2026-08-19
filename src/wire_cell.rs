@@ -329,6 +329,8 @@ impl core::fmt::Display for WireError {
     }
 }
 
+impl std::error::Error for WireError {}
+
 /// Validate a received cell per `spec/wire.md` §7.
 ///
 /// **Structural ordering (not just comments):** after size + version checks,

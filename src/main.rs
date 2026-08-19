@@ -39,6 +39,16 @@ mod directory;
 mod dirauth;
 mod descriptor;
 mod wire_cell;
+mod onion_fwd;
+mod onion_bwd;
+mod bwd_reassembly;
+// Referenced only by traffic_shaping.rs's (uncalled, per
+// docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29) dead
+// PoissonDelay::sample_with_zdil_params/sample_with_bounded_lambda function
+// signatures. Declaring the module lets that existing, pre-written code
+// type-check; it adds no new call site and wires nothing into any runtime
+// path — R0 is a build-restoration pass only.
+mod zdil;
 mod consensus_fetch;
 mod consensus_params;
 mod dns;
@@ -98,6 +108,7 @@ mod node_ops;
 mod operational_monitor;
 mod release_manager;
 mod release_signing;
+mod relay_publish;
 mod rendezvous;
 mod rendezvous_circuit;
 
@@ -216,7 +227,7 @@ async fn main() {
                 println!("Transport overview:");
                 println!("  raw        L1/L2  — no obfuscation, max performance");
                 println!("  obfs4-lite L3     — random noise, undetectable by DPI");
-                println!("  tls-cover  L4     — looks like HTTPS, passes firewalls");
+                println!("  tls-cover  L3     — looks like HTTPS, passes firewalls");
                 println!("  http-cover manual — looks like web API traffic");
             } else {
                 println!("✗ Transport self-test FAILED");
@@ -224,11 +235,26 @@ async fn main() {
         }
 
         Some("sphinx") => {
-            let level = args
-                .get(2)
-                .map(String::as_str)
-                .map(privacy::parse_level)
-                .unwrap_or(PrivacyLevel::L1_Standard);
+            let level_str = args.get(2).map(String::as_str).unwrap_or("3");
+            let level = parse_level(level_str);
+            // Run self-tests
+            println!("── Sphinx self-test ──────────────────────────────────────");
+            if sphinx::self_test() {
+                println!("✓ Sphinx self-test PASSED");
+            } else {
+                println!("✗ Sphinx self-test FAILED");
+                return;
+            }
+            println!("── Transport self-test ───────────────────────────────────");
+            if transport::self_test() {
+                println!("✓ Transport self-test PASSED");
+            } else {
+                println!("✗ Transport self-test FAILED");
+                return;
+            }
+            // Start nodes and run network demo
+            start_local_nodes(level_str, &dir_url).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             client::run_sphinx_demo(level).await;
         }
 
@@ -1029,7 +1055,7 @@ async fn start_local_nodes(level_str: &str, dir_url: &str) {
             ("127.0.0.1:9002", level),
             ("127.0.0.1:9003", level),
         ],
-        PrivacyLevel::L3SelectiveMix | PrivacyLevel::L4FullMix => vec![
+        PrivacyLevel::L3SelectiveMix => vec![
             ("127.0.0.1:9001", level),
             ("127.0.0.1:9002", level),
             ("127.0.0.1:9003", level),
@@ -1048,7 +1074,7 @@ async fn start_local_nodes(level_str: &str, dir_url: &str) {
             "guard"
         } else if i == n - 1 {
             "exit"
-        } else if lvl == PrivacyLevel::L3SelectiveMix || lvl == PrivacyLevel::L4FullMix {
+        } else if lvl == PrivacyLevel::L3SelectiveMix {
             "mix"
         } else {
             "relay"

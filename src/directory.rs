@@ -93,6 +93,21 @@ pub struct RemoteNode {
 }
 
 impl RemoteNode {
+    /// C3-2 Step 5 — accurate, explicit V3/PQ capability signal. Same
+    /// underlying condition `daemon.rs`'s circuit builder already uses
+    /// (`!ml_kem_768.is_empty()`, deliberately left unchanged there per
+    /// `docs/migration/CRITICAL3_ARCHITECTURE_DECISIONS.md` Decision 2 —
+    /// this method does not replace or get called from that call site, it
+    /// only names the same check so callers don't need to know the field's
+    /// raw representation). By the time a node reaches here via
+    /// `nodelist_from_consensus`, a non-empty value is already guaranteed
+    /// correct-length (see that function's validation) — this method
+    /// re-checks length directly so it is also correct for `RemoteNode`
+    /// values built by any other path (e.g. `from_dht`, tests).
+    pub fn is_v3_capable(&self) -> bool {
+        ml_kem_768_hex_is_valid(&self.ml_kem_768)
+    }
+
     pub fn from_dht(desc: &crate::dht::NodeDescriptor) -> Self {
         RemoteNode {
             address: desc.address.clone(),
@@ -491,6 +506,41 @@ impl DirectoryClient {
 }
 
 /// Map verified §2.3 relays into legacy NodeList for existing callers.
+/// C3-2 Step 5 — parse-boundary validation for a consensus-sourced
+/// `onion_keys.ml_kem_768` hex string. Empty stays empty (no capability
+/// claimed — the ordinary, expected case for a pre-C3-2 or non-V3 relay).
+/// A non-empty value that does not decode to exactly `MLKEM768_EK_SIZE`
+/// bytes is treated as absent, not passed through: it is malformed data
+/// this repository's own signing pipeline (`relay_publish`) never produces,
+/// so letting it flow downstream unchanged risks a panic at the eventual
+/// `ml_kem::Encoded::clone_from_slice` call in `crypto::pq_encapsulate`
+/// (CLAUDE.md hot-path rule: no panics on network/consensus-derived input).
+/// Fail-closed to "no V3 capability" is the same, already-tested fallback
+/// this codebase already takes for a relay with no `ml_kem_768` at all —
+/// not a new downgrade path.
+fn validated_ml_kem_768_hex(raw: &str) -> String {
+    if ml_kem_768_hex_is_valid(raw) {
+        raw.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// C3-5/C3-6/C3-7 — single source of truth for "is this hex string a real,
+/// correctly-encoded, correctly-length ML-KEM-768 encapsulation key",
+/// shared by `RemoteNode::is_v3_capable`, `HopInfo::is_v3_capable`, and
+/// `validated_ml_kem_768_hex` — do not reimplement this check elsewhere
+/// (path-selection modules must call the predicate, not re-derive it).
+/// Empty is deliberately `false`, not a separate case: "no capability
+/// claimed" and "capability check failed" are both "not V3-capable" from
+/// every caller's perspective.
+fn ml_kem_768_hex_is_valid(raw: &str) -> bool {
+    !raw.is_empty()
+        && hex::decode(raw)
+            .map(|b| b.len() == crate::crypto::MLKEM768_EK_SIZE)
+            .unwrap_or(false)
+}
+
 fn nodelist_from_consensus(doc: &crate::dirauth::ConsensusDocument) -> NodeList {
     let mut nl = NodeList {
         guards: vec![],
@@ -531,7 +581,7 @@ fn nodelist_from_consensus(doc: &crate::dirauth::ConsensusDocument) -> NodeList 
             .map(|k| k.key.clone())
             .unwrap_or_default();
         let x = r.onion_keys.x25519.clone();
-        let mlkem = r.onion_keys.ml_kem_768.clone();
+        let mlkem = validated_ml_kem_768_hex(&r.onion_keys.ml_kem_768);
         let roles = &r.roles;
         let node = RemoteNode {
             public_key: x.clone(),
@@ -602,6 +652,17 @@ pub struct HopInfo {
     pub fingerprint: String,
 }
 
+impl HopInfo {
+    /// C3-5/C3-6/C3-7 — same predicate as `RemoteNode::is_v3_capable`,
+    /// shared via `ml_kem_768_hex_is_valid` (not reimplemented here). Used
+    /// by `build_one_circuit_v3`'s callers as a final, defense-in-depth
+    /// check on the already-filtered path a `select_path_require_v3` call
+    /// produced — see that function's doc comment.
+    pub fn is_v3_capable(&self) -> bool {
+        ml_kem_768_hex_is_valid(&self.ml_kem_768)
+    }
+}
+
 /// Select a circuit path for the given privacy level.
 /// Uses Phase 5 5-Point Diversity & Path Selection Engine (ADR 0013 / Architecture §4).
 pub fn select_path(
@@ -643,6 +704,211 @@ pub fn select_path(
             None
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// C3-5/C3-6/C3-7 — V3 (ML-KEM-768) capability eligibility
+// ---------------------------------------------------------------------------
+
+/// Why one candidate was excluded from a `require_v3` eligibility set —
+/// independently inspectable, not just a boolean (Step 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V3ExclusionReason {
+    /// `onion_keys.ml_kem_768` was never populated (empty string) — the
+    /// ordinary case for a pre-C3-2 relay, or one sourced from DHT/gossip/
+    /// seed data that structurally carries no capability field at all.
+    MissingCapability,
+    /// Non-empty but did not decode to exactly `MLKEM768_EK_SIZE` bytes —
+    /// malformed/corrupted/truncated data. This repository's own signing
+    /// pipeline (`relay_publish`) never produces this; seeing it means the
+    /// value did not survive the authenticated path intact.
+    MalformedCapability,
+}
+
+impl std::fmt::Display for V3ExclusionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingCapability => write!(f, "missing ml_kem_768 capability"),
+            Self::MalformedCapability => write!(f, "malformed/invalid-length ml_kem_768 capability"),
+        }
+    }
+}
+
+/// Independently inspectable classification of every candidate in a
+/// `NodeList` against the `require_v3` capability predicate — eligible
+/// fingerprints, excluded fingerprints, and *why* each was excluded
+/// (Step 9: "do not merely assert a boolean").
+#[derive(Debug, Clone, Default)]
+pub struct V3EligibilityReport {
+    /// Fingerprint (or, if empty/unknown, the address) of every candidate
+    /// that passed `is_v3_capable()`.
+    pub eligible: Vec<String>,
+    /// (identifier, reason) for every candidate that did not.
+    pub excluded: Vec<(String, V3ExclusionReason)>,
+}
+
+impl V3EligibilityReport {
+    fn record(&mut self, n: &RemoteNode) {
+        let id = if !n.fingerprint.is_empty() {
+            n.fingerprint.clone()
+        } else {
+            n.address.clone()
+        };
+        if n.is_v3_capable() {
+            self.eligible.push(id);
+        } else if n.ml_kem_768.is_empty() {
+            self.excluded.push((id, V3ExclusionReason::MissingCapability));
+        } else {
+            self.excluded.push((id, V3ExclusionReason::MalformedCapability));
+        }
+    }
+}
+
+/// Classify every candidate across all four role pools of `nodes` against
+/// the `require_v3` capability predicate. Pure, synchronous, independent
+/// of path selection itself — usable on its own to inspect exactly which
+/// relays would be eligible before (or instead of) actually building a
+/// path (Step 9 independent verification).
+pub fn v3_eligibility_report(nodes: &NodeList) -> V3EligibilityReport {
+    let mut report = V3EligibilityReport::default();
+    for n in nodes
+        .guards
+        .iter()
+        .chain(nodes.relays.iter())
+        .chain(nodes.mix_nodes.iter())
+        .chain(nodes.exits.iter())
+    {
+        report.record(n);
+    }
+    report
+}
+
+/// Error returned by `select_path_require_v3` — always a hard failure,
+/// never a signal to fall back to a non-V3 path (CLAUDE.md "never
+/// downgrade silently"; this task's Step 5 "HARD FAILURE... no alternative
+/// builder").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V3PathError {
+    /// After filtering to only V3-capable candidates, at least one required
+    /// role (guard/relay-or-mix/exit, per `profile`) had zero eligible
+    /// candidates. Carries the pre-filter eligibility counts so the caller
+    /// can report *why* (Step 9).
+    InsufficientV3Relays {
+        eligible_guards: usize,
+        eligible_relays_or_mixes: usize,
+        eligible_exits: usize,
+    },
+    /// The underlying diversity/weighting selector rejected every
+    /// combination of the (already V3-filtered) candidates — a real
+    /// diversity or count failure, not a capability failure.
+    Selection(crate::path_selection::PathSelectionError),
+    /// Defense-in-depth: `PathSelector::select_path` returned a hop that
+    /// is not `is_v3_capable()` despite every input pool having been
+    /// pre-filtered. This should be unreachable — surfaced as a hard
+    /// error rather than silently accepted if it is ever hit (Step 4:
+    /// "Do NOT select a non-V3 hop and defer failure to the handshake").
+    NonV3HopSelected { fingerprint_or_address: String },
+}
+
+impl std::fmt::Display for V3PathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsufficientV3Relays { eligible_guards, eligible_relays_or_mixes, eligible_exits } => write!(
+                f,
+                "insufficient V3-capable relays: {} eligible guards, {} eligible relays/mixes, {} eligible exits",
+                eligible_guards, eligible_relays_or_mixes, eligible_exits
+            ),
+            Self::Selection(e) => write!(f, "V3 path selection failed: {e}"),
+            Self::NonV3HopSelected { fingerprint_or_address } => write!(
+                f,
+                "internal error: selected hop {fingerprint_or_address} is not V3-capable \
+                 despite pre-filtering — refusing to return this path"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for V3PathError {}
+
+/// `require_v3` path selection (C3-5/C3-6). Identical diversity/weighting
+/// engine as `select_path` (`PathSelector::select_path`, ADR 0013,
+/// unchanged), but:
+///
+/// 1. Every candidate pool (guards/relays/mixes/exits) is filtered to only
+///    `is_v3_capable()` entries *before* selection — a non-V3 hop can
+///    never be chosen, not merely rejected after the fact (Step 4).
+/// 2. The persisted guard set (`guard::load_set()`/`GuardSet`) is never
+///    consulted — `GuardSetMember` has no `ml_kem_768` field (C3-2 did not
+///    add one, and this function does not invent a persisted-schema
+///    migration, per this task's Step 7 instruction), so a persisted
+///    guard's V3 capability can never be verified. Every `require_v3`
+///    call re-selects fresh from the filtered pool instead.
+/// 3. Failure is a `Result`, not `Option` — the caller gets a real reason
+///    (`V3PathError`), never a silent `None` that invites a
+///    `localhost_fallback`-style downgrade.
+/// 4. The chosen path is re-verified hop-by-hop after selection
+///    (defense in depth against a future change to `PathSelector`).
+///
+/// `rep` is optional exactly as in `select_path` — reputation weighting
+/// still applies on top of the capability filter, it does not replace it.
+pub fn select_path_require_v3(
+    nodes: &NodeList,
+    level: u8,
+    rep: Option<&crate::reputation::ReputationStore>,
+) -> Result<CircuitPath, V3PathError> {
+    let profile = crate::path_selection::PathProfile::from_level(level).ok_or(
+        V3PathError::Selection(crate::path_selection::PathSelectionError::EmptyPool {
+            role: format!("invalid privacy level {level}"),
+        }),
+    )?;
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let v3_guards: Vec<RemoteNode> = nodes.guards.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+    let v3_relays: Vec<RemoteNode> = nodes.relays.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+    let v3_mixes: Vec<RemoteNode> = nodes.mix_nodes.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+    let v3_exits: Vec<RemoteNode> = nodes.exits.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+
+    // L1 is a 2-hop (guard -> exit) profile and never consults the
+    // relay/mix pool at all (see PathSelector::select_path's
+    // PathProfile::L1LowLatency arm) — requiring a non-empty relay/mix
+    // pool for it would reject a perfectly satisfiable L1 path.
+    let needs_middle_hop = !matches!(profile, crate::path_selection::PathProfile::L1LowLatency);
+    if v3_guards.is_empty()
+        || v3_exits.is_empty()
+        || (needs_middle_hop && v3_relays.is_empty() && v3_mixes.is_empty())
+    {
+        return Err(V3PathError::InsufficientV3Relays {
+            eligible_guards: v3_guards.len(),
+            eligible_relays_or_mixes: v3_relays.len() + v3_mixes.len(),
+            eligible_exits: v3_exits.len(),
+        });
+    }
+
+    let hops = crate::path_selection::PathSelector::select_path(
+        profile,
+        &v3_guards,
+        &v3_relays,
+        &v3_mixes,
+        &v3_exits,
+        None, // never trust a persisted GuardSet for require_v3 — see doc comment
+        rep,
+        None,
+        now_ts,
+    )
+    .map_err(V3PathError::Selection)?;
+
+    for hop in &hops {
+        if !hop.is_v3_capable() {
+            let id = if !hop.fingerprint.is_empty() {
+                hop.fingerprint.clone()
+            } else {
+                hop.address.to_string()
+            };
+            return Err(V3PathError::NonV3HopSelected { fingerprint_or_address: id });
+        }
+    }
+
+    Ok(CircuitPath { hops })
 }
 
 pub(crate) fn apply_rep_filter(
@@ -1336,6 +1602,129 @@ mod f032_ml_kem_768_fingerprint_wiring_tests {
         assert_eq!(
             hop.ml_kem_768, "",
             "empty ml_kem_768 must stay empty through make_hop()"
+        );
+    }
+}
+
+/// C3-2 — full capability lifecycle, real key material end to end:
+/// `node_install::generate_identity()` → `relay_publish::build_self_descriptor`
+/// (real dual-signed descriptor) → `dirauth::intake::ingest_relay_descriptor`
+/// (verified → `RelayListing`) → a hand-built `ConsensusDocument` (the
+/// authoritative distribution channel per
+/// `docs/migration/CRITICAL3_ARCHITECTURE_DECISIONS.md` Decision 2) →
+/// `nodelist_from_consensus` (Layer A) → `make_hop` (Layer B). Every stage
+/// asserts the exact byte value, not merely `is_some()`/non-empty, per this
+/// task's Step 8 instruction.
+#[cfg(test)]
+mod c3_2_relay_publish_to_consensus_tests {
+    use super::*;
+    use crate::dirauth::intake::ingest_relay_descriptor;
+    use crate::dirauth::ConsensusDocument;
+    use crate::node_install::{generate_identity, NodeRole};
+    use crate::relay_publish::build_self_descriptor;
+
+    fn doc_with(relays: Vec<crate::dirauth::vote::RelayListing>) -> ConsensusDocument {
+        ConsensusDocument {
+            doc_type: "zero-consensus".to_string(),
+            schema: 3,
+            protocol_versions: vec!["3.0".to_string()],
+            min_client_version: "3.0.0".to_string(),
+            period: 1,
+            valid_from: "2026-08-17T00:00:00Z".to_string(),
+            valid_until: "2026-08-17T03:00:00Z".to_string(),
+            prev_hash: String::new(),
+            params: Default::default(),
+            relays,
+            families: vec![],
+            bandwidth_weights: Default::default(),
+            shared_random: String::new(),
+            revocations: vec![],
+            network_attribution: vec![],
+            merkle_knowledge_root: None,
+            signatures: vec![],
+        }
+    }
+
+    #[test]
+    fn real_relay_ml_kem_768_survives_the_full_publication_to_client_pipeline() {
+        // 1. A real relay identity, generated the same way `zero node
+        //    install` does — cryptographically random, not a fixture.
+        let identity = generate_identity(NodeRole::Guard, "198.51.100.9:9001".to_string());
+        let real_ek_hex = identity.ml_kem_768_pk.clone();
+        assert_eq!(
+            hex::decode(&real_ek_hex).unwrap().len(),
+            crate::crypto::MLKEM768_EK_SIZE,
+            "sanity: generated key must be real ML-KEM-768 length"
+        );
+
+        // 2. Construct + dual-sign the real self-descriptor (production
+        //    code path, not a test-only fixture).
+        let desc = build_self_descriptor(&identity).expect("build_self_descriptor");
+        assert_eq!(desc.onion_keys.ml_kem_768, real_ek_hex);
+        assert!(desc.verify(), "descriptor must be validly dual-signed");
+
+        // 3. DirAuth-side ingestion: verify + convert to RelayListing.
+        let listing = ingest_relay_descriptor(&desc).expect("ingest_relay_descriptor");
+        assert_eq!(listing.onion_keys.ml_kem_768, real_ek_hex);
+        assert_eq!(listing.fingerprint, desc.fingerprint);
+
+        // 4. The authoritative distribution channel: a consensus document
+        //    carrying that listing (Decision 2 — consensus, not DHT).
+        let doc = doc_with(vec![listing]);
+
+        // 5. Client-side fetch/parse — Layer A (RemoteNode).
+        let nl = nodelist_from_consensus(&doc);
+        let node = nl
+            .guards
+            .iter()
+            .find(|n| n.fingerprint == desc.fingerprint)
+            .expect("relay must appear in the parsed guard list");
+        assert_eq!(
+            node.ml_kem_768, real_ek_hex,
+            "the exact real relay ML-KEM-768 public key must reach RemoteNode"
+        );
+        assert!(node.is_v3_capable());
+
+        // 6. Client-side fetch/parse — Layer B (HopInfo, what circuit
+        //    building actually consumes).
+        let hop = make_hop(node);
+        assert_eq!(
+            hop.ml_kem_768, real_ek_hex,
+            "the exact real relay ML-KEM-768 public key must reach HopInfo"
+        );
+
+        // 7. Independent verification (Step 8): recompute the descriptor's
+        //    canonical JCS bytes and confirm the ek appears verbatim in the
+        //    exact signed content, not merely in a same-shaped copy.
+        let canon = desc.canonical_bytes().expect("canonical_bytes");
+        let canon_str = String::from_utf8(canon).expect("JCS content is UTF-8 JSON");
+        assert!(
+            canon_str.contains(&real_ek_hex),
+            "the real ek must be present verbatim inside the exact bytes that were signed"
+        );
+    }
+
+    #[test]
+    fn tampered_listing_would_not_have_verified_at_ingest() {
+        // Directory-layer test proving the ingest gate (dirauth::intake) is
+        // what stands between a malicious/corrupted listing and a client —
+        // a listing built by hand (bypassing signing) must never reach a
+        // real client through `ingest_relay_descriptor`. `nodelist_from_consensus`
+        // itself has no signature to check (that already happened at
+        // consensus-verify time, upstream of this function, per
+        // `directory.rs`'s own architecture) — this test documents that
+        // boundary explicitly rather than assuming it.
+        let identity = generate_identity(NodeRole::Exit, "198.51.100.10:9003".to_string());
+        let mut desc = build_self_descriptor(&identity).expect("build");
+        let real_ek_hex = desc.onion_keys.ml_kem_768.clone();
+        desc.onion_keys.ml_kem_768 = hex::encode(vec![0x99u8; crate::crypto::MLKEM768_EK_SIZE]);
+        assert_ne!(desc.onion_keys.ml_kem_768, real_ek_hex);
+
+        assert!(
+            ingest_relay_descriptor(&desc).is_err(),
+            "a descriptor whose onion_keys.ml_kem_768 was swapped after signing \
+             must fail dual-signature verification at ingest, before it can ever \
+             become a RelayListing a client would fetch"
         );
     }
 }

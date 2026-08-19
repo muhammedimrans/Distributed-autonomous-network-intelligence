@@ -66,7 +66,7 @@ pub struct BridgeDescriptor {
 
 impl BridgeDescriptor {
     /// Compute RFC 8785 Canonical JSON bytes of the descriptor content.
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, serde_json_canonicalizer::Error> {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json_canonicalizer::to_vec(&self.content)
     }
 

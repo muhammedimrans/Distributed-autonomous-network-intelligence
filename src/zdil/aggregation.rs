@@ -174,7 +174,10 @@ pub struct KnowledgeMerkleTree;
 impl KnowledgeMerkleTree {
     /// Computes the 32-byte hash for Leaf 0 (Transport Rankings).
     pub fn compute_leaf0_hash(rankings: &[AsnTransportRanking]) -> Result<[u8; 32], AggregationError> {
-        let jcs_bytes = to_vec(rankings)
+        // `to_vec::<S: Serialize>` requires `S: Sized`; `[AsnTransportRanking]`
+        // is unsized, so serialize an owned `Vec` clone instead (identical
+        // JSON array output, since `Vec<T>` and `[T]` serialize the same way).
+        let jcs_bytes = to_vec(&rankings.to_vec())
             .map_err(|e| AggregationError::CanonicalizationFailed(format!("leaf0 JCS error: {e}")))?;
         Ok(blake2b_256(MERKLE_DOMAIN_LEAF0, &jcs_bytes))
     }

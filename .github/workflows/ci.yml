@@ -73,6 +73,18 @@ jobs:
       - name: Run tests (Windows)
         run: cargo test --all-targets
 
+  # ── privacy log field scan ──────────────────────────────────────────────────
+  # SEC-DOWNGRADE-02: fails when production logging (src/) interpolates a
+  # peer/circuit/destination identifier CLAUDE.md forbids from logs. See
+  # scripts/check_privacy_log_fields.sh for the exact pattern and rationale.
+  privacy-log-scan:
+    name: Privacy Log Field Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan src/ for forbidden identifier fields in production logging
+        run: ./scripts/check_privacy_log_fields.sh
+
   # ── cargo-audit ─────────────────────────────────────────────────────────────
   audit:
     name: cargo-audit

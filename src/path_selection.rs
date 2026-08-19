@@ -296,7 +296,7 @@ impl SublinearWeightCalculator {
     }
 
     /// Computes reputation factor: 0.0 if rep < 10, linearly scaled up to 1.0 for rep >= 75.
-    pub fn reputation_factor(score: u8) -> f64 {
+    pub fn reputation_factor(score: f32) -> f64 {
         crate::reputation::rep_weight(score) as f64
     }
 

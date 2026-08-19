@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// Number of nonces retained in the sliding replay window.
 ///
-/// At L3/L4 cover-traffic cadence (40 ms, 25 pkt/s) the oldest nonce is
+/// At L3 cover-traffic cadence (40 ms, 25 pkt/s) the oldest nonce is
 /// evicted after 65 536 / 25 ≈ 43.7 minutes — well beyond the ratchet key
 /// lifetime (~4 s at full L3 rate), so a replayed cell will always land in
 /// a different ratchet epoch and fail AEAD decryption before the nonce is
@@ -144,6 +144,7 @@ pub const SLIDING_BITMAP_BYTES: usize = SLIDING_WINDOW_BITS / 8;
 /// - `seq > H` → accept, advance `H`, clear-on-advance, mark `seq`.
 /// - `H − W < seq ≤ H` and unseen at `seq % W` → accept, mark seen.
 /// - otherwise → reject.
+#[derive(Clone)]
 pub struct SlidingReplayWindow {
     /// Highest accepted sequence. `None` before the first packet.
     h: Option<u64>,

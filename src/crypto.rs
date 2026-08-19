@@ -10,6 +10,7 @@ use crate::packet::Cell;
 // ML-KEM-768 sizes
 pub const MLKEM768_EK_SIZE: usize = 1184; // encapsulation key (public key)
 pub const MLKEM768_CT_SIZE: usize = 1088; // ciphertext
+pub const MLKEM768_DK_SIZE: usize = 2400; // decapsulation key (secret key)
 
 /// PQ keypair: (encapsulation_key_bytes, decapsulation_key_bytes)
 pub struct PqKeyPair {

@@ -3,6 +3,7 @@
 //! Aggregation rules: ADR 0005. Vote / consensus schemas: architecture §2.3.
 
 pub mod consensus;
+pub mod intake;
 pub mod observation;
 pub mod sr;
 pub mod trust;
@@ -12,6 +13,7 @@ pub mod vote;
 pub use consensus::{
     aggregate, AggregateContext, AggregateError, ConsensusDocument, PARAM_DEFAULTS,
 };
+pub use intake::{ingest_relay_descriptor, IntakeError};
 pub use observation::{
     live_consensus_tip, new_consensus_tip, EquivocationDetected, ObservationSource,
     ObservedConsensusHashes, ConsensusTip,

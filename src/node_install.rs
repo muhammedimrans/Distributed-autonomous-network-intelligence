@@ -49,6 +49,17 @@ pub struct NodeIdentity {
     pub ml_dsa65_sk: String,
     pub x25519_pk: String, // hex-encoded X25519 public key
     pub x25519_sk: String, // hex-encoded X25519 secret key
+    /// C3-2: hex-encoded ML-KEM-768 encapsulation key (1184 B, public).
+    /// Empty on pre-C3-2 configs — the correct-length check gating descriptor
+    /// publication (`relay_publish::build_self_descriptor`) treats an empty
+    /// value as "not yet generated", never as a zero-filled placeholder key.
+    #[serde(default)]
+    pub ml_kem_768_pk: String,
+    /// C3-2: hex-encoded ML-KEM-768 decapsulation key (2400 B secret),
+    /// key_protect-wrapped like `signing_sk`/`ml_dsa65_sk`/`x25519_sk`.
+    /// Empty on pre-C3-2 configs.
+    #[serde(default)]
+    pub ml_kem_768_sk: String,
     pub role: NodeRole,
     pub bind_addr: String,
     pub created_at: u64,
@@ -68,6 +79,13 @@ pub struct NodeConfig {
 /// ZERO_KEY_PASSPHRASE on Unix, DPAPI unavailable) -- matches the existing
 /// fallback behavior of the runtime key files rather than failing install.
 fn protect_or_plaintext(raw: &[u8; 32]) -> Vec<u8> {
+    protect_or_plaintext_bytes(raw)
+}
+
+/// Variable-length sibling of `protect_or_plaintext`, for secrets that are
+/// not a fixed 32-byte seed (e.g. the 2400 B ML-KEM-768 decapsulation key).
+/// Same protect-or-plaintext-with-warning behavior.
+fn protect_or_plaintext_bytes(raw: &[u8]) -> Vec<u8> {
     match crate::key_protect::protect(raw) {
         Some(protected) => protected,
         None => {
@@ -91,14 +109,23 @@ fn protect_or_plaintext(raw: &[u8; 32]) -> Vec<u8> {
 /// is what lets existing deployed guard/mix1/mix2/exit nodes keep working
 /// without re-provisioning.
 pub fn decode_node_secret_key_hex(hex_str: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(hex_str).ok()?;
-    if let Some(raw) = crate::key_protect::unprotect(&bytes) {
-        return raw.try_into().ok();
-    }
-    bytes.try_into().ok()
+    let raw = decode_node_secret_bytes_hex(hex_str)?;
+    raw.try_into().ok()
 }
 
-/// Generate a fresh node identity (Ed25519 + ML-DSA-65 + X25519 keypairs).
+/// Variable-length sibling of `decode_node_secret_key_hex`, for secrets that
+/// are not a fixed 32-byte seed (e.g. the 2400 B ML-KEM-768 decapsulation
+/// key). Same dual-accept (protected-or-plaintext) decode behavior.
+pub fn decode_node_secret_bytes_hex(hex_str: &str) -> Option<Vec<u8>> {
+    let bytes = hex::decode(hex_str).ok()?;
+    if let Some(raw) = crate::key_protect::unprotect(&bytes) {
+        return Some(raw);
+    }
+    Some(bytes)
+}
+
+/// Generate a fresh node identity (Ed25519 + ML-DSA-65 + X25519 + ML-KEM-768
+/// keypairs — architecture §3.3's admission pipeline names all four).
 pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
     use rand::rngs::OsRng;
     let signing_key = SigningKey::generate(&mut OsRng);
@@ -110,6 +137,19 @@ pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
 
     let x25519_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
     let x25519_pk = x25519_dalek::PublicKey::from(&x25519_sk);
+
+    // C3-2: post-quantum KEM identity keypair (cryptographically random,
+    // fresh per install — never derived from, or replacing, the classical
+    // Ed25519/X25519 pair generated above). See crypto::pq_generate_keypair.
+    let mut pq = crate::crypto::pq_generate_keypair();
+    let ml_kem_768_pk = hex::encode(&pq.ek);
+    let ml_kem_768_sk = hex::encode(protect_or_plaintext_bytes(&pq.dk));
+    // The raw (unprotected) decapsulation key bytes must not linger in
+    // memory once wrapped for storage — CLAUDE.md "zeroize secrets on
+    // teardown". `PqKeyPair.dk` is a plain `Vec<u8>`, not a zeroizing
+    // wrapper, so this is done explicitly here.
+    use zeroize::Zeroize;
+    pq.dk.zeroize();
 
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -123,6 +163,8 @@ pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
         ml_dsa65_sk: hex::encode(protect_or_plaintext(&ml.seed)),
         x25519_pk: hex::encode(x25519_pk.to_bytes()),
         x25519_sk: hex::encode(protect_or_plaintext(&x25519_sk.to_bytes())),
+        ml_kem_768_pk,
+        ml_kem_768_sk,
         role,
         bind_addr,
         created_at,
@@ -292,6 +334,13 @@ pub fn print_install_summary(
         );
     }
     println!("  X25519 PK  : {}...", &identity.x25519_pk[..16.min(identity.x25519_pk.len())]);
+    if identity.ml_kem_768_pk.len() >= 16 {
+        println!(
+            "  ML-KEM-768 : {}... ({} hex chars)",
+            &identity.ml_kem_768_pk[..16],
+            identity.ml_kem_768_pk.len()
+        );
+    }
     println!("  Config     : {}", config_path.display());
     if let Some(unit) = unit_path {
         let enabled_label = if service_enabled {
@@ -454,6 +503,8 @@ pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, Pa
             ml_dsa65_sk: identity.ml_dsa65_sk.clone(),
             x25519_pk: identity.x25519_pk.clone(),
             x25519_sk: identity.x25519_sk.clone(),
+            ml_kem_768_pk: identity.ml_kem_768_pk.clone(),
+            ml_kem_768_sk: identity.ml_kem_768_sk.clone(),
             role: role.clone(),
             bind_addr: bind_addr.to_string(),
             created_at: identity.created_at,
@@ -484,7 +535,31 @@ pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, Pa
     let _ = write_timer_units("metrics", &metrics_timer, &metrics_svc);
     enable_timer_units();
 
-    // 8. Print summary
+    // 8. Build, dual-sign, and persist this relay's real self-descriptor
+    // (architecture §3.3: "...publish descriptor to DirAuths + DHT").
+    // Best-effort: a descriptor-publish failure must not fail the install
+    // (the classical Ed25519/X25519 identity above is already valid and
+    // usable regardless), but is never silent — see C3-2's completion
+    // report for why no network submission happens here.
+    match crate::relay_publish::build_self_descriptor(&identity) {
+        Ok(desc) => match crate::relay_publish::write_self_descriptor(&desc) {
+            Ok(path) => {
+                println!(
+                    "  Descriptor : {} (ml_kem_768 {}...)",
+                    path.display(),
+                    &desc.onion_keys.ml_kem_768[..16.min(desc.onion_keys.ml_kem_768.len())]
+                );
+            }
+            Err(e) => {
+                eprintln!("[install] WARNING: could not write self-descriptor: {e}");
+            }
+        },
+        Err(e) => {
+            eprintln!("[install] WARNING: could not build self-descriptor: {e}");
+        }
+    }
+
+    // 9. Print summary
     print_install_summary(
         &identity,
         &config_path,

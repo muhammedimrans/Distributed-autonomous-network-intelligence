@@ -35,7 +35,7 @@ use crate::circuit::{CircuitState, ReplyRoute};
 use crate::hs_relay::{handle_relay_payload, HsNodeState};
 use crate::mix_local::{flush_mix_queue, QueueEntry};
 use crate::reply::{forward, send_reply};
-use rand::Rng;
+
 
 // ---------------------------------------------------------------------------
 // run_node
@@ -358,7 +358,6 @@ pub async fn run_node_with_directory(bind: &str, level: PrivacyLevel, dir_url: &
         PrivacyLevel::L1Direct => "exit",
         PrivacyLevel::L2MultiHop => "relay",
         PrivacyLevel::L3SelectiveMix => "mix",
-        PrivacyLevel::L4FullMix => "mix",
     };
     run_node_typed(bind, level, dir_url, node_type).await;
 }
@@ -806,104 +805,6 @@ pub async fn run_node_typed_with_monitor(
         );
     }
 
-    // ── Loop traffic task (L4 only) ───────────────────────────────────────
-    // Generates full onion-routed packets that traverse the mixnet like
-    // real user flows but are dropped at the final hop (RELAY_LOOP).
-    // This creates fake flows indistinguishable from real ones, defeating
-    // global passive adversary flow correlation attacks.
-    if policy.loop_traffic && policy.loop_interval_ms > 0 {
-        let loop_peers = peer_store.clone();
-        let loop_bind = bind.to_string();
-        let loop_interval = policy.loop_interval_ms;
-        let _loop_dir_url = dir_url.to_string();
-        tokio::spawn(async move {
-            // Stagger startup to avoid synchronised loop bursts across nodes
-            let jitter_ms = rand::random::<u64>() % loop_interval;
-            tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
-
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_millis(loop_interval));
-            interval.tick().await; // skip first immediate tick
-
-            let loop_socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => std::sync::Arc::new(s),
-                Err(e) => {
-                    eprintln!("[{}] loop socket bind failed: {}", loop_bind, e);
-                    return;
-                }
-            };
-
-            loop {
-                interval.tick().await;
-
-                // Pick 2-3 random peers to route through
-                let peers = loop_peers.read().await;
-                let hops = peers.sample(3, &loop_bind);
-                drop(peers);
-
-                if hops.len() < 2 {
-                    // Not enough peers yet — skip this interval
-                    continue;
-                }
-
-                // Build a loop payload — same size as real traffic
-                let loop_payload = crate::packet::build_loop_payload();
-                let padded = crate::packet::pad_to_cell(&loop_payload);
-
-                // Build onion over the sampled hops
-                let hop_addrs: Vec<String> = hops.iter().map(|h| h.address.clone()).collect();
-
-                // Perform key exchanges with each hop
-                // Use a simplified direct send for loop packets
-                // (no full session — loop packets don't need reply routing)
-                let first_addr: std::net::SocketAddr = match hop_addrs[0].parse() {
-                    Ok(a) => a,
-                    Err(_) => continue,
-                };
-
-                // Build onion using public keys from gossip peers
-                let sessions: Vec<crate::crypto::SessionKeys> = hops
-                    .iter()
-                    .map(|_h| {
-                        // Generate ephemeral session for this loop circuit
-                        let circuit_key = {
-                            let mut k = [0u8; 32];
-                            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut k);
-                            k
-                        };
-                        let mut ts = [0u8; 32];
-                        let mut tr = [0u8; 32];
-                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut ts);
-                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut tr);
-                        crate::crypto::SessionKeys {
-                            circuit_key,
-                            transport_send: ts,
-                            transport_recv: tr,
-                        }
-                    })
-                    .collect();
-
-                let onion = crate::vpn::build_onion_pub(&hop_addrs, &sessions, &padded);
-                let nonce: [u8; 24] = rand::random();
-                // CRYPTO-11: expanded to 24-bit low-word entropy (was 16-bit, now ~16M values).
-                // Sentinel byte 0xDE marks this as a loop cell; check is cid >> 24 == 0xDE.
-                let cid: u32 = 0xDE000000u32 | (rand::random::<u32>() & 0x00FFFFFF);
-                let cell = crate::crypto::encrypt_cell_with_nonce(
-                    &sessions[0].transport_send,
-                    cid,
-                    0,
-                    &onion,
-                    nonce,
-                );
-                let _ = loop_socket.send_to(&cell.serialize(), first_addr).await;
-            }
-        });
-        println!(
-            "[{}] ✓ Loop traffic task started ({}ms interval, L4 anti-correlation)",
-            bind, policy.loop_interval_ms
-        );
-    }
-
     // ── Heartbeat loop ────────────────────────────────────────────────────
     let circuit_count = Arc::new(AtomicU32::new(0));
     let bytes_forwarded = Arc::new(AtomicU64::new(0));
@@ -987,7 +888,7 @@ pub async fn run_node_typed_with_monitor(
     let morph_enabled = zero_cfg.traffic_morphing;
     let morph_port = zero_cfg.morph_port;
 
-    // Track peers that have sent a TLS ClientHello (L3/L4 TLS morph active)
+    // Track peers that have sent a TLS ClientHello (L3 TLS morph active)
     let mut morphed_peers: HashSet<SocketAddr> = HashSet::new();
 
     // Track peers using Obfs4-Lite transport (L2).
@@ -1028,12 +929,11 @@ pub async fn run_node_typed_with_monitor(
         }
     }
 
-    // ── Real TLS 1.3 guard listener (L3/L4 enforced; L1/L2 opt-in) ──────────
-    // Automatically active for L3SelectiveMix and L4FullMix; can also be
-    // enabled for lower levels via use_real_tls = true in config.
-    let use_real_tls_effective = zero_cfg.use_real_tls
-        || level == PrivacyLevel::L3SelectiveMix
-        || level == PrivacyLevel::L4FullMix;
+    // ── Real TLS 1.3 guard listener (L3 enforced; L1/L2 opt-in) ─────────────
+    // Automatically active for L3SelectiveMix; can also be enabled for lower
+    // levels via use_real_tls = true in config.
+    let use_real_tls_effective =
+        zero_cfg.use_real_tls || level == PrivacyLevel::L3SelectiveMix;
     if use_real_tls_effective {
         let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(bind_port);
         let fp = crate::tls_transport::cert_fingerprint(&cert_der);
@@ -1136,24 +1036,31 @@ pub async fn run_node_typed_with_monitor(
         }
     }
     // ─────────────────────────────────────────────────────────────────────
-    // Load and log exit policy so operators get immediate confirmation on boot
+    // Load exit policy so operators get immediate confirmation on boot.
+    // Runtime-4: also kept in scope for the rest of this function — the V3
+    // TCP/UDP return path enforces the same policy before any outbound
+    // connection (Phase 5), the same way the classical/SOCKS5 paths already
+    // do; it must not be a fresh, unloaded instance at that call site.
+    // Named `exit_policy`, not `policy` — this function already has an
+    // unrelated `policy: MixPolicy` in scope (mix-delay/cover-traffic
+    // config); reusing the name would silently shadow it.
+    let exit_policy = crate::forwarder::ExitPolicy::load();
     {
-        let policy = crate::forwarder::ExitPolicy::load();
         println!("[{}] Exit policy active:", bind);
         println!(
             "[{}]   block_bittorrent : {}",
-            bind, policy.block_bittorrent
+            bind, exit_policy.block_bittorrent
         );
-        println!("[{}]   block_smtp       : {}", bind, policy.block_smtp);
-        println!("[{}]   block_low_ports  : {}", bind, policy.block_low_ports);
+        println!("[{}]   block_smtp       : {}", bind, exit_policy.block_smtp);
+        println!("[{}]   block_low_ports  : {}", bind, exit_policy.block_low_ports);
         println!(
             "[{}]   block_private_ip : {}",
-            bind, policy.block_private_ip
+            bind, exit_policy.block_private_ip
         );
-        if !policy.blocked_domains.is_empty() {
+        if !exit_policy.blocked_domains.is_empty() {
             println!(
                 "[{}]   blocked_domains  : {:?}",
-                bind, policy.blocked_domains
+                bind, exit_policy.blocked_domains
             );
         }
     }
@@ -1274,7 +1181,7 @@ pub async fn run_node_typed_with_monitor(
             continue;
         }
 
-        // ── Transport demux — TLS morphing (L3/L4) ───────────────────────────
+        // ── Transport demux — TLS morphing (L3) ──────────────────────────────
         // Detected by first byte: 0x16 = ClientHello, 0x17 = AppData.
         // These byte values never collide with any Zero Protocol MSG_* constant
         // (0x01–0x05, 0x10–0x11, 0x20, 0x30, 0x50), so detection is always safe
@@ -1298,7 +1205,7 @@ pub async fn run_node_typed_with_monitor(
                 // TLS AppData — try morphing record_unwrap first (0x0301 + 4-byte
                 // length-prefix envelope, used for client→node morphed traffic),
                 // then fall back to transport::tls_unwrap (0x0303, raw payload)
-                // which is what inter-node MSG_SPHINX forwarding uses at L3/L4.
+                // which is what inter-node MSG_SPHINX forwarding uses at L3.
                 let is_tls_13 = len >= 3 && buf[1] == 0x03 && buf[2] == 0x03;
                 let inner_opt = crate::morphing::record_unwrap(&buf[..len]).or_else(|| {
                     if is_tls_13 {
@@ -1319,7 +1226,7 @@ pub async fn run_node_typed_with_monitor(
                         morphed_peers.insert(from);
                     }
                     None => {
-                        eprintln!("[{}] [morph] bad AppData from {} — dropped", bind, from);
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                         continue;
                     }
                 }
@@ -1379,12 +1286,16 @@ pub async fn run_node_typed_with_monitor(
         if len == crate::wire_cell::CELL_TOTAL_LEN && buf[0] == crate::wire_cell::PROTOCOL_VERSION {
             if let Ok(cell) = crate::wire_cell::WireCell::parse(&buf[..len]) {
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Create {
-                    let consensus_hash = consensus_tip
-                        .read()
-                        .ok()
-                        .and_then(|g| *g)
-                        .map(|(_, h)| h)
-                        .unwrap_or([0u8; 32]);
+                    // Runtime-2 (relay mirror fix): bind the transcript to a
+                    // verified, non-zero consensus hash only. No zero/default
+                    // substitution — if this relay's own consensus_tip is not
+                    // yet populated, fail closed exactly like any other V3
+                    // handshake error (spec §9.7): emit no response, do not
+                    // downgrade, do not establish a session.
+                    let Some(consensus_hash) = consensus_tip.read().ok().and_then(|g| *g).map(|(_, h)| h) else {
+                        crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                        continue;
+                    };
                     let network_id = 1u32;
 
                     match crate::handshake_runtime::relay_handle_v3_create(
@@ -1415,6 +1326,7 @@ pub async fn run_node_typed_with_monitor(
                                 replay: crate::replay::SlidingReplayWindow::new(),
                                 created_at: Instant::now(),
                                 last_active: Instant::now(),
+                                bwd_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
                             evict_stale_v3_relay_sessions(
@@ -1441,12 +1353,12 @@ pub async fn run_node_typed_with_monitor(
                             );
                             pending_cid.insert(cid_u32, transitional_session);
 
-                            println!("[{}] ✓ V3 Handshake established with {}", bind, from);
+                            crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
                             continue;
                         }
-                        Err(e) => {
+                        Err(_e) => {
                             // Spec §9.7: fail-closed, emit no response, do not downgrade
-                            eprintln!("[{}] ⚠ V3 Handshake from {} failed: {:?}", bind, from, e);
+                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
                             continue;
                         }
                     }
@@ -1458,12 +1370,12 @@ pub async fn run_node_typed_with_monitor(
                     if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
                         // 1. Verify header MAC (spec §9.2 / §9.4)
                         if !crate::wire_cell::verify_header_mac(&sess.keys.hdr, &cell.transport, &cell.routing) {
-                            eprintln!("[{}] ⚠ V3 Data cell from {} header MAC failed — dropping", bind, from);
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         }
                         // 2. Sliding replay protection (spec §9.5)
-                        if sess.replay.check_and_update(cell.routing.sequence).is_err() {
-                            eprintln!("[{}] ⚠ V3 Data cell replay detected (seq={}) from {} — dropping", bind, cell.routing.sequence, from);
+                        if !sess.replay.check_and_insert(cell.routing.sequence) {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Replay);
                             continue;
                         }
                         sess.last_active = Instant::now();
@@ -1484,7 +1396,7 @@ pub async fn run_node_typed_with_monitor(
                             let cell_bytes = cell.serialize();
                             let _ = socket.send_to(&cell_bytes, sess.upstream).await;
                             node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
-                            println!("[{}] ✦ V3 backward cell (hop={}) → {}", bind, sess.hop_index, sess.upstream);
+                            crate::obs::event_backward_relay_reply();
                             continue;
                         }
 
@@ -1501,10 +1413,6 @@ pub async fn run_node_typed_with_monitor(
                                 node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
                                 let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(&ip_pkt);
                                 if is_icmp_echo {
-                                    println!(
-                                        "[{}] ✦ V3 EXIT — ICMP Echo {} bytes → replying directly",
-                                        bind, ip_pkt.len()
-                                    );
                                     if let Some(reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
                                         if reply.len() <= crate::onion_bwd::MAX_BWD_IP_LEN {
                                             match crate::onion_bwd::build_exit_return_cell(
@@ -1519,24 +1427,47 @@ pub async fn run_node_typed_with_monitor(
                                                 Ok(ret_cell) => {
                                                     let ret_bytes = ret_cell.serialize();
                                                     let _ = socket.send_to(&ret_bytes, sess.upstream).await;
-                                                    println!(
-                                                        "[{}] ✦ V3 EXIT — sent V3 return cell (1320 bytes, seq={}) to {}",
-                                                        bind, cell.routing.sequence, sess.upstream
-                                                    );
+                                                    crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Icmp);
                                                 }
-                                                Err(e) => {
-                                                    eprintln!("[{}] ⚠ V3 EXIT return cell build failed: {:?}", bind, e);
+                                                Err(_e) => {
+                                                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                                                 }
                                             }
                                         } else {
-                                            eprintln!("[{}] ⚠ V3 EXIT ICMP reply too large ({} > {})", bind, reply.len(), crate::onion_bwd::MAX_BWD_IP_LEN);
+                                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                                         }
                                     }
                                 } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                    println!(
-                                        "[{}] ✦ V3 EXIT — IP packet {} bytes",
-                                        bind, ip_pkt.len()
-                                    );
+                                    // Runtime-4: general TCP/UDP V3 return data plane.
+                                    // require_v3 circuits reach this exclusively through
+                                    // the real, authenticated V3 forward/backward onion
+                                    // layer above — never the classical reply message
+                                    // type, never the legacy reverse-route table.
+                                    let proto = crate::ip_pkt::ip_protocol(&ip_pkt);
+                                    if proto == 6 || proto == 17 {
+                                        let v3_ctx = crate::forwarder::V3ReplyCtx {
+                                            keys: sess.keys.clone(),
+                                            hdr_key: sess.keys.hdr,
+                                            hop_index: sess.hop_index,
+                                            cid: sess.cid,
+                                            epoch: cell.routing.epoch,
+                                            bwd_sequence: sess.bwd_sequence.clone(),
+                                            upstream: sess.upstream,
+                                            socket: socket.clone(),
+                                        };
+                                        let _ = forwarder
+                                            .forward_packet_v3(&ip_pkt, &exit_policy, v3_ctx)
+                                            .await;
+                                        crate::obs::event_exit_forward(
+                                            if proto == 6 {
+                                                crate::obs::ExitTrafficKind::Tcp
+                                            } else {
+                                                crate::obs::ExitTrafficKind::Udp
+                                            },
+                                        );
+                                    } else {
+                                        crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Other);
+                                    }
                                 }
                             }
                             Err(_) => {
@@ -1553,7 +1484,7 @@ pub async fn run_node_typed_with_monitor(
                                     let cell_bytes = cell.serialize();
                                     let _ = socket.send_to(&cell_bytes, downstream_addr).await;
                                     node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
-                                    println!("[{}] ✦ V3 forward cell → {}", bind, downstream_addr);
+                                    crate::obs::event_forward_relay();
                                 }
                             }
                         }
@@ -1568,14 +1499,14 @@ pub async fn run_node_typed_with_monitor(
             let client_pk: [u8; 32] = match buf[1..len].try_into() {
                 Ok(k) => k,
                 Err(_) => {
-                    eprintln!("[{}] Bad handshake from {}", bind, from);
+                    crate::obs::event_handshake_failed(crate::obs::HandshakeKind::Classical);
                     continue;
                 }
             };
             let session = match crypto::server_session(&node_pk, &node_sk, &client_pk) {
                 Some(s) => s,
                 None => {
-                    eprintln!("[{}] Rejected low-order client pk (0x01) from {}", bind, from);
+                    crate::obs::event_handshake_failed(crate::obs::HandshakeKind::Classical);
                     continue;
                 }
             };
@@ -1592,19 +1523,11 @@ pub async fn run_node_typed_with_monitor(
                 "server-confirm",
                 &transcript,
             );
-            eprintln!(
-                "[HANDSHAKE-PROBE][server][classical] confirm_mac = {}",
-                hex::encode(confirm)
-            );
-            eprintln!("[HANDSHAKE-PROBE][server][classical] response_bytes = {} (type:1 pk:32 confirm:32)", 1+32+32);
             let mut resp = vec![packet::MSG_HANDSHAKE];
             resp.extend_from_slice(node_pk.as_ref());
             resp.extend_from_slice(&confirm); // 32-byte confirmation MAC
-            if let Err(e) = socket.send_to(&resp, from).await {
-                eprintln!(
-                    "[{}] handshake send to {} failed: {} — skipping",
-                    bind, from, e
-                );
+            if let Err(_e) = socket.send_to(&resp, from).await {
+                crate::obs::event_transport_send_failed();
                 continue;
             }
 
@@ -1616,7 +1539,7 @@ pub async fn run_node_typed_with_monitor(
                 obfs4_peers.insert(from, session.transport_recv);
             }
             insert_pending(&mut pending, &mut pending_order, from, session);
-            println!("[{}] ✓ Handshake with {}", bind, from);
+            crate::obs::event_handshake_ok(crate::obs::HandshakeKind::Classical);
             continue;
         }
 
@@ -1628,13 +1551,13 @@ pub async fn run_node_typed_with_monitor(
         // upstream relay node whose IP differs from the client's direct-connect IP).
         if msg_type == packet::MSG_HANDSHAKE_WITH_CID {
             if len != 1 + 32 + 4 {
-                eprintln!("[{}] Bad MSG_HANDSHAKE_WITH_CID size {} from {}", bind, len, from);
+                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::ClassicalWithCid);
                 continue;
             }
             let client_pk: [u8; 32] = match buf[1..33].try_into() {
                 Ok(k) => k,
                 Err(_) => {
-                    eprintln!("[{}] Bad HANDSHAKE_WITH_CID pk from {}", bind, from);
+                    crate::obs::event_handshake_failed(crate::obs::HandshakeKind::ClassicalWithCid);
                     continue;
                 }
             };
@@ -1642,7 +1565,7 @@ pub async fn run_node_typed_with_monitor(
             let session = match crypto::server_session(&node_pk, &node_sk, &client_pk) {
                 Some(s) => s,
                 None => {
-                    eprintln!("[{}] Rejected low-order client pk (0x04) from {}", bind, from);
+                    crate::obs::event_handshake_failed(crate::obs::HandshakeKind::ClassicalWithCid);
                     continue;
                 }
             };
@@ -1660,13 +1583,13 @@ pub async fn run_node_typed_with_monitor(
             let mut resp = vec![packet::MSG_HANDSHAKE];
             resp.extend_from_slice(node_pk.as_ref());
             resp.extend_from_slice(&confirm);
-            if let Err(e) = socket.send_to(&resp, from).await {
-                eprintln!("[{}] handshake_with_cid send to {} failed: {}", bind, from, e);
+            if let Err(_e) = socket.send_to(&resp, from).await {
+                crate::obs::event_transport_send_failed();
                 continue;
             }
             pending_cid.insert(cid_hint, session.clone());
             insert_pending(&mut pending, &mut pending_order, from, session);
-            println!("[{}] ✓ Handshake+cid={} with {}", bind, cid_hint, from);
+            crate::obs::event_handshake_ok(crate::obs::HandshakeKind::ClassicalWithCid);
             continue;
         }
 
@@ -1675,7 +1598,7 @@ pub async fn run_node_typed_with_monitor(
             // Expect: [MSG_HANDSHAKE_PQ][X25519_pk 32B][MLKEM_ek 1184B]
             let expected = 1 + 32 + crypto::MLKEM768_EK_SIZE;
             if len != expected {
-                eprintln!("[{}] Bad PQ handshake size {} from {}", bind, len, from);
+                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::Pq);
                 continue;
             }
             let client_x25519_pk: [u8; 32] = match buf[1..33].try_into() {
@@ -1691,7 +1614,7 @@ pub async fn run_node_typed_with_monitor(
             let classical = match crypto::server_session(&node_pk, &node_sk, &client_x25519_pk) {
                 Some(s) => s,
                 None => {
-                    eprintln!("[{}] Rejected low-order client pk (0x30) from {}", bind, from);
+                    crate::obs::event_handshake_failed(crate::obs::HandshakeKind::Pq);
                     continue;
                 }
             };
@@ -1737,18 +1660,13 @@ pub async fn run_node_typed_with_monitor(
             resp.extend_from_slice(node_pk.as_ref());
             resp.extend_from_slice(&pq_ct);
             resp.extend_from_slice(&confirm); // append 32-byte confirmation
-            if let Err(e) = socket.send_to(&resp, from).await {
-                eprintln!(
-                    "[{}] PQ handshake send to {} failed: {} — skipping",
-                    bind, from, e
-                );
+            if let Err(_e) = socket.send_to(&resp, from).await {
+                crate::obs::event_transport_send_failed();
                 continue;
             }
 
             insert_pending(&mut pending, &mut pending_order, from, session);
-            eprintln!("[{}][SESSION_STORE] pending.insert key={} pending_len={} pending_cid_len={}",
-                bind, from, pending.len(), pending_cid.len());
-            println!("[{}] ✓ PQ Handshake with {}", bind, from);
+            crate::obs::event_handshake_ok(crate::obs::HandshakeKind::Pq);
             continue;
         }
 
@@ -1762,7 +1680,7 @@ pub async fn run_node_typed_with_monitor(
 
             // N-1: exact length check
             if len != crate::packet::HS_AUTH_REQ_LEN {
-                eprintln!("[{}] 0x31 bad length {} from {}", bind, len, from);
+                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::PqAuth);
                 continue;
             }
 
@@ -1777,13 +1695,13 @@ pub async fn run_node_typed_with_monitor(
 
             // N-2: reject all-zero ephemeral key
             if client_eph_pk_bytes == [0u8; 32] {
-                eprintln!("[{}] 0x31 all-zero eph key from {}", bind, from);
+                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::PqAuth);
                 continue;
             }
 
             // N-3: spot-check pq_ek (first 8 bytes non-zero)
             if client_pq_ek[..8] == [0u8; 8] {
-                eprintln!("[{}] 0x31 all-zero pq_ek from {}", bind, from);
+                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::PqAuth);
                 continue;
             }
 
@@ -1839,7 +1757,16 @@ pub async fn run_node_typed_with_monitor(
             // N-4: expected_node_id must match our own NodeID
             match &own_node_id {
                 None => {
-                    send_fallback_0x30!("no cert");
+                    // SEC-DOWNGRADE-01: a missing local certificate is a hard
+                    // failure for an authenticated (0x31) attempt, not a
+                    // reason to silently downgrade to an unauthenticated
+                    // (0x30-shaped) session. Discard, no response — matches
+                    // the expected_node_id-mismatch pattern immediately below.
+                    eprintln!(
+                        "[{}] 0x31 no certificate loaded — discard (no fallback) from {}",
+                        bind, from
+                    );
+                    continue;
                 }
                 Some(nid) if *nid != expected_id => {
                     eprintln!(
@@ -1864,7 +1791,14 @@ pub async fn run_node_typed_with_monitor(
                 .unwrap_or_default()
                 .as_secs();
             if now_ts > expiry_ts {
-                send_fallback_0x30!("cert expired");
+                // SEC-DOWNGRADE-01: same rationale as the missing-certificate
+                // branch above — an expired certificate is a hard failure for
+                // an authenticated attempt, never a silent downgrade.
+                eprintln!(
+                    "[{}] 0x31 certificate expired — discard (no fallback) from {}",
+                    bind, from
+                );
+                continue;
             }
 
             // Generate fresh ephemeral X25519 keypair for this handshake
@@ -1881,7 +1815,7 @@ pub async fn run_node_typed_with_monitor(
             let dh_ss_x = StaticSecret::from(scalar_bytes)
                 .diffie_hellman(&X25519Pk::from(client_eph_pk_bytes));
             if dh_ss_x.as_bytes() == &[0u8; 32] {
-                eprintln!("[{}] 0x31 X25519 DH failed from {}", bind, from);
+                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::PqAuth);
                 continue;
             }
             let ss_x: [u8; 32] = *dh_ss_x.as_bytes();
@@ -1890,7 +1824,7 @@ pub async fn run_node_typed_with_monitor(
             let (pq_ct, ss_pq) = match crate::crypto::pq_encapsulate(client_pq_ek) {
                 Some(r) => r,
                 None => {
-                    eprintln!("[{}] 0x31 PQ encap failed from {}", bind, from);
+                    crate::obs::event_handshake_failed(crate::obs::HandshakeKind::PqAuth);
                     continue;
                 }
             };
@@ -1944,7 +1878,7 @@ pub async fn run_node_typed_with_monitor(
                 circuit_key,
             };
             insert_pending(&mut pending, &mut pending_order, from, session_0x31);
-            println!("[{}] 0x31 Auth Handshake complete with {}", bind, from);
+            crate::obs::event_handshake_ok(crate::obs::HandshakeKind::PqAuth);
             continue;
         }
 
@@ -1953,7 +1887,7 @@ pub async fn run_node_typed_with_monitor(
             let cell = match Cell::deserialize(&buf[..len]) {
                 Some(c) => c,
                 None => {
-                    eprintln!("[{}] Bad MSG_CELL from {}", bind, from);
+                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                     continue;
                 }
             };
@@ -1978,10 +1912,7 @@ pub async fn run_node_typed_with_monitor(
                         circuit_count.fetch_add(1, Ordering::Relaxed);
                     }
                     None => {
-                        eprintln!(
-                            "[{}] No session for MSG_CELL cid={} from {}",
-                            bind, cid, from
-                        );
+                        crate::obs::event_session_miss(crate::obs::SessionMissKind::Cell);
                         continue;
                     }
                 }
@@ -1989,13 +1920,13 @@ pub async fn run_node_typed_with_monitor(
 
             // Global cross-restart replay check
             if !global_replay.lock().await.check_and_insert(&cell.nonce) {
-                println!("[{}] Global replay cid={} — dropped", bind, cid);
+                crate::obs::event_discard(crate::obs::DiscardReason::Replay);
                 continue;
             }
 
             let state = circuits.get_mut(&cid).unwrap();
             if !state.replay.check_and_insert(&cell.nonce) {
-                println!("[{}] Replay cid={} — dropped", bind, cid);
+                crate::obs::event_discard(crate::obs::DiscardReason::Replay);
                 continue;
             }
 
@@ -2054,7 +1985,7 @@ pub async fn run_node_typed_with_monitor(
             let relay_cell = match RelayCell::deserialize(&buf[..len]) {
                 Some(r) => r,
                 None => {
-                    eprintln!("[{}] Bad MSG_RELAY from {}", bind, from);
+                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                     continue;
                 }
             };
@@ -2149,8 +2080,7 @@ pub async fn run_node_typed_with_monitor(
                     // `dest` can be relayed upstream.  This is needed when a Sphinx
                     // packet travels the forward leg as MSG_RELAY (classical onion)
                     // rather than being unwrapped as MSG_SPHINX at this node.
-                    eprintln!("[{}] [DIAG] sphinx_routes.insert (known-cid path): dest={} from={} (routes_len_after={})",
-                        bind, dest, from, sphinx_routes.len() + 1);
+                    crate::obs::event_route_installed();
                     sphinx_routes.insert(
                         dest,
                         ReplyRoute {
@@ -2192,10 +2122,7 @@ pub async fn run_node_typed_with_monitor(
                     match crypto::onion_decrypt(&s.circuit_key, &relay_cell.blob) {
                         Some(rb) => break 'resolve (s, rb),
                         None => {
-                            eprintln!(
-                                "[{}] Onion peel FAILED on new MSG_RELAY cid={} (priority-1)",
-                                bind, cid
-                            );
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue 'packet;
                         }
                     }
@@ -2206,10 +2133,7 @@ pub async fn run_node_typed_with_monitor(
                     match crypto::onion_decrypt(&s.circuit_key, &relay_cell.blob) {
                         Some(rb) => break 'resolve (s, rb),
                         None => {
-                            eprintln!(
-                                "[{}] Onion peel FAILED on new MSG_RELAY cid={} (priority-2)",
-                                bind, cid
-                            );
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue 'packet;
                         }
                     }
@@ -2224,8 +2148,6 @@ pub async fn run_node_typed_with_monitor(
                 // entries (via pending_order, back-to-front) rather than the whole
                 // map — caps the AEAD-attempt cost of an unrecognized MSG_RELAY
                 // regardless of how large `pending` has grown.
-                let t_probe = std::time::Instant::now();
-                let n_scanned = pending.len().min(PROBE_DECRYPT_SCAN_LIMIT);
                 let found: Option<(std::net::SocketAddr, Vec<u8>)> = {
                     let mut result = None;
                     for (addr, _ts) in pending_order.iter().rev().take(PROBE_DECRYPT_SCAN_LIMIT) {
@@ -2246,30 +2168,10 @@ pub async fn run_node_typed_with_monitor(
                 match found {
                     Some((found_addr, rb)) => {
                         let sess = pending.remove(&found_addr).unwrap();
-                        eprintln!(
-                            "[{}][PROBE_DECRYPT] cid={:#010x} pending_scanned={} \
-                             matched_client={} elapsed_us={}",
-                            bind,
-                            cid,
-                            n_scanned,
-                            found_addr,
-                            t_probe.elapsed().as_micros()
-                        );
                         break 'resolve (sess, rb);
                     }
                     None => {
-                        eprintln!(
-                            "[{}][RELAY_MISS] No session for MSG_RELAY from={} cid={:#010x} \
-                             pending_len={} pending_cid_len={} pending_keys={:?} \
-                             probe_scanned={}",
-                            bind,
-                            from,
-                            cid,
-                            pending.len(),
-                            pending_cid.len(),
-                            pending.keys().map(|a| a.to_string()).collect::<Vec<_>>(),
-                            n_scanned
-                        );
+                        crate::obs::event_session_miss(crate::obs::SessionMissKind::Relay);
                         continue 'packet;
                     }
                 }
@@ -2315,8 +2217,7 @@ pub async fn run_node_typed_with_monitor(
                 // Same as the MSG_SPHINX Forward branch: record the reverse
                 // route so MSG_SPHINX_REPLY can be relayed back upstream even
                 // when this node processed the forward leg as MSG_RELAY.
-                eprintln!("[{}] [DIAG] sphinx_routes.insert (new-cid path): dest={} from={} (routes_len_after={})",
-                    bind, dest, from, sphinx_routes.len() + 1);
+                crate::obs::event_route_installed();
                 sphinx_routes.insert(
                     dest,
                     ReplyRoute {
@@ -2345,69 +2246,133 @@ pub async fn run_node_typed_with_monitor(
 
         // ── MSG_SPHINX ────────────────────────────────────────────────────
         if msg_type == packet::MSG_SPHINX {
-            let sp_bytes = &buf[1..len];
-            if let Some(packet) = crate::sphinx::SphinxPacket::deserialize(sp_bytes) {
-                let res = crate::sphinx::process_sphinx_packet(&packet, &sk);
-                match res {
-                    crate::sphinx::SphinxProcessResult::Forward {
-                        next_hop,
-                        packet: next_packet,
-                        k_reply,
-                    } => {
-                        if let Ok(dest) = next_hop.parse::<SocketAddr>() {
-                            sphinx_routes.insert(
-                                dest,
-                                ReplyRoute {
-                                    upstream: from,
-                                    k_reply,
-                                },
-                            );
-                            let mut out = vec![packet::MSG_SPHINX];
-                            out.extend_from_slice(&next_packet.serialize());
-                            crate::reply::forward(
-                                &socket,
-                                &mut mix_queue,
-                                &mix_policy,
-                                out,
-                                dest,
-                                &bind,
-                                morph_enabled,
-                            )
-                            .await;
+            let sphinx_bytes = &buf[1..len];
+            let sp = match crate::sphinx::SphinxPacket::deserialize(sphinx_bytes) {
+                Some(p) => p,
+                None => {
+                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                    continue;
+                }
+            };
+
+            // Process: use our X25519 node key
+            let node_sk_bytes: [u8; 32] = node_sk;
+            let result = crate::sphinx::process_sphinx_packet(&sp, &node_sk_bytes);
+
+            match result {
+                crate::sphinx::SphinxProcessResult::Forward {
+                    next_hop,
+                    packet: next_sp,
+                    k_reply,
+                } => {
+                    let next_addr: std::net::SocketAddr = match next_hop.parse() {
+                        Ok(a) => a,
+                        Err(_) => {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                            continue;
                         }
-                    }
-                    crate::sphinx::SphinxProcessResult::Exit { payload, k_reply } => {
-                        let ip_pkt = crate::packet::unpad_cell(&payload);
-                        if !ip_pkt.is_empty() {
-                            let relay_reply_key = k_reply;
-                            if crate::ip_pkt::is_icmp_echo_request(ip_pkt) {
-                                if let Some(reply_pkt) =
-                                    crate::ip_pkt::build_icmp_echo_reply(ip_pkt)
-                                {
-                                    let body = crate::packet::pad_to_cell(&reply_pkt);
-                                    let mac =
-                                        crate::sphinx::compute_reply_mac(&relay_reply_key, &body);
-                                    let mut out = vec![crate::packet::MSG_SPHINX_REPLY];
-                                    out.extend_from_slice(&body);
-                                    out.extend_from_slice(&mac);
-                                    let _ = socket.send_to(&out, from).await;
-                                }
-                            } else if crate::ip_pkt::is_ip_packet(ip_pkt) {
-                                let _ = forwarder
-                                    .forward_packet(
-                                        ip_pkt,
-                                        from,
-                                        0,
-                                        fwd_reply_tx.clone(),
-                                        relay_reply_key,
-                                    )
-                                    .await;
-                            }
+                    };
+                    // Record reverse route with per-hop k_reply for MSG_SPHINX_REPLY relay.
+                    sphinx_routes.insert(
+                        next_addr,
+                        ReplyRoute {
+                            upstream: from,
+                            k_reply,
+                        },
+                    );
+                    crate::obs::event_route_installed();
+                    let mut out = vec![packet::MSG_SPHINX];
+                    out.extend_from_slice(&next_sp.serialize());
+                    forward(
+                        &socket,
+                        &mut mix_queue,
+                        &policy,
+                        out,
+                        next_addr,
+                        bind,
+                        morph_enabled,
+                    )
+                    .await;
+                    crate::obs::event_forward_relay();
+                    node_metrics
+                        .relay_cells_forwarded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                crate::sphinx::SphinxProcessResult::Exit {
+                    payload,
+                    k_reply: exit_k_reply,
+                } => {
+                    // Exit node: unpad the IP packet. Fail closed on bad pad (F-011):
+                    // silent discard — do not forward still-padded bytes to IP/exit handling.
+                    let Some(ip_pkt) = crate::packet::unpad_cell(&payload) else {
+                        continue;
+                    };
+                    node_metrics
+                        .relay_cells_forwarded
+                        .fetch_add(1, Ordering::Relaxed);
+
+                    // Build an authenticated MSG_SPHINX_REPLY: [0x08][padded_1024B][mac_32B]
+                    let send_reply = |reply: Vec<u8>| {
+                        let body = crate::packet::pad_to_cell(&reply);
+                        let mac = crate::sphinx::compute_reply_mac(&exit_k_reply, &body);
+                        let mut out = vec![crate::packet::MSG_SPHINX_REPLY];
+                        out.extend_from_slice(&body);
+                        out.extend_from_slice(&mac);
+                        out
+                    };
+
+                    let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(&ip_pkt);
+
+                    // Always relay reply back to `from` (upstream mix node) so it
+                    // travels exit→mix2→mix1→guard→client through sphinx_routes.
+                    // Direct STUN-address delivery fails on symmetric NAT (e.g. Jio)
+                    // because the reply arrives from a different source IP than the
+                    // guard, so the NAT has no mapping for it.  The guard→client leg
+                    // always works because the client opened a NAT mapping to the guard.
+                    // Always relay reply back to `from` (upstream mix node) — see
+                    // comment above for why (NAT mapping asymmetry).
+                    let reply_dest = from;
+
+                    if is_icmp_echo {
+                        if let Some(reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
+                            // Send MSG_SPHINX_REPLY directly to the client's STUN address —
+                            // no mix queue, no TLS morphing.  The reply travels node→client
+                            // directly; the Jio NAT mapping is already open from outbound traffic.
+                            let out = send_reply(reply);
+                            let _ = socket.send_to(&out, reply_dest).await;
+                            crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Icmp);
                         }
+                    } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
+                        let protocol = crate::ip_pkt::ip_protocol(&ip_pkt);
+                        if protocol == 6 || protocol == 17 {
+                            let synthetic_cid = reply_dest.port() as u32;
+                            let _ = forwarder
+                                .forward_packet(
+                                    &ip_pkt,
+                                    reply_dest,
+                                    synthetic_cid,
+                                    fwd_reply_tx.clone(),
+                                    exit_k_reply,
+                                )
+                                .await;
+                            crate::obs::event_exit_forward(if protocol == 6 {
+                                crate::obs::ExitTrafficKind::Tcp
+                            } else {
+                                crate::obs::ExitTrafficKind::Udp
+                            });
+                        } else {
+                            // Other IPv4 (not TCP/UDP/ICMP) — echo back directly
+                            let out = send_reply(ip_pkt);
+                            let _ = socket.send_to(&out, reply_dest).await;
+                            crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Other);
+                        }
+                    } else {
+                        // Not a parseable IP packet at all — no payload is logged.
+                        crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Other);
                     }
-                    crate::sphinx::SphinxProcessResult::Invalid => {
-                        eprintln!("[{}] Invalid Sphinx packet from {}", bind, from);
-                    }
+                }
+                crate::sphinx::SphinxProcessResult::Invalid => {
+                    crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                 }
             }
             continue;
@@ -2419,32 +2384,15 @@ pub async fn run_node_typed_with_monitor(
         // Relay just checks length and forwards unchanged toward upstream.
         if msg_type == packet::MSG_SPHINX_REPLY {
             if len < crate::packet::REPLY_MSG_MIN_LEN {
-                eprintln!(
-                    "[{}] MSG_SPHINX_REPLY too short ({} < {}) from {} — dropped",
-                    bind,
-                    len,
-                    crate::packet::REPLY_MSG_MIN_LEN,
-                    from
-                );
+                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                 continue;
             }
-            eprintln!("[{}] MSG_SPHINX_REPLY from={} len={}", bind, from, len);
             if let Some(route) = sphinx_routes.get(&from) {
-                eprintln!("[{}][RELAY_REPLY] MSG_SPHINX_REPLY from={} forwarding → {} sphinx_routes_len={}",
-                    bind, from, route.upstream, sphinx_routes.len());
                 let out = buf[..len].to_vec();
                 let _ = socket.send_to(&out, route.upstream).await;
-                println!(
-                    "[{}] ✦ Sphinx reply relay {} bytes → {}",
-                    bind, len, route.upstream
-                );
+                crate::obs::event_backward_relay_reply();
             } else {
-                eprintln!(
-                    "[{}][RELAY_MISS_REPLY] MSG_SPHINX_REPLY from={} — no sphinx_route, dropping. \
-                     sphinx_routes_len={} routes={:?}",
-                    bind, from, sphinx_routes.len(),
-                    sphinx_routes.keys().map(|a| a.to_string()).collect::<Vec<_>>()
-                );
+                crate::obs::event_session_miss(crate::obs::SessionMissKind::SphinxReply);
             }
             continue;
         }
@@ -2454,10 +2402,7 @@ pub async fn run_node_typed_with_monitor(
             gossip::handle_gossip(&buf[1..len], from, &peer_store, bind, &gossip_limiter).await;
             continue;
         }
-        eprintln!(
-            "[{}] Unknown msg type 0x{:02x} from {}",
-            bind, msg_type, from
-        );
+        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
     }
 }
 

@@ -6,22 +6,27 @@
 
 ## 1. Executive Summary
 
-Zero Protocol is a hybrid VPN plus selective Sphinx mixnet built in Rust, designed to provide traffic-correlation resistance against a global passive adversary. It combines multi-hop onion routing (up to 4 hops with per-hop re-randomized Sphinx packets), optional post-quantum key exchange (ML-KEM-768 hybrid with X25519), pluggable transport obfuscation (raw / Obfs4-Lite / TLS-1.3 morphing / real TLS 1.3), and a decentralized .zero DNS namespace backed by a Kademlia DHT. The system supports four privacy levels (L1-L4), cover traffic generation, a hidden-service protocol analogous to onion services, and a bandwidth accounting system. It is currently pre-alpha (Cargo version `0.1.0-alpha.1`) and is not ready for high-stakes use.
+Zero Protocol is a hybrid VPN plus selective Sphinx mixnet built in Rust, designed to provide traffic-correlation resistance against a global passive adversary. It combines multi-hop onion routing (up to 4 hops with per-hop re-randomized Sphinx packets), optional post-quantum key exchange (ML-KEM-768 hybrid with X25519), pluggable transport obfuscation (raw / Obfs4-Lite / TLS-1.3 morphing / real TLS 1.3), and a decentralized .zero DNS namespace backed by a Kademlia DHT. The system supports three privacy levels (L1-L3), cover traffic generation, a hidden-service protocol analogous to onion services, and a bandwidth accounting system. It is currently pre-alpha (Cargo version `0.1.0-alpha.1`) and is not ready for high-stakes use.
 
 ---
 
 ## 2. Architecture Overview
 
-### 4 Privacy Levels (privacy.rs)
+### 3 Privacy Levels (privacy.rs)
 
 | Level | Name | Route | Hops | Cover Traffic | Transport Obfuscation | Use Case |
 |-------|------|-------|------|--------------|----------------------|----------|
 | L1 | Direct Encrypted | Client -> Exit | 1 | None | Raw | Maximum speed, basic encryption |
 | L2 | Multi-hop VPN | Client -> Guard -> Relay -> Exit | 3 | None | Obfs4-Lite XOR | ISP-resistant tunneling |
 | L3 | Selective Mixnet | Client -> Guard -> Mix -> Mix -> Exit | 4 | Poisson, 40ms interval | TLS 1.3 morphing | High privacy, default |
-| L4 | Full Mixnet | Client -> Mix -> Mix -> Mix -> Exit | 4 | Poisson, 40ms interval | TLS 1.3 morphing | Maximum anonymity |
 
-L3/L4 build 3 parallel circuits (multipath) and assign flows round-robin. L3 max mix delay is 50ms; L4 max mix delay is 400ms (privacy.rs, `max_mix_delay()`).
+L3 builds 3 parallel circuits (multipath) and assigns flows round-robin; max mix delay is 50ms (privacy.rs, `max_mix_delay()`).
+
+> `L4FullMix` (the legacy 4-tier "Full Mixnet" profile) was retired per ADR 0014
+> (`document/decisions/0014-phase-6-privacy-profiles-and-traffic-shaping.md`) —
+> the v3.0 architecture mandates exactly three canonical profiles. See
+> `docs/migration/L4_RETIREMENT_DEPENDENCY_AUDIT.md` and
+> `docs/migration/C3-1_L4_RETIREMENT_COMPLETION_REPORT.md` for the removal record.
 
 ### Sphinx Parameters (sphinx.rs)
 
@@ -65,8 +70,8 @@ Note: CLAUDE.md references "320 B header / 1344 B wire" from an earlier version;
 | Role | Position | Function |
 |------|----------|----------|
 | Guard | Hop 1 | Client's fixed first-hop entry node. Knows client IP but not destination. Pinned for 24 hours (guard.rs, GUARD_TTL_SECS=86400). |
-| Mix1 | Hop 2 | Intermediate relay. Applies Poisson delay at L3/L4. Knows only previous and next hop. |
-| Mix2 | Hop 3 | Intermediate relay (L3/L4 path). |
+| Mix1 | Hop 2 | Intermediate relay. Applies Poisson delay at L3. Knows only previous and next hop. |
+| Mix2 | Hop 3 | Intermediate relay (L3 path). |
 | Exit | Hop 4 | Final hop. Forwards decrypted IP packets to the real internet via NAT (forwarder.rs). Enforces exit policy (blocks BitTorrent, SMTP, low ports, private IPs). |
 
 ### Deployed Seed Nodes (config.rs)
@@ -181,14 +186,14 @@ V2 PQ labels: `"zero-pq-sphinx-v2-routing"` for hybrid routing secret; individua
 
 ## 6. Cover Traffic
 
-Cover traffic is active at L3 and L4 (`mixing_enabled()` in privacy.rs).
+Cover traffic is active at L3 (`mixing_enabled()` in privacy.rs).
 
-- **Distribution**: Exponential/Poisson with lambda=1/20ms at L3 (mean 20ms between packets), lambda=1/200ms at L4 (mean 200ms). The memoryless property of exponential distribution prevents timing correlation.
+- **Distribution**: Exponential/Poisson with lambda=1/20ms at L3 (mean 20ms between packets). The memoryless property of exponential distribution prevents timing correlation.
 - **Rate**: approximately 25 packets/second per node at L3
 - **Cover type**: `RELAY_COVER = 0x07` (packet.rs) -- valid Sphinx packets, indistinguishable from real traffic. Dropped silently at exit node, never injected to TUN.
-- **Loop type**: `RELAY_LOOP = 0x06` (packet.rs) -- fake flows that traverse the full circuit and return, creating realistic bidirectional traffic patterns.
-- **Max mix delay**: L3 = 50ms (`max_mix_delay()` in privacy.rs), L4 = 400ms.
-- **Circuit count**: L3/L4 build 3 parallel circuits; flows assigned round-robin (`circuit_count()` in privacy.rs).
+- **Loop type**: `RELAY_LOOP = 0x06` (packet.rs) -- wire format for fake flows that traverse the full circuit and return; the legacy relay-side emitter (gated to the now-retired `L4FullMix` profile) was removed in C3-1 (see `docs/migration/L4_RETIREMENT_DEPENDENCY_AUDIT.md` §2) as a pre-v3.0 mechanism that did not match the architecture's client-initiated L3 loop-cell design (architecture §12.4). The type byte, serialization, and receive-side handling remain — a correctly-shaped L3 implementation is future work, not yet wired in.
+- **Max mix delay**: L3 = 50ms (`max_mix_delay()` in privacy.rs).
+- **Circuit count**: L3 builds 3 parallel circuits; flows assigned round-robin (`circuit_count()` in privacy.rs).
 
 Wire-level message type constants (packet.rs):
 - `MSG_SPHINX = 0x05` -- forward direction Sphinx cells
@@ -553,7 +558,6 @@ sudo zero daemon --no-local-nodes     # start daemon using external VPS nodes on
 zero daemon --status                  # print connection status
 zero daemon --connect 2               # connect at L2 (multi-hop VPN)
 zero daemon --connect 3               # connect at L3 (selective mixnet, default)
-zero daemon --connect 4               # connect at L4 (full mixnet)
 zero daemon --disconnect              # disconnect
 ```
 
@@ -1107,7 +1111,7 @@ src/
                           process_pq_sphinx_v2(), PqSphinxMetrics (3 AtomicU64),
                           hybrid routing secret with label "zero-pq-sphinx-v2-routing"
 
-  privacy.rs           -- PrivacyLevel L1-L4: hop_roles(), mixing_enabled(), max_mix_delay(),
+  privacy.rs           -- PrivacyLevel L1-L3: hop_roles(), mixing_enabled(), max_mix_delay(),
                           lambda_ms(), circuit_count(), cover_interval_ms()
 
   relay.rs             -- Relay forwarding helpers

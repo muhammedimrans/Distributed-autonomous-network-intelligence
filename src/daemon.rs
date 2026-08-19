@@ -509,6 +509,11 @@ fn spawn_health_monitor(
     // on circuit i. Health monitor compares against current time.
     last_pong_ms: Arc<Vec<std::sync::atomic::AtomicU64>>,
     state: Arc<tokio::sync::Mutex<DaemonState>>,
+    // C3-5/C3-6/C3-7 — when true, a rebuilt replacement circuit must be
+    // V3-only (select_path_require_v3 + build_one_circuit_v3) or the
+    // rebuild is skipped this cycle, exactly like the existing
+    // verification-failure branch below — never a legacy/TLS fallback.
+    require_v3: bool,
 ) {
     tokio::spawn(async move {
         let mut interval =
@@ -536,25 +541,88 @@ fn spawn_health_monitor(
                     missed.push(0);
                 }
 
-                // Send ping through circuit
+                // Send ping through circuit.
+                //
+                // Runtime-3: a `v3_ready` circuit (always true when
+                // `require_v3` is set — C3-5/C3-6/C3-7 guarantees every
+                // require_v3 circuit is built via build_one_circuit_v3) MUST
+                // NEVER emit MSG_SPHINX / a classical Sphinx packet. It uses
+                // the already-existing, already-authenticated V3 forward-data
+                // mechanism instead: a loop-back ICMP echo request, onion-
+                // encrypted with the circuit's real V3SessionKeys via
+                // `onion_fwd::build_client_forward_cell` — the same function
+                // and session keys real user traffic already uses. This is
+                // architecturally the "loop cell" mechanism spec/wire.md and
+                // architecture §12.4 already define (an authenticated
+                // round-trip probe the exit turns around without touching
+                // the internet or TUN's real traffic), realized via the one
+                // V3 round-trip that is already fully implemented end-to-end
+                // (ICMP echo) rather than the still-unimplemented dedicated
+                // `WirePacketType::Loop` relay/exit turn-around logic — see
+                // the Runtime-3 completion report for why a bespoke Loop-cell
+                // implementation was judged out of this task's scope.
+                //
+                // A non-`v3_ready` circuit keeps the original classical
+                // Sphinx ping unchanged — this is `require_v3 == false`
+                // compatibility behavior, not touched by this task.
                 let sent = {
                     let c = core.read().await;
                     let circ = c.get(idx);
                     let first_addr = circ.path.hops[0].address;
 
-                    let ping_payload = crate::packet::RelayPayload::Ping {
-                        seq,
-                        sent_ms: now_ms,
+                    if circ.is_v3_ready() {
+                        match circ.v3_sessions() {
+                            Some(v3_sess) => {
+                                let icmp_pkt = crate::ip_pkt::build_icmp_echo_request(
+                                    idx as u16,
+                                    seq as u16,
+                                );
+                                let v3_seq = circ
+                                    .v3_sequence
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                match crate::onion_fwd::build_client_forward_cell(
+                                    v3_sess,
+                                    circ.v3_cid,
+                                    circ.v3_epoch,
+                                    v3_seq,
+                                    &icmp_pkt,
+                                ) {
+                                    Ok(cell) => circ
+                                        .socket
+                                        .send_to(&cell.serialize(), first_addr)
+                                        .await
+                                        .is_ok(),
+                                    Err(_) => false,
+                                }
+                            }
+                            None => false,
+                        }
+                    } else {
+                        // Merge note (origin/main 1be2279 proposed replacing this
+                        // with an onion-cell ping unconditionally): reverted to the
+                        // original classical Sphinx ping. Runtime-3's own test
+                        // (`non_v3_ready_circuits_retain_the_original_classical_ping`)
+                        // explicitly guards this exact mechanism as intentional
+                        // require_v3=false compatibility behavior — changing it,
+                        // even though classical-only and V3-safe, would violate
+                        // that documented decision and fail the regression anchor.
+                        let ping_payload = crate::packet::RelayPayload::Ping {
+                            seq,
+                            sent_ms: now_ms,
+                        }
+                        .serialize();
+
+                        let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
+                        let mut payload = crate::packet::pad_to_cell(&ping_payload);
+                        payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
+                        if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &payload) {
+                            let mut out = vec![crate::packet::MSG_SPHINX];
+                            out.extend_from_slice(&sp.serialize());
+                            circ.socket.send_to(&out, first_addr).await.is_ok()
+                        } else {
+                            false
+                        }
                     }
-                    .serialize();
-                    let padded_relay = crate::packet::pad_to_cell(&ping_payload);
-                    let hop_addrs: Vec<String> = circ.path.hops.iter().map(|h| h.address.to_string()).collect();
-                    let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
-                    let nonce: [u8; 24] = rand::random();
-                    let cell = crypto::encrypt_cell_with_nonce(
-                        &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
-                    );
-                    circ.socket.send_to(&cell.serialize(), first_addr).await.is_ok()
                 };
 
                 seq = seq.wrapping_add(1);
@@ -645,7 +713,42 @@ fn spawn_health_monitor(
                             None
                         };
 
-                        if let Some(nodes) = node_list {
+                        if require_v3 {
+                            // C3-5/C3-6/C3-7: require_v3 never falls back to
+                            // hardcoded seed nodes (they carry no authenticated
+                            // ml_kem_768 data — Step 1) and never accepts a
+                            // capability-ineligible path (Step 4). No
+                            // authenticated directory data this cycle, or no
+                            // eligible V3 path in it, means skip the rebuild
+                            // and retry next cycle — the same "skip, don't
+                            // downgrade" pattern the verification-failure arm
+                            // above already uses.
+                            match node_list {
+                                Some(nodes) => match crate::directory::select_path_require_v3(
+                                    &nodes, level, Some(&r),
+                                ) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[health] Circuit[{}] rebuild skipped this cycle — \
+                                             require_v3: {} — will retry next check",
+                                            idx, e
+                                        );
+                                        continue;
+                                    }
+                                },
+                                None => {
+                                    eprintln!(
+                                        "[health] Circuit[{}] rebuild skipped this cycle — \
+                                         require_v3: directory unavailable, refusing seed-node \
+                                         fallback (no authenticated capability data) — will \
+                                         retry next check",
+                                        idx
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else if let Some(nodes) = node_list {
                             crate::directory::select_path(&nodes, level, true, Some(&r))
                                 .unwrap_or_else(|| crate::vpn::localhost_fallback(lv))
                         } else {
@@ -673,7 +776,12 @@ fn spawn_health_monitor(
                     };
 
                     let mut r = rep.lock().await;
-                    match crate::daemon::build_one_circuit(new_path, &mut r, level >= 3).await {
+                    let rebuild_result = if require_v3 {
+                        crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await
+                    } else {
+                        crate::daemon::build_one_circuit(new_path, &mut r, level >= 3).await
+                    };
+                    match rebuild_result {
                         Ok(new_core) => {
                             eprintln!(
                                 "[health] Circuit[{}] rebuilt successfully ({} hops)",
@@ -1878,7 +1986,20 @@ async fn start_vpn(
     };
 
     // Fetch path for circuit[0] — guard node is pinned across sessions
-    let path = {
+    //
+    // C3-5/C3-6/C3-7: require_v3 bypasses guard pinning entirely.
+    // `GuardSetMember` (the persisted-guard-set record type) has no
+    // `ml_kem_768` field — C3-2 deliberately did not add one (no
+    // persisted-schema migration, per this task's Step 7) — so a pinned
+    // guard's V3 capability can never be verified. Every require_v3
+    // circuit[0] therefore re-selects fresh from `select_path_require_v3`,
+    // which filters to only authenticated, capability-verified candidates
+    // and hard-fails (propagated below) rather than falling back to a
+    // `localhost_fallback` path that could never satisfy require_v3 either.
+    let path = if zero_cfg.require_v3 {
+        crate::directory::select_path_require_v3(&node_list, level_u8, Some(&rep))
+            .map_err(|e| format!("require_v3: no eligible V3 path for circuit[0]: {e}"))?
+    } else {
         let guard_candidates: Vec<crate::directory::RemoteNode> = node_list
             .guards
             .iter()
@@ -1938,7 +2059,7 @@ async fn start_vpn(
     }
 
     // ── Build multipath circuits ─────────────────────────────────────────
-    // For L3/L4: build circuit_count() parallel circuits with different exits.
+    // For L3: build circuit_count() parallel circuits with different exits.
     // For L1/L2: build a single circuit (circuit_count() == 1).
     let n_circuits = level.circuit_count();
     let mut circuit_cores: Vec<CircuitCore> = Vec::new();
@@ -1954,8 +2075,13 @@ async fn start_vpn(
         if n_circuits > 1 {
             for _ in 1..n_circuits {
                 // BETA-1: all multipath circuits use reputation weighting, not None.
-                let extra = crate::directory::select_path(&node_list, level_u8, true, Some(&rep))
-                    .unwrap_or_else(|| crate::vpn::localhost_fallback(level));
+                let extra = if zero_cfg.require_v3 {
+                    crate::directory::select_path_require_v3(&node_list, level_u8, Some(&rep))
+                        .map_err(|e| format!("require_v3: no eligible V3 path for a multipath circuit: {e}"))?
+                } else {
+                    crate::directory::select_path(&node_list, level_u8, true, Some(&rep))
+                        .unwrap_or_else(|| crate::vpn::localhost_fallback(level))
+                };
                 all_paths.push(extra);
             }
         }
@@ -1976,7 +2102,14 @@ async fn start_vpn(
                     let t_attempt = std::time::Instant::now();
                     eprintln!("[TIMING][circuit{}] +{}ms attempt {} start",
                         idx, t_circ.elapsed().as_millis(), attempt + 1);
-                    let build_result = if use_tls {
+                    // C3-5/C3-6/C3-7: require_v3 always uses the V3 builder,
+                    // regardless of `use_tls` — build_one_circuit_tls always
+                    // produces v3_ready:false (a permanent legacy circuit),
+                    // which require_v3 must never select (Step 5: no legacy
+                    // Sphinx, no legacy TLS circuit, no alternative builder).
+                    let build_result = if cfg_clone.require_v3 {
+                        build_one_circuit_v3(p.clone(), &mut r, needs_stun).await
+                    } else if use_tls {
                         build_one_circuit_tls(
                             p.clone(),
                             &mut r,
@@ -2051,8 +2184,15 @@ async fn start_vpn(
                     circuit_cores.push(c);
                 }
                 Err(e) => {
-                    if idx == 0 {
-                        return Err(format!("Circuit[0] failed: {}", e));
+                    // C3-5/C3-6/C3-7: require_v3 hard-fails on ANY circuit
+                    // slot failing, not just circuit[0] — a require_v3
+                    // session running with fewer circuits than requested
+                    // because a secondary V3 build failed is a silent
+                    // capacity/privacy downgrade the "continuing" path
+                    // below is correct to accept only when require_v3 is
+                    // off (existing compatibility behaviour, unchanged).
+                    if idx == 0 || zero_cfg.require_v3 {
+                        return Err(format!("Circuit[{}] failed: {}", idx, e));
                     }
                     eprintln!("[daemon] Circuit[{}] failed: {} - continuing", idx, e);
                 }
@@ -2345,6 +2485,7 @@ async fn start_vpn(
             level_u8,
             last_pong_ms.clone(),
             state.clone(),
+            zero_cfg.require_v3,
         );
         eprintln!(
             "[daemon] Circuit health monitor started ({}s interval, {} miss limit)",
@@ -2464,12 +2605,6 @@ async fn start_vpn(
                             && crate::ip_pkt::ip_protocol(&ip_pkt) == 1;
                         let is_icmpv6 = crate::ip_pkt::is_ipv6(&ip_pkt)
                             && crate::ip_pkt::ip_protocol(&ip_pkt) == 58;
-                        if is_icmp || is_icmpv6 {
-                            if let Some(dst) = crate::ip_pkt::dst_ip(&ip_pkt) {
-                                eprintln!("[daemon→circuit] ICMP {} bytes dst={}",
-                                    ip_pkt.len(), dst);
-                            }
-                        }
 
                         let c = core.read().await;
                         // Round-robin across ALL circuits including circuit[0].
@@ -2484,14 +2619,6 @@ async fn start_vpn(
                         let circ = c.get(sphinx_idx);
                         let first_addr = circ.path.hops[0].address;
 
-                        if is_icmp || is_icmpv6 {
-                            eprintln!("[daemon→circuit] ICMP using circuit[{}] path={} first_hop={}",
-                                sphinx_idx,
-                                circ.path.hops.iter().map(|h| h.address.to_string())
-                                    .collect::<Vec<_>>().join("→"),
-                                first_addr);
-                        }
-
                         // ── Zero Protocol V3 Forward Data Path ──────────────────────────────
                         if circ.is_v3_ready() {
                             if let Some(v3_sess) = circ.v3_sessions() {
@@ -2502,12 +2629,6 @@ async fn start_vpn(
                                     Ok(cell) => {
                                         let cell_bytes = cell.serialize();
                                         crate::tun::log_ip_packet("[daemon→v3]", &ip_pkt);
-                                        if is_icmp || is_icmpv6 {
-                                            eprintln!(
-                                                "[daemon→circuit] ICMP V3 WireCell built OK (1320 bytes, seq={}) → sending to {}",
-                                                seq, first_addr
-                                            );
-                                        }
                                         if let Some(ref tw) = circ.tls_write {
                                             let data_clone = cell_bytes.to_vec();
                                             let tw_clone = tw.clone();
@@ -2523,24 +2644,49 @@ async fn start_vpn(
                                         }
                                         continue;
                                     }
-                                    Err(e) => {
+                                    Err(_e) => {
                                         // FAIL CLOSED: V3 forward cell build failure MUST NOT fall back to legacy
-                                        eprintln!("[daemon] V3 forward cell build FAILED circuit[{}] — {:?}", sphinx_idx, e);
+                                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                                         continue;
                                     }
                                 }
                             }
                         }
 
-                        if (level as u8) >= 3 {
-                            // L3/L4: Sphinx packet
+                        // Runtime-4-merge (origin/main 1be2279): dedup of the
+                        // classical Sphinx-vs-onion-cell fallback below — both
+                        // "Sphinx build failed" and "level < 3" used to build and
+                        // send an identical classical onion cell in two separate,
+                        // duplicated blocks; now they share one fallthrough after
+                        // this `if`. Purely a classical-path simplification —
+                        // require_v3 traffic never reaches this code at all (see
+                        // the `is_v3_ready()` branch above, which always
+                        // `continue`s before this point for a require_v3 circuit).
+                        if (level as u8) >= 3 { // L3 uses Sphinx
+                            // Build Sphinx packet — embed return address in last 18 bytes
                             let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                            if let Some((sp, exit_k_reply)) =
-                                crate::sphinx::build_sphinx_packet_with_exit_key(&hops, &padded)
-                            {
-                                circ.push_sphinx_reply_key(exit_k_reply);
+                            let mut sphinx_payload = padded.clone();
+                            sphinx_payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
+                            if let Some((sp, exit_k_reply)) = crate::sphinx::build_sphinx_packet_with_exit_key(&hops, &sphinx_payload) {
+                                // Store k_reply so the inbound path can verify the reply MAC.
+                                {
+                                    let mut win = circ.sphinx_reply_keys.lock().unwrap();
+                                    let evicted = if win.len() >= 256 {
+                                        win.pop_front();
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    win.push_back(zeroize::Zeroizing::new(exit_k_reply));
+                                    if is_icmp || is_icmpv6 {
+                                        eprintln!("[DIAG][sphinx-out] k_reply inserted \
+                                            circuit[{}] window_size={}{}", sphinx_idx, win.len(),
+                                            if evicted { " (evicted oldest)" } else { "" });
+                                    }
+                                }
                                 let mut out = vec![crate::packet::MSG_SPHINX];
                                 out.extend_from_slice(&sp.serialize());
+                                crate::tun::log_ip_packet("[daemon→sphinx]", &ip_pkt);
                                 if let Some(ref tw) = circ.tls_write {
                                     let data_clone = out.clone();
                                     let tw_clone = tw.clone();
@@ -2555,10 +2701,18 @@ async fn start_vpn(
                                     let _ = circ.socket.send_to(&out, first_addr).await;
                                 }
                                 continue;
+                            } else {
+                                // Runtime-4-merge (origin/main 1be2279): Sphinx build
+                                // failure now falls through to the shared classical
+                                // onion-cell block below (dedup'd with the L1/L2
+                                // path) instead of rebuilding an identical onion
+                                // cell inline here — telemetry preserved.
+                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                             }
                         }
 
-                        // L1/L2: classical onion routing with reply key derived from exit session.
+                        // L1/L2 or Sphinx-build-failure fallback: classical onion routing
+                        // with reply key derived from exit session.
                         // Store the exit session's relay_reply_key so replies are accepted.
                         store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
                         let hop_addrs: Vec<String> = circ.path.hops.iter()
@@ -2615,7 +2769,7 @@ async fn start_vpn(
                     _ = interval.tick() => {}
                 }
 
-                // Only use Sphinx for L3/L4; classical cover for L1/L2
+                // Only use Sphinx for L3; classical cover for L1/L2
                 if (cover_level as u8) < 3 {
                     continue; // L1/L2 cover not needed — skip
                 }
@@ -2720,6 +2874,13 @@ async fn start_vpn(
         let observations = dir.observations();
 
         tokio::spawn(async move {
+            // Runtime-4: one reassembly state machine for the general V3
+            // TCP/UDP return path's oversized-response segments (architecture
+            // §10.3), shared across every circuit on this inbound task and
+            // keyed by circuit index — matching how `last_pong_ms_inbound` is
+            // already keyed. Persists across packets, reset only if this
+            // whole inbound task restarts.
+            let mut bwd_reassembler = crate::bwd_reassembly::BackwardReassembler::new();
             loop {
                 // Collect all circuit sockets and reply-key windows so inbound
                 // MSG_SPHINX_REPLY can be MAC-verified against the per-circuit window.
@@ -2741,9 +2902,8 @@ async fn start_vpn(
                 'poll: for (cidx, sock) in sockets.iter().enumerate() {
                     let mut tmp = [0u8; 65536];
                     match sock.try_recv_from(&mut tmp) {
-                        Ok((n, from_addr)) => {
-                            eprintln!("[DIAG][inbound] circuit[{}] received {} bytes from {} first={:#02x}",
-                                cidx, n, from_addr, tmp[0]);
+                        Ok((n, _from_addr)) => {
+                            crate::obs::event_inbound_poll_received();
                             recv_result = Some((tmp[..n].to_vec(), cidx));
                             break 'poll;
                         }
@@ -2778,7 +2938,7 @@ async fn start_vpn(
                 }
 
                 // ── Transport unwrap ─────────────────────────────────────────
-                // Nodes running L3/L4 may wrap replies in TLS-Cover
+                // Nodes running L3 may wrap replies in TLS-Cover
                 // (first byte = 0x17, version = 0x03 0x03).  L1/L2 nodes send
                 // raw bytes with no transport wrapper — MSG_SPHINX_REPLY = 0x08 or
                 // MSG_CELL/MSG_RELAY = 0x02/0x03 as the first byte.
@@ -2792,26 +2952,12 @@ async fn start_vpn(
                     && raw_owned.len() >= 3
                     && raw_owned[1] == 0x03
                     && (raw_owned[2] == 0x01 || raw_owned[2] == 0x03);
-                eprintln!(
-                    "[DIAG][inbound] pre-unwrap: len={} is_tls={} first={:#02x}",
-                    raw_owned.len(),
-                    is_tls,
-                    tls_first
-                );
                 let unwrapped_buf: Vec<u8> = if is_tls {
                     // Try strict 0x0303 unwrap first, then fall back to morphing unwrap (0x0301).
                     let inner = crate::transport::tls_unwrap(&raw_owned)
                         .or_else(|| crate::morphing::record_unwrap(&raw_owned));
                     match inner {
-                        Some(inner) => {
-                            eprintln!(
-                                "[DIAG][inbound] TLS unwrap OK: {} → {} bytes, first={:#02x}",
-                                raw_owned.len(),
-                                inner.len(),
-                                inner.first().copied().unwrap_or(0)
-                            );
-                            inner
-                        }
+                        Some(inner) => inner,
                         None => {
                             // Don't drop — treat as raw (belt-and-suspenders for future formats)
                             eprintln!("[DIAG][inbound] TLS unwrap FAILED — using raw bytes");
@@ -2863,24 +3009,43 @@ async fn start_vpn(
                                 if let Some(v3_sess) = circ.v3_sessions() {
                                     let guard_hdr_key = &v3_sess[0].hdr;
                                     if !crate::wire_cell::verify_header_mac(guard_hdr_key, &cell.transport, &cell.routing) {
-                                        eprintln!("[daemon→v3] Header MAC verification FAILED for return cell (seq={})", cell.routing.sequence);
+                                        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                                         continue;
                                     }
 
                                     match crate::onion_bwd::client_peel_and_open_return_cell(v3_sess, &cell) {
-                                        Ok((_hdr, ip_pkt)) => {
-                                            if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                                br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
-                                                crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
-                                                eprintln!(
-                                                    "[daemon→v3] V3 return packet recovered: {} bytes (seq={}) → injecting into TUN",
-                                                    ip_pkt.len(), cell.routing.sequence
-                                                );
-                                                if inject_tx.send(ip_pkt).await.is_err() {
-                                                    eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                        Ok((hdr, chunk)) => {
+                                            // Runtime-4: architecture §10.3 — a response too large
+                                            // for one backward cell arrives as multiple segments
+                                            // (RedundancyHeader.segment_id/flags, already parsed
+                                            // above). Reassemble before treating the bytes as an
+                                            // IP packet; an unsegmented reply (segment_id=0, no
+                                            // continues flag) completes on the first chunk exactly
+                                            // as before Runtime-4.
+                                            let assembled = match crate::bwd_reassembly::BackwardReassembler::feed(
+                                                &mut bwd_reassembler,
+                                                recv_cidx as u64,
+                                                &hdr,
+                                                chunk,
+                                                std::time::Instant::now(),
+                                            ) {
+                                                crate::bwd_reassembly::Fed::Complete(bytes) => Some(bytes),
+                                                crate::bwd_reassembly::Fed::Pending => None,
+                                                crate::bwd_reassembly::Fed::Discarded => {
+                                                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                                    None
                                                 }
-                                            } else {
-                                                eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
+                                            };
+                                            if let Some(ip_pkt) = assembled {
+                                                if crate::ip_pkt::is_ip_packet(&ip_pkt) {
+                                                    br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
+                                                    crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
+                                                    if inject_tx.send(ip_pkt).await.is_err() {
+                                                        eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                                    }
+                                                } else {
+                                                    eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
+                                                }
                                             }
                                         }
                                         Err(e) => {
@@ -2914,17 +3079,8 @@ async fn start_vpn(
                     // W2-01: verify the 32-byte BLAKE2b MAC appended by the exit node before
                     // injecting into the TUN. Unauthenticated replies are dropped silently.
                     let msg_len = raw.len();
-                    eprintln!(
-                        "[DIAG][sphinx-in] MSG_SPHINX_REPLY arrived: {} bytes recv_cidx={} \
-                         first_raw={:#04x}",
-                        msg_len, recv_cidx, raw.get(1).copied().unwrap_or(0)
-                    );
                     let authenticated = if msg_len < crate::packet::REPLY_MSG_MIN_LEN {
-                        eprintln!(
-                            "[inbound] MSG_SPHINX_REPLY too short ({} < {}) — dropped",
-                            msg_len,
-                            crate::packet::REPLY_MSG_MIN_LEN
-                        );
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                         false
                     } else {
                         let body = &raw[1..msg_len - crate::packet::REPLY_MAC_LEN];
@@ -2934,31 +3090,12 @@ async fn start_vpn(
                         // external port, so replies from any circuit can arrive on
                         // any socket. k_reply was pushed to sphinx_idx's window at
                         // send time, which may differ from recv_cidx here.
-                        let window_sizes: Vec<usize> = reply_key_windows
-                            .iter()
-                            .map(|w| w.lock().unwrap().len())
-                            .collect();
-                        eprintln!(
-                            "[DIAG][sphinx-in] MAC search: {} windows, sizes={:?} \
-                             mac={:02x}{:02x}{:02x}{:02x}…",
-                            window_sizes.len(),
-                            window_sizes,
-                            mac.get(0).copied().unwrap_or(0),
-                            mac.get(1).copied().unwrap_or(0),
-                            mac.get(2).copied().unwrap_or(0),
-                            mac.get(3).copied().unwrap_or(0),
-                        );
                         let ok = reply_key_windows.iter().any(|win_arc| {
                             let win = win_arc.lock().unwrap();
                             win.iter().any(|k| crate::sphinx::verify_reply_mac(k, body, mac))
                         });
-                        if ok {
-                            eprintln!(
-                                "[DIAG][sphinx-in] MAC verification OK body={} bytes",
-                                body.len()
-                            );
-                        } else {
-                            eprintln!("[inbound] MSG_SPHINX_REPLY MAC verification FAILED — possible replay or tamper, dropped");
+                        if !ok {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                         }
                         ok
                     };
@@ -2976,28 +3113,12 @@ async fn start_vpn(
                         // still-padded reply_body — silent discard, same as unpad_cell None.
                         if real_len > 0 && real_len <= reply_body.len().saturating_sub(2) {
                             let unpadded = reply_body[2..2 + real_len].to_vec();
-                            eprintln!("[DIAG][inbound] MSG_SPHINX_REPLY: body={} real_len={} unpadded={} is_ip={} first={:#02x}",
-                            reply_body.len(), real_len, unpadded.len(),
-                            crate::ip_pkt::is_ip_packet(&unpadded), unpadded.first().copied().unwrap_or(0));
-                            let is_icmp_reply = unpadded.len() > 9 && unpadded[9] == 1; // proto=1
                             if crate::ip_pkt::is_ip_packet(&unpadded) {
                                 br.fetch_add(unpadded.len() as u64, Ordering::Relaxed);
                                 crate::ip_pkt::log_ip_packet("[sphinx→tun]", &unpadded);
-                                eprintln!(
-                                    "[DIAG][inbound] injecting {} bytes into TUN",
-                                    unpadded.len()
-                                );
-                                if inject_tx.send(unpadded).await.is_err() {
-                                    eprintln!("[DIAG][inbound] TUN inject FAILED — inject_tx receiver closed");
-                                } else {
-                                    eprintln!("[DIAG][inbound] TUN inject sent OK");
-                                }
-                                let _ = is_icmp_reply;
+                                let _ = inject_tx.send(unpadded).await;
                             } else {
-                                eprintln!(
-                                    "[DIAG][inbound] MSG_SPHINX_REPLY not IP — first={:#04x}",
-                                    raw[1]
-                                );
+                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                             }
                         }
                     } // end authenticated block
@@ -3037,7 +3158,7 @@ async fn start_vpn(
                 // Use the session from whichever circuit the packet arrived on.
                 // The exit node encrypts its reply with that circuit's session keys,
                 // so decrypting with circuit[0]'s keys when the packet came from
-                // circuit[1] or [2] always fails (L3/L4 classical fallback case).
+                // circuit[1] or [2] always fails (L3 classical fallback case).
                 let exit = c.get(recv_cidx).sessions.last().unwrap().clone();
                 let cell = match crate::packet::Cell::deserialize(cell_bytes) {
                     Some(c) => c,
@@ -3066,8 +3187,7 @@ async fn start_vpn(
                         ctrl.evict_stale();
                         if let Some(rtt) = ctrl.on_pong(seq, sent_ms) {
                             println!(
-                                "[congestion] pong seq={} rtt={:.1}ms srtt={:.1}ms cwnd={}",
-                                seq,
+                                "[congestion] pong rtt={:.1}ms srtt={:.1}ms cwnd={}",
                                 rtt,
                                 ctrl.srtt_ms(),
                                 ctrl.cwnd()
@@ -3083,11 +3203,7 @@ async fn start_vpn(
                         crate::ip_pkt::log_ip_packet("[circuit→tun]", &unpadded);
                         let _ = inject_tx.send(unpadded).await;
                     } else if !ip_pkt.is_empty() {
-                        eprintln!(
-                            "[daemon inbound] not IP after unpad: first={:#x} len={}",
-                            ip_pkt[0],
-                            ip_pkt.len()
-                        );
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                     }
                 }
             }
@@ -3095,7 +3211,23 @@ async fn start_vpn(
     }
 
     // Rotation task — fires on 10 min timer OR 10 MB transferred
-    {
+    //
+    // C3-5/C3-6/C3-7: this task rekeys circuits in place using an inline,
+    // fully classical per-hop handshake (`crypto::generate_keypair` below)
+    // — it has no V3 concept at all, unlike `build_one_circuit_v3`/
+    // `handshake_runtime::client_handshake_v3`. Firing it on a require_v3
+    // session would silently replace a V3 circuit's session keys via a
+    // non-V3 handshake — exactly the downgrade this task exists to
+    // prevent (CLAUDE.md "never downgrade silently"; Step 5 "no alternative
+    // builder"). Rather than rewriting this task's onion-cryptography-
+    // adjacent handshake logic to be V3-aware (out of this task's scope —
+    // Step 13 "do NOT change onion cryptography"), require_v3 sessions
+    // simply never spawn it: the circuit `build_one_circuit_v3` built
+    // stays in place, unrotated by time/volume, until the health monitor
+    // (already require_v3-aware, see `spawn_health_monitor` above)
+    // rebuilds it on failure. Documented as known remaining work in
+    // docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md.
+    if !zero_cfg.require_v3 {
         const ROTATE_SECS: u64 = 600;
         const ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -3692,8 +3824,13 @@ async fn build_one_circuit(
     let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
     let mut cert_verified_hops: Vec<bool> = Vec::new();
     let mut guard_v3_cid = [0u8; 8];
+    // Runtime-2: verified consensus hash for V3 transcript binding, fetched
+    // lazily on first V3-capable hop and reused for the rest of this circuit
+    // build so every hop's transcript binds to the same network-state
+    // snapshot (see the `if use_v3` block below for the fail-closed fetch).
+    let mut v3_consensus_hash: Option<[u8; 32]> = None;
 
-    // L3/L4 use Sphinx onion routing and must embed the client's public return
+    // L3 uses Sphinx onion routing and must embed the client's public return
     // address in each payload — so we run STUN + NAT hole-punching.
     // L1/L2 use classical onion routing where nodes reply to the UDP `from`
     // address automatically — STUN is not needed and would add 3.5s latency.
@@ -3729,7 +3866,27 @@ async fn build_one_circuit(
             let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
             let epoch = 0u16;
             let network_id = 1u32;
-            let consensus_hash = [0u8; 32];
+            // Runtime-2: bind the transcript to the same verified consensus
+            // state the relay reads (node_loop.rs's `consensus_tip.read()`),
+            // never a placeholder. Fail closed if no verified consensus has
+            // been fetched yet — no zero/default substitution, no silent
+            // fallback to a classical handshake for this hop.
+            let consensus_hash = match v3_consensus_hash {
+                Some(h) => h,
+                None => match crate::dirauth::live_consensus_tip().read().ok().and_then(|g| *g) {
+                    Some((_period, hash)) => {
+                        v3_consensus_hash = Some(hash);
+                        hash
+                    }
+                    None => {
+                        return Err(format!(
+                            "V3 handshake fail-closed for hop {} ({}): no verified consensus available (live_consensus_tip is empty) — refusing to bind transcript to a placeholder hash",
+                            i + 1,
+                            hop_addr
+                        ));
+                    }
+                },
+            };
 
             eprintln!(
                 "[TIMING][boc] +{}ms hop{} V3 CREATE HS send -> {}",
@@ -3854,6 +4011,20 @@ async fn build_one_circuit(
         };
         eprintln!("[TIMING][boc] +{}ms hop{} HS response received ({}ms round-trip)",
             t_boc.elapsed().as_millis(), i + 1, t_hop.elapsed().as_millis());
+
+        // SEC-DOWNGRADE-01: an authenticated 0x31 attempt MUST NOT accept a weaker
+        // response. Reject (hard failure, no session) rather than warn-and-continue
+        // if the response isn't exactly a well-formed 0x31 reply. No fallback to
+        // 0x30 or 0x01 for a connection that explicitly requested authentication.
+        if use_auth
+            && (buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH
+                || len != crate::packet::HS_AUTH_RESP_LEN)
+        {
+            return Err(format!(
+                "0x31 handshake downgrade rejected at hop {} (expected authenticated response, got type {:#04x} len {})",
+                i + 1, buf[0], len
+            ));
+        }
 
         let hop_label = format!("hop {}", i + 1);
         let (sess, server_pk_bytes, hop_cert_verified) = if buf[0]
@@ -4066,6 +4237,21 @@ pub async fn build_one_circuit_v3(
     let mut cert_verified_hops: Vec<bool> = Vec::new();
     let mut guard_v3_cid = [0u8; 8];
 
+    // Runtime-2: bind every hop's transcript to the same verified consensus
+    // state the relay reads (node_loop.rs's `consensus_tip.read()`), fetched
+    // once so all hops in this circuit share one network-state snapshot.
+    // Fail closed if no verified consensus has been fetched yet — no
+    // zero/default substitution, no silent fallback.
+    let consensus_hash: [u8; 32] =
+        match crate::dirauth::live_consensus_tip().read().ok().and_then(|g| *g) {
+            Some((_period, hash)) => hash,
+            None => {
+                return Err(
+                    "V3 handshake fail-closed: no verified consensus available (live_consensus_tip is empty) — refusing to bind transcript to a placeholder hash".to_string(),
+                );
+            }
+        };
+
     let stun_external: Option<std::net::SocketAddr> = if needs_stun {
         let hop_addrs: Vec<std::net::SocketAddr> = path
             .hops
@@ -4087,7 +4273,7 @@ pub async fn build_one_circuit_v3(
         let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
         let epoch = 0u16;
         let network_id = 1u32;
-        let consensus_hash = [0u8; 32];
+        // consensus_hash: fetched once above this loop (fail-closed).
 
         match crate::handshake_runtime::client_handshake_v3(
             &socket,
@@ -4248,6 +4434,18 @@ async fn build_one_circuit_tls(
         let mut buf = [0u8; 65536];
         let len = resp.len().min(buf.len());
         buf[..len].copy_from_slice(&resp[..len]);
+
+        // SEC-DOWNGRADE-01: see build_one_circuit — an authenticated 0x31 attempt
+        // MUST NOT accept a weaker response at the TLS guard hop either.
+        if use_auth
+            && (buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH
+                || len != crate::packet::HS_AUTH_RESP_LEN)
+        {
+            return Err(format!(
+                "0x31 handshake downgrade rejected at TLS guard (expected authenticated response, got type {:#04x} len {})",
+                buf[0], len
+            ));
+        }
 
         let (sess, guard_cert_verified) = if buf[0] == crate::packet::MSG_HANDSHAKE_PQ_AUTH
             && len == crate::packet::HS_AUTH_RESP_LEN
@@ -4473,6 +4671,18 @@ async fn build_one_circuit_tls(
                 break n;
             }
         };
+
+        // SEC-DOWNGRADE-01: see build_one_circuit — an authenticated 0x31 attempt
+        // MUST NOT accept a weaker response for subsequent (post-guard) hops either.
+        if use_auth
+            && (buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH
+                || len != crate::packet::HS_AUTH_RESP_LEN)
+        {
+            return Err(format!(
+                "0x31 handshake downgrade rejected at hop {} (expected authenticated response, got type {:#04x} len {})",
+                i + 1, buf[0], len
+            ));
+        }
 
         let hop_label = format!("hop {}", i + 1);
         let (sess, hop_cert_verified) = if buf[0] == crate::packet::MSG_HANDSHAKE_PQ_AUTH

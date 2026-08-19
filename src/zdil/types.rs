@@ -76,9 +76,10 @@ impl std::error::Error for ValidationError {}
 // ── Enums ───────────────────────────────────────────────────────────────────
 
 /// Supported transport identifiers in ZDIL telemetry and parameter ranking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ZdilTransportId {
+    #[default]
     RawUdp,
     Quic,
     Tls13,

@@ -1222,6 +1222,215 @@ mod directory_tests {
     }
 }
 
+// ── Sphinx wire format ──────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod sphinx_wire_tests {
+    use crate::sphinx::*;
+    use x25519_dalek::{PublicKey as X25519Pk, StaticSecret};
+
+    fn init() {}
+
+    /// Returns (sk_bytes, pk_hex)
+    fn gen_kp() -> ([u8; 32], String) {
+        let mut sk = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut sk);
+        sk[0] &= 248;
+        sk[31] &= 127;
+        sk[31] |= 64;
+        let pk = *X25519Pk::from(&StaticSecret::from(sk)).as_bytes();
+        (sk, hex::encode(pk))
+    }
+
+    /// Returns (pk_hex, sk_bytes) — note reversed order for build/process pairs
+    fn gen_node() -> (String, [u8; 32]) {
+        let (sk, pk) = gen_kp();
+        (pk, sk)
+    }
+
+    #[test]
+    fn constants_consistent() {
+        assert_eq!(SLOT_LEN, ADDR_SLOT + MAC_LEN);
+        assert_eq!(BETA_LEN, MAX_HOPS * SLOT_LEN);
+        assert_eq!(HEADER_LEN, ALPHA_LEN + MAC_LEN + BETA_LEN);
+        assert_eq!(SPHINX_LEN, HEADER_LEN + PAYLOAD_LEN);
+    }
+
+    #[test]
+    fn header_fits_ethernet_mtu() {
+        // Sphinx packet must fit in a single Ethernet frame (MTU 1500)
+        // with 20B IP + 8B UDP overhead = 1472 bytes max payload
+        const { assert!(SPHINX_LEN <= 1472) };
+    }
+
+    #[test]
+    fn serialize_deserialize_roundtrip() {
+        init();
+        let mut alpha = [0u8; ALPHA_LEN];
+        alpha.fill(0xAA);
+        let mut gamma = [0u8; MAC_LEN];
+        gamma.fill(0xBB);
+        let mut beta = [0u8; BETA_LEN];
+        beta.fill(0xCC);
+        let pkt = SphinxPacket {
+            header: SphinxHeader { alpha, gamma, beta },
+            payload: vec![0xDD; PAYLOAD_LEN],
+        };
+        let bytes = pkt.serialize();
+        assert_eq!(bytes.len(), SPHINX_LEN);
+        let rec = SphinxPacket::deserialize(&bytes).unwrap();
+        assert_eq!(rec.header.alpha, pkt.header.alpha);
+        assert_eq!(rec.header.gamma, pkt.header.gamma);
+        assert_eq!(rec.header.beta, pkt.header.beta);
+        assert_eq!(rec.payload, pkt.payload);
+    }
+
+    #[test]
+    fn deserialize_too_short_returns_none() {
+        assert!(SphinxPacket::deserialize(&[0u8; HEADER_LEN - 1]).is_none());
+        assert!(SphinxPacket::deserialize(&[]).is_none());
+    }
+
+    #[test]
+    fn addr_encode_decode_ipv4() {
+        for addr in ["127.0.0.1:9001", "10.0.0.1:443", "255.255.255.255:65535"] {
+            let slot = encode_addr(addr);
+            assert_eq!(slot.len(), ADDR_SLOT, "addr slot must be ADDR_SLOT bytes");
+            let dec = decode_addr(&slot).expect("decode failed");
+            assert_eq!(
+                dec, addr,
+                "addr encode/decode roundtrip failed for {}",
+                addr
+            );
+        }
+    }
+
+    #[test]
+    fn addr_decode_zero_slot_is_none() {
+        assert!(
+            decode_addr(&[0u8; ADDR_SLOT]).is_none(),
+            "zero slot is the exit sentinel — must decode to None"
+        );
+    }
+
+    #[test]
+    fn sphinx_1hop_build_and_exit() {
+        init();
+        let (pk, sk) = gen_node();
+        let payload = vec![0x11u8; PAYLOAD_LEN];
+        let pkt = build_sphinx_packet(&[("127.0.0.1:9001".into(), pk)], &payload)
+            .expect("1-hop build failed");
+        match process_sphinx_packet(&pkt, &sk) {
+            SphinxProcessResult::Exit { payload: dec, .. } => assert_eq!(dec, payload),
+            SphinxProcessResult::Forward { .. } => panic!("expected Exit"),
+            SphinxProcessResult::Invalid => panic!("MAC failure"),
+        }
+    }
+
+    #[test]
+    fn sphinx_2hop_build_and_process() {
+        init();
+        let (pk0, sk0) = gen_node();
+        let (pk1, sk1) = gen_node();
+        let hops = vec![
+            ("127.0.0.1:9001".to_string(), pk0),
+            ("127.0.0.1:9002".to_string(), pk1),
+        ];
+        let payload = vec![0x22u8; PAYLOAD_LEN];
+        let mut pkt = build_sphinx_packet(&hops, &payload).expect("2-hop build failed");
+
+        // Hop 0: should forward
+        let (next, inner) = match process_sphinx_packet(&pkt, &sk0) {
+            SphinxProcessResult::Forward {
+                next_hop, packet, ..
+            } => (next_hop, packet),
+            SphinxProcessResult::Exit { .. } => panic!("hop0: unexpected Exit"),
+            SphinxProcessResult::Invalid => panic!("hop0: MAC failure"),
+        };
+        assert_eq!(next, "127.0.0.1:9002", "hop0 must forward to hop1 address");
+
+        pkt = inner;
+        // Hop 1: should exit
+        match process_sphinx_packet(&pkt, &sk1) {
+            SphinxProcessResult::Exit { payload: dec, .. } => assert_eq!(dec, payload),
+            SphinxProcessResult::Forward { .. } => panic!("hop1: unexpected Forward"),
+            SphinxProcessResult::Invalid => panic!("hop1: MAC failure"),
+        }
+    }
+
+    #[test]
+    fn sphinx_4hop_full_circuit() {
+        init();
+        // Each entry is (pk_hex, sk_bytes)
+        let nodes: Vec<(String, [u8; 32])> = (0..4).map(|_| gen_node()).collect();
+        let hops: Vec<(String, String)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (pk, _))| (format!("127.0.0.1:{}", 9001 + i), pk.clone()))
+            .collect();
+        let payload = vec![0x44u8; PAYLOAD_LEN];
+        let mut pkt = build_sphinx_packet(&hops, &payload).expect("4-hop build");
+
+        for (i, node) in nodes.iter().enumerate().take(3) {
+            let sk = &node.1;
+            pkt = match process_sphinx_packet(&pkt, sk) {
+                SphinxProcessResult::Forward { packet, .. } => packet,
+                SphinxProcessResult::Exit { .. } => panic!("hop{}: unexpected Exit", i),
+                SphinxProcessResult::Invalid => panic!("hop{}: MAC failure", i),
+            };
+        }
+        let sk3 = &nodes[3].1;
+        match process_sphinx_packet(&pkt, sk3) {
+            SphinxProcessResult::Exit { payload: dec, .. } => assert_eq!(dec, payload),
+            SphinxProcessResult::Forward { .. } => panic!("hop3: unexpected Forward"),
+            SphinxProcessResult::Invalid => panic!("hop3: MAC failure"),
+        }
+    }
+
+    #[test]
+    fn sphinx_wrong_key_at_first_hop_returns_invalid() {
+        init();
+        let (pk, _correct_sk) = gen_node();
+        let (_pk2, wrong_sk) = gen_node();
+        let payload = vec![0x55u8; PAYLOAD_LEN];
+        let pkt = build_sphinx_packet(&[("127.0.0.1:9001".into(), pk)], &payload).unwrap();
+        match process_sphinx_packet(&pkt, &wrong_sk) {
+            SphinxProcessResult::Invalid => {} // expected
+            _ => panic!("wrong key must produce Invalid result"),
+        }
+    }
+
+    #[test]
+    fn sphinx_replay_same_packet_valid_crypto() {
+        // Sphinx does not have crypto-level replay protection —
+        // that's the job of ReplayWindow (tested separately).
+        // Verify processing the same packet twice gives the same result.
+        init();
+        let (pk, sk) = gen_node();
+        let payload = vec![0x66u8; PAYLOAD_LEN];
+        let pkt = build_sphinx_packet(&[("127.0.0.1:9001".into(), pk)], &payload).unwrap();
+        let r1 = process_sphinx_packet(&pkt, &sk);
+        assert!(
+            !matches!(r1, SphinxProcessResult::Invalid),
+            "first process must not be Invalid"
+        );
+        let r2 = process_sphinx_packet(&pkt, &sk);
+        assert!(
+            !matches!(r2, SphinxProcessResult::Invalid),
+            "second process must also succeed — replay window enforces dedup externally"
+        );
+    }
+
+    #[test]
+    fn sphinx_payload_short_handled_gracefully() {
+        init();
+        let (pk, _sk) = gen_node();
+        let short = vec![0u8; 10]; // much shorter than PAYLOAD_LEN
+                                   // build_sphinx_packet may pad or fail — just verify it doesn't panic
+        let _ = build_sphinx_packet(&[("127.0.0.1:9001".into(), pk)], &short);
+    }
+}
+
 // ── Config defaults ─────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1343,7 +1552,6 @@ mod privacy_invariants {
             PrivacyLevel::L1Direct,
             PrivacyLevel::L2MultiHop,
             PrivacyLevel::L3SelectiveMix,
-            PrivacyLevel::L4FullMix,
         ];
         for window in levels.windows(2) {
             let (lo, hi) = (window[0], window[1]);
@@ -1362,7 +1570,6 @@ mod privacy_invariants {
             PrivacyLevel::L1Direct,
             PrivacyLevel::L2MultiHop,
             PrivacyLevel::L3SelectiveMix,
-            PrivacyLevel::L4FullMix,
         ];
         for window in levels.windows(2) {
             let (lo, hi) = (window[0], window[1]);
@@ -1383,13 +1590,12 @@ mod privacy_invariants {
             assert_eq!(lvl.lambda_ms(), 0.0);
             assert_eq!(lvl.mean_mix_delay_ms(), 0.0);
             assert_eq!(lvl.cover_interval_ms(), 0);
-            assert_eq!(lvl.loop_interval_ms(), 0);
         }
     }
 
     #[test]
-    fn l3_l4_all_delays_are_nonzero() {
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+    fn l3_all_delays_are_nonzero() {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             assert!(
                 lvl.max_mix_delay() > Duration::ZERO,
                 "L{} max_mix_delay must be > 0",
@@ -1405,20 +1611,18 @@ mod privacy_invariants {
     }
 
     #[test]
-    fn l1_l2_no_cover_no_loop_no_mixing() {
+    fn l1_l2_no_cover_no_mixing() {
         for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
             let n = lvl as u8;
             assert!(!lvl.mixing_enabled(), "L{} mixing must be off", n);
             assert!(!lvl.constant_cover_enabled(), "L{} cover must be off", n);
-            assert!(!lvl.loop_traffic_enabled(), "L{} loop must be off", n);
             assert!(!lvl.client_side_delay(), "L{} client delay must be off", n);
-            assert_eq!(lvl.cover_ratio(), 0, "L{} cover_ratio must be 0", n);
         }
     }
 
     #[test]
-    fn l3_l4_mixing_and_cover_enabled() {
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+    fn l3_mixing_and_cover_enabled() {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             let n = lvl as u8;
             assert!(lvl.mixing_enabled(), "L{} mixing must be on", n);
             assert!(lvl.constant_cover_enabled(), "L{} cover must be on", n);
@@ -1427,32 +1631,11 @@ mod privacy_invariants {
     }
 
     #[test]
-    fn only_l4_has_loop_and_cover_ratio() {
-        assert!(!PrivacyLevel::L3SelectiveMix.loop_traffic_enabled());
-        assert!(PrivacyLevel::L4FullMix.loop_traffic_enabled());
-        assert_eq!(PrivacyLevel::L3SelectiveMix.cover_ratio(), 0);
-        assert!(PrivacyLevel::L4FullMix.cover_ratio() > 0);
-    }
-
-    #[test]
-    fn l4_has_longer_mean_delay_than_l3() {
-        let l3_mean = PrivacyLevel::L3SelectiveMix.mean_mix_delay_ms();
-        let l4_mean = PrivacyLevel::L4FullMix.mean_mix_delay_ms();
-        assert!(
-            l4_mean > l3_mean,
-            "L4 mean delay ({}) must exceed L3 mean delay ({})",
-            l4_mean,
-            l3_mean
-        );
-    }
-
-    #[test]
     fn mix_batch_min_is_always_one() {
         for lvl in [
             PrivacyLevel::L1Direct,
             PrivacyLevel::L2MultiHop,
             PrivacyLevel::L3SelectiveMix,
-            PrivacyLevel::L4FullMix,
         ] {
             assert_eq!(lvl.mix_batch_min(), 1);
         }
@@ -1464,7 +1647,7 @@ mod privacy_invariants {
         for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
             assert!(lvl.as_u8() < 3, "L{} must not need STUN", lvl.as_u8());
         }
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             assert!(lvl.as_u8() >= 3, "L{} must need STUN", lvl.as_u8());
         }
     }
@@ -1475,7 +1658,7 @@ mod privacy_invariants {
         for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
             assert!(lvl.as_u8() < 3, "L{} must skip DHT", lvl.as_u8());
         }
-        for lvl in [PrivacyLevel::L3SelectiveMix, PrivacyLevel::L4FullMix] {
+        for lvl in [PrivacyLevel::L3SelectiveMix] {
             assert!(lvl.as_u8() >= 3, "L{} must run DHT", lvl.as_u8());
         }
     }
@@ -1483,9 +1666,8 @@ mod privacy_invariants {
     #[test]
     fn connect_time_budget_l1_under_2s() {
         let lvl = PrivacyLevel::L1Direct;
-        let policy_delay_ms = lvl.max_client_delay().as_millis()
-            + lvl.cover_interval_ms() as u128
-            + lvl.loop_interval_ms() as u128;
+        let policy_delay_ms =
+            lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
         assert!(
             policy_delay_ms < 2000,
             "L1 policy delays {}ms blow 2s budget",
@@ -1497,14 +1679,23 @@ mod privacy_invariants {
     fn connect_time_budget_l2_under_3s() {
         let lvl = PrivacyLevel::L2MultiHop;
         let hops = lvl.onion_layers() as u128;
-        let policy_delay_ms = hops * lvl.max_client_delay().as_millis()
-            + lvl.cover_interval_ms() as u128
-            + lvl.loop_interval_ms() as u128;
+        let policy_delay_ms =
+            hops * lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
         assert!(
             policy_delay_ms < 3000,
             "L2 policy delays {}ms blow 3s budget",
             policy_delay_ms
         );
+    }
+
+    /// C3-1: level 4 (formerly `L4FullMix`) is no longer selectable through
+    /// any parsing path — see `docs/migration/L4_RETIREMENT_DEPENDENCY_AUDIT.md`.
+    #[test]
+    fn l4_cannot_be_selected() {
+        assert_eq!(PrivacyLevel::from_u8(4), None);
+        assert_eq!(PrivacyLevel::from_str("4"), None);
+        assert_eq!(PrivacyLevel::from_str("l4"), None);
+        assert_eq!(PrivacyLevel::from_str("full"), None);
     }
 }
 

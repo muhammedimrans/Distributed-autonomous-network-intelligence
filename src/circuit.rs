@@ -28,6 +28,12 @@ pub(crate) struct V3RelaySession {
     pub(crate) replay: crate::replay::SlidingReplayWindow,
     pub(crate) created_at: Instant,
     pub(crate) last_active: Instant,
+    /// Runtime-4: independent, monotonically increasing backward-direction
+    /// sequence counter shared by every V3 TCP/UDP flow on this circuit —
+    /// see `forwarder::V3ReplyCtx::bwd_sequence` for why this must never
+    /// reuse a forward cell's sequence number for more than one backward
+    /// cell (nonce-reuse hazard in `onion_bwd::apply_layer`'s keystream).
+    pub(crate) bwd_sequence: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Reverse-route entry for MSG_SPHINX_REPLY.

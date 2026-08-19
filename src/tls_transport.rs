@@ -18,7 +18,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::transport::{
     TransportConn, TransportError, TransportId, TransportListener, ZeroTransport,
 };
-use crate::wire_cell::CELL_SIZE;
+use crate::wire_cell::CELL_TOTAL_LEN;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -27,7 +27,7 @@ pub const TLS_ALPN_H2: &[u8] = b"h2";
 pub const TLS_ALPN_HTTP11: &[u8] = b"http/1.1";
 
 /// Length prefix for fixed-size 1320 B cell framing over stream.
-pub const STREAM_FRAME_LEN: usize = CELL_SIZE; // 1320
+pub const STREAM_FRAME_LEN: usize = CELL_TOTAL_LEN; // 1320
 
 /// Minimal HTTP/2 / HTTP 1.1 Decoy Web Response served to active probers.
 pub const ACTIVE_PROBE_DECOY_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
@@ -327,8 +327,8 @@ pub struct TlsConn {
 
 #[async_trait::async_trait]
 impl TransportConn for TlsConn {
-    async fn send_cell(&mut self, cell: &[u8; CELL_SIZE]) -> Result<(), TransportError> {
-        let len_bytes = (CELL_SIZE as u16).to_be_bytes();
+    async fn send_cell(&mut self, cell: &[u8; CELL_TOTAL_LEN]) -> Result<(), TransportError> {
+        let len_bytes = (CELL_TOTAL_LEN as u16).to_be_bytes();
         match &mut self.stream {
             TlsStreamWrapper::Client(s) => {
                 s.write_all(&len_bytes).await?;
@@ -344,7 +344,7 @@ impl TransportConn for TlsConn {
         Ok(())
     }
 
-    async fn recv_cell(&mut self) -> Result<[u8; CELL_SIZE], TransportError> {
+    async fn recv_cell(&mut self) -> Result<[u8; CELL_TOTAL_LEN], TransportError> {
         let mut len_buf = [0u8; 2];
         match &mut self.stream {
             TlsStreamWrapper::Client(s) => {
@@ -356,7 +356,7 @@ impl TransportConn for TlsConn {
         }
 
         let len = u16::from_be_bytes(len_buf) as usize;
-        if len != CELL_SIZE {
+        if len != CELL_TOTAL_LEN {
             // Check for HTTP probe attempt (e.g. "GE" of "GET / HTTP/1.1")
             if &len_buf == b"GE" || &len_buf == b"PO" {
                 if let TlsStreamWrapper::Server(s) = &mut self.stream {
@@ -367,11 +367,11 @@ impl TransportConn for TlsConn {
             }
             return Err(TransportError::FramingMismatch {
                 got: len,
-                expected: CELL_SIZE,
+                expected: CELL_TOTAL_LEN,
             });
         }
 
-        let mut cell = [0u8; CELL_SIZE];
+        let mut cell = [0u8; CELL_TOTAL_LEN];
         match &mut self.stream {
             TlsStreamWrapper::Client(s) => {
                 s.read_exact(&mut cell).await?;
@@ -429,6 +429,50 @@ impl TransportListener for TlsListener {
 }
 
 // ── Legacy Compatibility Helpers ────────────────────────────────────────────
+
+/// Client-side counterpart to `GuardTlsListener`/`GuardTlsSession`. Connects to
+/// a guard hop's TLS-guard-transport listener and returns the raw TLS stream
+/// (not wrapped in `TransportConn`) so callers can `tokio::io::split()` it
+/// directly, matching how `run_tls_udp_bridge` uses `GuardTlsSession::stream`
+/// on the server side. Certificate handling mirrors `TlsTransport::connect`:
+/// TOFU pin-on-first-use when `cert_der` is empty, single pinned root cert
+/// otherwise. `_server_name`'s value is not security-relevant here — the SNI
+/// carried in the ClientHello is verified against a fixed SAN
+/// (`generate_self_signed_cert`'s `"zero-guard"` entry) and `TofuVerifier`
+/// itself ignores the presented server name, pinning by peer address instead.
+#[doc(hidden)]
+pub async fn connect_tls_guard(
+    addr: SocketAddr,
+    cert_der: Vec<u8>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
+    let client_config = if cert_der.is_empty() {
+        let tofu_verifier = Arc::new(TofuVerifier::load_or_create(addr));
+        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_protocol_versions(&[
+            &tokio_rustls::rustls::version::TLS13,
+        ])
+        .dangerous()
+        .with_custom_certificate_verifier(tofu_verifier)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![TLS_ALPN_H2.to_vec(), TLS_ALPN_HTTP11.to_vec()];
+        cfg
+    } else {
+        let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+        root_store.add(CertificateDer::from(cert_der).into_owned())?;
+        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_protocol_versions(&[
+            &tokio_rustls::rustls::version::TLS13,
+        ])
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![TLS_ALPN_H2.to_vec(), TLS_ALPN_HTTP11.to_vec()];
+        cfg
+    };
+
+    let connector = TlsConnector::from(Arc::new(client_config));
+    let server_name = ServerName::try_from("zero-guard")?.to_owned();
+    let tcp = TcpStream::connect(addr).await?;
+    let tls_stream = connector.connect(server_name, tcp).await?;
+    Ok(tls_stream)
+}
 
 #[doc(hidden)]
 pub struct GuardTlsListener {

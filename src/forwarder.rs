@@ -721,11 +721,7 @@ impl ExitForwarder {
                                             out.extend_from_slice(&padded);
                                             out.extend_from_slice(&mac);
                                             let _ = s.send_to(&out, e.reply_to).await;
-                                            println!(
-                                                "[forwarder] UDP reply {} bytes → {}",
-                                                ip_pkt.len(),
-                                                e.reply_to
-                                            );
+                                            crate::obs::event_backward_relay_reply();
                                         } else {
                                             // Fallback: use reply channel
                                             let _ = reply_tx
@@ -737,10 +733,7 @@ impl ExitForwarder {
                             }
                             Some(())
                         });
-                        println!(
-                            "[forwarder] UDP {}:{} → {}:{} (ep={})",
-                            self.exit_ip, ep, dst_ip, dst_port, ep
-                        );
+                        crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Udp);
                     }
                     Err(e) => {
                         eprintln!("[forwarder] UDP bind ep={} failed: {}", ep, e);
@@ -803,7 +796,6 @@ impl ExitForwarder {
                         .await
                         {
                             Ok(Ok(stream)) => {
-                                println!("[forwarder] TCP connected → {}", dst_sock);
                                 let stream = std::sync::Arc::new(tokio::sync::Mutex::new(stream));
                                 {
                                     let mut tc = tcp_conns.lock().unwrap();
@@ -852,20 +844,16 @@ impl ExitForwarder {
                                             out.extend_from_slice(&padded);
                                             out.extend_from_slice(&mac);
                                             let _ = s.send_to(&out, reply_addr).await;
-                                            println!(
-                                                "[forwarder] TCP reply {} bytes → {}",
-                                                ip_pkt.len(),
-                                                reply_addr
-                                            );
+                                            crate::obs::event_backward_relay_reply();
                                         }
                                     }
                                 }
                             }
-                            Ok(Err(e)) => {
-                                eprintln!("[forwarder] TCP connect {} failed: {}", dst_sock, e);
+                            Ok(Err(_e)) => {
+                                crate::obs::event_transport_send_failed();
                             }
                             Err(_) => {
-                                eprintln!("[forwarder] TCP connect {} timed out", dst_sock);
+                                crate::obs::event_transport_send_failed();
                             }
                         }
                     });
@@ -879,10 +867,189 @@ impl ExitForwarder {
                         });
                     }
                 }
-                println!(
-                    "[forwarder] TCP {}:{} → {}:{} flags=0x{:02x}",
-                    self.exit_ip, flow.src_port, dst_ip, dst_port, tcp_flags
-                );
+                crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Tcp);
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
+    /// Runtime-4 — V3-native sibling of `forward_packet`. Reuses the same
+    /// TCP-connect/UDP-bind mechanics and the same `build_tcp_reply_ip`/
+    /// `build_udp_reply_ip` packet builders the classical path already
+    /// uses, but replies as a real authenticated V3 `WireCell`
+    /// (`onion_bwd::build_exit_return_cell_segment`) sent to the circuit's
+    /// upstream hop, instead of classical `MSG_SPHINX_REPLY`.
+    ///
+    /// Does not touch `self.table`/`ForwardTable` at all: unlike the
+    /// classical path, a V3 reply does not need a port-keyed lookup to find
+    /// its way back to the right circuit — the reply-routing context
+    /// (`V3ReplyCtx`) is carried directly in the spawned task's closure, so
+    /// no shared table entry, and no ephemeral-port NAT rewrite, is needed
+    /// for that purpose. Outbound sockets still get their own OS-assigned
+    /// ephemeral port automatically, exactly as the classical TCP branch
+    /// already relies on implicitly.
+    pub async fn forward_packet_v3(
+        &self,
+        pkt: &[u8],
+        policy: &ExitPolicy,
+        v3_ctx: V3ReplyCtx,
+    ) -> Option<()> {
+        let flow = FlowKey::from_packet(pkt)?;
+        let protocol = flow.protocol;
+        if protocol != 6 && protocol != 17 {
+            return None;
+        }
+
+        let tun_gw_v6 = IpAddr::V6(crate::ip_pkt::EXIT_TUN_IPV6);
+        let (dst_ip, dst_port) = if flow.dst_ip == IpAddr::V4(TUN_GATEWAY_IP) && flow.dst_port == 53
+        {
+            (UPSTREAM_DNS_V4.parse::<SocketAddr>().ok()?.ip(), 53u16)
+        } else if flow.dst_ip == tun_gw_v6 && flow.dst_port == 53 {
+            (UPSTREAM_DNS_V6.parse::<SocketAddr>().ok()?.ip(), 53u16)
+        } else {
+            (flow.dst_ip, flow.dst_port)
+        };
+
+        // Phase 5: every outbound V3 TCP/UDP request MUST continue through
+        // the existing Safe Exit policy before any connection is attempted
+        // — the same `ExitPolicy` (SSRF/private-network/DMCA-category
+        // blocking) the SOCKS5 path already enforces (`socks5.rs`), reused
+        // verbatim, not weakened or duplicated.
+        if let PolicyVerdict::Block { reason: _ } = policy.check_ip(dst_ip, dst_port) {
+            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+            return None;
+        }
+
+        if let Some(ref m) = self.acct_metrics {
+            m.total_bytes_exited
+                .fetch_add(pkt.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        match protocol {
+            17 => {
+                let off = crate::ip_pkt::l4_offset(pkt)?;
+                let payload = pkt[off + 8..].to_vec();
+                let dst = SocketAddr::new(dst_ip, dst_port);
+                let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+                sock.send_to(&payload, dst).await.ok()?;
+                let orig_ip = flow.src_ip;
+                let orig_port = flow.src_port;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 65536];
+                    // Multiple datagrams: keep listening until the flow
+                    // goes idle, not just a single reply (Phase 4/8 item 5).
+                    loop {
+                        let (n, from_addr) = match tokio::time::timeout(
+                            UDP_IDLE_TIMEOUT,
+                            sock.recv_from(&mut buf),
+                        )
+                        .await
+                        {
+                            Ok(Ok(r)) => r,
+                            _ => break,
+                        };
+                        if let Some(ip_pkt) =
+                            build_udp_reply_ip(&buf[..n], from_addr, orig_ip, orig_port)
+                        {
+                            send_v3_backward_ip(&v3_ctx, &ip_pkt).await;
+                        }
+                    }
+                });
+                crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Udp);
+            }
+            6 => {
+                let off = crate::ip_pkt::l4_offset(pkt)?;
+                let tcp_flags = if pkt.len() > off + 13 { pkt[off + 13] } else { 0 };
+                let tcp_off = ((pkt[off + 12] >> 4) as usize) * 4;
+                let payload = if pkt.len() > off + tcp_off {
+                    pkt[off + tcp_off..].to_vec()
+                } else {
+                    vec![]
+                };
+                let is_syn = tcp_flags & 0x02 != 0;
+                let is_fin = tcp_flags & 0x01 != 0;
+                let is_rst = tcp_flags & 0x04 != 0;
+                let dst_sock = SocketAddr::new(dst_ip, dst_port);
+
+                let stream_opt = {
+                    let tc = self.tcp_conns.lock().unwrap();
+                    tc.get(&flow).cloned()
+                };
+
+                if is_rst || is_fin {
+                    let mut tc = self.tcp_conns.lock().unwrap();
+                    tc.remove(&flow);
+                } else if stream_opt.is_none() && (is_syn || !payload.is_empty()) {
+                    let tcp_conns = self.tcp_conns.clone();
+                    let orig_ip = flow.src_ip;
+                    let orig_port = flow.src_port;
+                    let flow_clone = flow.clone();
+
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            tokio::net::TcpStream::connect(dst_sock),
+                        )
+                        .await
+                        {
+                            Ok(Ok(stream)) => {
+                                let stream = std::sync::Arc::new(tokio::sync::Mutex::new(stream));
+                                {
+                                    let mut tc = tcp_conns.lock().unwrap();
+                                    tc.insert(flow_clone.clone(), stream.clone());
+                                }
+                                if !payload.is_empty() {
+                                    let mut s = stream.lock().await;
+                                    let _ = s.write_all(&payload).await;
+                                }
+                                loop {
+                                    // Bounded read: each chunk, once wrapped
+                                    // in IP/TCP headers, must fit a single
+                                    // backward cell (MAX_BWD_IP_LEN=1220)
+                                    // without needing segmentation for the
+                                    // common case — see the Runtime-4
+                                    // completion report §8 for why this is
+                                    // used instead of outbound-SYN MSS
+                                    // clamping (architecture §10.3 item 1).
+                                    let mut buf = vec![0u8; crate::onion_bwd::MAX_BWD_IP_LEN - 40];
+                                    let n = {
+                                        let mut s = stream.lock().await;
+                                        match tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read(&mut buf))
+                                            .await
+                                        {
+                                            Ok(Ok(n)) => n,
+                                            _ => 0,
+                                        }
+                                    };
+                                    if n == 0 {
+                                        let mut tc = tcp_conns.lock().unwrap();
+                                        tc.remove(&flow_clone);
+                                        break;
+                                    }
+                                    if let Some(ip_pkt) =
+                                        build_tcp_reply_ip(&buf[..n], dst_sock, orig_ip, orig_port)
+                                    {
+                                        send_v3_backward_ip(&v3_ctx, &ip_pkt).await;
+                                    }
+                                }
+                            }
+                            _ => {
+                                crate::obs::event_transport_send_failed();
+                            }
+                        }
+                    });
+                } else if let Some(stream) = stream_opt {
+                    if !payload.is_empty() {
+                        tokio::spawn(async move {
+                            use tokio::io::AsyncWriteExt;
+                            let mut s = stream.lock().await;
+                            let _ = s.write_all(&payload).await;
+                        });
+                    }
+                }
+                crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Tcp);
             }
             _ => {}
         }
@@ -890,11 +1057,83 @@ impl ExitForwarder {
     }
 }
 
+/// Reply-routing context for `ExitForwarder::forward_packet_v3` — the V3
+/// analogue of the classical path's `(reply_to, circuit_id, reply_key)`
+/// trio, carrying real session state instead of a Sphinx reply key.
+#[derive(Clone)]
+pub struct V3ReplyCtx {
+    pub keys: std::sync::Arc<crate::handshake_engine::V3SessionKeys>,
+    pub hdr_key: [u8; 32],
+    pub hop_index: u8,
+    pub cid: [u8; 8],
+    pub epoch: u16,
+    /// Independent, monotonically increasing backward-direction sequence
+    /// counter — MUST NOT reuse the triggering forward cell's sequence for
+    /// more than one backward cell (nonce-reuse hazard: `apply_layer`'s
+    /// ChaCha20 keystream is keyed only by `(hop_index, epoch, sequence)`,
+    /// so any two backward cells for the same hop/epoch/sequence would XOR
+    /// under an identical keystream). Shared (`Arc`) with the owning
+    /// `V3RelaySession` so every backward cell for a circuit — across every
+    /// concurrent flow — draws from one unbroken counter.
+    pub bwd_sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub upstream: SocketAddr,
+    pub socket: std::sync::Arc<tokio::net::UdpSocket>,
+}
+
+async fn send_v3_backward_ip(ctx: &V3ReplyCtx, ip_packet: &[u8]) {
+    if ip_packet.is_empty() {
+        return;
+    }
+    if ip_packet.len() <= crate::onion_bwd::MAX_BWD_IP_LEN {
+        send_v3_segment(ctx, ip_packet, 0, 0).await;
+        return;
+    }
+    // Oversized single packet (rare — TCP reads are already bounded to fit;
+    // large single UDP datagrams are the realistic case here): split across
+    // multiple backward cells using the already-frozen §9.4/§10.3
+    // redundancy-header fields (architecture §10.3 item 3, the spec's own
+    // fallback tier). Bounded to the client's 8-segment reassembly window
+    // (`bwd_reassembly::MAX_SEGMENTS`) — a set the client could never
+    // complete is dropped here rather than partially transmitted.
+    let chunks: Vec<&[u8]> = ip_packet.chunks(crate::onion_bwd::MAX_BWD_IP_LEN).collect();
+    if chunks.len() as u32 > crate::bwd_reassembly::MAX_SEGMENTS {
+        return;
+    }
+    let n = chunks.len();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let flags = if i + 1 < n {
+            crate::onion_fwd::FLAG_SEGMENT_CONTINUES
+        } else {
+            0
+        };
+        send_v3_segment(ctx, chunk, flags, i as u32).await;
+    }
+}
+
+async fn send_v3_segment(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id: u32) {
+    let seq = ctx
+        .bwd_sequence
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(cell) = crate::onion_bwd::build_exit_return_cell_segment(
+        &ctx.keys,
+        &ctx.hdr_key,
+        ctx.hop_index,
+        ctx.cid,
+        ctx.epoch,
+        seq,
+        chunk,
+        flags,
+        segment_id,
+    ) {
+        let _ = ctx.socket.send_to(&cell.serialize(), ctx.upstream).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reply packet builders
 // ---------------------------------------------------------------------------
 
-fn build_udp_reply_ip(
+pub(crate) fn build_udp_reply_ip(
     udp_payload: &[u8],
     from: SocketAddr,
     dst_ip: IpAddr,
@@ -986,7 +1225,7 @@ fn build_udp_reply_v6(
     Some(pkt)
 }
 
-fn build_tcp_reply_ip(
+pub(crate) fn build_tcp_reply_ip(
     tcp_payload: &[u8],
     from: SocketAddr,
     dst_ip: IpAddr,
