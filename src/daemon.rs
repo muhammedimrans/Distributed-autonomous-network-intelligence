@@ -541,27 +541,79 @@ fn spawn_health_monitor(
                     missed.push(0);
                 }
 
-                // Send ping through circuit
+                // Send ping through circuit.
+                //
+                // Runtime-3: a `v3_ready` circuit (always true when
+                // `require_v3` is set — C3-5/C3-6/C3-7 guarantees every
+                // require_v3 circuit is built via build_one_circuit_v3) MUST
+                // NEVER emit MSG_SPHINX / a classical Sphinx packet. It uses
+                // the already-existing, already-authenticated V3 forward-data
+                // mechanism instead: a loop-back ICMP echo request, onion-
+                // encrypted with the circuit's real V3SessionKeys via
+                // `onion_fwd::build_client_forward_cell` — the same function
+                // and session keys real user traffic already uses. This is
+                // architecturally the "loop cell" mechanism spec/wire.md and
+                // architecture §12.4 already define (an authenticated
+                // round-trip probe the exit turns around without touching
+                // the internet or TUN's real traffic), realized via the one
+                // V3 round-trip that is already fully implemented end-to-end
+                // (ICMP echo) rather than the still-unimplemented dedicated
+                // `WirePacketType::Loop` relay/exit turn-around logic — see
+                // the Runtime-3 completion report for why a bespoke Loop-cell
+                // implementation was judged out of this task's scope.
+                //
+                // A non-`v3_ready` circuit keeps the original classical
+                // Sphinx ping unchanged — this is `require_v3 == false`
+                // compatibility behavior, not touched by this task.
                 let sent = {
                     let c = core.read().await;
                     let circ = c.get(idx);
                     let first_addr = circ.path.hops[0].address;
 
-                    let ping_payload = crate::packet::RelayPayload::Ping {
-                        seq,
-                        sent_ms: now_ms,
-                    }
-                    .serialize();
-
-                    let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                    let mut payload = crate::packet::pad_to_cell(&ping_payload);
-                    payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
-                    if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &payload) {
-                        let mut out = vec![crate::packet::MSG_SPHINX];
-                        out.extend_from_slice(&sp.serialize());
-                        circ.socket.send_to(&out, first_addr).await.is_ok()
+                    if circ.is_v3_ready() {
+                        match circ.v3_sessions() {
+                            Some(v3_sess) => {
+                                let icmp_pkt = crate::ip_pkt::build_icmp_echo_request(
+                                    idx as u16,
+                                    seq as u16,
+                                );
+                                let v3_seq = circ
+                                    .v3_sequence
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                match crate::onion_fwd::build_client_forward_cell(
+                                    v3_sess,
+                                    circ.v3_cid,
+                                    circ.v3_epoch,
+                                    v3_seq,
+                                    &icmp_pkt,
+                                ) {
+                                    Ok(cell) => circ
+                                        .socket
+                                        .send_to(&cell.serialize(), first_addr)
+                                        .await
+                                        .is_ok(),
+                                    Err(_) => false,
+                                }
+                            }
+                            None => false,
+                        }
                     } else {
-                        false
+                        let ping_payload = crate::packet::RelayPayload::Ping {
+                            seq,
+                            sent_ms: now_ms,
+                        }
+                        .serialize();
+
+                        let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
+                        let mut payload = crate::packet::pad_to_cell(&ping_payload);
+                        payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
+                        if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &payload) {
+                            let mut out = vec![crate::packet::MSG_SPHINX];
+                            out.extend_from_slice(&sp.serialize());
+                            circ.socket.send_to(&out, first_addr).await.is_ok()
+                        } else {
+                            false
+                        }
                     }
                 };
 

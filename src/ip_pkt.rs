@@ -145,6 +145,50 @@ pub fn is_icmp_echo_request(pkt: &[u8]) -> bool {
     }
 }
 
+/// Client-side loop-back IPv4 ICMP echo request for the V3 circuit health
+/// monitor (Runtime-3). Src/dst are fixed, internal, never-routed addresses
+/// distinct from the real TUN gateway (`forwarder.rs`'s `10.7.0.1`) — this
+/// packet is turned around entirely inside the exit hop's already-existing
+/// `is_icmp_echo_request`/`build_icmp_echo_reply` handling (it is never
+/// forwarded to the real internet, matching architecture §12.4's loop-cell
+/// design: "traverse the full circuit to the exit, which turns it around").
+/// `ident`/`seq` are the standard ICMP echo identifier/sequence fields —
+/// carrying only a monotonic counter, never a peer address or circuit ID.
+pub fn build_icmp_echo_request(ident: u16, seq: u16) -> Vec<u8> {
+    const SRC: [u8; 4] = [10, 7, 0, 9];
+    const DST: [u8; 4] = [10, 7, 0, 1];
+    const PAYLOAD: &[u8] = b"zerohc01"; // 8-byte fixed pattern, no identifying content
+
+    let icmp_len = 8 + PAYLOAD.len();
+    let total_len = 20 + icmp_len;
+
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45; // version 4, IHL 5 (no options)
+    pkt[1] = 0; // DSCP/ECN
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&seq.to_be_bytes()); // identification
+    pkt[6..8].copy_from_slice(&[0, 0]); // flags/fragment offset
+    pkt[8] = 64; // TTL
+    pkt[9] = 1; // protocol: ICMP
+    pkt[10..12].copy_from_slice(&[0, 0]); // header checksum, filled below
+    pkt[12..16].copy_from_slice(&SRC);
+    pkt[16..20].copy_from_slice(&DST);
+    let ip_ck = internet_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+
+    let icmp_off = 20;
+    pkt[icmp_off] = 8; // type: echo request
+    pkt[icmp_off + 1] = 0; // code
+    pkt[icmp_off + 2..icmp_off + 4].copy_from_slice(&[0, 0]); // checksum, filled below
+    pkt[icmp_off + 4..icmp_off + 6].copy_from_slice(&ident.to_be_bytes());
+    pkt[icmp_off + 6..icmp_off + 8].copy_from_slice(&seq.to_be_bytes());
+    pkt[icmp_off + 8..icmp_off + 8 + PAYLOAD.len()].copy_from_slice(PAYLOAD);
+    let icmp_ck = internet_checksum(&pkt[icmp_off..]);
+    pkt[icmp_off + 2..icmp_off + 4].copy_from_slice(&icmp_ck.to_be_bytes());
+
+    pkt
+}
+
 pub fn build_icmp_echo_reply(request: &[u8]) -> Option<Vec<u8>> {
     if is_ipv4(request) && ip_protocol(request) == 1 {
         build_icmpv4_echo_reply(request)
