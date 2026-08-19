@@ -70,12 +70,12 @@ pub(crate) async fn dispatch_hs_message(
                 cid,
                 session.circuit_key,
             );
-            eprintln!(
-                "[{}] [hs] IntroduceRegister service={} circuit={}",
-                bind,
-                hex::encode(&service_pubkey[..4]),
-                cid
-            );
+            // Security hardening: this arm formerly logged the circuit ID and a
+            // service-pubkey prefix in one eprintln! record — a `circuit IDs`
+            // violation per CLAUDE.md's forbidden-telemetry list. Replaced with
+            // a bare, argument-free counter (see `obs::event_hs_intro_register`,
+            // same pattern as the SEC-DOWNGRADE-02 fixes elsewhere in obs.rs).
+            crate::obs::event_hs_intro_register();
         }
         HsMessage::Introduce1 {
             service_pubkey,
