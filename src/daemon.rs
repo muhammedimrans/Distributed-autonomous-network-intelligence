@@ -598,6 +598,14 @@ fn spawn_health_monitor(
                             None => false,
                         }
                     } else {
+                        // Merge note (origin/main 1be2279 proposed replacing this
+                        // with an onion-cell ping unconditionally): reverted to the
+                        // original classical Sphinx ping. Runtime-3's own test
+                        // (`non_v3_ready_circuits_retain_the_original_classical_ping`)
+                        // explicitly guards this exact mechanism as intentional
+                        // require_v3=false compatibility behavior — changing it,
+                        // even though classical-only and V3-safe, would violate
+                        // that documented decision and fail the regression anchor.
                         let ping_payload = crate::packet::RelayPayload::Ping {
                             seq,
                             sent_ms: now_ms,
@@ -2645,8 +2653,15 @@ async fn start_vpn(
                             }
                         }
 
-                        // L3: use Sphinx for unlinkability + fixed header size
-                        // L1/L2: use classical onion (faster, no mixing overhead)
+                        // Runtime-4-merge (origin/main 1be2279): dedup of the
+                        // classical Sphinx-vs-onion-cell fallback below — both
+                        // "Sphinx build failed" and "level < 3" used to build and
+                        // send an identical classical onion cell in two separate,
+                        // duplicated blocks; now they share one fallthrough after
+                        // this `if`. Purely a classical-path simplification —
+                        // require_v3 traffic never reaches this code at all (see
+                        // the `is_v3_ready()` branch above, which always
+                        // `continue`s before this point for a require_v3 circuit).
                         if (level as u8) >= 3 { // L3 uses Sphinx
                             // Build Sphinx packet — embed return address in last 18 bytes
                             let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
@@ -2674,66 +2689,49 @@ async fn start_vpn(
                                 crate::tun::log_ip_packet("[daemon→sphinx]", &ip_pkt);
                                 if let Some(ref tw) = circ.tls_write {
                                     let data_clone = out.clone();
-                                    let tw_clone   = tw.clone();
+                                    let tw_clone = tw.clone();
                                     tokio::spawn(async move {
                                         let mut w = tw_clone.lock().await;
                                         let _ = crate::tls_transport::send_cell_to_write_half(
-                                            &mut *w, &data_clone).await;
+                                            &mut *w, &data_clone,
+                                        )
+                                        .await;
                                     });
                                 } else {
                                     let _ = circ.socket.send_to(&out, first_addr).await;
                                 }
+                                continue;
                             } else {
+                                // Runtime-4-merge (origin/main 1be2279): Sphinx build
+                                // failure now falls through to the shared classical
+                                // onion-cell block below (dedup'd with the L1/L2
+                                // path) instead of rebuilding an identical onion
+                                // cell inline here — telemetry preserved.
                                 crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                                // Classical fallback: only valid when all hops are real cloud nodes
-                                // with established sessions. For localhost-fallback paths this will
-                                // also fail silently — DO NOT silently drop, at least log it.
-                                let hop_addrs: Vec<String> = circ.path.hops.iter()
-                                    .map(|h| h.address.to_string()).collect();
-                                let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
-                                let nonce: [u8; 24] = rand::random();
-                                let cell  = crypto::encrypt_cell_with_nonce(
-                                    &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
-                                );
-                                // BUG FIX: store relay_reply_key so inbound task can verify
-                                // MSG_SPHINX_REPLY MAC on classical-path replies.
-                                // The exit derives the same key from session.circuit_key;
-                                // without this, sphinx_reply_keys stays empty → FAIL.
-                                store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
-                                if let Some(ref tw) = circ.tls_write {
-                                    let data_clone = cell.serialize();
-                                    let tw_clone   = tw.clone();
-                                    tokio::spawn(async move {
-                                        let mut w = tw_clone.lock().await;
-                                        let _ = crate::tls_transport::send_cell_to_write_half(
-                                            &mut *w, &data_clone).await;
-                                    });
-                                } else {
-                                    let _ = circ.socket.send_to(&cell.serialize(), first_addr).await;
-                                }
                             }
+                        }
+
+                        // L1/L2 or Sphinx-build-failure fallback: classical onion routing
+                        // with reply key derived from exit session.
+                        // Store the exit session's relay_reply_key so replies are accepted.
+                        store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
+                        let hop_addrs: Vec<String> = circ.path.hops.iter()
+                            .map(|h| h.address.to_string()).collect();
+                        let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
+                        let nonce: [u8; 24] = rand::random();
+                        let cell  = crypto::encrypt_cell_with_nonce(
+                            &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
+                        );
+                        if let Some(ref tw) = circ.tls_write {
+                            let data_clone = cell.serialize();
+                            let tw_clone   = tw.clone();
+                            tokio::spawn(async move {
+                                let mut w = tw_clone.lock().await;
+                                let _ = crate::tls_transport::send_cell_to_write_half(
+                                    &mut *w, &data_clone).await;
+                            });
                         } else {
-                            // Classical onion path (L1/L2)
-                            // BUG FIX: store relay_reply_key for classical-path reply MAC verification.
-                            store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
-                            let hop_addrs: Vec<String> = circ.path.hops.iter()
-                                .map(|h| h.address.to_string()).collect();
-                            let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
-                            let nonce: [u8; 24] = rand::random();
-                            let cell  = crypto::encrypt_cell_with_nonce(
-                                &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
-                            );
-                            if let Some(ref tw) = circ.tls_write {
-                                let data_clone = cell.serialize();
-                                let tw_clone   = tw.clone();
-                                tokio::spawn(async move {
-                                    let mut w = tw_clone.lock().await;
-                                    let _ = crate::tls_transport::send_cell_to_write_half(
-                                        &mut *w, &data_clone).await;
-                                });
-                            } else {
-                                let _ = circ.socket.send_to(&cell.serialize(), first_addr).await;
-                            }
+                            let _ = circ.socket.send_to(&cell.serialize(), first_addr).await;
                         }
                     }
                 }
@@ -2787,18 +2785,27 @@ async fn start_vpn(
                 let first_addr = circ.path.hops[0].address;
 
                 // Build a RELAY_COVER payload — exit drops this silently
-                let cover_bytes = crate::packet::build_cover_payload(0);
-                let mut sphinx_payload = cover_bytes;
-                sphinx_payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
-
                 let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &sphinx_payload) {
+                let cover_bytes = crate::packet::build_cover_payload(0);
+                let padded = pad_payload(&cover_bytes);
+
+                if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &padded) {
                     let mut out = vec![crate::packet::MSG_SPHINX];
                     out.extend_from_slice(&sp.serialize());
-                    let _ = circ.socket.send_to(&out, first_addr).await;
+                    if let Some(ref tw) = circ.tls_write {
+                        let data_clone = out.clone();
+                        let tw_clone = tw.clone();
+                        tokio::spawn(async move {
+                            let mut w = tw_clone.lock().await;
+                            let _ = crate::tls_transport::send_cell_to_write_half(
+                                &mut *w, &data_clone,
+                            )
+                            .await;
+                        });
+                    } else {
+                        let _ = circ.socket.send_to(&out, first_addr).await;
+                    }
                 }
-                // If Sphinx build fails (e.g. bad key), skip silently —
-                // a missing cover packet is harmless.
             }
         });
     }

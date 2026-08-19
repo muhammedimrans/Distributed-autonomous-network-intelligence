@@ -7,8 +7,7 @@ use crate::{
 };
 use crate::circuit::ReplyRoute;
 use crate::mix_local::QueueEntry;
-use crate::reply::forward;
-use crate::reply::send_reply;
+use crate::reply::{forward, send_reply};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
