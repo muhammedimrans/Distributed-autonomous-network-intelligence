@@ -2867,6 +2867,13 @@ async fn start_vpn(
         let observations = dir.observations();
 
         tokio::spawn(async move {
+            // Runtime-4: one reassembly state machine for the general V3
+            // TCP/UDP return path's oversized-response segments (architecture
+            // §10.3), shared across every circuit on this inbound task and
+            // keyed by circuit index — matching how `last_pong_ms_inbound` is
+            // already keyed. Persists across packets, reset only if this
+            // whole inbound task restarts.
+            let mut bwd_reassembler = crate::bwd_reassembly::BackwardReassembler::new();
             loop {
                 // Collect all circuit sockets and reply-key windows so inbound
                 // MSG_SPHINX_REPLY can be MAC-verified against the per-circuit window.
@@ -3000,15 +3007,38 @@ async fn start_vpn(
                                     }
 
                                     match crate::onion_bwd::client_peel_and_open_return_cell(v3_sess, &cell) {
-                                        Ok((_hdr, ip_pkt)) => {
-                                            if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                                br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
-                                                crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
-                                                if inject_tx.send(ip_pkt).await.is_err() {
-                                                    eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                        Ok((hdr, chunk)) => {
+                                            // Runtime-4: architecture §10.3 — a response too large
+                                            // for one backward cell arrives as multiple segments
+                                            // (RedundancyHeader.segment_id/flags, already parsed
+                                            // above). Reassemble before treating the bytes as an
+                                            // IP packet; an unsegmented reply (segment_id=0, no
+                                            // continues flag) completes on the first chunk exactly
+                                            // as before Runtime-4.
+                                            let assembled = match crate::bwd_reassembly::BackwardReassembler::feed(
+                                                &mut bwd_reassembler,
+                                                recv_cidx as u64,
+                                                &hdr,
+                                                chunk,
+                                                std::time::Instant::now(),
+                                            ) {
+                                                crate::bwd_reassembly::Fed::Complete(bytes) => Some(bytes),
+                                                crate::bwd_reassembly::Fed::Pending => None,
+                                                crate::bwd_reassembly::Fed::Discarded => {
+                                                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                                    None
                                                 }
-                                            } else {
-                                                eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
+                                            };
+                                            if let Some(ip_pkt) = assembled {
+                                                if crate::ip_pkt::is_ip_packet(&ip_pkt) {
+                                                    br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
+                                                    crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
+                                                    if inject_tx.send(ip_pkt).await.is_err() {
+                                                        eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                                    }
+                                                } else {
+                                                    eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
+                                                }
                                             }
                                         }
                                         Err(e) => {

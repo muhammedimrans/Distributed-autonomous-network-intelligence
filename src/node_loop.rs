@@ -1036,24 +1036,31 @@ pub async fn run_node_typed_with_monitor(
         }
     }
     // ─────────────────────────────────────────────────────────────────────
-    // Load and log exit policy so operators get immediate confirmation on boot
+    // Load exit policy so operators get immediate confirmation on boot.
+    // Runtime-4: also kept in scope for the rest of this function — the V3
+    // TCP/UDP return path enforces the same policy before any outbound
+    // connection (Phase 5), the same way the classical/SOCKS5 paths already
+    // do; it must not be a fresh, unloaded instance at that call site.
+    // Named `exit_policy`, not `policy` — this function already has an
+    // unrelated `policy: MixPolicy` in scope (mix-delay/cover-traffic
+    // config); reusing the name would silently shadow it.
+    let exit_policy = crate::forwarder::ExitPolicy::load();
     {
-        let policy = crate::forwarder::ExitPolicy::load();
         println!("[{}] Exit policy active:", bind);
         println!(
             "[{}]   block_bittorrent : {}",
-            bind, policy.block_bittorrent
+            bind, exit_policy.block_bittorrent
         );
-        println!("[{}]   block_smtp       : {}", bind, policy.block_smtp);
-        println!("[{}]   block_low_ports  : {}", bind, policy.block_low_ports);
+        println!("[{}]   block_smtp       : {}", bind, exit_policy.block_smtp);
+        println!("[{}]   block_low_ports  : {}", bind, exit_policy.block_low_ports);
         println!(
             "[{}]   block_private_ip : {}",
-            bind, policy.block_private_ip
+            bind, exit_policy.block_private_ip
         );
-        if !policy.blocked_domains.is_empty() {
+        if !exit_policy.blocked_domains.is_empty() {
             println!(
                 "[{}]   blocked_domains  : {:?}",
-                bind, policy.blocked_domains
+                bind, exit_policy.blocked_domains
             );
         }
     }
@@ -1319,6 +1326,7 @@ pub async fn run_node_typed_with_monitor(
                                 replay: crate::replay::SlidingReplayWindow::new(),
                                 created_at: Instant::now(),
                                 last_active: Instant::now(),
+                                bwd_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
                             evict_stale_v3_relay_sessions(
@@ -1430,7 +1438,36 @@ pub async fn run_node_typed_with_monitor(
                                         }
                                     }
                                 } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                    crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Other);
+                                    // Runtime-4: general TCP/UDP V3 return data plane.
+                                    // require_v3 circuits reach this exclusively through
+                                    // the real, authenticated V3 forward/backward onion
+                                    // layer above — never the classical reply message
+                                    // type, never the legacy reverse-route table.
+                                    let proto = crate::ip_pkt::ip_protocol(&ip_pkt);
+                                    if proto == 6 || proto == 17 {
+                                        let v3_ctx = crate::forwarder::V3ReplyCtx {
+                                            keys: sess.keys.clone(),
+                                            hdr_key: sess.keys.hdr,
+                                            hop_index: sess.hop_index,
+                                            cid: sess.cid,
+                                            epoch: cell.routing.epoch,
+                                            bwd_sequence: sess.bwd_sequence.clone(),
+                                            upstream: sess.upstream,
+                                            socket: socket.clone(),
+                                        };
+                                        let _ = forwarder
+                                            .forward_packet_v3(&ip_pkt, &exit_policy, v3_ctx)
+                                            .await;
+                                        crate::obs::event_exit_forward(
+                                            if proto == 6 {
+                                                crate::obs::ExitTrafficKind::Tcp
+                                            } else {
+                                                crate::obs::ExitTrafficKind::Udp
+                                            },
+                                        );
+                                    } else {
+                                        crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Other);
+                                    }
                                 }
                             }
                             Err(_) => {

@@ -215,6 +215,15 @@ pub fn exit_open(
 }
 
 /// Convenience builder with explicit nonce for test deterministic vectors.
+///
+/// `flags`/`segment_id` are the §9.4/§10.3 redundancy-header fields — pass
+/// `(0, 0)` for an unsegmented reply (every pre-Runtime-4 caller's
+/// behavior, preserved exactly) or `(FLAG_SEGMENT_CONTINUES, n)` /
+/// `(0, n)` (last segment) when the general TCP/UDP return path (Runtime-4)
+/// must split a response larger than `MAX_BWD_IP_LEN` across multiple
+/// backward cells — the same wire-level mechanism this function always
+/// exposed via `exit_seal`'s own parameters, just not previously threaded
+/// through by any caller.
 pub fn build_exit_return_cell_with_nonce(
     exit_session: &crate::handshake_engine::V3SessionKeys,
     header_mac_key: &[u8; 32],
@@ -224,8 +233,10 @@ pub fn build_exit_return_cell_with_nonce(
     sequence: u64,
     ip_packet: &[u8],
     nonce192: &[u8; EXIT_NONCE_LEN],
+    flags: u16,
+    segment_id: u32,
 ) -> Result<crate::wire_cell::WireCell, OnionBwdError> {
-    let mut payload = exit_seal(&exit_session.e2e, nonce192, ip_packet, 0, 0)?;
+    let mut payload = exit_seal(&exit_session.e2e, nonce192, ip_packet, flags, segment_id)?;
     apply_layer(&exit_session.bwd, exit_hop_index, epoch, sequence, &mut payload)?;
 
     let routing = crate::wire_cell::RoutingHeader {
@@ -260,6 +271,37 @@ pub fn build_exit_return_cell(
     sequence: u64,
     ip_packet: &[u8],
 ) -> Result<crate::wire_cell::WireCell, OnionBwdError> {
+    build_exit_return_cell_segment(
+        exit_session,
+        header_mac_key,
+        exit_hop_index,
+        cid,
+        epoch,
+        sequence,
+        ip_packet,
+        0,
+        0,
+    )
+}
+
+/// Runtime-4: same as `build_exit_return_cell`, but exposes the §9.4/§10.3
+/// `flags`/`segment_id` redundancy-header fields already defined on the wire
+/// instead of hardcoding them to zero. Used by the general TCP/UDP return
+/// path when a single response exceeds `MAX_BWD_IP_LEN` and must be split
+/// across multiple backward cells. No cryptographic primitive below
+/// `exit_seal`/`apply_layer` was touched — this only threads two
+/// already-existing parameters through that no caller previously used.
+pub fn build_exit_return_cell_segment(
+    exit_session: &crate::handshake_engine::V3SessionKeys,
+    header_mac_key: &[u8; 32],
+    exit_hop_index: u8,
+    cid: [u8; 8],
+    epoch: u16,
+    sequence: u64,
+    ip_packet: &[u8],
+    flags: u16,
+    segment_id: u32,
+) -> Result<crate::wire_cell::WireCell, OnionBwdError> {
     use rand_core::{OsRng, RngCore};
     let mut nonce192 = [0u8; EXIT_NONCE_LEN];
     OsRng.fill_bytes(&mut nonce192);
@@ -272,6 +314,8 @@ pub fn build_exit_return_cell(
         sequence,
         ip_packet,
         &nonce192,
+        flags,
+        segment_id,
     )
 }
 

@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod obs;
 pub mod onion_fwd;
 pub mod onion_bwd;
+pub mod bwd_reassembly;
 pub mod wire_cell;
 pub mod consensus_fetch;
 pub mod consensus_params;

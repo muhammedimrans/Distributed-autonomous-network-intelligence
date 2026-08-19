@@ -41,6 +41,7 @@ mod descriptor;
 mod wire_cell;
 mod onion_fwd;
 mod onion_bwd;
+mod bwd_reassembly;
 // Referenced only by traffic_shaping.rs's (uncalled, per
 // docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29) dead
 // PoissonDelay::sample_with_zdil_params/sample_with_bounded_lambda function
