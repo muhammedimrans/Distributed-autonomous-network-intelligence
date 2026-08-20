@@ -397,19 +397,24 @@ pub async fn poll_introduce2_via_circuit(
         } => (service_pubkey, encrypted_payload),
         other => {
             // Non-Introduce1 message on intro circuit — may be IntroduceRegisterAck etc.
-            eprintln!(
-                "[hs_listener] intro circuit received non-Introduce1: {:?}",
-                other
-            );
+            // Security hardening (Master Phase, Part 3): this used to Debug-print the
+            // whole message — several HsMessage variants carry a rendezvous cookie or
+            // auth tag, both `payload bytes`-class content per CLAUDE.md's forbidden
+            // telemetry list. Replaced with a bare, argument-free counter.
+            let _ = other;
+            crate::obs::event_hs_unexpected_intro_message();
             return Ok(());
         }
     };
 
     if service_pubkey != identity.verifying_key {
-        return Err(format!(
-            "[hs_listener] Introduce2 addressed to wrong service {:?}",
-            service_pubkey
-        ));
+        // Security hardening (Master Phase, Part 3): this used to embed the full
+        // 32-byte service pubkey (via Debug) in the returned error, which then
+        // reaches an eprintln! at the daemon's poll-loop call site. A closed,
+        // static message preserves the diagnostic value without the identifier,
+        // matching the pattern already used by this codebase's other HS error
+        // returns (e.g. `intro_point.rs`'s "rate limited"/"service not registered").
+        return Err("[hs_listener] Introduce2 addressed to wrong service".to_string());
     }
 
     // Spawn a handler for this connection attempt.

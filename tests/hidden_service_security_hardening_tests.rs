@@ -221,7 +221,13 @@ fn rendezvous_establish_then_join_is_single_use_protected_and_unaffected_by_part
 // ── Scope containment: Part A did not touch splice-forwarding logic ────────
 
 #[test]
-fn splice_forward_logic_in_hs_relay_is_unchanged_by_the_intro_register_fix() {
+fn splice_forward_logic_in_hs_relay_is_present_and_unaffected_by_the_intro_register_fix() {
+    // Master Phase, Part 2 replaced the direct `get_other_circuit(cid)` call
+    // in this block with the replay-checked `check_splice_and_replay`, so
+    // this test (originally written for Part A alone) now asserts the
+    // current, post-Part-2 shape instead of the pre-Part-2 one — see
+    // tests/hidden_service_master_phase_tests.rs for the new replay-specific
+    // coverage this block's behavior actually needs.
     let src = read_src("src/hs_relay.rs");
     let marker = "Spliced rendezvous circuit forwarding";
     let start = src
@@ -234,7 +240,8 @@ fn splice_forward_logic_in_hs_relay_is_unchanged_by_the_intro_register_fix() {
         .expect("splice arm must be followed by the exit-node handling code");
     let block = &src[start..end];
 
-    assert!(block.contains("get_other_circuit(cid)"));
+    assert!(block.contains("check_splice_and_replay(cid, &raw)"));
     assert!(block.contains("crate::crypto::onion_encrypt(&other_cr.circuit_key, &raw, None)"));
     assert!(block.contains("socket.send_to(&out, other_cr.addr)"));
+    assert!(block.contains("SpliceForward::Replay"));
 }

@@ -264,16 +264,29 @@ pub(crate) async fn handle_relay_payload(
             // ── Spliced rendezvous circuit forwarding ─────────────────────────────────
             // If this circuit_id is one side of a spliced rendezvous pair, forward the
             // raw Data bytes to the other circuit. The RP is opaque to the content.
-            if let Some(other_cr) = hs_state.rendezvous_table.get_other_circuit(cid) {
-                use crate::packet::RelayCell;
-                let blob = crate::crypto::onion_encrypt(&other_cr.circuit_key, &raw, None);
-                let out = RelayCell {
-                    circuit_id: other_cr.circuit_id,
-                    blob,
+            //
+            // Security hardening (Master Phase, Part 2): the lookup now also checks
+            // this exact payload against the matched entry's own bounded replay
+            // window (see `rendezvous::SPLICE_REPLAY_WINDOW_CAPACITY`'s doc comment
+            // for why a content-hash dedup cache is the correct, wire-format-safe
+            // mechanism here). A replay is discarded, not forwarded.
+            match hs_state.rendezvous_table.check_splice_and_replay(cid, &raw) {
+                crate::rendezvous::SpliceForward::Forward(other_cr) => {
+                    use crate::packet::RelayCell;
+                    let blob = crate::crypto::onion_encrypt(&other_cr.circuit_key, &raw, None);
+                    let out = RelayCell {
+                        circuit_id: other_cr.circuit_id,
+                        blob,
+                    }
+                    .serialize();
+                    let _ = socket.send_to(&out, other_cr.addr).await;
+                    return None;
                 }
-                .serialize();
-                let _ = socket.send_to(&out, other_cr.addr).await;
-                return None;
+                crate::rendezvous::SpliceForward::Replay => {
+                    crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                    return None;
+                }
+                crate::rendezvous::SpliceForward::NotSpliced => {}
             }
             // Exit node — unpad the cell and inspect the payload.
             let payload = crate::packet::unpad_cell(&raw).unwrap_or(raw);
