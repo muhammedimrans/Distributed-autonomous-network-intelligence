@@ -12,23 +12,23 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use zero_protocol_web::bridge::{
+use zero_protocol::bridge::{
     BridgeDescriptor, BridgeDescriptorContent, BridgePartition, BridgeTransportEntry,
     BRIDGE_DOC_TYPE, BRIDGE_SCHEMA_VERSION,
 };
-use zero_protocol_web::crypto::{ed25519_generate_keypair, ml_dsa65_generate_keypair};
-use zero_protocol_web::quic_transport::{QuicTransport, QUIC_DATAGRAM_FRAME_TYPE, QUIC_FRAME_TOTAL};
-use zero_protocol_web::tls_transport::{TlsTransport, ACTIVE_PROBE_DECOY_RESPONSE};
-use zero_protocol_web::transport::{
+use zero_protocol::crypto::{ed25519_generate_keypair, ml_dsa65_generate_keypair};
+use zero_protocol::quic_transport::{QuicTransport, QUIC_DATAGRAM_FRAME_TYPE, QUIC_FRAME_TOTAL};
+use zero_protocol::tls_transport::{TlsTransport, ACTIVE_PROBE_DECOY_RESPONSE};
+use zero_protocol::transport::{
     derive_obfs_mask_key, ObfsTransport, RawUdpTransport, TransportConn, TransportError,
     TransportId, ZeroTransport, OBFS_MAX_PADDING, OBFS_NONCE_LEN,
 };
-use zero_protocol_web::transport_selector::{FALLBACK_ORDER, TransportCache, TransportSelector};
-use zero_protocol_web::wire_cell::CELL_SIZE;
+use zero_protocol::transport_selector::{FALLBACK_ORDER, TransportCache, TransportSelector};
+use zero_protocol::wire_cell::CELL_TOTAL_LEN;
 
 #[test]
 fn test_vector_raw_udp_conformance() {
-    let mut sample_cell = [0u8; CELL_SIZE];
+    let mut sample_cell = [0u8; CELL_TOTAL_LEN];
     sample_cell[0] = 0x30; // Version 3
     sample_cell[1] = 0x03; // Data Cell
     sample_cell[2..10].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -52,10 +52,10 @@ fn test_vector_obfs_conformance() {
     let mask_key = derive_obfs_mask_key(&secret_arr, &nonce_arr);
     assert_eq!(mask_key.len(), 32);
 
-    let sample_cell = [0x55u8; CELL_SIZE];
+    let sample_cell = [0x55u8; CELL_TOTAL_LEN];
     let padding_len = 16;
     let frame = ObfsTransport::wrap_cell(&sample_cell, &secret_arr, &nonce_arr, padding_len);
-    assert_eq!(frame.len(), OBFS_NONCE_LEN + CELL_SIZE + 16);
+    assert_eq!(frame.len(), OBFS_NONCE_LEN + CELL_TOTAL_LEN + 16);
 
     let unwrapped = ObfsTransport::unwrap_frame(&frame, &secret_arr).expect("unwrapping failed");
     assert_eq!(unwrapped, sample_cell);
@@ -71,7 +71,7 @@ fn test_vector_tls13_conformance() {
     assert_eq!(transport.id(), TransportId::Tls13);
     assert_eq!(transport.wire_overhead(), 2);
     assert!(transport.is_stream());
-    assert_eq!(zero_protocol_web::tls_transport::STREAM_FRAME_LEN, 1320);
+    assert_eq!(zero_protocol::tls_transport::STREAM_FRAME_LEN, 1320);
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn test_vector_quic_conformance() {
     assert_eq!(transport.wire_overhead(), 3);
     assert!(!transport.is_stream());
 
-    let sample_cell = [0x77u8; CELL_SIZE];
+    let sample_cell = [0x77u8; CELL_TOTAL_LEN];
     let frame = QuicTransport::encapsulate_datagram(&sample_cell);
     assert_eq!(frame.len(), QUIC_FRAME_TOTAL);
     assert_eq!(frame[2], QUIC_DATAGRAM_FRAME_TYPE);

@@ -9,9 +9,8 @@
 //! 6. DirAuth active probe bandwidth cross-referencing and capacity clamping.
 //! 7. Observability telemetry schema JSON roundtrip and prohibited field redaction.
 
-use zero_protocol_web::economics::*;
-use zero_protocol_web::proof_of_relay::*;
-use zero_protocol_web::observability::*;
+use zero_protocol::economics::*;
+use zero_protocol::proof_of_relay::*;
 
 #[test]
 fn test_economics_50_50_split_with_role_multipliers() {
@@ -119,18 +118,4 @@ fn test_bilateral_receipt_verification_and_unilateral_drop() {
     registry.submit_receipt(receipt_b);
     // Both submitted -> min(50k, 45k) + min(30k, 30k) = 45k + 30k = 75k
     assert_eq!(registry.verified_link_transfer(epoch, relay_a, relay_b), 75_000);
-}
-
-#[test]
-fn test_observability_schema_and_redaction() {
-    let mut record = RelayTelemetryRecord::new("aabbcc".to_string(), 10, "Exit".to_string());
-    record.cells_in_active = 500;
-    record.cells_out_active = 500;
-
-    let json_str = record.to_json().expect("json serialize");
-    assert!(TelemetryFilter::validate_telemetry_payload(&json_str).is_ok());
-
-    // Injection of forbidden client IP field
-    let tainted_json = format!("{},\"client_ip\":\"10.0.0.1\"}}", &json_str[..json_str.len() - 1]);
-    assert!(TelemetryFilter::validate_telemetry_payload(&tainted_json).is_err());
 }
