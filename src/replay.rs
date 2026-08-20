@@ -13,9 +13,17 @@ use std::path::PathBuf;
 /// Memory per window: ~4 MB (HashSet ~2.4 MB + VecDeque ~1.6 MB).
 pub const WINDOW_SIZE: usize = 65_536;
 
+#[derive(Clone, Debug)]
 pub struct ReplayWindow {
     seen: HashSet<[u8; 24]>,
     order: VecDeque<[u8; 24]>,
+    /// Per-instance cap, defaulting to `WINDOW_SIZE`. Lets a caller with a
+    /// narrower, more numerous set of concurrent windows (e.g. one per
+    /// active hidden-service rendezvous splice, bounded by
+    /// `RENDEZVOUS_TABLE_MAX`) request a smaller instance than the
+    /// node-wide classical replay window uses, without changing `new()`'s
+    /// existing behavior for any current caller.
+    window_size: usize,
 }
 
 impl Default for ReplayWindow {
@@ -26,9 +34,16 @@ impl Default for ReplayWindow {
 
 impl ReplayWindow {
     pub fn new() -> Self {
+        Self::with_capacity(WINDOW_SIZE)
+    }
+
+    /// Same algorithm as `new()`, with a caller-chosen capacity instead of
+    /// the default `WINDOW_SIZE`. See the `window_size` field doc comment.
+    pub fn with_capacity(window_size: usize) -> Self {
         Self {
-            seen: HashSet::with_capacity(WINDOW_SIZE + WINDOW_SIZE / 8),
-            order: VecDeque::with_capacity(WINDOW_SIZE + 1),
+            seen: HashSet::with_capacity(window_size + window_size / 8),
+            order: VecDeque::with_capacity(window_size + 1),
+            window_size,
         }
     }
 
@@ -51,7 +66,7 @@ impl ReplayWindow {
             }
         }
         // Respect the window cap even if the file was larger
-        while rw.order.len() > WINDOW_SIZE {
+        while rw.order.len() > rw.window_size {
             if let Some(old) = rw.order.pop_front() {
                 rw.seen.remove(&old);
             }
@@ -92,7 +107,7 @@ impl ReplayWindow {
         self.seen.insert(*nonce);
         self.order.push_back(*nonce);
 
-        if self.order.len() > WINDOW_SIZE {
+        if self.order.len() > self.window_size {
             if let Some(old) = self.order.pop_front() {
                 self.seen.remove(&old);
             }

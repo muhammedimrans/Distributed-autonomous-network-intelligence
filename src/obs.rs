@@ -87,6 +87,20 @@ pub struct ObsCounters {
     pub ip_hop_packets_icmp: AtomicU64,
     pub ip_hop_packets_tcp: AtomicU64,
     pub ip_hop_packets_udp: AtomicU64,
+
+    // Hidden-service security hardening: `hs_relay::dispatch_hs_message`'s
+    // IntroduceRegister arm formerly logged the circuit ID (and a service-pubkey
+    // prefix) in one eprintln! record — a `circuit IDs` violation per CLAUDE.md's
+    // forbidden-telemetry list. Replaced with a bare count, same pattern as the
+    // SEC-DOWNGRADE-02 fields above.
+    /// A hidden-service IntroduceRegister was processed. Takes no arguments —
+    /// cannot record the circuit ID or service key that registered.
+    pub hs_intro_registrations: AtomicU64,
+    /// An unexpected (non-Introduce1) `HsMessage` arrived on an intro
+    /// circuit. Formerly Debug-printed the entire message — including a
+    /// rendezvous cookie and auth tag for some variants — in one record.
+    /// Takes no arguments.
+    pub hs_unexpected_intro_messages: AtomicU64,
 }
 
 static COUNTERS: ObsCounters = ObsCounters {
@@ -123,6 +137,8 @@ static COUNTERS: ObsCounters = ObsCounters {
     ip_hop_packets_icmp: AtomicU64::new(0),
     ip_hop_packets_tcp: AtomicU64::new(0),
     ip_hop_packets_udp: AtomicU64::new(0),
+    hs_intro_registrations: AtomicU64::new(0),
+    hs_unexpected_intro_messages: AtomicU64::new(0),
 };
 
 /// Discard reason classes. Deliberately coarse: a finer taxonomy would begin to
@@ -304,6 +320,24 @@ pub fn event_ip_hop_packet(kind: IpHopTrafficKind) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Record a hidden-service IntroduceRegister. Takes no arguments — by
+/// construction it cannot record which circuit or service key registered.
+#[inline]
+pub fn event_hs_intro_register() {
+    COUNTERS
+        .hs_intro_registrations
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record an unexpected (non-Introduce1) `HsMessage` arriving on an intro
+/// circuit. Takes no arguments — cannot record the message's contents.
+#[inline]
+pub fn event_hs_unexpected_intro_message() {
+    COUNTERS
+        .hs_unexpected_intro_messages
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 /// Snapshot of the counters, for the loopback-bound metrics endpoint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ObsSnapshot {
@@ -340,6 +374,8 @@ pub struct ObsSnapshot {
     pub ip_hop_packets_icmp: u64,
     pub ip_hop_packets_tcp: u64,
     pub ip_hop_packets_udp: u64,
+    pub hs_intro_registrations: u64,
+    pub hs_unexpected_intro_messages: u64,
 }
 
 /// Read the current counter values.
@@ -382,6 +418,10 @@ pub fn snapshot() -> ObsSnapshot {
         ip_hop_packets_icmp: COUNTERS.ip_hop_packets_icmp.load(Ordering::Relaxed),
         ip_hop_packets_tcp: COUNTERS.ip_hop_packets_tcp.load(Ordering::Relaxed),
         ip_hop_packets_udp: COUNTERS.ip_hop_packets_udp.load(Ordering::Relaxed),
+        hs_intro_registrations: COUNTERS.hs_intro_registrations.load(Ordering::Relaxed),
+        hs_unexpected_intro_messages: COUNTERS
+            .hs_unexpected_intro_messages
+            .load(Ordering::Relaxed),
     }
 }
 
@@ -509,6 +549,18 @@ pub fn render_prometheus() -> String {
             kind, v
         ));
     }
+    out.push_str("# HELP zp_hs_intro_registrations_total Hidden-service IntroduceRegister messages processed.\n");
+    out.push_str("# TYPE zp_hs_intro_registrations_total counter\n");
+    out.push_str(&format!(
+        "zp_hs_intro_registrations_total {}\n",
+        s.hs_intro_registrations
+    ));
+    out.push_str("# HELP zp_hs_unexpected_intro_messages_total Unexpected (non-Introduce1) HsMessages received during intro polling.\n");
+    out.push_str("# TYPE zp_hs_unexpected_intro_messages_total counter\n");
+    out.push_str(&format!(
+        "zp_hs_unexpected_intro_messages_total {}\n",
+        s.hs_unexpected_intro_messages
+    ));
     out
 }
 

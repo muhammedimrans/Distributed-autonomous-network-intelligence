@@ -73,10 +73,12 @@ impl IntroRegistry {
                 registered_at: Instant::now(),
             },
         );
-        eprintln!(
-            "[intro_point] registered service={}",
-            hex::encode(&service_pubkey[..4])
-        );
+        // Hidden-service security hardening (Master Phase, Part 3): this line
+        // used to log a service-pubkey prefix on every registration — the
+        // same class of persistent-identifier telemetry already removed from
+        // `hs_relay.rs`'s dispatch-level call site, which already counts this
+        // exact event via `obs::event_hs_intro_register()`. Removed rather
+        // than duplicated here to avoid double-counting the same event.
     }
 
     /// Return `(circuit_key, upstream_addr, circuit_id)` for reverse delivery

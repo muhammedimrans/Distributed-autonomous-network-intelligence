@@ -1,6 +1,7 @@
 //! Rendezvous Point logic for Release 4 hidden services.
 #![allow(dead_code)]
 
+use crate::replay::ReplayWindow;
 use crate::zero_dns::RendezvousCookie;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -8,6 +9,83 @@ use std::time::Instant;
 
 pub const RENDEZVOUS_ESTABLISH_RATE: u32 = 3;
 pub const RENDEZVOUS_ESTABLISH_WINDOW_SECS: u64 = 60;
+
+/// Hidden-service security hardening (Master Phase, Part 2): per-splice-pair
+/// replay-window capacity for the ongoing spliced Data path.
+///
+/// `RelayCell` (the wire struct the RP actually forwards) carries no
+/// sequence/nonce field, and the per-hop AEAD nonce that could serve as one
+/// is consumed and discarded by generic, non-hidden-service-specific
+/// `MSG_RELAY` dispatch in `node_loop.rs` before any hidden-service code
+/// runs (see `docs/migration/RUNTIME-6_HIDDEN_SERVICE_V3_ARCHITECTURE_AUDIT.md`
+/// and `docs/migration/HIDDEN_SERVICE_SECURITY_HARDENING_COMPLETION_REPORT.md`).
+///
+/// What IS available, entirely within hidden-service-specific code: `raw`,
+/// the already-AEAD-authenticated plaintext relay payload the RP is about to
+/// forward. Its authenticity is guaranteed by the `onion_decrypt` call the
+/// generic dispatch already performed before this code ever sees it (an
+/// invalid/forged blob never reaches here — AEAD decryption fails first).
+/// Because the hidden-service application layer (`hs_client::encrypt_cs`/
+/// `decrypt_sc`) derives a fresh XChaCha20-Poly1305 nonce from a
+/// monotonically-incrementing, never-reused `msg_nonce` counter for every
+/// message, distinct legitimate messages produce distinct ciphertext with
+/// overwhelming probability — so a bounded dedup cache keyed on a hash of
+/// `raw` detects exact-byte-for-byte replay of an already-forwarded,
+/// authenticated payload without requiring any wire-format change, any new
+/// sequence field, or any change to shared `node_loop.rs` dispatch code.
+///
+/// This reuses `ReplayWindow`'s exact existing algorithm (bounded FIFO
+/// nonce/hash dedup set) via its new `with_capacity` constructor — a smaller
+/// cap than the node-wide classical default, since this instance is one of
+/// up to `RENDEZVOUS_TABLE_MAX` (1024) concurrently live per-splice windows,
+/// not one shared node-wide window. 4096 matches the bounded-cap precedent
+/// already established in this codebase (Runtime-5's `V3_MIX_QUEUE_MAX`).
+/// Worst-case memory: ~1024 entries * ~180 KB/entry =~ 185 MB, only reached
+/// if every one of the maximum number of concurrent rendezvous circuits is
+/// simultaneously fully warmed to capacity — bounded, not unbounded, and
+/// automatically freed on entry teardown (`sweep_expired`/`remove`) since
+/// the window lives inside the `RendezvousEntry` the `HashMap` owns.
+///
+/// One direction only, shared across client-origin and service-origin
+/// traffic in a splice: the two legs are encrypted under different, distinct
+/// `circuit_key`s, so their ciphertexts do not collide in the hash space by
+/// chance — a single shared window per entry is sufficient for isolation
+/// and halves the memory bound relative to one window per direction.
+///
+/// This only ever detects EXACT duplicates (no ordering/sequence data is
+/// available, so "stale" cannot be distinguished from "merely old" — the
+/// same inherent limitation `ReplayWindow` already has for its existing
+/// classical-path use; nothing new is introduced here).
+pub const SPLICE_REPLAY_WINDOW_CAPACITY: usize = 4096;
+
+/// Domain-separated BLAKE2b-24 hash of a spliced Data payload, used as the
+/// dedup key for `RendezvousEntry::splice_replay`. 24 bytes matches
+/// `ReplayWindow`'s existing `[u8; 24]` nonce type exactly, so the same
+/// primitive is reused unmodified in its check/insert logic.
+pub fn splice_content_hash(raw: &[u8]) -> [u8; 24] {
+    use blake2::{digest::VariableOutput, Blake2bVar};
+    use std::io::Write;
+    let mut h = Blake2bVar::new(24).expect("24 is a valid BLAKE2b output length");
+    h.write_all(b"zero-hs-v1-splice-replay").unwrap();
+    h.write_all(raw).unwrap();
+    let mut out = [0u8; 24];
+    h.finalize_variable(&mut out).expect("output buffer is exactly 24 bytes");
+    out
+}
+
+/// Result of `RendezvousTable::check_splice_and_replay`.
+#[derive(Debug)]
+pub enum SpliceForward {
+    /// `circuit_id` is not one side of any currently-joined spliced pair —
+    /// caller should fall through to its normal (non-splice) handling.
+    NotSpliced,
+    /// Part of a spliced pair, payload not previously seen — forward it to
+    /// this `CircuitRef`.
+    Forward(CircuitRef),
+    /// Part of a spliced pair, but this exact payload was already forwarded
+    /// — a replay. Caller must discard, not forward and not fall through.
+    Replay,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CircuitRef {
@@ -28,6 +106,11 @@ pub struct RendezvousEntry {
     pub client_circuit: CircuitRef,
     pub state: RendezvousState,
     pub arrived_at: Instant,
+    /// Splice-replay dedup cache for this entry's spliced Data traffic, in
+    /// both directions (see `SPLICE_REPLAY_WINDOW_CAPACITY` doc comment).
+    /// Unused (empty) until the entry reaches `Joined`; dropped automatically
+    /// with the entry on `sweep_expired`/`remove`.
+    splice_replay: ReplayWindow,
 }
 
 struct RendezvousTableInner {
@@ -83,6 +166,7 @@ impl RendezvousTable {
                 client_circuit,
                 state: RendezvousState::Waiting,
                 arrived_at: now,
+                splice_replay: ReplayWindow::with_capacity(SPLICE_REPLAY_WINDOW_CAPACITY),
             },
         );
         Ok(())
@@ -148,6 +232,40 @@ impl RendezvousTable {
         None
     }
 
+    /// Combined lookup + replay check for the spliced Data path (Master
+    /// Phase, Part 2 — see `SPLICE_REPLAY_WINDOW_CAPACITY`'s doc comment for
+    /// the full design rationale). Finds the entry (if any) that has
+    /// `circuit_id` as one side of a joined splice, in the same single
+    /// locked pass `get_other_circuit` uses, and — only once a match is
+    /// found, so ordinary non-spliced relay traffic never pays the hashing
+    /// cost — hashes `raw` and checks/inserts it into that entry's own
+    /// `splice_replay` window before returning where to forward it.
+    pub fn check_splice_and_replay(&self, circuit_id: u32, raw: &[u8]) -> SpliceForward {
+        let mut g = self.inner.lock().unwrap();
+        for entry in g.entries.values_mut() {
+            let other = if let RendezvousState::Joined { service_circuit } = &entry.state {
+                if entry.client_circuit.circuit_id == circuit_id {
+                    Some(service_circuit.clone())
+                } else if service_circuit.circuit_id == circuit_id {
+                    Some(entry.client_circuit.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(other_cr) = other {
+                let hash = splice_content_hash(raw);
+                return if entry.splice_replay.check_and_insert(&hash) {
+                    SpliceForward::Forward(other_cr)
+                } else {
+                    SpliceForward::Replay
+                };
+            }
+        }
+        SpliceForward::NotSpliced
+    }
+
     pub fn remove(&self, cookie: &RendezvousCookie) {
         self.inner.lock().unwrap().entries.remove(cookie);
     }
@@ -173,6 +291,7 @@ impl RendezvousTable {
                     client_circuit: cr,
                     state: RendezvousState::Waiting,
                     arrived_at: Instant::now(),
+                    splice_replay: ReplayWindow::with_capacity(SPLICE_REPLAY_WINDOW_CAPACITY),
                 },
             );
         }
