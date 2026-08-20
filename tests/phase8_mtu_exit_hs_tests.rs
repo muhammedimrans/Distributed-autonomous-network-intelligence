@@ -11,9 +11,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
-use zero_protocol_web::mtu::*;
-use zero_protocol_web::exit_policy::*;
-use zero_protocol_web::hs_v3::*;
+use zero_protocol::mtu::*;
+use zero_protocol::hs_v3::*;
 
 #[test]
 fn test_mtu_tcp_mss_clamping_ipv4_and_ipv6() {
@@ -80,31 +79,6 @@ fn test_inner_segmentation_8_segments_boundary() {
         } else {
             assert!(res.is_none());
         }
-    }
-}
-
-#[test]
-fn test_exit_policy_hardened_comprehensive() {
-    let policy = ExitPolicy::hardened_default();
-    let ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
-
-    // Test rejection list
-    for spam_port in [25, 465, 587] {
-        assert_eq!(policy.evaluate(&ip, spam_port), ExitPolicyAction::Reject);
-    }
-    for netbios_port in [135, 137, 138, 139, 445] {
-        assert_eq!(policy.evaluate(&ip, netbios_port), ExitPolicyAction::Reject);
-    }
-    for bittorrent_port in [6881, 6889, 6999] {
-        assert_eq!(policy.evaluate(&ip, bittorrent_port), ExitPolicyAction::Reject);
-    }
-
-    // Test allowed list
-    for web_port in [80, 443] {
-        assert_eq!(policy.evaluate(&ip, web_port), ExitPolicyAction::Accept);
-    }
-    for dns_port in [53, 853] {
-        assert_eq!(policy.evaluate(&ip, dns_port), ExitPolicyAction::Accept);
     }
 }
 

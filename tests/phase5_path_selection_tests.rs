@@ -1,8 +1,8 @@
 //! Comprehensive integration tests for Phase 5: Path Selection and Diversity Enforcement (ADR 0013 / Architecture §4).
 
-use zero_protocol_web::directory::{NetworkAttribution, RemoteNode};
-use zero_protocol_web::guard::{GuardSet, GuardSetMember, GuardSetRole};
-use zero_protocol_web::path_selection::{
+use zero_protocol::directory::{NetworkAttribution, RemoteNode};
+use zero_protocol::guard::{GuardSet, GuardSetMember, GuardSetRole};
+use zero_protocol::path_selection::{
     DiversityValidator, GuardManager, PathProfile, PathSelectionError, PathSelector,
     SublinearWeightCalculator,
 };
@@ -29,7 +29,7 @@ fn mock_node(
         ml_kem_768: hex::encode([4u8; 1184]),
         fingerprint: fp.to_string(),
         family,
-        stake: zero_protocol_web::descriptor::Stake::default(),
+        stake: zero_protocol::descriptor::Stake::default(),
         revoked: false,
         network_attribution: Some(NetworkAttribution {
             as_number: asn,

@@ -10,10 +10,10 @@
 //! 7. Guard admission validator with fail-closed rejection of double spends and forged signatures.
 //! 8. Automatic pruning of expired epoch registries.
 
-use zero_protocol_web::credentials::*;
-use zero_protocol_web::double_spend::*;
-use zero_protocol_web::link_handshake::*;
-use zero_protocol_web::handshake_codec::{PROTOCOL_VERSION_ZP3, SUITE_ZP3_A};
+use zero_protocol::credentials::*;
+use zero_protocol::double_spend::*;
+use zero_protocol::link_handshake::*;
+use zero_protocol::handshake_codec::{PROTOCOL_VERSION_ZP3, SUITE_ZP3_A};
 
 #[test]
 fn test_anonymous_credential_blinding_unblinding_lifecycle() {

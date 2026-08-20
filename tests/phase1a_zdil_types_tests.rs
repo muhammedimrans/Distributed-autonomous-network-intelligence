@@ -8,7 +8,7 @@
 //! 5. Verification that prohibited fields (IP, port, circuit ID, payload) are absent.
 //! 6. Independent vector recomputation.
 
-use zero_protocol_web::zdil::*;
+use zero_protocol::zdil::*;
 
 #[test]
 fn test_zdil_phase1a_knowledge_delta_vector_reproducibility() {

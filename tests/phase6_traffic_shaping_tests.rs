@@ -1,13 +1,13 @@
 //! Phase 6: Privacy Profiles, Traffic Shaping, and Link-Level Padding Test Suite (ADR 0014 / Architecture §12).
 
 use std::time::{Duration, Instant};
-use zero_protocol_web::path_selection::PathProfile;
-use zero_protocol_web::privacy::PrivacyLevel;
-use zero_protocol_web::traffic_shaping::{
+use zero_protocol::path_selection::PathProfile;
+use zero_protocol::privacy::PrivacyLevel;
+use zero_protocol::traffic_shaping::{
     ChaffGenerator, LinkShaper, LoopScheduler, PoissonDelay, RateLadderStep, ShapedSlot,
     MIN_RATE_STEP_HOLD_SECS,
 };
-use zero_protocol_web::wire_cell::CELL_TOTAL_LEN;
+use zero_protocol::wire_cell::CELL_TOTAL_LEN;
 
 #[test]
 fn test_rate_ladder_specification() {
@@ -98,12 +98,12 @@ fn test_loop_scheduler_timing_and_bounds() {
 fn test_chaff_generator_wire_geometry() {
     let dummy = ChaffGenerator::build_dummy_cell();
     assert_eq!(dummy.len(), CELL_TOTAL_LEN);
-    assert_eq!(dummy[40], zero_protocol_web::packet::RELAY_COVER);
+    assert_eq!(dummy[40], zero_protocol::packet::RELAY_COVER);
 
     let return_tag = [42u8; 16];
     let loop_cell = ChaffGenerator::build_loop_cell(&return_tag);
     assert_eq!(loop_cell.len(), CELL_TOTAL_LEN);
-    assert_eq!(loop_cell[40], zero_protocol_web::packet::RELAY_LOOP);
+    assert_eq!(loop_cell[40], zero_protocol::packet::RELAY_LOOP);
     assert_eq!(&loop_cell[41..57], &return_tag);
 }
 
@@ -123,7 +123,7 @@ fn test_link_shaper_slot_pacing_and_metrics() {
     match s2 {
         ShapedSlot::LoopChaff(cell) => {
             assert_eq!(cell.len(), CELL_TOTAL_LEN);
-            assert_eq!(cell[40], zero_protocol_web::packet::RELAY_LOOP);
+            assert_eq!(cell[40], zero_protocol::packet::RELAY_LOOP);
             assert_eq!(&cell[41..57], &tag);
         }
         _ => panic!("Expected LoopChaff"),
@@ -134,7 +134,7 @@ fn test_link_shaper_slot_pacing_and_metrics() {
     match s3 {
         ShapedSlot::DummyPadding(cell) => {
             assert_eq!(cell.len(), CELL_TOTAL_LEN);
-            assert_eq!(cell[40], zero_protocol_web::packet::RELAY_COVER);
+            assert_eq!(cell[40], zero_protocol::packet::RELAY_COVER);
         }
         _ => panic!("Expected DummyPadding"),
     }
