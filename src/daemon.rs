@@ -2803,6 +2803,22 @@ async fn start_vpn(
                 cover_idx = cover_idx.wrapping_add(1);
 
                 let circ = c.get(sphinx_idx);
+
+                // No-downgrade: a V3-ready circuit MUST NOT receive classical
+                // Sphinx cover traffic. No V3-native cover/padding mechanism
+                // is currently wired into the live runtime (`ChaffGenerator`
+                // in traffic_shaping.rs produces unauthenticated random bytes,
+                // not a real WireCell a relay would accept; the real V3
+                // forward-data pipeline is exit-interpreted IP traffic, not a
+                // cover-recognized path) — see
+                // docs/migration/V3_COVER_TRAFFIC_NO_DOWNGRADE_COMPLETION_REPORT.md.
+                // Per policy, suppress the legacy cover packet for this
+                // circuit rather than emit legacy protocol traffic on a
+                // V3-only circuit. Non-V3 circuits are unaffected.
+                if circ.is_v3_ready() {
+                    continue;
+                }
+
                 let first_addr = circ.path.hops[0].address;
 
                 // Build a RELAY_COVER payload — exit drops this silently
