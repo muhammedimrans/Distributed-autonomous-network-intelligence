@@ -3975,7 +3975,7 @@ async fn build_one_circuit(
                 }
                 Err(e) => {
                     // FAIL CLOSED: V3 handshake failure MUST NOT automatically fall back to V2
-                    rep.record_handshake_err(&hop_addr_str);
+                    rep.record_handshake_err(&hop_addr_str, e.class);
                     return Err(format!("V3 handshake failed for hop {}: {}", i + 1, e));
                 }
             }
@@ -4348,7 +4348,7 @@ pub async fn build_one_circuit_v3(
                 }
             }
             Err(e) => {
-                rep.record_handshake_err(&hop_addr_str);
+                rep.record_handshake_err(&hop_addr_str, e.class);
                 return Err(format!("V3 handshake failed for hop {}: {}", i + 1, e));
             }
         }

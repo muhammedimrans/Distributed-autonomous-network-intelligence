@@ -99,6 +99,37 @@ pub fn extract_hop_v3_keys(hop: &crate::directory::HopInfo) -> ([u8; 32], [u8; 1
     (static_x25519, static_mlkem, fingerprint)
 }
 
+/// A `client_handshake_v3` failure, tagged with the
+/// `HandshakeFailureClass` the caller should report to `ReputationStore`.
+///
+/// `Display` renders identically to the plain-`String` messages this type
+/// replaces, so existing `format!("...: {}", e)` call sites are unaffected.
+#[derive(Debug)]
+pub struct V3HandshakeError {
+    pub class: crate::reputation::HandshakeFailureClass,
+    pub message: String,
+}
+
+impl std::fmt::Display for V3HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+fn transient_err(message: String) -> V3HandshakeError {
+    V3HandshakeError {
+        class: crate::reputation::HandshakeFailureClass::Transient,
+        message,
+    }
+}
+
+fn verified_err(message: String) -> V3HandshakeError {
+    V3HandshakeError {
+        class: crate::reputation::HandshakeFailureClass::Verified,
+        message,
+    }
+}
+
 /// Perform a V3 CREATE / CREATED handshake from the client side over a UDP socket.
 ///
 /// Sends a 1320-byte `WireCell` containing a `CreatePayload`, waits for a 1320-byte
@@ -107,8 +138,13 @@ pub fn extract_hop_v3_keys(hop: &crate::directory::HopInfo) -> ([u8; 32], [u8; 1
 ///
 /// Under spec §9.7 and migration requirements:
 /// Any failure (timeout, network error, echo mismatch, capability violation,
-/// decapsulation failure, auth tag mismatch) returns an `Err(String)` and NEVER
-/// performs an automatic downgrade to V2.
+/// decapsulation failure, auth tag mismatch) returns an `Err(V3HandshakeError)` and
+/// NEVER performs an automatic downgrade to V2. The error's `class` distinguishes
+/// transport/IO/malformed-wire failures (externally inducible, not proof of
+/// malicious behavior) from cryptographic verification failures (relay static
+/// keys come from the verified consensus, never the wire, so these cannot occur
+/// from ordinary network loss) — see
+/// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`.
 pub async fn client_handshake_v3(
     socket: &UdpSocket,
     hop_addr: SocketAddr,
@@ -121,7 +157,7 @@ pub async fn client_handshake_v3(
     relay_static_mlkem_ek: &[u8; 1184],
     consensus_hash: &[u8; 32],
     timeout: Duration,
-) -> Result<V3SessionKeys, String> {
+) -> Result<V3SessionKeys, V3HandshakeError> {
     // 1. Generate client ephemeral keypairs and CreatePayload
     let (create_payload, pending) = client_initiate(
         network_id,
@@ -157,7 +193,7 @@ pub async fn client_handshake_v3(
     socket
         .send_to(&send_bytes, hop_addr)
         .await
-        .map_err(|e| format!("V3 handshake send to {}: {}", hop_addr, e))?;
+        .map_err(|e| transient_err(format!("V3 handshake send to {}: {}", hop_addr, e)))?;
 
     // 4. Await response WireCell
     let mut recv_buf = [0u8; 65536];
@@ -166,12 +202,14 @@ pub async fn client_handshake_v3(
     let len = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(format!("V3 handshake timeout with {}", hop_addr));
+            return Err(transient_err(format!("V3 handshake timeout with {}", hop_addr)));
         }
         let (n, from_addr) = match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
             Ok(Ok((n, addr))) => (n, addr),
-            Ok(Err(e)) => return Err(format!("V3 handshake recv from {}: {}", hop_addr, e)),
-            Err(_) => return Err(format!("V3 handshake timeout with {}", hop_addr)),
+            Ok(Err(e)) => {
+                return Err(transient_err(format!("V3 handshake recv from {}: {}", hop_addr, e)))
+            }
+            Err(_) => return Err(transient_err(format!("V3 handshake timeout with {}", hop_addr))),
         };
 
         // Filter packets: must be 1320 bytes from the expected hop with version 0x30 and packet_type 0x81 (Created)
@@ -185,27 +223,27 @@ pub async fn client_handshake_v3(
 
     // 5. Parse WireCell
     let resp_cell = WireCell::parse(&recv_buf[..len])
-        .map_err(|e| format!("V3 WireCell parse error from {}: {:?}", hop_addr, e))?;
+        .map_err(|e| transient_err(format!("V3 WireCell parse error from {}: {:?}", hop_addr, e)))?;
 
     if resp_cell.transport.packet_type != WirePacketType::Created {
-        return Err(format!(
+        return Err(transient_err(format!(
             "V3 handshake expected WirePacketType::Created (0x81), got 0x{:02x} from {}",
             resp_cell.transport.packet_type.as_u8(),
             hop_addr
-        ));
+        )));
     }
 
     // 6. Parse HandshakeMessage::Created
     let created_payload = match parse(&resp_cell.payload) {
         Ok(HandshakeMessage::Created(p)) => p,
         Ok(other) => {
-            return Err(format!(
+            return Err(transient_err(format!(
                 "V3 handshake expected HandshakeMessage::Created, got {:?}",
                 other
-            ));
+            )));
         }
         Err(e) => {
-            return Err(format!("V3 HandshakeCodec parse error: {:?}", e));
+            return Err(transient_err(format!("V3 HandshakeCodec parse error: {:?}", e)));
         }
     };
 
@@ -218,7 +256,7 @@ pub async fn client_handshake_v3(
         relay_static_mlkem_ek,
         consensus_hash,
     )
-    .map_err(|e| format!("V3 handshake client_complete failed with {}: {:?}", hop_addr, e))?;
+    .map_err(|e| verified_err(format!("V3 handshake client_complete failed with {}: {:?}", hop_addr, e)))?;
 
     Ok(session_keys)
 }

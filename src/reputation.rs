@@ -36,6 +36,32 @@ pub enum CircuitOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// HandshakeFailureClass
+// ---------------------------------------------------------------------------
+
+/// Classification of a V3 handshake failure, per
+/// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`.
+///
+/// Transport/IO failures and timeouts can be externally induced (packet
+/// loss, path congestion, an on-path adversary) without any relay
+/// compromise, so they MUST NOT be scored as proof of malicious behavior.
+/// Cryptographic verification failures cannot occur from ordinary network
+/// loss — relay static keys are read from the verified consensus, never the
+/// wire — so they are scored as a hard failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeFailureClass {
+    /// Socket I/O error, timeout, or a malformed/unparseable wire response
+    /// (bad `WireCell`, unexpected packet type, undecodable handshake
+    /// payload). Scored identically to `record_timeout`.
+    Transient,
+    /// `client_complete` cryptographic verification failure (auth tag
+    /// mismatch, ML-KEM decapsulation failure, low-order DH point, echo
+    /// mismatch, capability violation). Scored identically to
+    /// `record_circuit_failure`.
+    Verified,
+}
+
+// ---------------------------------------------------------------------------
 // NodeMetrics — per-node circuit counters embedded in ReputationEntry
 // ---------------------------------------------------------------------------
 
@@ -351,6 +377,25 @@ impl ReputationStore {
         };
         if delta != 0.0 {
             self.adjust(node_id, delta);
+        }
+    }
+
+    /// Record a V3 handshake failure, classified per
+    /// `HandshakeFailureClass` (policy:
+    /// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`).
+    ///
+    /// Deliberately delegates to the two existing sibling events rather than
+    /// introducing a new delta constant or counter: `Transient` failures
+    /// (transport/IO/timeout/malformed-wire) are scored exactly like
+    /// `record_timeout`, since they can be externally induced and must not
+    /// be treated as proof of malicious relay behavior. `Verified` failures
+    /// (cryptographic verification) are scored exactly like
+    /// `record_circuit_failure`, the existing hard-failure severity, since
+    /// they cannot occur from ordinary network loss.
+    pub fn record_handshake_err(&mut self, node_id: &str, class: HandshakeFailureClass) {
+        match class {
+            HandshakeFailureClass::Transient => self.record_timeout(node_id),
+            HandshakeFailureClass::Verified => self.record_circuit_failure(node_id),
         }
     }
 
