@@ -44,6 +44,7 @@ use crate::accounting::AccountingMetrics;
 use dirs_next::home_dir as dirs_home_dir;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -582,6 +583,34 @@ const UPSTREAM_DNS_V6: &str = "[2001:4860:4860::8888]:53";
 type TcpConnTable =
     Arc<Mutex<std::collections::HashMap<FlowKey, Arc<tokio::sync::Mutex<tokio::net::TcpStream>>>>>;
 
+/// V3-only TCP flow state — carries real sequence/ack tracking so the
+/// exit's synthesized reply packets form a genuine TCP stream the client's
+/// real kernel TCP/IP stack will accept (CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md).
+/// Classical `TcpConnTable`/`tcp_conns` is untouched by this type.
+#[derive(Clone)]
+struct V3TcpFlow {
+    stream: Arc<tokio::sync::Mutex<tokio::net::TcpStream>>,
+    /// Next byte we expect from the client — our ACK number toward the client.
+    client_seq: Arc<AtomicU32>,
+    /// Next byte we send toward the client — our SEQ number toward the client.
+    server_seq: Arc<AtomicU32>,
+    /// The circuit that opened this flow. `FlowKey` is a bare 5-tuple with
+    /// no circuit identity — without this, a stale flow left behind by one
+    /// circuit could be silently reused (data spliced into, or torn down
+    /// by) a different circuit that happens to reuse the same 5-tuple after
+    /// rotation (Step 5: "flows cannot cross circuits... circuit rotation
+    /// cannot silently reuse obsolete flow state"). Checked on every lookup
+    /// in `forward_packet_v3` below.
+    cid: [u8; 8],
+}
+
+type V3TcpConnTable = Arc<Mutex<std::collections::HashMap<FlowKey, V3TcpFlow>>>;
+
+/// Bound on concurrently tracked V3 TCP flows — mirrors `MAX_FLOWS` for the
+/// classical `ForwardTable`, applied here too so a flood of SYNs cannot
+/// exhaust exit memory via unbounded `v3_tcp_conns` growth.
+const MAX_V3_TCP_FLOWS: usize = 4096;
+
 #[derive(Clone)]
 pub struct ExitForwarder {
     // API-07: std::sync::Mutex is intentional here — the lock is never held
@@ -596,6 +625,11 @@ pub struct ExitForwarder {
     /// Persistent TCP connections: FlowKey → TcpStream
     /// std::sync::Mutex intentional — lock is never held across .await
     tcp_conns: TcpConnTable,
+    /// V3-only real-TCP-semantics flow table — separate from `tcp_conns`
+    /// (the classical path's table) so this task's remediation cannot
+    /// change classical `forward_packet` behavior at all. See
+    /// `V3TcpFlow`/`forward_packet_v3`'s `protocol == 6` branch.
+    v3_tcp_conns: V3TcpConnTable,
     acct_metrics: Option<Arc<AccountingMetrics>>,
 }
 
@@ -608,6 +642,7 @@ impl ExitForwarder {
             exit_ip6: detect_local_ipv6(),
             socket: None,
             tcp_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            v3_tcp_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
             acct_metrics: None,
         }
     }
@@ -970,24 +1005,71 @@ impl ExitForwarder {
                 let is_syn = tcp_flags & 0x02 != 0;
                 let is_fin = tcp_flags & 0x01 != 0;
                 let is_rst = tcp_flags & 0x04 != 0;
+                // The client's own SYN sequence number — needed to build a
+                // real SYN-ACK (ack = client_isn + 1), not just a flags byte.
+                let client_seq_in_pkt = if pkt.len() > off + 8 {
+                    u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]])
+                } else {
+                    0
+                };
                 let dst_sock = SocketAddr::new(dst_ip, dst_port);
+                let orig_ip = flow.src_ip;
+                let orig_port = flow.src_port;
 
-                let stream_opt = {
-                    let tc = self.tcp_conns.lock().unwrap();
-                    tc.get(&flow).cloned()
+                // CID-scoped lookup: a stale entry left by a different
+                // circuit that happens to reuse this 5-tuple after rotation
+                // must be invisible here — otherwise this circuit's data
+                // could be spliced into (or could tear down) a real
+                // destination stream it never opened. See `V3TcpFlow::cid`.
+                let flow_opt = {
+                    let tc = self.v3_tcp_conns.lock().unwrap();
+                    tc.get(&flow).filter(|f| f.cid == v3_ctx.cid).cloned()
                 };
 
                 if is_rst || is_fin {
-                    let mut tc = self.tcp_conns.lock().unwrap();
-                    tc.remove(&flow);
-                } else if stream_opt.is_none() && (is_syn || !payload.is_empty()) {
-                    let tcp_conns = self.tcp_conns.clone();
-                    let orig_ip = flow.src_ip;
-                    let orig_port = flow.src_port;
+                    let removed = {
+                        let mut tc = self.v3_tcp_conns.lock().unwrap();
+                        if tc.get(&flow).map(|f| f.cid) == Some(v3_ctx.cid) {
+                            tc.remove(&flow)
+                        } else {
+                            None
+                        }
+                    };
+                    // Acknowledge the client's own FIN with a real FIN+ACK so
+                    // its kernel completes a clean close instead of sitting
+                    // in FIN_WAIT — the read-loop below does the same for a
+                    // destination-initiated close.
+                    if is_fin {
+                        if let Some(flow_state) = removed {
+                            let ack = client_seq_in_pkt.wrapping_add(1);
+                            let seq = flow_state.server_seq.load(Ordering::Relaxed);
+                            if let Some(ip_pkt) = build_v3_tcp_reply_ip(
+                                &[], dst_sock, orig_ip, orig_port, seq, ack, 0x11,
+                            ) {
+                                send_v3_backward_ip(&v3_ctx, &ip_pkt).await;
+                            }
+                        }
+                    }
+                } else if flow_opt.is_none() && is_syn {
+                    // Step 5 — bounded flow table: refuse new flows once at
+                    // capacity rather than growing v3_tcp_conns without limit.
+                    let at_capacity = {
+                        let tc = self.v3_tcp_conns.lock().unwrap();
+                        tc.len() >= MAX_V3_TCP_FLOWS
+                    };
+                    if at_capacity {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                        return Some(());
+                    }
+
+                    let v3_tcp_conns = self.v3_tcp_conns.clone();
                     let flow_clone = flow.clone();
+                    let flow_cid = v3_ctx.cid;
+                    let v3_ctx = v3_ctx.clone();
+                    let client_isn = client_seq_in_pkt;
 
                     tokio::spawn(async move {
-                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        use tokio::io::AsyncReadExt;
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(10),
                             tokio::net::TcpStream::connect(dst_sock),
@@ -995,15 +1077,35 @@ impl ExitForwarder {
                         .await
                         {
                             Ok(Ok(stream)) => {
-                                let stream = std::sync::Arc::new(tokio::sync::Mutex::new(stream));
+                                let our_isn: u32 = rand::random();
+                                let client_seq = Arc::new(AtomicU32::new(client_isn.wrapping_add(1)));
+                                let server_seq = Arc::new(AtomicU32::new(our_isn.wrapping_add(1)));
+                                let stream = Arc::new(tokio::sync::Mutex::new(stream));
                                 {
-                                    let mut tc = tcp_conns.lock().unwrap();
-                                    tc.insert(flow_clone.clone(), stream.clone());
+                                    let mut tc = v3_tcp_conns.lock().unwrap();
+                                    tc.insert(
+                                        flow_clone.clone(),
+                                        V3TcpFlow {
+                                            stream: stream.clone(),
+                                            client_seq: client_seq.clone(),
+                                            server_seq: server_seq.clone(),
+                                            cid: flow_cid,
+                                        },
+                                    );
                                 }
-                                if !payload.is_empty() {
-                                    let mut s = stream.lock().await;
-                                    let _ = s.write_all(&payload).await;
+                                // Real TCP handshake completion: a genuine
+                                // SYN-ACK through the V3 backward path before
+                                // any data, so the client's real kernel TCP/IP
+                                // stack — which sent a real SYN and is waiting
+                                // for a real reply — accepts what follows
+                                // instead of RSTing an unsolicited segment.
+                                if let Some(synack) = build_v3_tcp_reply_ip(
+                                    &[], dst_sock, orig_ip, orig_port,
+                                    our_isn, client_isn.wrapping_add(1), 0x12,
+                                ) {
+                                    send_v3_backward_ip(&v3_ctx, &synack).await;
                                 }
+
                                 loop {
                                     // Bounded read: each chunk, once wrapped
                                     // in IP/TCP headers, must fit a single
@@ -1014,36 +1116,99 @@ impl ExitForwarder {
                                     // used instead of outbound-SYN MSS
                                     // clamping (architecture §10.3 item 1).
                                     let mut buf = vec![0u8; crate::onion_bwd::MAX_BWD_IP_LEN - 40];
-                                    let n = {
+                                    let read_result = {
                                         let mut s = stream.lock().await;
-                                        match tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read(&mut buf))
-                                            .await
-                                        {
-                                            Ok(Ok(n)) => n,
-                                            _ => 0,
+                                        tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read(&mut buf)).await
+                                    };
+                                    let n = match read_result {
+                                        Ok(Ok(n)) => n,
+                                        Ok(Err(_)) => {
+                                            // Real error (e.g. destination RST)
+                                            // — pass a RST through rather than
+                                            // leaving the client's kernel to
+                                            // time out silently.
+                                            {
+                                                let mut tc = v3_tcp_conns.lock().unwrap();
+                                                // Only remove the entry this task
+                                                // itself owns — a later circuit
+                                                // may already have replaced it
+                                                // under the same 5-tuple.
+                                                if tc.get(&flow_clone).map(|f| f.cid) == Some(flow_cid) {
+                                                    tc.remove(&flow_clone);
+                                                }
+                                            }
+                                            let ack = client_seq.load(Ordering::Relaxed);
+                                            let seq = server_seq.load(Ordering::Relaxed);
+                                            if let Some(rst) = build_v3_tcp_reply_ip(
+                                                &[], dst_sock, orig_ip, orig_port, seq, ack, 0x04,
+                                            ) {
+                                                send_v3_backward_ip(&v3_ctx, &rst).await;
+                                            }
+                                            return;
                                         }
+                                        Err(_) => 0, // idle timeout — treat as a clean close below
                                     };
                                     if n == 0 {
-                                        let mut tc = tcp_conns.lock().unwrap();
-                                        tc.remove(&flow_clone);
+                                        {
+                                            let mut tc = v3_tcp_conns.lock().unwrap();
+                                            if tc.get(&flow_clone).map(|f| f.cid) == Some(flow_cid) {
+                                                tc.remove(&flow_clone);
+                                            }
+                                        }
+                                        let ack = client_seq.load(Ordering::Relaxed);
+                                        let seq = server_seq.load(Ordering::Relaxed);
+                                        if let Some(fin) = build_v3_tcp_reply_ip(
+                                            &[], dst_sock, orig_ip, orig_port, seq, ack, 0x11,
+                                        ) {
+                                            send_v3_backward_ip(&v3_ctx, &fin).await;
+                                        }
                                         break;
                                     }
-                                    if let Some(ip_pkt) =
-                                        build_tcp_reply_ip(&buf[..n], dst_sock, orig_ip, orig_port)
-                                    {
+                                    let ack = client_seq.load(Ordering::Relaxed);
+                                    let seq = server_seq.fetch_add(n as u32, Ordering::Relaxed);
+                                    if let Some(ip_pkt) = build_v3_tcp_reply_ip(
+                                        &buf[..n], dst_sock, orig_ip, orig_port, seq, ack, 0x18,
+                                    ) {
                                         send_v3_backward_ip(&v3_ctx, &ip_pkt).await;
                                     }
                                 }
                             }
                             _ => {
                                 crate::obs::event_transport_send_failed();
+                                // Destination unreachable/refused/timed out —
+                                // tell the client's real kernel with a RST
+                                // instead of leaving it to hang waiting for a
+                                // SYN-ACK that will never arrive.
+                                if let Some(rst) = build_v3_tcp_reply_ip(
+                                    &[], dst_sock, orig_ip, orig_port,
+                                    0, client_isn.wrapping_add(1), 0x14,
+                                ) {
+                                    send_v3_backward_ip(&v3_ctx, &rst).await;
+                                }
                             }
                         }
                     });
-                } else if let Some(stream) = stream_opt {
+                } else if let Some(flow_state) = flow_opt {
                     if !payload.is_empty() {
+                        let ack = flow_state
+                            .client_seq
+                            .fetch_add(payload.len() as u32, Ordering::Relaxed)
+                            .wrapping_add(payload.len() as u32);
+                        let seq = flow_state.server_seq.load(Ordering::Relaxed);
+                        let v3_ctx = v3_ctx.clone();
+                        let stream = flow_state.stream.clone();
                         tokio::spawn(async move {
                             use tokio::io::AsyncWriteExt;
+                            // Real ACK for the client's data — the exit now
+                            // owns the real stream, so this is a genuine ACK,
+                            // not the client-local fake one tun_stack.rs used
+                            // to synthesize for a connection it never actually
+                            // controlled the far end of.
+                            if let Some(ack_pkt) = build_v3_tcp_reply_ip(
+                                &[], dst_sock, orig_ip, orig_port, seq, ack, 0x10,
+                            ) {
+                                send_v3_backward_ip(&v3_ctx, &ack_pkt).await;
+                            }
                             let mut s = stream.lock().await;
                             let _ = s.write_all(&payload).await;
                         });
@@ -1317,6 +1482,35 @@ fn build_tcp_reply_v6(
     Some(pkt)
 }
 
+/// V3-only: build a TCP reply IP packet with real seq/ack/flags — the
+/// authenticated-transport analogue of `build_tcp_reply_ip` above (kept
+/// unmodified for the classical path), completing genuine TCP handshake
+/// semantics so the client's real kernel TCP/IP stack accepts what
+/// follows a SYN-ACK instead of RSTing an out-of-sequence segment.
+/// Delegates to the shared `ip_pkt::build_tcp_segment` also used by
+/// `socks5.rs`'s V3 synthetic-flow builder, rather than a third copy of
+/// the same checksum/header logic.
+fn build_v3_tcp_reply_ip(
+    tcp_payload: &[u8],
+    from: SocketAddr,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+) -> Option<Vec<u8>> {
+    crate::ip_pkt::build_tcp_segment(
+        from.ip(),
+        from.port(),
+        dst_ip,
+        dst_port,
+        seq,
+        ack,
+        flags,
+        tcp_payload,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Detect exit node's own IP
 // ---------------------------------------------------------------------------
@@ -1353,4 +1547,282 @@ pub fn detect_local_ipv6() -> Option<Ipv6Addr> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// TCP V3 bypass remediation — focused tests (CRITICAL_TCP_V3_BYPASS_
+// REMEDIATION_REPORT.md §11). These exercise the real
+// `forward_packet_v3` TCP branch end-to-end: a real local TCP
+// destination, real ML-KEM-768/X25519 V3 session keys from a real
+// handshake, and real `onion_bwd`/`wire_cell` encryption on every
+// backward cell captured off a real UDP socket — the same primitives
+// `node_loop.rs` and `daemon.rs` use in production, not a stand-in. The
+// cross-CID/cross-circuit and WireCell-authentication/replay claims that
+// are properties of the *shared* transport (unchanged by this
+// remediation) are already covered by
+// `tests/runtime4_general_tcp_udp_return_tests.rs`; what's new here is
+// specific to `V3TcpFlow`'s own CID scoping and the TCP handshake/seq/ack
+// synthesis this remediation added.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod v3_tcp_bridge_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct SessionPair {
+        client_side: crate::handshake_engine::V3SessionKeys,
+        relay_side: crate::handshake_engine::V3SessionKeys,
+    }
+
+    async fn single_hop_session_pair(salt: u8) -> SessionPair {
+        let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
+        let relay_pq = crate::crypto::pq_generate_keypair();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_fingerprint = [salt; 32];
+        let consensus_hash = [salt.wrapping_add(1); 32];
+        let network_id = 1u32;
+        let epoch = 0u16;
+        let hop_index = 0u8;
+        let cid = [salt; 8];
+
+        let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let relay_sk_c = relay_sk;
+        let relay_pk_c = relay_pk;
+        let relay_mlkem_c = relay_mlkem_ek;
+        let relay_fp_c = relay_fingerprint;
+        let hash_c = consensus_hash;
+
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, from) = relay_sock.recv_from(&mut buf).await.unwrap();
+            let cell = crate::wire_cell::WireCell::parse(&buf[..n]).unwrap();
+            let (resp_cell, relay_keys) = crate::handshake_runtime::relay_handle_v3_create(
+                &cell, &relay_sk_c, &relay_pk_c, &relay_mlkem_c, &relay_fp_c, network_id, &hash_c,
+            )
+            .unwrap();
+            relay_sock.send_to(&resp_cell.serialize(), from).await.unwrap();
+            relay_keys
+        });
+
+        let client_keys = crate::handshake_runtime::client_handshake_v3(
+            &client_sock, relay_addr, hop_index, cid, epoch, network_id,
+            &relay_fingerprint, &relay_pk, &relay_mlkem_ek, &consensus_hash,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        let relay_keys = relay_task.await.unwrap();
+        SessionPair { client_side: client_keys, relay_side: relay_keys }
+    }
+
+    /// Build a real `V3ReplyCtx` whose backward cells are sent, real UDP
+    /// wire bytes and all, to `upstream_sock` — the test's own "client".
+    async fn test_ctx(sess: &SessionPair, cid: [u8; 8]) -> (V3ReplyCtx, tokio::net::UdpSocket) {
+        let exit_sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let upstream_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_sock.local_addr().unwrap();
+        let ctx = V3ReplyCtx {
+            keys: std::sync::Arc::new(sess.relay_side.clone()),
+            hdr_key: sess.relay_side.hdr,
+            hop_index: 0,
+            cid,
+            epoch: 0,
+            bwd_sequence: std::sync::Arc::new(AtomicU64::new(1)),
+            upstream: upstream_addr,
+            socket: exit_sock,
+        };
+        (ctx, upstream_sock)
+    }
+
+    /// Receive one backward WireCell off `upstream_sock` and open it with
+    /// the client-side session keys — exactly what `daemon.rs`'s inbound
+    /// task does with a real hop's reply.
+    async fn recv_and_open(upstream_sock: &tokio::net::UdpSocket, sess: &SessionPair) -> (crate::onion_fwd::RedundancyHeader, Vec<u8>) {
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(5), upstream_sock.recv_from(&mut buf))
+            .await
+            .expect("backward cell must arrive")
+            .unwrap();
+        let cell = crate::wire_cell::WireCell::parse(&buf[..n]).unwrap();
+        crate::onion_bwd::client_peel_and_open_return_cell(&[sess.client_side.clone()], &cell).unwrap()
+    }
+
+    fn permissive_policy() -> ExitPolicy {
+        ExitPolicy { block_private_ip: false, ..Default::default() }
+    }
+
+    // ── Items 8, 9, 10: real SYN → real exit-side connect → real SYN-ACK, ──
+    // then real echoed data, both returned as genuine V3 backward cells the
+    // client-side keys open to the exact same bytes an application sent.
+    #[tokio::test]
+    async fn syn_opens_a_real_destination_connection_and_data_round_trips_as_v3_backward_cells() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let sess = single_hop_session_pair(0xC1).await;
+        let cid = [0xC1u8; 8];
+        let (ctx, upstream_sock) = test_ctx(&sess, cid).await;
+        let policy = permissive_policy();
+
+        let src_port = 55123u16;
+        let client_isn = 1000u32;
+        let syn = crate::ip_pkt::build_tcp_segment(
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)), src_port, dst.ip(), dst.port(),
+            client_isn, 0, 0x02, &[],
+        ).unwrap();
+        forwarder.forward_packet_v3(&syn, &policy, ctx.clone()).await;
+
+        let (_hdr, synack_ip) = recv_and_open(&upstream_sock, &sess).await;
+        let off = 20; // IPv4, no options
+        assert_eq!(synack_ip[off + 13] & 0x12, 0x12, "must be a real SYN-ACK, not a hardcoded flags byte");
+        let synack_ack = u32::from_be_bytes([synack_ip[off+8], synack_ip[off+9], synack_ip[off+10], synack_ip[off+11]]);
+        assert_eq!(synack_ack, client_isn.wrapping_add(1), "SYN-ACK ack must be the client's real ISN + 1");
+
+        let payload = b"hello-through-v3";
+        let data_pkt = crate::ip_pkt::build_tcp_segment(
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)), src_port, dst.ip(), dst.port(),
+            client_isn.wrapping_add(1), 0, 0x18, payload,
+        ).unwrap();
+        forwarder.forward_packet_v3(&data_pkt, &policy, ctx.clone()).await;
+
+        // First backward cell for the data packet is the exit's ACK of it;
+        // the second carries the real destination's echoed bytes.
+        let (_hdr, ack_ip) = recv_and_open(&upstream_sock, &sess).await;
+        assert_eq!(ack_ip[off + 13] & 0x10, 0x10, "must ACK the client's data");
+        let (_hdr, echo_ip) = recv_and_open(&upstream_sock, &sess).await;
+        let tcp_off = ((echo_ip[off + 12] >> 4) as usize) * 4;
+        assert_eq!(&echo_ip[off + tcp_off..], payload, "recovered bytes must equal what the real destination echoed");
+    }
+
+    // ── Item 15 (TCP-specific): V3TcpFlow lookups are scoped to the ────────
+    // owning circuit's CID — a different circuit reusing the identical
+    // 5-tuple after rotation must open its own independent real connection,
+    // never splice onto (or tear down) another circuit's live flow.
+    #[tokio::test]
+    async fn v3_tcp_flow_never_crosses_circuits_on_a_reused_five_tuple() {
+        use std::sync::atomic::{AtomicUsize, Ordering as O};
+        let accept_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        {
+            let accept_count = accept_count.clone();
+            tokio::spawn(async move {
+                loop {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        accept_count.fetch_add(1, O::Relaxed);
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut buf = [0u8; 256];
+                            while let Ok(n) = sock.read(&mut buf).await {
+                                if n == 0 { break; }
+                                let _ = sock.write_all(&buf[..n]).await;
+                            }
+                        });
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let sess_a = single_hop_session_pair(0xD1).await;
+        let sess_b = single_hop_session_pair(0xD2).await;
+        let cid_a = [0xD1u8; 8];
+        let cid_b = [0xD2u8; 8];
+        let (ctx_a, up_a) = test_ctx(&sess_a, cid_a).await;
+        let (ctx_b, up_b) = test_ctx(&sess_b, cid_b).await;
+        let policy = permissive_policy();
+
+        // Identical 5-tuple for both circuits: same synthetic source port,
+        // same destination — exactly the "reused after rotation" scenario.
+        let src_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2));
+        let src_port = 55200u16;
+
+        let syn_a = crate::ip_pkt::build_tcp_segment(src_ip, src_port, dst.ip(), dst.port(), 100, 0, 0x02, &[]).unwrap();
+        forwarder.forward_packet_v3(&syn_a, &policy, ctx_a.clone()).await;
+        let _ = recv_and_open(&up_a, &sess_a).await; // circuit A's SYN-ACK
+
+        // Circuit B opens on the exact same 5-tuple while A's flow is still live.
+        let syn_b = crate::ip_pkt::build_tcp_segment(src_ip, src_port, dst.ip(), dst.port(), 200, 0, 0x02, &[]).unwrap();
+        forwarder.forward_packet_v3(&syn_b, &policy, ctx_b.clone()).await;
+        let _ = recv_and_open(&up_b, &sess_b).await; // circuit B's own, independent SYN-ACK
+
+        assert_eq!(accept_count.load(O::Relaxed), 2, "circuit B must open its own real connection, never reuse circuit A's");
+
+        // Data sent under circuit A's CID must still reach A's connection,
+        // not B's — proven by A's echo arriving on A's backward channel.
+        let data_a = crate::ip_pkt::build_tcp_segment(src_ip, src_port, dst.ip(), dst.port(), 101, 0, 0x18, b"from-A").unwrap();
+        forwarder.forward_packet_v3(&data_a, &policy, ctx_a.clone()).await;
+        let _ = recv_and_open(&up_a, &sess_a).await; // A's ACK of its own data
+        let (_hdr, echo_a) = recv_and_open(&up_a, &sess_a).await;
+        let off = 20;
+        let tcp_off = ((echo_a[off + 12] >> 4) as usize) * 4;
+        assert_eq!(&echo_a[off + tcp_off..], b"from-A");
+
+        // Nothing was ever delivered to circuit B's backward channel for A's data.
+        let mut probe = [0u8; 64];
+        let none_for_b = tokio::time::timeout(std::time::Duration::from_millis(300), up_b.recv_from(&mut probe)).await;
+        assert!(none_for_b.is_err(), "circuit A's data must never surface on circuit B's backward channel");
+    }
+
+    // ── Step 5 "memory usage bounded": v3_tcp_conns refuses new flows at ───
+    // MAX_V3_TCP_FLOWS rather than growing without bound.
+    #[tokio::test]
+    async fn v3_tcp_flow_table_refuses_new_flows_at_capacity() {
+        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        tokio::spawn(async move { loop { if listener.accept().await.is_err() { break; } } });
+        let stream = tokio::net::TcpStream::connect(dst).await.unwrap();
+        let filler = V3TcpFlow {
+            stream: std::sync::Arc::new(tokio::sync::Mutex::new(stream)),
+            client_seq: std::sync::Arc::new(AtomicU32::new(0)),
+            server_seq: std::sync::Arc::new(AtomicU32::new(0)),
+            cid: [0u8; 8],
+        };
+        {
+            let mut tc = forwarder.v3_tcp_conns.lock().unwrap();
+            for i in 0..MAX_V3_TCP_FLOWS {
+                tc.insert(
+                    FlowKey {
+                        protocol: 6,
+                        src_ip: IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+                        src_port: 40000u16.wrapping_add(i as u16),
+                        dst_ip: dst.ip(),
+                        dst_port: dst.port(),
+                    },
+                    filler.clone(),
+                );
+            }
+        }
+
+        let sess = single_hop_session_pair(0xE1).await;
+        let (ctx, upstream_sock) = test_ctx(&sess, [0xE1u8; 8]).await;
+        let policy = permissive_policy();
+        let syn = crate::ip_pkt::build_tcp_segment(
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)), 59999, dst.ip(), dst.port(), 1, 0, 0x02, &[],
+        ).unwrap();
+        forwarder.forward_packet_v3(&syn, &policy, ctx).await;
+
+        let table_len = forwarder.v3_tcp_conns.lock().unwrap().len();
+        assert_eq!(table_len, MAX_V3_TCP_FLOWS, "a SYN at capacity must not grow the table");
+        let mut probe = [0u8; 64];
+        let no_synack = tokio::time::timeout(std::time::Duration::from_millis(300), upstream_sock.recv_from(&mut probe)).await;
+        assert!(no_synack.is_err(), "a refused-at-capacity SYN must not produce a SYN-ACK");
+    }
 }

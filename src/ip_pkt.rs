@@ -280,6 +280,139 @@ pub fn is_ipv4_subnet_broadcast(ip: Ipv4Addr, host: Ipv4Addr, prefix_len: u8) ->
     u32::from(ip) == bcast
 }
 
+/// Build a minimal IPv4 or IPv6 TCP segment with arbitrary seq/ack/flags —
+/// shared by the V3 exit-side reply builder (`forwarder.rs`) and the V3
+/// SOCKS5 synthetic-flow builder (`socks5.rs`), so both sides of a V3 TCP
+/// flow use one tested packet-construction routine instead of each
+/// hand-rolling its own checksum/header logic (see
+/// docs/migration/CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md).
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_segment(
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    match (src_ip, dst_ip) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => Some(build_tcp_segment_v4(
+            s, src_port, d, dst_port, seq, ack, flags, payload,
+        )),
+        (IpAddr::V6(s), IpAddr::V6(d)) => Some(build_tcp_segment_v6(
+            s, src_port, d, dst_port, seq, ack, flags, payload,
+        )),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_segment_v4(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total = 20 + 20 + payload.len();
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x45;
+    pkt[2] = (total >> 8) as u8;
+    pkt[3] = (total & 0xff) as u8;
+    pkt[8] = 64;
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_ck = internet_checksum(&pkt[..20]);
+    pkt[10] = (ip_ck >> 8) as u8;
+    pkt[11] = (ip_ck & 0xff) as u8;
+    pkt[20] = (src_port >> 8) as u8;
+    pkt[21] = (src_port & 0xff) as u8;
+    pkt[22] = (dst_port >> 8) as u8;
+    pkt[23] = (dst_port & 0xff) as u8;
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+    pkt[32] = 0x50;
+    pkt[33] = flags;
+    pkt[34] = 0xff;
+    pkt[35] = 0xff;
+    if !payload.is_empty() {
+        pkt[40..].copy_from_slice(payload);
+    }
+    let tcp_ck = tcp_checksum_v4(&pkt, 20);
+    pkt[36] = (tcp_ck >> 8) as u8;
+    pkt[37] = (tcp_ck & 0xff) as u8;
+    pkt
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_segment_v6(
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total = 40 + 20 + payload.len();
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x60;
+    pkt[4] = ((total - 40) >> 8) as u8;
+    pkt[5] = ((total - 40) & 0xff) as u8;
+    pkt[6] = 6;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+    pkt[40] = (src_port >> 8) as u8;
+    pkt[41] = (src_port & 0xff) as u8;
+    pkt[42] = (dst_port >> 8) as u8;
+    pkt[43] = (dst_port & 0xff) as u8;
+    pkt[44..48].copy_from_slice(&seq.to_be_bytes());
+    pkt[48..52].copy_from_slice(&ack.to_be_bytes());
+    pkt[52] = 0x50;
+    pkt[53] = flags;
+    pkt[54] = 0xff;
+    pkt[55] = 0xff;
+    if !payload.is_empty() {
+        pkt[60..].copy_from_slice(payload);
+    }
+    let tcp_ck = tcp_checksum_v6(&pkt, 40);
+    pkt[56] = (tcp_ck >> 8) as u8;
+    pkt[57] = (tcp_ck & 0xff) as u8;
+    pkt
+}
+
+fn tcp_checksum_v4(pkt: &[u8], ihl: usize) -> u16 {
+    let tcp_len = (pkt.len() - ihl) as u16;
+    let mut pseudo = Vec::with_capacity(12 + pkt.len() - ihl);
+    pseudo.extend_from_slice(&pkt[12..16]);
+    pseudo.extend_from_slice(&pkt[16..20]);
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&tcp_len.to_be_bytes());
+    pseudo.extend_from_slice(&pkt[ihl..]);
+    internet_checksum(&pseudo)
+}
+
+fn tcp_checksum_v6(pkt: &[u8], off: usize) -> u16 {
+    let tcp_len = (pkt.len() - off) as u16;
+    let mut pseudo = Vec::with_capacity(40 + (pkt.len() - off));
+    pseudo.extend_from_slice(&pkt[8..24]);
+    pseudo.extend_from_slice(&pkt[24..40]);
+    pseudo.extend_from_slice(&tcp_len.to_be_bytes());
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&pkt[off..]);
+    internet_checksum(&pseudo)
+}
+
 /// Record that an IP packet crossed a TUN/circuit hop, by transport protocol
 /// only. `label` (direction) is accepted for call-site readability but is
 /// deliberately unused: the previous implementation printed source IP,

@@ -2528,6 +2528,16 @@ async fn start_vpn(
     // Creates a channel: TUN capture → tun_stack (TCP) or Sphinx (ICMP/UDP)
     let (tun_stack_tx, tun_stack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
     let (sphinx_pkt_tx, sphinx_pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    // V3 SOCKS5 bridge (CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md, Step 3):
+    // shared between the inbound backward-cell consumer (delivery) and the
+    // SOCKS5 proxy (registration/forward), gated on require_v3 exactly like
+    // the TUN packet-splitter's routing decision below — classical/non-V3
+    // SOCKS5 behavior is untouched (`None` is passed through unchanged).
+    let socks5_v3_flows: Option<Arc<crate::socks5::V3SocksFlowTable>> = if zero_cfg.require_v3 {
+        Some(Arc::new(crate::socks5::V3SocksFlowTable::new()))
+    } else {
+        None
+    };
     {
         let exit_addr: std::net::SocketAddr = {
             let c = core.read().await;
@@ -2545,11 +2555,28 @@ async fn start_vpn(
         });
         eprintln!("[daemon] TUN stack started -> exit proxy {}", exit_addr);
     }
-    // Packet splitter: TCP → tun_stack, ICMP/UDP → Sphinx
+    // Packet splitter — routing depends on require_v3:
+    //
+    //   require_v3 = true:  ALL protocols (TCP included) → the real V3
+    //   onion-forward path (`sp_tx`/`sphinx_pkt_tx`, consumed below by the
+    //   `circ.is_v3_ready()` branch that already calls
+    //   `onion_fwd::build_client_forward_cell`). TCP previously went to
+    //   `tun_stack_tx` → `tun_stack::run_tun_stack`, which opens a direct,
+    //   unauthenticated `TcpStream::connect(exit_addr)` — bypassing Guard,
+    //   Mix1, and Mix2 entirely for every TCP flow. See
+    //   docs/migration/V3_TESTNET_TCP_FAILURE_PERSISTENCE_INVESTIGATION.md
+    //   (root cause) and CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md (fix).
+    //   The exit's `forward_packet_v3` `protocol == 6` branch already
+    //   handles real TCP end-to-end (Runtime-4), so no new relay/exit
+    //   machinery was needed — only this routing decision.
+    //
+    //   require_v3 = false: unchanged, classical-compatibility behavior —
+    //   TCP still goes to `tun_stack_tx` exactly as before this task.
     let capture_rx_orig = tun.capture_rx;
     {
         let ts_tx = tun_stack_tx.clone();
         let sp_tx = sphinx_pkt_tx.clone();
+        let require_v3 = zero_cfg.require_v3;
         tokio::spawn(async move {
             let mut rx = capture_rx_orig;
             while let Some(pkt) = rx.recv().await {
@@ -2575,10 +2602,11 @@ async fn start_vpn(
                     }
                 }
                 let proto = crate::ip_pkt::ip_protocol(&pkt);
-                if proto == 6 {
+                if proto == 6 && !require_v3 {
                     let _ = ts_tx.send(pkt).await;
                 } else {
-                    // ICMP/ICMPv6, UDP, and other non-TCP → Sphinx path
+                    // require_v3: TCP joins ICMP/ICMPv6/UDP on the real V3
+                    // onion-forward path — never the direct-to-exit shortcut.
                     let _ = sp_tx.send(pkt).await;
                 }
             }
@@ -2890,8 +2918,16 @@ async fn start_vpn(
             let s = state.lock().await;
             s.dht.clone()
         };
+        // V3 bridge context — only constructed when require_v3, so classical
+        // (non-require_v3) SOCKS5 behavior is byte-for-byte unchanged.
+        let s5_v3 = socks5_v3_flows
+            .clone()
+            .map(|flows| crate::socks5::Socks5V3Context {
+                sphinx_tx: sphinx_pkt_tx.clone(),
+                flows,
+            });
         tokio::spawn(async move {
-            crate::socks5::start_socks5_proxy(exit_addr, s5_dht, s5_cancel).await;
+            crate::socks5::start_socks5_proxy(exit_addr, s5_dht, s5_cancel, s5_v3).await;
         });
         eprintln!(
             "[daemon] SOCKS5 proxy started on 127.0.0.1:1080 -> {}",
@@ -2909,6 +2945,7 @@ async fn start_vpn(
         let last_pong_ms_inbound = last_pong_ms.clone();
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
+        let socks5_v3_flows = socks5_v3_flows.clone();
 
         tokio::spawn(async move {
             // Runtime-4: one reassembly state machine for the general V3
@@ -3093,10 +3130,21 @@ async fn start_vpn(
                                             };
                                             if let Some(ip_pkt) = assembled {
                                                 if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                                    br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
-                                                    crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
-                                                    if inject_tx.send(ip_pkt).await.is_err() {
-                                                        eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                                    // V3 SOCKS5 bridge: a backward packet addressed to
+                                                    // one of the reserved synthetic SOCKS5-V3 ports
+                                                    // belongs to a local SOCKS5 flow, not the real TUN
+                                                    // device — no real kernel socket owns that port.
+                                                    // See CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
+                                                    let delivered_to_socks5 = socks5_v3_flows
+                                                        .as_ref()
+                                                        .map(|f| f.try_deliver_backward_packet(&ip_pkt))
+                                                        .unwrap_or(false);
+                                                    if !delivered_to_socks5 {
+                                                        br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
+                                                        crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
+                                                        if inject_tx.send(ip_pkt).await.is_err() {
+                                                            eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                                        }
                                                     }
                                                 } else {
                                                     eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
