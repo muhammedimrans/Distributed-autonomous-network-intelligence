@@ -411,34 +411,30 @@ fn item15_require_v3_path_selection_never_consults_persisted_guard_set() {
 
 #[test]
 fn item16_vanguard_selection_has_no_authenticated_capability_to_respect() {
-    // Step 7: "apply the same authoritative capability rules to Vanguard
-    // selection where required by the existing architecture." Vanguard
-    // selection (hs_vanguard.rs) is sourced entirely from DHT NodeAd data
-    // (`VanguardEntry::from_node_ads`), which structurally carries no
-    // ml_kem_768 field, and this task must not add one (explicit
-    // instruction: "Do NOT add ML-KEM to DHT NodeAd"). There is therefore
-    // no authenticated capability signal for Vanguard selection to
-    // consult today — confirmed, not merely assumed, and left unmodified.
+    // Step 7 (C3-5/6/7): "apply the same authoritative capability rules to
+    // Vanguard selection where required by the existing architecture." At
+    // the time C3-5/6/7 was written, Vanguard selection (hs_vanguard.rs)
+    // was sourced entirely from DHT NodeAd data
+    // (`VanguardEntry::from_node_ads`), which structurally carried no
+    // ml_kem_768 field, so there was no authenticated capability signal
+    // for Vanguard selection to consult.
+    //
+    // The later DHT-V3-capability-advertisement task (see
+    // docs/migration/DHT_V3_CAPABILITY_ADVERTISEMENT_AND_TESTNET_COMPLETION_REPORT.md)
+    // explicitly superseded that boundary by adding an authenticated,
+    // Ed25519-signature-covered `ml_kem_768` field to `NodeAd` itself —
+    // that field's existence is now the intended, in-scope design, not a
+    // violation of this file's original scope note. What this test still
+    // guards is narrower and still true: `hs_vanguard.rs` was left
+    // untouched by that later task and still does not consume the new
+    // field, so Vanguard selection still has no capability signal to
+    // respect today, even though one now exists on `NodeAd` for path
+    // selection to use.
     let vanguard_src = read_src("hs_vanguard.rs");
     assert!(
         !vanguard_src.contains("ml_kem") && !vanguard_src.contains("RemoteNode"),
-        "hs_vanguard.rs must have no ml_kem_768/RemoteNode reference — confirms it is \
-         entirely NodeAd-sourced, with no authenticated capability data available"
-    );
-    // The NodeAd struct definition itself (not the whole file — a
-    // NodeAd -> RemoteNode conversion elsewhere in this file correctly,
-    // pre-existingly, hardcodes ml_kem_768 empty, which is expected and
-    // not a violation) must not have gained an ml_kem_768 field.
-    let node_ads_src = read_src("node_ads.rs");
-    let struct_start = node_ads_src.find("pub struct NodeAd").expect("NodeAd struct must exist");
-    let struct_end = node_ads_src[struct_start..]
-        .find('}')
-        .map(|i| struct_start + i)
-        .unwrap_or(node_ads_src.len());
-    assert!(
-        !node_ads_src[struct_start..struct_end].contains("ml_kem"),
-        "the NodeAd struct itself must not have gained an ml_kem_768 field — \
-         explicitly out of scope for this task"
+        "hs_vanguard.rs must have no ml_kem_768/RemoteNode reference — confirms Vanguard \
+         selection still does not consume the (now-existing) NodeAd capability field"
     );
 }
 

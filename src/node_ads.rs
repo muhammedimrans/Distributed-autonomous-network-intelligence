@@ -7,18 +7,35 @@
 //! own NodeAd under the same domain key — the DhtValueStore `by_node` map
 //! keyed by `owner_pubkey` makes this possible.
 //!
-//! Wire format (v2):
+//! Wire format (v3):
 //!   [signing_pk:32][x25519_pk:32][addr_len:1][addr_bytes][role_len:1][role_bytes]
 //!   [timestamp:8LE][ttl:4LE][sig:64][pq_routing_supported:1]
+//!   [has_ml_kem_768:1][ml_kem_768:1184 if has_ml_kem_768]
 //!
-//! Canonical bytes (what is signed, v2):
-//!   b"zero-node-ad-v2" || signing_pk:32 || x25519_pk:32
+//! Canonical bytes (what is signed, v3):
+//!   b"zero-node-ad-v3" || signing_pk:32 || x25519_pk:32
 //!   || addr_len:1 || addr || role_len:1 || role
 //!   || timestamp:8LE || ttl:4LE || pq_routing_supported:1
+//!   || has_ml_kem_768:1 || ml_kem_768:1184 if has_ml_kem_768
 //!
-//! The "zero-node-ad-v2" prefix (changed from "zero-node-ad-v1" in R13) is a
-//! breaking wire change: old V1 ads fail verify() with the new canonical bytes.
-//! Deployments must re-create NodeAds after upgrading.
+//! The "zero-node-ad-v3" prefix (changed from "zero-node-ad-v2" for the
+//! C3-2/testnet-unblock ML-KEM-768 capability field, itself changed from
+//! "zero-node-ad-v1" in R13) is a breaking wire change, following the same
+//! precedent R13 established: old V1/V2 ads fail verify() with the new
+//! canonical bytes. Deployments must re-create NodeAds after upgrading.
+//!
+//! `ml_kem_768`, when present, is the relay's real ML-KEM-768 encapsulation
+//! (public) key — the same key material carried in the signed consensus
+//! relay descriptor (`descriptor.rs`) and validated by
+//! `RemoteNode::is_v3_capable()`. It is covered by the same Ed25519
+//! signature (`signing_pk`/`signature`) that already authenticates every
+//! other NodeAd field, so a DHT consumer gets the same trust guarantee for
+//! V3 capability that it already gets for the node's address/role: the
+//! claim is bound to the relay's identity key, not merely asserted. This
+//! reuses the existing C3-2 capability model (an ML-KEM-768 public key,
+//! format-validated by `is_v3_capable()`/`ml_kem_768_hex_is_valid()`) rather
+//! than inventing a new capability representation — see
+//! `docs/migration/DHT_V3_CAPABILITY_ADVERTISEMENT_AND_TESTNET_COMPLETION_REPORT.md`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -52,6 +69,12 @@ pub struct NodeAd {
     pub signature: [u8; 64],
     /// R13: whether this relay supports V2 PQ Sphinx routing headers.
     pub pq_routing_supported: bool,
+    /// The relay's real ML-KEM-768 encapsulation key, if it is V3-capable.
+    /// `None` for a relay that has not (yet) advertised V3 capability —
+    /// `to_remote_node()` maps this to the same empty-string convention
+    /// `RemoteNode::is_v3_capable()` already treats as "not capable".
+    /// Covered by the Ed25519 signature — see the module doc comment.
+    pub ml_kem_768: Option<[u8; crate::crypto::MLKEM768_EK_SIZE]>,
 }
 
 impl NodeAd {
@@ -76,19 +99,22 @@ impl NodeAd {
             ttl: NODE_AD_TTL,
             signature: [0u8; 64],
             pq_routing_supported: false,
+            ml_kem_768: None,
         };
         ad.sign(sk);
         ad
     }
 
-    /// Canonical bytes for signing/verification (V2 format, R13).
+    /// Canonical bytes for signing/verification (V3 format).
     ///
-    /// The prefix changed from "zero-node-ad-v1" to "zero-node-ad-v2" and
-    /// `pq_routing_supported` is appended after `ttl`.  This is a breaking
-    /// change: V1 signatures do not verify with V2 canonical bytes.
+    /// The prefix changed from "zero-node-ad-v2" to "zero-node-ad-v3" and
+    /// `ml_kem_768` (presence byte + 1184-byte key when present) is appended
+    /// after `pq_routing_supported`, following the same breaking-change
+    /// precedent R13 established for the v1→v2 transition: old signatures
+    /// do not verify with the new canonical bytes.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"zero-node-ad-v2");
+        out.extend_from_slice(b"zero-node-ad-v3");
         out.extend_from_slice(&self.signing_pk);
         out.extend_from_slice(&self.x25519_pk);
         let addr_bytes = self.address.as_bytes();
@@ -100,6 +126,13 @@ impl NodeAd {
         out.extend_from_slice(&self.timestamp.to_le_bytes());
         out.extend_from_slice(&self.ttl.to_le_bytes());
         out.push(self.pq_routing_supported as u8);
+        match &self.ml_kem_768 {
+            Some(ek) => {
+                out.push(1u8);
+                out.extend_from_slice(ek);
+            }
+            None => out.push(0u8),
+        }
         out
     }
 
@@ -144,7 +177,8 @@ impl NodeAd {
         now >= self.timestamp + self.ttl as u64
     }
 
-    /// Serialize to wire format (V2: appends pq_routing_supported byte after signature).
+    /// Serialize to wire format (V3: appends pq_routing_supported byte, then
+    /// a has_ml_kem_768 presence byte and the 1184-byte key if present).
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.signing_pk);
@@ -159,6 +193,13 @@ impl NodeAd {
         out.extend_from_slice(&self.ttl.to_le_bytes());
         out.extend_from_slice(&self.signature);
         out.push(self.pq_routing_supported as u8);
+        match &self.ml_kem_768 {
+            Some(ek) => {
+                out.push(1u8);
+                out.extend_from_slice(ek);
+            }
+            None => out.push(0u8),
+        }
         out
     }
 
@@ -221,6 +262,23 @@ impl NodeAd {
             off += 1;
         }
 
+        // Optional trailing has_ml_kem_768 presence byte + 1184-byte key
+        // (absent in V1/V2 wire format → None, i.e. not V3-capable).
+        let ml_kem_768 = if data.len() > off {
+            let has_key = data[off] != 0;
+            off += 1;
+            if has_key && data.len() >= off + crate::crypto::MLKEM768_EK_SIZE {
+                let mut ek = [0u8; crate::crypto::MLKEM768_EK_SIZE];
+                ek.copy_from_slice(&data[off..off + crate::crypto::MLKEM768_EK_SIZE]);
+                off += crate::crypto::MLKEM768_EK_SIZE;
+                Some(ek)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Some((
             NodeAd {
                 signing_pk,
@@ -231,6 +289,7 @@ impl NodeAd {
                 ttl,
                 signature,
                 pq_routing_supported,
+                ml_kem_768,
             },
             off,
         ))
@@ -296,7 +355,7 @@ impl NodeAd {
             online: true,
             ed25519_pk: hex::encode(self.signing_pk),
             x25519_pk: hex::encode(self.x25519_pk),
-            ml_kem_768: String::new(),
+            ml_kem_768: self.ml_kem_768.map(hex::encode).unwrap_or_default(),
             fingerprint: String::new(),
             family: Vec::new(),
             stake: crate::descriptor::Stake::default(),
@@ -319,6 +378,7 @@ impl NodeAd {
 /// `admission_token` is checked against the local admission allowlist before
 /// publication. When admission is disabled (default), any token (including None)
 /// is accepted. When admission is enabled, the token must be in the allowlist.
+#[allow(clippy::too_many_arguments)]
 pub async fn announce_self(
     dht: &std::sync::Arc<crate::dht::DhtNode>,
     signing_pk: [u8; 32],
@@ -327,6 +387,7 @@ pub async fn announce_self(
     role: String,
     sk: &ed25519_dalek::SigningKey,
     admission_token: Option<&str>,
+    ml_kem_768: Option<[u8; crate::crypto::MLKEM768_EK_SIZE]>,
 ) {
     // R10A-1: admission check before any publication.
     if let Err(reason) = crate::admission::validate_admission(admission_token) {
@@ -346,7 +407,11 @@ pub async fn announce_self(
         );
         return;
     }
-    let ad = NodeAd::create(signing_pk, x25519_pk, address, role, sk);
+    let mut ad = NodeAd::create(signing_pk, x25519_pk, address, role, sk);
+    // Attach the relay's real ML-KEM-768 capability (if any) and re-sign so
+    // the Ed25519 signature covers it — see the module doc comment.
+    ad.ml_kem_768 = ml_kem_768;
+    ad.sign(sk);
     if let Some(record) = ad.to_signed_dns_record(sk) {
         dht.replicate_value(&record).await;
         eprintln!(
@@ -453,6 +518,8 @@ pub fn seed_node_ads_for_role(role: &str) -> Vec<NodeAd> {
                 ttl: NODE_AD_TTL,
                 signature: [0u8; 64],
                 pq_routing_supported: false,
+                // Placeholder ad, unsigned — never claims V3 capability.
+                ml_kem_768: None,
             })
         })
         .collect()

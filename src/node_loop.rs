@@ -662,6 +662,9 @@ pub async fn run_node_typed_with_monitor(
             .and_then(|b| b.try_into().ok())
             .unwrap_or([0u8; 32]);
         let ann_xpk: [u8; 32] = node_pk;
+        // Real ML-KEM-768 capability, so DHT-discovered NodeAds can prove V3
+        // eligibility (see docs/migration/DHT_V3_CAPABILITY_ADVERTISEMENT_AND_TESTNET_COMPLETION_REPORT.md).
+        let ann_mlkem_pk: [u8; 1184] = relay_static_mlkem_ek;
         let ann_sk_bytes: Option<[u8; 32]> = hex::decode(&signing_sec)
             .ok()
             .and_then(|b| b.try_into().ok());
@@ -684,6 +687,7 @@ pub async fn run_node_typed_with_monitor(
                 ann_role.clone(),
                 &sk,
                 admission_token.as_deref(),
+                Some(ann_mlkem_pk),
             )
             .await;
             loop {
@@ -731,6 +735,7 @@ pub async fn run_node_typed_with_monitor(
                     ann_role.clone(),
                     &sk,
                     admission_token.as_deref(),
+                    Some(ann_mlkem_pk),
                 )
                 .await;
             }
