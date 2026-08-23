@@ -8,6 +8,8 @@ pub mod config;
 pub mod crypto;
 pub mod descriptor;
 pub mod dirauth;
+#[cfg(feature = "dev-fixtures")]
+pub mod dev_consensus_service;
 pub mod transcript;
 pub mod kdf;
 pub mod handshake_codec;

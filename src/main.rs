@@ -35,6 +35,8 @@ mod deep_tests;
 mod dht;
 mod directory;
 mod dirauth;
+#[cfg(feature = "dev-fixtures")]
+mod dev_consensus_service;
 mod descriptor;
 mod wire_cell;
 mod onion_fwd;
@@ -203,6 +205,38 @@ async fn main() {
                 node_loop::run_node_typed_with_monitor(addr, level, &dir_url, &t, monitor_port).await;
             } else {
                 node_loop::run_node_with_directory(addr, level, &dir_url).await;
+            }
+        }
+
+        Some("dev-consensus-service") => {
+            #[cfg(feature = "dev-fixtures")]
+            {
+                let bind = args
+                    .windows(2)
+                    .find(|w| w[0] == "--bind")
+                    .map(|w| w[1].clone())
+                    .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+                let relay_descriptor_paths: Vec<std::path::PathBuf> = args
+                    .windows(2)
+                    .filter(|w| w[0] == "--relay")
+                    .map(|w| std::path::PathBuf::from(&w[1]))
+                    .collect();
+                let config = dev_consensus_service::DevConsensusServiceConfig {
+                    bind,
+                    relay_descriptor_paths,
+                };
+                if let Err(e) = dev_consensus_service::run(config).await {
+                    eprintln!("[dev-consensus] {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "dev-fixtures"))]
+            {
+                eprintln!(
+                    "dev-consensus-service requires a build with --features dev-fixtures \
+                     (development/testnet only — never available in a production build)"
+                );
+                std::process::exit(1);
             }
         }
 
