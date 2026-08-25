@@ -1,306 +1,444 @@
-# ADR: Zero Protocol Payments & Anonymous Access Architecture
+# ADR PAY-001: Zero Protocol Payments & Anonymous Access Architecture
 
 | | |
 |---|---|
 | **ADR ID** | PAY-001 |
-| **Status** | **PROPOSED — NOT APPROVED. Not implementation-ready.** |
-| **Source of truth** | `zero-payment-v4-research (1).md` |
-| **Supersedes** | No prior approved ADR exists |
-| **Verdict** | **C — architecturally incomplete** (see §9) |
-| **Scope of this document** | Read-only analysis. No source code was read, modified, committed, or pushed. |
+| **Revision** | 2 — B′ consolidation (supersedes Revision 1) |
+| **Status** | **B′ SELECTED — PENDING LEGAL/FINANCE APPROVAL** |
+| **Security status** | **CANDIDATE ARCHITECTURE — NOT PRODUCTION APPROVED** |
+| **Implementation** | **NOT AUTHORIZED** beyond flagged, non-revenue-bearing prototype |
+| **Primary reversal gate** | L1 — legal characterization of the increment |
+| **Fallback** | Option A — **LIVE**, not archived |
+
+**This revision replaces Revision 1's service-attribution architecture as the primary payment mechanism.** Revision 1 material is retained as Option A fallback (§14). Nothing in this document constitutes legal advice or a legal opinion.
 
 ---
 
-## 0. Status of the source material — read this first
+## 0. Provenance and source availability
 
-The source document is a **research and recommendation document**. Its own closing section is titled "BUILD / DON'T BUILD," which is advisory language. **It contains no approved organizational decisions.**
+**Documents used:** `PAYMENTS_FINAL_ADR.md` (Rev 1), `PAYMENTS_ACCOUNTING_DECISION_MATRIX.md`, `PAYMENTS_MASTER_ADR_AND_DECISION_PACK.md`, `PAYMENTS_BLOCKER_RESEARCH.md`, `PAYMENTS_SERVICE_ATTRIBUTION_CANDIDATE_DESIGN.md`, `PAYMENTS_FINAL_SERVICE_ATTRIBUTION_PROTOCOL_SPEC.md`, `PAYMENTS_EXTERNAL_CRYPTOGRAPHIC_REVIEW_PACKAGE.md`, `zero-payment-v4-research.md`, plus the B′ regulatory characterization research, the commercial-model decision, and the PG-5 governance decision produced in this engagement.
 
-This ADR is the instrument that would convert selected recommendations into decisions. Until it is signed off, every item below marked *Frozen* or *Versioned* is a **proposal for freezing**, not a frozen fact. Nothing in this document should be cited downstream as settled policy.
+**Documents named as authoritative but NOT available in this session — their content is not reflected here:**
 
-### Classification of source material
+- `PAYMENTS_GOVERNANCE_DECISION_BRIEF.md`
+- `PAYMENTS_REPOSITORY_IMPLEMENTATION_GAP_AUDIT.md`
+- `PAYMENTS_REVENUE_AND_REFUND_DECISION_BRIEF.md`
+- `PAYMENTS_SERVICE_PROOF_AND_SETTLEMENT_DECISION_BRIEF.md`
+- `PAYMENTS_DEEP_RESEARCH_SERVICE_PROOF_AND_REWARDS.md`
+- `PAYMENTS_SERVICE_ATTRIBUTION_CRYPTOGRAPHIC_RESEARCH_SPEC.md`
+- `PAYMENTS_EXTERNAL_CRYPTOGRAPHIC_AUDIT_HANDOFF.md`
 
-| Category | Content |
-|---|---|
-| **Decisions already made** | **None.** No item in the source document carries organizational approval. |
-| **Recommendations** | Architecture B with A's primitives; threshold blind BLS via Fedimint's construction; per-voucher ephemeral keys; mixnet-mediated redemption; ticket-count payouts; α = 0.50; weekly voucher batches; covert DA probing; key transparency with gossiped roots and a single-active-key rule |
-| **Assumptions** | t-of-n federation with ≤ t−1 corrupt; ≥1 honest replica per quorum; pairing hardness on BLS12-381; client device not rooted; operator independence across trust domains; a functioning mixnet |
-| **Open policy decisions** | All pricing, settlement, payout, refund, fee, threshold, and membership parameters. See the decision matrix. |
-| **Research-only** | Architecture C in its entirety; post-quantum blind signatures; issuer-hiding presentation; secure-splitting device binding (audit-gated) |
-| **Implementation items** | Issuance client and federation; voucher vault; redemption client; committee CAS and threshold signer; Guard ticket verifier; Noise_IK binding |
-
-### Material produced after the source document
-
-Detailed specifications for ticket format, guard-set construction, redemption batching, committee anonymity, and the reward formula were produced later in the same engagement. They **refine** the source architecture and do not replace it, but they are **not part of the source of truth** and are cited here as *derived proposals* only. Where they contradict the source document, §2.4 records the contradiction rather than silently resolving it.
+**Action required:** review these against this ADR. Where they contain decisions or findings not represented here, they must be reconciled before sign-off. This ADR should not be treated as having consolidated them.
 
 ---
 
 ## 1. Decision
 
-Adopt **Architecture B with Architecture A's primitive choices** as the target architecture for Zero payments and anonymous access:
+Adopt **B′ — non-transferable service-consumption increments** as the Zero payments architecture, with **Zero as principal service provider** and **PG-5 Option B** directory-authority governance.
 
-```
-payment → issuance federation → anonymous voucher
-        → mixnet-mediated redemption → threshold-signed ticket
-        → Guard verification → session lease
-```
-
-**This decision is contingent on** the resolution of every item marked *Governance-defined* in §5 and the closure of every blocker in §9. It is recorded here as the recommended target, not as an authorization to build the full system.
+**Contingent on:** the legal gate at §12 and every governance sign-off at §18.
 
 ---
 
-## 2. Architecture — authorization status by component
+## 2. Architecture
 
-### 2.1 Ready for authorization
+```
+CLIENT
+  │  spends anonymous, non-transferable service-consumption increments
+  │  incrementally, during the session
+  ▼
+ENTRY GUARD ── accumulates increments (bounded) ──▶ batch redemption
+                                                        │
+                                                        ▼
+                                                    TREASURY
+                                              per-increment rate α·P
+                              ┌─────────────────────────┴─────────────────────────┐
+                              ▼                                                   ▼
+                    entry-Guard contracted                        interior Mix/Exit
+                    service payment                               compensation pool
+                    (ρ_entry share)                               (remaining share)
+                                                                  gated on quality/
+                                                                  admission measurement
+```
 
-Design-complete in the source document, standard or deployed cryptography, no unresolved policy dependency blocking a prototype.
+**Client pays ONLY the entry Guard.** Interior compensation is allocated at the treasury. See §9 for the rejection of per-hop payment.
 
-| # | Component | Notes |
+### 2.1 Why B′
+
+The service-attribution problem is not solved by B′ — it is **removed**. Where the only evidence is authored by a coalition that benefits from lying, cryptography cannot establish the truth of the claim; that impossibility result stands and is not circumvented. B′ removes the blocker because **payment is a transfer, not an attestation.** There is no service claim to evaluate, so nothing needs to be provable.
+
+Consequences: `ServiceEvidence` ceases to exist; bilateral signing, Merkle aggregation of evidence and the reconciliation inequality cease to exist; the observer layer ceases to be a payment mechanism; the compound Sybil-Guard-plus-Sybil-observer risk ceases to be a payment-integrity risk.
+
+### 2.2 What remains authorized from Revision 1
+
+Unchanged and carried forward: five-domain trust separation; threshold blind issuance; per-voucher ephemeral key binding; mixnet-mediated redemption; Guard-local ticket verification; Noise_IK proof-of-possession; hardware-wrapped vault with attestation at issuance only; 1-hour session lease; nullifier CAS.
+
+---
+
+## 3. Commercial model — Zero as principal
+
+**Selected model:** Zero is the principal VPN service provider. Guards are subcontracted relay operators.
+
+**This is the selected commercial model pending counsel confirmation. It is not legal approval.**
+
+### Product evidence already supporting it
+
+The customer buys a subscription from Zero; the payment relationship is with Zero; the customer uses Zero's client; the customer does not contract with a Guard, does not see Guard pricing, and cannot commercially select a Guard; the customer purchases "Zero network access"; Zero handles support, refunds, and the service relationship.
+
+### Operator relationship to be documented as
+
+```
+Zero → contracted service specification → Guard/operator → service delivery to Zero
+```
+
+### Consistency requirement
+
+Terms of Service, operator agreement, marketing, customer billing, revenue accounting, and operator payout must all be readable simultaneously without contradiction. **Marketing copy written before this decision is the most likely source of inconsistency** and must be audited. Marketplace, platform, broker, and "connect you with operators" framing must be removed.
+
+Decentralization claims remain true and must be reframed as **privacy/trust** claims — no single party can break a user's privacy, including Zero — not as claims about commercial structure.
+
+---
+
+## 4. PG-5 — Directory Authority governance
+
+**Selected: Option B.** Directory authorities are independently operated organizations acting under a formal administration mandate from Zero.
+
+### 4.1 Mandatory function split
+
+| Category | Functions | Governance |
 |---|---|---|
-| B-1 | **Five-domain trust separation** (payment / issuance / redemption / guards / directory authorities) | The load-bearing security property. Freeze first. |
-| B-2 | **Threshold blind BLS issuance**, Fedimint construction, BLS12-381 | Params `t`, `n` are governance-defined; the construction is not |
-| B-3 | **Per-voucher ephemeral X25519 key** committed inside the blinded message | Closes bearer theft and verifier replay |
-| B-4 | **Guard sees only a ticket** — one pairing check, zero state, zero network calls at connect | The structural change that justifies the whole architecture |
-| B-5 | **Noise_IK proof-of-possession**, no DPoP on the mobile path | Channel binding as a byproduct |
-| B-6 | **Hardware-wrapped vault; attestation at issuance only** | Attestation must never reach a Guard |
-| B-7 | **OHTTP cold-start path** for first redemption | |
-| B-8 | **1-hour session lease** | |
+| **Administrative** | Relay admission; capacity measurement; guard-set construction; probing; slashing; payout/rate application | Performed **on behalf of Zero**, under formal mandate |
+| **Trust anchor** | Transparency-log signing; randomness beacon; consensus-document signing | **Independent of Zero and of the issuance federation**; threshold-signed; **not unilaterally alterable by Zero** |
 
-### 2.2 Authorized for prototype only — production blocked pending external audit
+**Rationale.** Collapsing DAs into Zero (Option A) would weaken key transparency, which closes targeted split-view deanonymization and works precisely because DAs are a domain independent of the issuer — reducing two independent checks to one. A genuinely independent community body (Option C) would place the party directing and paying operators outside the party contracting with the customer, defeating the principal model and cascading back into the regulatory characterization. Option B separates two function categories that were only ever bundled by convention.
 
-| # | Component | Gate |
+### 4.2 Operator constraints
+
+- DA operators **must not** simultaneously hold issuance-federation or redemption-committee roles.
+- Trust-anchor functions must be threshold-signed across operators diverse enough that no unilateral Zero action alters an outcome.
+- **Split the functions over the same or a larger operator set — never split the operator set itself**, or both threshold groups are weakened.
+
+### 4.3 Design item required before any split
+
+**Cross-document consistency.** If the consensus document currently carries both admission data and trust-anchor material under one signature, splitting produces two artifacts that can be paired inconsistently — a stale admin document with a current log root. The trust-anchor signature must cover a hash of the corresponding administrative document, or both must carry a shared monotonic epoch that clients verify. **This must be designed before the split, not discovered during it.**
+
+### 4.4 Code-level status — NOT VERIFIED
+
+**No claim of code-level compatibility is made.** The repository audit determining whether administrative and trust-anchor functions currently share an authority identity, keys, modules, or processes **has not been performed** — no source was accessible. The decisive open question: *can any single Zero-controlled key unilaterally produce a trust-anchor statement?* Until answered, PG-5 Option B is an architectural decision, not an implemented state. See `PG5_DA_IMPLEMENTATION_STRUCTURE_AUDIT.md`.
+
+---
+
+## 5. Frozen properties
+
+Amendment status marked for every item. Amendments at 5.9 and 5.10 **require explicit governance sign-off** (§18).
+
+| # | Property | Status under B′ |
 |---|---|---|
-| P-1 | Threshold CAS on nullifiers at the committee | **Cross-shard replay review is a hard prerequisite** (source §2 warning). Must use a mature consensus library. |
-| P-2 | Threshold signing (DKG, share refresh) for both federation and committee | Source §7: never implement without external audit. DKG and share refresh are the documented failure points. |
-| P-3 | Mixnet-mediated redemption transport | Architecture is sound; SURB usage, batching interval, and per-replica path diversity are derived proposals, not source-document decisions |
+| 1 | Five-domain trust separation (payment, issuance federation, redemption committee, relay/mixnet, directory authorities) | **Unchanged** |
+| 2 | Guard never receives a voucher, nullifier, or credential material | **Unchanged** |
+| 3 | Device attestation never reaches a Guard | **Unchanged** |
+| 4 | No entity holds both an issuance share and a committee share | **Extended** — DA operators additionally excluded from both (§4.2) |
+| 5 | Publicly verifiable primitives only | **Unchanged** |
+| 6 | Blindness information-theoretic at issuance | **Unchanged** |
+| 7 | Payout per unit < marginal revenue per unit | **Strengthened** — now a per-increment treasury rate (§6) |
+| 8 | Anonymous credentials are never revocable; bound exposure by expiry | **Unchanged** |
+| 9 | No central redemption server or central payment database | **AMENDED — see 5.9** |
+| B-4 | Guard verifies locally; zero state; zero network calls | **AMENDED — see 5.10** |
 
-### 2.3 Not authorized
+### 5.9 Amendment to Property 9
 
-| Component | Reason |
+**Old wording:** "No central redemption server or central payment database."
+
+**New wording:** *No centralized store may contain linkable payer, ticket, session, or user-redemption data. A contractor payout/settlement register containing only operator identity, balances, and settlement metadata is permitted.*
+
+**Rationale.** The property targets a store joinable to user activity. The treasury register contains no user data of any kind and cannot be joined against anything user-facing; it is a contractor payout ledger. The old wording is broad enough that a reviewer could read B′ as violating it, so the amendment is required for accuracy, not convenience.
+
+### 5.10 Amendment to B-4
+
+**Old wording implied:** the Guard sees a ticket, holds zero state, and makes zero network calls.
+
+**New wording:** *The Guard holds zero state and makes zero network calls **on the connect path**. Bounded accumulation of increments during a session is an authorized, bounded exception. Retention limits must be defined (P8).*
+
+**Rationale.** Connect-path behaviour is unchanged — ticket verification remains one local check with no network call. Accumulation and periodic redemption are new and must be recorded as such rather than left implied.
+
+### 5.11 New frozen properties (from §6)
+
+| # | Property |
 |---|---|
-| Architecture C (self-burning offline vouchers) | Open research problem: malicious-verifier seed extraction. Source: **testnet only, no real revenue, ever, until externally reviewed.** |
-| Post-quantum blind signatures | No production-ready construction; several candidates fall to parallel-ROS variants |
-| Issuer-hiding presentation | Security models under active revision as of 2026 |
-| Secure-splitting device binding (BBS#) | See §2.4(a) — not part of the selected primitive set, and audit-gated regardless |
-| Any custom or EC blind signature | ROS attack class |
-| Central redemption server or central payment database | Explicitly forbidden by the source document, in any form |
-| Per-request device attestation | Creates a persistent device identifier |
-| Credential revocation | Cannot work; use short expiry |
-| Bespoke consensus | Explicitly forbidden |
-
-### 2.4 Contradictions inside the source material — must be resolved before freeze
-
-These are genuine ambiguities. They are recorded, not resolved, because resolving them silently would substitute a different design for the one under review.
-
-**(a) Device binding is ambiguous.** The recommendation is "Architecture B with A's primitive choices." A's binding is per-voucher ephemeral keys (§3, Architecture A). B lists secure splitting as an "addition over A" (§3, Architecture B). The two are different mechanisms with different audit requirements. *Reading applied in this ADR:* A's per-voucher ephemeral keys, because the stated selection is "B with A's primitives" and secure splitting is separately audit-gated. **Requires explicit confirmation.**
-
-**(b) Guard-set size.** Source §3/§4 specifies a **16-guard** set. Derived work later concluded 16 is too small — it makes `guard_set_id` a strong fingerprint and constrains the anti-double-use gossip mesh — and proposed 256 overlapping sets of ~156. **Not resolved here.** The source figure governs until a decision is recorded.
-
-**(c) Ticket contents.** Source §3 sketches `TICKET{pk_session, guard_set, expiry=+10min, tier}`. Two problems, both material:
-- **`tier` is a linkability field.** It partitions the anonymity set at the point of use, which contradicts the source document's own §1 item 4. Derived work recommends expressing tier as *ticket quantity* instead.
-- **`expiry = +10min`** is a relative timestamp and therefore reveals redemption time. Derived work proposes epoch-aligned absolute expiry so that all live tickets carry an identical value.
-
-**These are defects in the source ticket sketch, not preferences.** Both must be closed before any ticket format is frozen.
-
-**(d) Reserve/commit is superseded.** Two-phase reserve/commit was designed to stop a Guard burning a voucher without providing service. Under Architecture B the Guard never holds a voucher, so the griefing vector does not exist and the mechanism is unnecessary. Recorded as **SUPERSEDED** so it is not carried forward by habit.
+| 12 | `α` is enforced **per increment** at redemption/payout |
+| 13 | **No volume-proportional subsidy may ever exist** |
 
 ---
 
-## 3. Accounting lifecycle — the central gap
-
-The source document defines an **economic principle**. It does not define an **accounting system**. These are different artifacts, and only the first exists.
+## 6. Anti-Sybil structural invariant
 
 ```
-[1] subscription payment          ── gateway settles                    POLICY UNDEFINED
-[2] revenue recognition           ── NOT ADDRESSED ANYWHERE             ARCHITECTURE ABSENT
-[3] eligible reward pool          ── α = 0.50 proposed; base undefined  PARTIAL
-[4] voucher/ticket creation       ── architecture defined               DEFINED
-[5] ticket redemption             ── committee CAS + threshold sign     DEFINED
-[6] AUTHORITATIVE ACCOUNTING EVENT ── ***UNDEFINED — SEE BELOW***       ARCHITECTURE ABSENT
-[7] Guard reward accrual          ── no store, no schema, no owner      ARCHITECTURE ABSENT
-[8] epoch close                   ── no boundary, no finalization rule  ARCHITECTURE ABSENT
-[9] settlement                    ── no asset, no frequency, no rail    ARCHITECTURE ABSENT
-[10] payout                       ── no authorization path              ARCHITECTURE ABSENT
+increment cost        = P
+increment redemption  = α · P        with  α < 1
 ```
 
-### 3.1 Why step [6] is the blocker
+**Frozen conditions — both required, neither optional:**
 
-The source document says "pay Guards per redeemed ticket." That sentence hides an unresolved attribution problem:
+1. **`α` is enforced per increment at redemption/payout.** Not an epoch target, not an average.
+2. **Quality factors may only allocate the existing `α·P`.** They may never scale it.
+3. **Role shares may only partition the existing `α·P`.** They must sum to 1.
+4. **No volume-proportional subsidy may ever exist.** Any subsidy proportional to increments collected inverts the entire argument silently. Subsidy must be gated on quality/admission measurement and capped as a fraction of treasury.
 
-> **The committee knows a ticket was issued. It does not know which Guard served it — by design, it sees only a guard-set.** So the committee cannot be the accounting authority. Attribution must therefore originate from the Guard side, which means a Guard must *prove* it served a ticket. **The source document specifies no such proof.**
+**Effect.** A client and Guard under common control that move increments without service spend `P` and recover at most `α·P`, losing `(1−α)·P` at every volume. More fundamentally, there is no pro-rata pool on the client-payment path to farm — a Guard receives exactly what clients spent with it.
 
-Without a service proof, "pay per redeemed ticket" is unimplementable: a Guard can claim any number, and the entity paying has no way to verify. Every downstream step — accrual, epoch close, settlement, payout — depends on this and is therefore also undefined.
+**The numerical value of `α` is NOT decided.** See F-4.
 
-*Derived proposal (not source-document material):* the unit of account is a **client-signed Noise handshake transcript** binding `pk_session` to the Guard's identity, submitted as per-epoch counts plus a Merkle root and spot-audited by directory authorities. This is unforgeable and leaks nothing, because `pk_session` is fresh and unlinkable. **It requires a decision before it becomes part of the architecture.**
-
-### 3.2 Second-order consequence: deferred revenue
-
-Cash is received at subscription purchase; service is delivered over the following weeks as tickets are redeemed. If the reward pool is funded on *receipt*, Guards are paid against tickets that may never be redeemed, and the pool is over-funded against delivered service. If funded on *delivery*, a float and a liability account are required. **The source document does not address revenue recognition at all**, and this choice determines the entire ledger design. It is a prerequisite, not a detail.
-
-### 3.3 What the source document does establish
-
-- Ticket counts are a privacy-safe service metric — tickets are unlinkable to payers by construction.
-- Ticket-based payment restores the Guard's incentive to verify, which capacity-based payment destroys.
-- Sybil farming must be economically negative: payout per ticket strictly below marginal subscription revenue per ticket.
-- Covert directory-authority probing with invalid and expired tickets, with slashing.
-- The 35% reputation weight must be replaced with a fully specified deterministic function of measurable inputs. **The source document flags this as an open item and does not supply the function.**
+> **Implementation note for reviewers:** condition 4 is the most likely to be eroded later by a well-intentioned bootstrapping bonus. It must be commented at the point of implementation.
 
 ---
 
-## 4. Source-code mapping — CANNOT BE COMPLETED
+## 7. Accounting model
 
-**No Zero Protocol source code is present in this environment.** A filesystem search returned no `economics.rs`, no `proof_of_relay.rs`, no `reputation.rs`, and no `Cargo.toml` anywhere. The only uploaded artifact was the research document.
+> **Accounting is SIMPLIFIED, not eliminated.**
 
-I will not classify code I have not read. The requested LIVE / PARTIALLY WIRED / UNWIRED / SUPERSEDED determination is **deferred** pending repository access.
+### Removed under B′
+ServiceEvidence accounting; service-evidence Merkle aggregation; reward-accrual ledger; service-proof reconciliation; client+Guard service-attestation accounting; reward-formula evaluation as a payment input; reputation as a payment input; epoch close as a computation.
 
-### 4.1 Expected supersessions — derivable from the architecture, to be confirmed against the repository
+### Still required
 
-These follow from the architecture regardless of what the code looks like, and are the highest-value things to search for when the repository is available:
-
-| Expected finding | Expected status | Why |
+| # | State | New? |
 |---|---|---|
-| Capacity-measurement-driven payout logic | **SUPERSEDED** | Payment basis moves to tickets; capacity becomes an admission signal only |
-| Guard-side voucher/credential verification | **SUPERSEDED** | Guards no longer see vouchers |
-| Guard-side double-spend state (Bloom filter, local HashSet, spent-set) | **SUPERSEDED** | Double-spend enforcement moves to the committee |
-| Guard→shard synchronous lookup at connect | **SUPERSEDED** | Ticket verification is local |
-| Single-issuer blind-signature code | **SUPERSEDED** | Replaced by t-of-n federation |
-| 35% reputation weight in reward computation | **SUPERSEDED** | Explicitly flagged for replacement by the source document |
-| Client-reported reputation feeding rewards | **MUST BE SEVERED** | Off-path RST injection would let an adversary drive honest relays out of revenue |
-| Any accounting/ledger module | **EXPECTED UNWIRED** | No accounting architecture exists to wire it to |
+| 1 | Spent-increment / nullifier registry | No — existing committee machinery, higher rate |
+| 2 | Per-Guard redeemable balance | **Yes** |
+| 3 | Payout idempotency log | **Yes** |
+| 4 | Aggregate issuance totals per key epoch | No |
+| 5 | Deferred-revenue / accounting aggregate | No |
+| 6 | Interior allocation + quality/probe state | No |
 
-### 4.2 Audit procedure to run when the repository is available
+Epoch close becomes a **balance snapshot**, not a computation.
 
-1. `rg -n "capacity|bandwidth_weight|measured" src/economics.rs` — locate payment-basis logic.
-2. `rg -n "reputation" src/ --type rust` — determine whether reputation flows into rewards. If it does, that path is a blocker, not a refactor.
-3. `rg -n "bloom|spent|nullifier|double_spend" src/` — locate superseded double-spend state.
-4. Identify every write path to persistent accounting state and record its durability and replication properties. Expect none.
-5. Confirm no module can join a payment identity to a session identifier in a single query.
+**Restart/recovery for the settlement register remains a required, unresolved design item.** It is not satisfied by any existing component.
 
 ---
 
-## 5. Change-control classification
+## 8. Security review scope
 
-| Class | Definition | Change process |
-|---|---|---|
-| **Frozen** | Changing it invalidates the security argument | New ADR + protocol version bump + audit |
-| **Versioned** | Carried in the DA consensus document; all nodes must agree | Governance vote, effective at an epoch boundary |
-| **Implementation-defined** | Node-local, no on-wire effect | Free; no coordination |
-| **Governance-defined** | Requires a decision not yet made | **Blocks implementation** |
-| **Research-only** | Not to be implemented | Requires new research + external review |
+**Status: CANDIDATE ARCHITECTURE — NOT PRODUCTION APPROVED.**
 
-### Frozen (proposed)
-- Five-domain trust separation.
-- The Guard never receives a voucher, a nullifier, or any credential material.
-- Device attestation never reaches a Guard.
-- No single entity may hold both an issuance share and a committee share.
-- Publicly verifiable credential primitives only — no keyed-verification schemes.
-- Blindness must be information-theoretic or better at the issuance step.
-- Payout per ticket must be strictly less than marginal subscription revenue per ticket. **This is the anti-Sybil invariant; it must hold under every parameter combination, not on average.**
-- Anonymous credentials are never revocable. Bound exposure by expiry, not by revocation.
-- No central redemption server or central payment database.
+### Do not commission the existing external review as written
+`PAYMENTS_EXTERNAL_CRYPTOGRAPHIC_REVIEW_PACKAGE.md` reviews the ServiceEvidence construction, which B′ removes. Commissioning it now risks paying for analysis of a superseded design. **If L1 fails it becomes correct again** (§14).
 
-### Versioned
-- `t`, `n` for the issuance federation and for the redemption committee.
-- Guard-set generation, membership, and count.
-- Ticket format version — exactly one active version network-wide.
-- Voucher epoch length and grace window.
-- Issuance key epoch and rotation cadence.
-- Reward parameters (`α`, role shares, quality weights).
-- Committee batching interval.
+### Narrowed B′ review scope
 
-### Implementation-defined
-- Client guard-selection heuristics within the constraints above.
-- Local handshake-failure reputation (advisory, selection-only, non-persistent, never fed to rewards).
-- Vault storage layout and local caching.
-- Retry and backoff, provided on-wire behaviour is not client-tunable.
-
-### Governance-defined — **all currently unresolved; each one blocks implementation**
-A, B, C, D(count), F(byte cap), H, I, J, K, L, M, N, O(magnitudes), W, X, Y(cadence), Z. See the decision matrix.
-
-### Research-only
-Architecture C; post-quantum blind signatures; issuer-hiding presentation; secure-splitting device binding until audited.
-
----
-
-## 6. Security verification against the source architecture
-
-| Claim | Verdict | Basis / gap |
-|---|---|---|
-| Payer cannot be linked to redemption | **HOLDS** | Blind issuance; blindness is information-theoretic. Conditional on issuance-slot K-anonymity and quantized issuance timing, both of which are governance-defined. |
-| Issuance guardian cannot link usage | **HOLDS** | Threshold blind issuance; no guardian sees token contents. Fails if ≥ t guardians collude. |
-| Redemption committee cannot see IP | **HOLDS, CONDITIONALLY** | Requires a functioning mixnet and operator exclusion between committee and mixnet roles. Operator exclusion is organizational, not cryptographic. Cold-start path relies on OHTTP. |
-| Guard cannot see voucher | **HOLDS** | Structural to Architecture B. |
-| Ticket cannot be forged by one committee member | **HOLDS** | Threshold signature; breaks at t colluding replicas. |
-| Duplicate redemption handled | **HOLDS at the voucher layer** | Threshold CAS on nullifier. **Partial at the ticket layer:** source acknowledges ticket double-use yields 2× concurrency and proposes intra-set gossip; the gossip protocol is unspecified. |
-| Operator reward farming economically negative | **NOT VERIFIED** | The principle is stated; no formula in the source document enforces it. A multiplicative role or diversity premium above 2× would invert the sign. **Requires the payout cap to be structural, not a target.** |
-| Accounting cannot become a deanonymization database | **NOT VERIFIABLE** | No accounting architecture exists to evaluate. This claim cannot be assessed until §3 is closed. |
-| Cross-shard replay explicitly handled | **NOT HANDLED** | The source document raises it as a warning (§2) and does not resolve it. **Blocker for P-1.** |
-
----
-
-## 7. Consequences
-
-**Positive.** No single trust domain reconstructs the user. Guard connect latency improves — ticket verification is one pairing with no network call. Guard operators regain a direct incentive to verify. The single-issuer tagging and split-view attack class is eliminated structurally rather than mitigated. Credential signatures shrink to 48 bytes.
-
-**Negative.** Two new operator populations (issuance federation, redemption committee) must be recruited, vetted, and kept independent — an organizational burden, and the assumption most likely to fail. Cold start depends on OHTTP/Tor, which is a censorship target. Client complexity increases materially. A pairing library becomes a hard dependency on mobile. Redemption availability now depends on mixnet health.
-
-**Accepted limits (from source §6, unchanged).** Guards see client IPs and colluding Guards link sessions — not fixable by payment cryptography. Anonymity sets are bounded by subscriber population. Credentials are unrevocable. Hardware does not defend against privileged live code. A global passive adversary defeats the mixnet. Payment-layer privacy is out of scope and is likely the weakest link.
-
----
-
-## 8. Alternatives considered
-
-**Architecture A** — rejected as the target because it leaves Guard voucher-burning, Guard→shard timing correlation, and a synchronous shard dependency at connect time. Retained as the fallback if mixnet-mediated redemption proves operationally unworkable.
-
-**Architecture C** — rejected for production. Open research problem with a silent, total failure mode.
-
-**Status quo (single issuer + guard-side Bloom filter)** — rejected. False-positive lockout of paying users is a correctness defect, and there is no global double-spend guarantee.
-
----
-
-## 9. Verdict — **C: ARCHITECTURALLY INCOMPLETE**
-
-The access path and the accounting path are at different maturities, and the overall verdict is set by the weaker one.
-
-| Path | Status |
+| # | Item |
 |---|---|
-| **Access path** (payment → voucher → redemption → ticket → session) | **B — complete except specific policy decisions.** Architecture is coherent; open items are parameters and thresholds. |
-| **Accounting path** (revenue → pool → attribution → accrual → settlement → payout) | **C — architecturally incomplete.** Not missing parameters; missing a design. |
-| **Overall** | **C** |
+| S1 | Threshold DKG and share refresh (required under either option) |
+| S2 | Increment lock / transfer construction and key binding |
+| S3 | Optimistic double-spend semantics and its loss bound |
+| S4 | Ticket / increment linkability |
+| S5 | Shard-mapping consistency (re-scoped from "cross-shard replay" — Zero has no cross-shard transaction) |
+| S6 | Guard redemption timing decorrelation |
 
-### Blockers — implementation must not begin until these are closed
+### Additionally retained
+Logging/privacy review; key-compromise procedures; theft exposure; recovery; concurrent redemption.
 
-1. **No authoritative accounting event is defined.** Attribution cannot come from the committee (it sees only a guard-set), so it must come from the Guard, and no service proof is specified. Everything downstream depends on this. (§3.1)
-2. **No accounting persistence, replication, or recovery design exists.** Questions R, S, T are entirely unanswered, and the source document forbids both a central database and bespoke consensus — which constrains the solution without providing one.
-3. **Revenue recognition is unspecified**, and it determines the ledger design. (§3.2)
-4. **Cross-shard replay is unresolved** for the nullifier layer. Named as a hazard in the source document; not addressed. (§6)
-5. **The anti-Sybil invariant is a target, not a structure.** No formula in the source document makes `payout ≤ attributable revenue` hold under all parameter combinations.
-6. **Settlement asset is undecided.** Fiat versus token changes the entire accounting and custody stack; this cannot be deferred past the ledger design.
-7. **The four source-document contradictions in §2.4 are open**, two of which (`tier` in the ticket, relative expiry) are linkability defects rather than preferences.
-
-### What may proceed now
-
-- Freezing the §5 *Frozen* list.
-- Prototyping B-1 through B-8 behind a feature flag, with no real revenue attached.
-- Repository audit per §4.2.
-- Drafting governance proposals for the matrix items.
-
-### What must not proceed
-
-- Any mainnet or revenue-bearing deployment.
-- Any accounting or settlement implementation, in any form.
-- Any Architecture C work outside an isolated testnet.
-- Any threshold signing beyond prototype, pre-audit.
+### Dropped from scope
+Service-attribution construction; bilateral evidence soundness; client+Guard collusion bound; Guard+observer collusion; multi-observer threshold failure; Sybil-Guard + Sybil-observer compound risk; Merkle aggregation soundness for evidence; observer selection independence; reconciliation inequality.
 
 ---
 
-## 10. Sign-off required
+## 9. Per-hop client payment — DECIDED NEGATIVE
+
+**No direct client payments to Mix1, Mix2, or Exit.**
+
+Three independent reasons, any one sufficient:
+
+1. **Cross-hop correlation.** Increments arriving at multiple hops on a correlated cadence from one client wallet give colluding hops a handle for circuit correlation. Preventing hop-to-hop correlation is the primary security property of a mixnet.
+2. **No client observability of interior faults.** The client observes only that the circuit degraded; it cannot identify the responsible hop and so cannot withhold selectively. An honest Mix1 would lose revenue for Exit's misbehaviour.
+3. **Interior compensation belongs at treasury level**, gated on quality/admission measurement.
+
+Interior non-forwarding is detected by loop probes, which the Loopix-style architecture already produces.
+
+---
+
+## 10. Observer / measurement mechanisms
+
+| Use | Status |
+|---|---|
+| Primary payment proof | **NOT USED** |
+| Quality measurement | Retained |
+| Admission | Retained |
+| Subsidy gating | Retained |
+| Capacity measurement | Retained |
+
+**Proof of Backhaul is NOT a payment-proof mechanism for Zero.** It measures a prover's link capacity under challenge in a two-role model (prover, challengers) with no customer party; Zero's attribution problem was three-role. It **is** potentially useful for the interior quality/subsidy path, where the relationship is genuinely two-role and its formal `f`-of-`n` corrupted-challenger bound applies cleanly.
+
+---
+
+## 11. Open protocol decisions — NOT YET APPROVED
+
+**No values are invented. Blank means undecided.**
+
+| # | Decision |
+|---|---|
+| P1 | Increment denomination |
+| P2 | Increment size / interval |
+| P3 | Lock / transfer construction and key binding |
+| P4 | Optimistic acceptance limit (sets the double-spend loss bound; pairs with F-7) |
+| P5 | Treasury role shares `ρ` |
+| P6 | Interior quality-gating function |
+| P7 | Redemption batching, cadence, timing decorrelation |
+| P8 | Guard-side retention limit (required by amendment 5.10) |
+| P9 | Ticket / increment version migration for unspent increments |
+| P10 | Concurrency semantics |
+
+### Carried forward, still unresolved
+- `tier` field in the ticket — **linkability defect**, not a preference
+- Relative expiry — **reveals redemption time**; epoch-aligned absolute expiry proposed
+- Guard-set size — source says 16; derived work argues 16 is a fingerprint and too small for the gossip mesh
+- Device binding — per-voucher ephemeral X25519 (Architecture A primitive) vs. secure splitting; current reading is the former, **confirmation required**
+
+---
+
+## 12. Legal gate
+
+### L1 — the primary reversal gate
+
+> Does the B′ instrument qualify as a restricted-purpose, non-transferable service-consumption credit rather than regulated stored-value, e-money, money-transmission, or payment activity in target jurisdictions?
+
+**Current research status: PLAUSIBLY SERVICE CREDIT — COUNSEL CONFIRMATION REQUIRED.**
+
+**This ADR does not state that B′ is legally compliant.** Qualified counsel per jurisdiction is required.
+
+### Established design facts supporting the characterization
+Non-transferable; no user cash redemption; no user-to-user transfer; no Guard-to-Guard transfer; Zero-only service use; no external merchant acceptance; Guard identity locked; no secondary market; treasury-only redemption.
+
+### Facts creating risk
+The Guard leg is a **pay-out** to a counterparty; `α·P` is a determinate money value whether or not displayed; Zero holds prepaid customer funds; anonymous issuance removes KYC capability; the design is cross-border while several exclusions are jurisdiction-bounded.
+
+### Decisive dependency
+**The characterization depends heavily on the principal-vs-marketplace model.** The commercial decision is that Zero operates as principal and Guards are subcontractors (§3). **Counsel must validate this.**
+
+### Jurisdictions requiring specific analysis
+India (draft 2026 PPI directions carve marketplaces out of the closed-system exemption), EU, UK, US, and any other target jurisdiction.
+
+### Separate analysis
+**Settlement asset.** If crypto or stablecoin is used, a separate regulatory analysis applies regardless of how the service-credit question lands.
+
+| # | Gate |
+|---|---|
+| L1 | Instrument characterization — **primary reversal gate** |
+| L2 | Escheatment / unclaimed property treatment per jurisdiction |
+| L3 | Refunds and chargebacks, given that issued vouchers cannot be clawed back |
+
+Additional counsel questions from the commercial-model and PG-5 analyses are tracked in `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md`.
+
+---
+
+## 13. Open finance decisions
+
+**No values invented.** Settlement asset; settlement cadence; minimum payout; dust handling; final `α` value; whether the `α` base is gross or net of fees; refunds and chargebacks; breakage; revenue-recognition trigger; principal vs. agent accounting presentation; interior subsidy accounting treatment; accepted double-spend loss budget.
+
+Tracked as F-1 … F-7 in the implementation matrix.
+
+---
+
+## 14. Option A fallback — LIVE
+
+**Option A remains a live fallback. Its documents must not be deleted or archived.**
+
+Retained and maintained:
+- `PAYMENTS_SERVICE_ATTRIBUTION_CANDIDATE_DESIGN.md`
+- `PAYMENTS_FINAL_SERVICE_ATTRIBUTION_PROTOCOL_SPEC.md`
+- `PAYMENTS_EXTERNAL_CRYPTOGRAPHIC_REVIEW_PACKAGE.md`
+
+**If L1 fails:** revert to Option A; the service-attribution review becomes relevant again; the existing cryptographic review package becomes active.
+
+**Why B′ is not adjustable if L1 fails:** the mechanism *is* the transfer of something of value from client to Guard. There is no third variant behind it.
+
+**Status line:** `FALLBACK — ACTIVE, contingent on L1. Do not archive. Re-validate if L1 is unanswered within one quarter.`
+
+**Surviving components regardless of L1:** the observer / multi-challenger layer, repointed at quality and subsidy (§10); the adjacent-relay bilateral receipt model for interior hop measurement.
+
+---
+
+## 15. Repository code status
+
+**No source was accessible during this consolidation.** Findings below are carried from earlier engagement material and are **not re-verified**.
+
+| Module | Status | Action |
+|---|---|---|
+| `economics.rs` | Older, unwired economics component | Do not delete; do not wire into B′ |
+| `proof_of_relay.rs` | Unwired; measures a relay-to-relay property, not Guard-served-ticket attribution | Do not delete; not the B′ payment proof |
+| `accounting.rs` | Live, but does not represent the final B′ architecture | Do not delete; not the B′ ledger |
+| Credentials / double-spend / link-handshake | Older Architecture-A style components | Evaluate for primitive reuse only |
+
+**The DA implementation split must be verified separately before any code-level claim is made** (§4.4).
+
+---
+
+## 16. V3 network runtime context — SEPARATE
+
+**This ADR is separate from the V3 network runtime. V3 operational limitations do not affect the Payments architecture decision and must not be mixed into it.**
+
+| | |
+|---|---|
+| V3 runtime | **IMPLEMENTATION SUBSTANTIALLY COMPLETE** |
+| 4-node testnet | **PASS WITH LIMITATIONS** |
+
+**Live validation established:** real Guard/Mix1/Mix2/Exit topology; real signed consensus distribution; V3 capability advertisement; real four-hop circuits; TUN/SOCKS5 dispatch into the V3 path; real V3 handshakes.
+
+**Remaining testnet limitations:** unstable sandbox environment and reboots; incomplete sustained UDP validation; incomplete long-running health-recovery evidence; incomplete live mixing timing capture; incomplete replay reinjection test; incomplete full circuit-rotation validation; incomplete long-duration failure matrix; previously observed external TCP delivery limitations.
+
+---
+
+## 17. Implementation gate
+
+**Production payment and reward implementation is NOT AUTHORIZED.**
+
+### May proceed now
+- Freezing §5 properties, including amendments 5.9 and 5.10, subject to sign-off
+- Non-revenue-bearing prototype behind a feature flag
+- The DA implementation structure audit (§4.4)
+- Public-material audit for marketplace language (§3)
+- Drafting the DA administration mandate and operator independence criteria
+- **DA operator recruitment — longest lead item in the programme; does not depend on any gate**
+
+### Must not proceed
+- Any revenue-bearing deployment
+- Any accounting or settlement implementation
+- Any threshold signing beyond prototype, pre-audit
+- Wiring `economics.rs`, `proof_of_relay.rs`, or `accounting.rs` into B′
+
+---
+
+## 18. Sign-off
 
 | Role | Scope | Status |
 |---|---|---|
-| Protocol architecture | §5 Frozen list; §2.4 contradiction resolution | ☐ |
-| Cryptography (external) | P-1, P-2, cross-shard replay | ☐ |
-| Finance / accounting | §3 lifecycle; questions B, C, J, K, L, M, N | ☐ |
-| Governance | All Versioned parameters; questions W, X, Y, Z | ☐ |
-| Legal / compliance | Payment rails, refunds, chargebacks, jurisdiction | ☐ |
+| Protocol architecture | B′ architecture; §5 frozen list; **amendments 5.9 and 5.10**; PG-5 function split | ☐ |
+| Cryptography (external) | S1–S6 | ☐ |
+| Finance | Revenue recognition; `α`; reward pool base; settlement | ☐ |
+| Legal / Compliance | **L1**, L2, L3; principal model validation | ☐ |
+| Governance | Thresholds; committee and DA membership; reward parameters | ☐ |
+| Operations | DA and federation operator recruitment and independence | ☐ |
 
-**This ADR is not in effect until all five sign-offs are recorded.**
+**PAY-001 Revision 2 is not in effect until all six sign-offs are recorded.**
+
+---
+
+## 19. Document control
+
+| Document | Status |
+|---|---|
+| `PAYMENTS_SERVICE_ATTRIBUTION_CANDIDATE_DESIGN.md` | **Superseded as primary payment mechanism by B′; retained as Option A fallback.** Observer layer remains current for quality/subsidy |
+| `PAYMENTS_FINAL_SERVICE_ATTRIBUTION_PROTOCOL_SPEC.md` | **Superseded as primary payment mechanism by B′; retained as Option A fallback** |
+| `PAYMENTS_EXTERNAL_CRYPTOGRAPHIC_REVIEW_PACKAGE.md` | **Do not commission as written.** Retained; becomes active if L1 fails |
+| `PAYMENTS_MASTER_ADR_AND_DECISION_PACK.md` | Historical. Its "primary blocker: service attribution" conclusion is **superseded** — B′ removes the blocker |
+| `zero-payment-v4-research.md` | Historical research. Architecture B recommendation stands; ticket sketch contains known defects (§11) |
+| `PAYMENTS_BLOCKER_RESEARCH.md` | Current. Basis for the B′ direction |
+| B′ regulatory characterization research | Current. Basis for §12 |
+| B′ commercial model decision | Current. Basis for §3 |
+| PG-5 governance decision | Current. Basis for §4 |
+| `PG5_DA_IMPLEMENTATION_STRUCTURE_AUDIT.md` | Current. Audit **not performed**; procedure ready |
+
+**Historical documents retain their original conclusions and are not rewritten.** Cross-references are added here rather than by editing them.
+
+---
+
+# FINAL STATUS: **B′ SELECTED — PENDING LEGAL/FINANCE APPROVAL**
