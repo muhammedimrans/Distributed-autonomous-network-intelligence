@@ -126,3 +126,63 @@ Where:
   - `tests/phase9_economics_accounting_vectors.json`: Deterministic JSON test vectors.
   - `tests/phase9_economics_accounting_tests.rs`: Complete integration test suite.
   - `PHASE_9_MIGRATION_AND_DEAD_CODE.md`: Migration documentation.
+
+---
+
+## 4. Status Update — Retirement as Implementation (2026-08-27)
+
+**Status: Accepted — RETIRED AS IMPLEMENTATION**
+
+This status update records a governance decision reached after Zero
+Protocol selected and implemented B′ as its payments architecture. It does
+not alter §§0–3 above, which remain the unedited historical record of the
+original design and rationale (repository ADR convention is append-only).
+
+**What is retired:**
+- `src/economics.rs` (Step 1 above) — implementation retired in full. Its
+  50/50 revenue-split and role-multiplier payout distribution is already
+  duplicated by B′'s own `payments_bprime::treasury::RoleShares`, and its
+  sublinear ($x^{0.8}$) reward curve directly conflicts with a frozen B′
+  governance decision (`PAYMENTS_GOVERNANCE_DECISION_BRIEF.md` G-6: "no
+  volume-proportional subsidy, ever") — reusing that curve's concept, not
+  merely its code, would contradict a standing decision.
+- `src/proof_of_relay.rs` (Step 2 above) — **implementation** retired.
+  `BilateralReceipt` was specified in §1.3/§2 above as ML-DSA-65 signed;
+  the shipped code instead uses `sign_dummy`/`verify_dummy`, a SHA-256
+  keyed-hash placeholder that is not a real signature scheme and was never
+  intended to ship. It is not retained in any form.
+
+**What is explicitly retained — the adjacent-relay bilateral receipt
+CONCEPT**, independent of the retired code above:
+- The bilateral `min(claimed_sent, claimed_received)` reconciliation model
+  between two adjacent relays (§1.3/§2 above).
+- Adjacent-relay-only attribution: a relay attests only to traffic with its
+  immediate neighbor, never to anything about a full circuit.
+- Capacity-normalized anti-fraud auditing: claimed transfer bounded against
+  independently (DirAuth-)probed capacity via a bounded overage factor.
+
+This concept survives because `docs/migration/PAYMENTS_FINAL_ADR.md` §14
+explicitly names it as material that remains relevant regardless of the
+B′/Option-A outcome — it is the only existing design for interior Mix/Exit
+compensation, a problem B′ itself does not address (B′ covers only the
+client→entry-Guard hop). §14 of that document, not this ADR and not
+`src/proof_of_relay.rs`, is now the concept's canonical, up-to-date home.
+Any future implementation of this concept **must** use the codebase's real
+signature primitives (`crypto::dual_sign` / `crypto::ed25519_sign`) — the
+existing `sign_dummy`/`verify_dummy` code is explicitly not the retained
+design and must not be reused as-is.
+
+**Cross-references:**
+- Current B′ Payments ADR: `docs/migration/PAYMENTS_FINAL_ADR.md`
+  (Rev 2), §14 "Option A fallback — LIVE" (concept preservation) and §15
+  "Repository code status" / §17 "Implementation gate" (do not delete, do
+  not wire into B′).
+- `src/accounting.rs` is unaffected by this retirement — it is active
+  production bandwidth/contribution-unit tracking, unrelated to this ADR's
+  economic/reward model or to the B′ ledger.
+
+**Code status:** `src/economics.rs` and `src/proof_of_relay.rs` remain
+present in the repository unchanged — this update is a governance/
+documentation decision only. Source deletion is a separate, not-yet-
+authorized implementation task; see `docs/migration/PAYMENTS_FINAL_ADR.md`
+§15/§18 for the outstanding sign-off it depends on.

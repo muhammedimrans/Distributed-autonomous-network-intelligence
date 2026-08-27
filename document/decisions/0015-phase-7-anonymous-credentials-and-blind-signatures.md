@@ -184,3 +184,55 @@ To maintain strict least-privilege security:
   - `PHASE_7_MIGRATION_AND_DEAD_CODE.md`: Migration log.
 - **Dead Code & Migration**:
   Verify complete retirement of legacy admission tokens.
+
+---
+
+## 6. Status Update — Retirement (2026-08-27)
+
+**Status: Accepted — RETIRED**
+
+This status update records a governance decision reached after Zero
+Protocol selected and implemented B′ as its payments architecture. It does
+not alter §§0–5 above, which remain the unedited historical record of the
+original design and rationale (repository ADR convention is append-only).
+
+**Reason for retirement:**
+- B′ (Zero Protocol's selected payments architecture) uses self-derived,
+  per-Guard credentials — a root secret combined with each Guard's own
+  fingerprint via the existing HKDF, per Guard, with no issuer — rather
+  than an issuer-signed anonymous token. It was designed specifically so
+  that no issuer, blind-signature step, or offline credential-redemption
+  gate is required anywhere in the protocol.
+- V3's actual Client→Guard authentication is the real V3 handshake
+  (`handshake_engine.rs` / `handshake_runtime.rs`), authenticated by each
+  party's long-term Ed25519/ML-DSA-65 identity keys — not an anonymous
+  access token presented at a separate link handshake. `link_handshake.rs`
+  (§4 above) was never wired into it.
+- A completed primitive-reuse evaluation found nothing in the
+  implementation worth extracting: the blind-RSA protocol steps, issuer
+  verification, and tier logic (`src/credentials.rs`) are all tied to the
+  now-unneeded issuer model; the epoch-scoped double-spend tracker
+  (`src/double_spend.rs`) duplicates functionality B′'s own nullifier
+  registry (`payments_bprime::retention`) already provides; and the
+  underlying `U2048` big-integer engine has both a demonstrated
+  correctness bug (fails its own `test_u2048_mod_exp_and_inv` unit test)
+  and an unaudited timing side-channel (data-dependent branching on secret
+  exponent/multiplier bits in `exp_mod`/`mul_mod`).
+
+**Cross-references:**
+- Current B′ Payments ADR: `docs/migration/PAYMENTS_FINAL_ADR.md`
+  (Rev 2), §15 "Repository code status" and §17 "Implementation gate."
+- Legacy retirement decision record: this dead-code audit / primitive-reuse
+  evaluation / governance-decision sequence, summarized in
+  `docs/migration/PAYMENTS_FINAL_ADR.md` §15.
+- Replacement / current authentication model: the live V3 handshake
+  (`src/handshake_engine.rs`, `src/handshake_runtime.rs`) for Client↔Guard
+  authentication; `document/decisions/0027-bprime-increment-closure-wire-messages.md`
+  §4 for B′'s own per-Guard credential derivation (no issuer).
+
+**Code status:** `src/credentials.rs`, `src/double_spend.rs`, and
+`src/link_handshake.rs` remain present in the repository unchanged — this
+update is a governance/documentation decision only. Source deletion is a
+separate, not-yet-authorized implementation task; see
+`docs/migration/PAYMENTS_FINAL_ADR.md` §15/§18 for the outstanding
+sign-off it depends on.
