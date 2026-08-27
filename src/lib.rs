@@ -60,13 +60,8 @@ pub mod transport_selector;
 pub mod path_selection;
 pub mod privacy;
 pub mod traffic_shaping;
-pub mod credentials;
-pub mod double_spend;
-pub mod link_handshake;
 pub mod mtu;
 pub mod hs_v3;
-pub mod economics;
-pub mod proof_of_relay;
 #[cfg(feature = "payments_bprime")]
 pub mod payments_bprime;
 // ADR 0027 — brings `bprime_bridge::tests` (client/Guard-bridge B′ wire
