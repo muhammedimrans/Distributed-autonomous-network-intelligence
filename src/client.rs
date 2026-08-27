@@ -363,6 +363,7 @@ fn localhost_fallback(level: PrivacyLevel) -> CircuitPath {
                     "relay".into()
                 },
                 ed25519_pk: String::new(),
+                ml_dsa65_pk: String::new(),
                 x25519_pk: String::new(),
                 ml_kem_768: String::new(),
                 fingerprint: String::new(),

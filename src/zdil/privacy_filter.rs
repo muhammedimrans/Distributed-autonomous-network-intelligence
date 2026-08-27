@@ -771,26 +771,30 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(999);
         let bucket_ts = 900;
 
-        // Ingest 30 observations for ASN 100 (below k=50 threshold)
+        // Ingest 30 observations for ASN 100 (below k=50 threshold).
+        // `RawHandshakeObservation` now implements `Drop` (zeroizes on drop
+        // — a real security property added since this fixture was
+        // written), and Rust forbids moving fields out of a `Drop` type via
+        // `..Default::default()` functional-update syntax (E0509). Building
+        // via `default()` then assigning fields individually has the same
+        // effect without a partial move.
         for _ in 0..30 {
-            pipeline.ingest_handshake(RawHandshakeObservation {
-                asn_hint: Some(100),
-                transport: ZdilTransportId::Tls13,
-                success: true,
-                timestamp_secs: bucket_ts + 10,
-                ..Default::default()
-            });
+            let mut obs = RawHandshakeObservation::default();
+            obs.asn_hint = Some(100);
+            obs.transport = ZdilTransportId::Tls13;
+            obs.success = true;
+            obs.timestamp_secs = bucket_ts + 10;
+            pipeline.ingest_handshake(obs);
         }
 
         // Ingest 60 observations for ASN 200 (above k=50 threshold)
         for _ in 0..60 {
-            pipeline.ingest_handshake(RawHandshakeObservation {
-                asn_hint: Some(200),
-                transport: ZdilTransportId::Quic,
-                success: true,
-                timestamp_secs: bucket_ts + 20,
-                ..Default::default()
-            });
+            let mut obs = RawHandshakeObservation::default();
+            obs.asn_hint = Some(200);
+            obs.transport = ZdilTransportId::Quic;
+            obs.success = true;
+            obs.timestamp_secs = bucket_ts + 20;
+            pipeline.ingest_handshake(obs);
         }
 
         let approved = pipeline.flush_approved_record(&mut rng);

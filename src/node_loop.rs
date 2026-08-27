@@ -42,6 +42,212 @@ use crate::reply::{forward, send_reply};
 /// forward arm for the full rationale.
 const V3_MIX_QUEUE_MAX: usize = 4096;
 
+/// ADR 0027 §6/§7 — bounded, per-circuit reassembly state for
+/// `BPRIME_INCREMENT_CLOSE`, the one fragmented message type this relay
+/// ever reassembles (see the module doc's "Only endpoints reassemble").
+/// `cells` holds raw, already authenticated (`verify_header_mac` +
+/// replay-checked) wire bytes for the fragment set currently in progress;
+/// `frag_id` pins it to one logical message so a stray fragment from a
+/// different attempt cannot silently merge into it.
+#[cfg(feature = "payments_bprime")]
+struct BPrimeCloseReassembly {
+    frag_id: u32,
+    cells: Vec<[u8; crate::wire_cell::CELL_TOTAL_LEN]>,
+    started_at: Instant,
+}
+
+/// ADR 0027 — 1:1 mapping from the composed acceptance path's outcome to
+/// the frozen §5.6 wire status set. `RejectedUnknownStream` has no wire
+/// counterpart: it is structurally unreachable through
+/// `GuardBridge::accept_closed_increment`, which always calls
+/// `ensure_credential_entry` (opening this credential's stream if it
+/// doesn't exist yet) before any acceptance check runs — see that
+/// function's own doc. Mapped defensively to the closest existing status
+/// rather than widening the frozen ADR 0027 §5.6 status set for an outcome
+/// this call path cannot produce.
+#[cfg(feature = "payments_bprime")]
+fn bprime_map_acceptance_outcome(
+    outcome: crate::payments_bprime::acceptance::AcceptanceOutcome,
+) -> crate::wire_cell::BPrimeAckStatus {
+    use crate::payments_bprime::acceptance::AcceptanceOutcome as O;
+    use crate::wire_cell::BPrimeAckStatus as S;
+    match outcome {
+        O::Accepted => S::Accepted,
+        O::RejectedOptimisticWindowExhausted => S::RejectedOptimisticWindowExhausted,
+        O::RejectedUnknownStream => S::RejectedOptimisticWindowExhausted,
+        O::RejectedVersionNotAccepted => S::RejectedVersionNotAccepted,
+        O::RejectedSignatureInvalid => S::RejectedSignatureInvalid,
+        O::RejectedDuplicateNullifier => S::RejectedDuplicateNullifier,
+    }
+}
+
+/// ADR 0027 §5.5/§6/§7/§15 — the one Guard-side entry point for
+/// `BPRIME_INCREMENT_CLOSE`. Authenticates and reassembles fragments
+/// exactly like a Data cell (`verify_header_mac` + sliding replay window
+/// on the same per-circuit session), but this message always terminates
+/// locally — it is never peeled, never forwarded, never onion-encrypted.
+/// On a structurally complete CLOSE, replies with exactly one
+/// `BPRIME_INCREMENT_ACK` cell carrying the composed acceptance path's
+/// real outcome; an incomplete or malformed-so-far fragment set produces
+/// no reply at all (§6: "discarded silently — no error").
+#[cfg(feature = "payments_bprime")]
+#[allow(clippy::too_many_arguments)]
+async fn bprime_handle_increment_close(
+    cell: &crate::wire_cell::WireCell,
+    raw: &[u8],
+    v3_relay_sessions: &mut HashMap<[u8; 8], crate::circuit::V3RelaySession>,
+    reassembly: &mut HashMap<[u8; 8], BPrimeCloseReassembly>,
+    credential_by_cid: &mut HashMap<[u8; 8], crate::payments_bprime::guard_binding::ClientCredentialId>,
+    guard_bprime: &mut Option<(
+        crate::bprime_bridge::GuardBridge,
+        crate::node_install::LoadedNodeIdentity,
+    )>,
+    socket: &std::sync::Arc<UdpSocket>,
+    _bind: &str,
+) {
+    let Some((guard_bridge, guard_identity)) = guard_bprime.as_mut() else {
+        return;
+    };
+
+    let cid = cell.routing.cid;
+    let Some(sess) = v3_relay_sessions.get_mut(&cid) else {
+        return;
+    };
+
+    // CLOSE MUST terminate at hop_index==0 and MUST NOT be forwarded (ADR
+    // 0027 §15 security invariant) — a relay acting as a non-Guard hop for
+    // this circuit silently discards it.
+    if sess.hop_index != 0 {
+        return;
+    }
+    if !crate::wire_cell::verify_header_mac(&sess.keys.hdr, &cell.transport, &cell.routing) {
+        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+        return;
+    }
+    if !sess.replay.check_and_insert(cell.routing.sequence) {
+        crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+        return;
+    }
+    sess.last_active = Instant::now();
+
+    let Ok(raw_cell) = <[u8; crate::wire_cell::CELL_TOTAL_LEN]>::try_from(raw) else {
+        return;
+    };
+
+    // §6 fragment reassembly, bounded per spec/wire.md §6's RECOMMENDED
+    // bounds (16 cells / 5 seconds per `frag_id`).
+    const MAX_REASSEMBLY_CELLS: usize = 16;
+    const REASSEMBLY_TTL: Duration = Duration::from_secs(5);
+
+    let this_frag_id = if (cell.transport.flags & crate::wire_cell::FLAG_FRAGMENT) != 0 {
+        crate::wire_cell::FragHeader::parse(&cell.payload[..crate::wire_cell::FRAG_HEADER_LEN])
+            .ok()
+            .map(|fh| fh.frag_id)
+    } else {
+        None
+    };
+
+    let entry = reassembly.entry(cid).or_insert_with(|| BPrimeCloseReassembly {
+        frag_id: this_frag_id.unwrap_or(0),
+        cells: Vec::new(),
+        started_at: Instant::now(),
+    });
+    let stale = entry.started_at.elapsed() > REASSEMBLY_TTL;
+    let mismatched = this_frag_id
+        .map(|id| id != entry.frag_id)
+        .unwrap_or(!entry.cells.is_empty());
+    if stale || mismatched {
+        *entry = BPrimeCloseReassembly {
+            frag_id: this_frag_id.unwrap_or(0),
+            cells: Vec::new(),
+            started_at: Instant::now(),
+        };
+    }
+    if entry.cells.len() < MAX_REASSEMBLY_CELLS {
+        entry.cells.push(raw_cell);
+    }
+
+    let fields = match crate::wire_cell::decode_bprime_increment_close_cells(&entry.cells) {
+        Ok(f) => f,
+        // Incomplete fragment set so far, or genuinely malformed — either
+        // way, wait for more fragments (or the TTL above) rather than
+        // guessing. No response either way (§6/§7 fail-closed silence).
+        Err(_) => return,
+    };
+    reassembly.remove(&cid);
+
+    // First-use CLOSE self-announces the credential; a later
+    // credential-omitting CLOSE on the same circuit reuses whatever this
+    // Guard already learned (ADR 0027 §5's 2-message design).
+    let credential = match fields.credential {
+        Some((ml_dsa65, ed25519)) => {
+            let cred = crate::payments_bprime::guard_binding::ClientCredentialId(
+                crate::payments_bprime::identity::DualPublicKey { ml_dsa65, ed25519 },
+            );
+            credential_by_cid.insert(cid, cred.clone());
+            Some(cred)
+        }
+        None => credential_by_cid.get(&cid).cloned(),
+    };
+
+    let guard_id = crate::payments_bprime::guard_binding::GuardId(guard_identity.dual_public_key());
+    let value = guard_bridge.denomination();
+    let version = crate::payments_bprime::version::ProtocolVersion(fields.version);
+
+    let status = match credential {
+        // No credential ever announced for this circuit and none supplied
+        // now — nothing to verify a signature against. Treated the same
+        // as an invalid signature, not a silent discard: a structurally
+        // complete CLOSE always gets exactly one ACK.
+        None => crate::wire_cell::BPrimeAckStatus::RejectedSignatureInvalid,
+        Some(credential) => {
+            let msg = crate::payments_bprime::guard_binding::binding_message(
+                version,
+                &guard_id,
+                &credential,
+                value,
+                fields.epoch_id,
+                &fields.nonce,
+            );
+            let client_sig = crate::crypto::DualSignature {
+                ml_dsa65: fields.client_sig.0,
+                ed25519: fields.client_sig.1,
+            };
+            if !crate::payments_bprime::identity::verify(&credential.0, &msg, &client_sig) {
+                crate::wire_cell::BPrimeAckStatus::RejectedSignatureInvalid
+            } else {
+                let guard_sig = guard_identity.sign(&msg);
+                let increment = crate::payments_bprime::guard_binding::GuardBoundIncrement {
+                    guard: guard_id,
+                    client_credential: credential.clone(),
+                    value,
+                    epoch_id: fields.epoch_id,
+                    nonce: fields.nonce,
+                    version,
+                    client_sig,
+                    guard_sig,
+                };
+                let outcome = guard_bridge.accept_closed_increment(credential, increment);
+                bprime_map_acceptance_outcome(outcome)
+            }
+        }
+    };
+
+    let mut ack_cell = match crate::wire_cell::WireCell::parse(&crate::wire_cell::encode_bprime_increment_ack_cell(
+        &fields.nonce,
+        fields.epoch_id,
+        status,
+    )) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    ack_cell.routing.cid = cid;
+    ack_cell.routing.sequence = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
+    ack_cell.transport.header_mac =
+        crate::wire_cell::compute_header_mac(&sess.keys.hdr, &ack_cell.transport, &ack_cell.routing);
+    let _ = socket.send_to(&ack_cell.serialize(), sess.upstream).await;
+}
+
 // ---------------------------------------------------------------------------
 // run_node
 // ---------------------------------------------------------------------------
@@ -984,6 +1190,55 @@ pub async fn run_node_typed_with_monitor(
         HashMap::new();
     let mut v3_relay_sessions: HashMap<[u8; 8], crate::circuit::V3RelaySession> =
         HashMap::new();
+
+    // ── ADR 0027 §7 — B′ Guard-side bridge + real relay identity ────────────
+    // A no-op unless `payments_bprime` is compiled in AND
+    // `BPrimeConfig::enabled` (defaults `false`) AND `node.toml` exists with
+    // a dual-sign identity already generated — mirrors the exact
+    // feature+config gating `daemon.rs`'s client-side establishment already
+    // uses (`ClientBridge::establish`), so a default build/run is
+    // byte-for-byte unaffected. Loaded once at startup, never re-read or
+    // rotated by this loop.
+    #[cfg(feature = "payments_bprime")]
+    let mut guard_bprime: Option<(
+        crate::bprime_bridge::GuardBridge,
+        crate::node_install::LoadedNodeIdentity,
+    )> = {
+        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_only();
+        if bprime_config.enabled {
+            crate::node_install::load_node_identity_for_bprime().and_then(|identity| {
+                let guard_id =
+                    crate::payments_bprime::guard_binding::GuardId(identity.dual_public_key());
+                match crate::bprime_bridge::GuardBridge::boot(bprime_config, guard_id) {
+                    Ok(bridge) => Some((bridge, identity)),
+                    Err(e) => {
+                        eprintln!("[{}] [bprime] GuardBridge::boot failed: {}", bind, e);
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        }
+    };
+    // Per-circuit §6 fragment reassembly for `BPRIME_INCREMENT_CLOSE` only —
+    // relays never reassemble any other type (§6: "Only endpoints
+    // reassemble"); this Guard is the endpoint for CLOSE specifically,
+    // since CLOSE always terminates at hop_index==0 (ADR 0027 §15).
+    #[cfg(feature = "payments_bprime")]
+    let mut bprime_close_reassembly: HashMap<[u8; 8], BPrimeCloseReassembly> = HashMap::new();
+    // Remembers the credential a client announced on its first CLOSE for a
+    // given circuit, so a later credential-omitting CLOSE on the same cid
+    // (ADR 0027 §5) can still be attributed. Cleared implicitly by relay
+    // restart (never persisted) — matches `per_credential`'s own
+    // in-`GuardBridge`, not-durable-across-restart posture for this
+    // prototype.
+    #[cfg(feature = "payments_bprime")]
+    let mut bprime_credential_by_cid: HashMap<
+        [u8; 8],
+        crate::payments_bprime::guard_binding::ClientCredentialId,
+    > = HashMap::new();
+
     // F4: insertion-ordered index alongside `pending`, used to bound its size
     // (spoofable UDP source -> unlimited half-handshake inserts otherwise) and
     // to TTL-evict abandoned handshakes, without changing `pending`'s value
@@ -1376,7 +1631,12 @@ pub async fn run_node_typed_with_monitor(
 
                 // ── Zero Protocol V3 Data Cell (Forward & Backward) ────────────
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Data {
-                    let mut cell = cell;
+                    // Cloned, not moved: the B′ `BPrimeIncrementClose` arm
+                    // below (payments_bprime feature only) reads the outer
+                    // `cell` binding too — a move here would make that arm
+                    // unreachable whenever this Data branch's own `if` is
+                    // compiled in ahead of it in the same `if`-chain.
+                    let mut cell = cell.clone();
                     if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
                         // 1. Verify header MAC (spec §9.2 / §9.4)
                         if !crate::wire_cell::verify_header_mac(&sess.keys.hdr, &cell.transport, &cell.routing) {
@@ -1541,6 +1801,33 @@ pub async fn run_node_typed_with_monitor(
                         }
                         continue;
                     }
+                }
+
+                // ── ADR 0027 §5.5/§15 — BPRIME_INCREMENT_CLOSE (Guard-terminated) ──
+                // Every fragment of a CLOSE message arrives as its own
+                // authenticated, session-encrypted-header cell, exactly like a
+                // Data cell (same `verify_header_mac` + replay check) — the
+                // difference is this message NEVER forwards: it always
+                // terminates at hop_index==0 (ADR 0027 §7 security invariant
+                // "CLOSE MUST terminate at hop_index==0, MUST NOT be
+                // forwarded"), whether or not this relay is actually acting as
+                // a Guard for anyone. A non-Guard hop (hop_index != 0)
+                // receiving this type silently discards it — no observable
+                // response, matching CLAUDE.md's cryptographic invariant 7.
+                #[cfg(feature = "payments_bprime")]
+                if cell.transport.packet_type == crate::wire_cell::WirePacketType::BPrimeIncrementClose {
+                    bprime_handle_increment_close(
+                        &cell,
+                        &buf[..len],
+                        &mut v3_relay_sessions,
+                        &mut bprime_close_reassembly,
+                        &mut bprime_credential_by_cid,
+                        &mut guard_bprime,
+                        &socket,
+                        bind,
+                    )
+                    .await;
+                    continue;
                 }
             }
         }

@@ -455,7 +455,7 @@ mod tests {
         let cell = WireCell {
             transport: TransportHeader {
                 version: PROTOCOL_VERSION,
-                packet_type: WirePacketType::ForwardRelay, // invalid for handshake
+                packet_type: WirePacketType::Data, // invalid for handshake (relay_handle_v3_create requires Create)
                 flags: 0,
                 reserved: 0,
                 header_mac: [0u8; 8],
@@ -546,8 +546,11 @@ mod tests {
             &bad_consensus_hash,
         );
 
-        // Must fail with AuthTagMismatch — never establish session with forged/mismatched TH
-        assert_eq!(res.err(), Some(HandshakeError::AuthTagMismatch));
+        // Must fail with AuthTagMismatch — never establish session with forged/mismatched TH.
+        // `HandshakeError` intentionally derives only `Debug` (spec §9.7: these variants are
+        // internal-diagnostics-only and must never be branched on in network-facing code), so
+        // this asserts the specific variant via `matches!` rather than requiring `PartialEq`.
+        assert!(matches!(res.err(), Some(HandshakeError::AuthTagMismatch)));
     }
 
     #[tokio::test]

@@ -44,6 +44,7 @@ fn r19_1_select_path_none_vs_some_produces_different_weights() {
             address: addr.to_string(),
             public_key: format!("pk_{}", addr),
             ed25519_pk: String::new(),
+            ml_dsa65_pk: String::new(),
             node_type: ntype.to_string(),
             weight: 50,
             bandwidth: 100,

@@ -572,7 +572,7 @@ mod tests {
             replay: [seed.wrapping_add(4); 32],
             keepalive: [seed.wrapping_add(5); 32],
             pad: [seed.wrapping_add(6); 32],
-            loop_cover: [seed.wrapping_add(7); 32],
+            r#loop: [seed.wrapping_add(7); 32],
             ratchet: [seed.wrapping_add(8); 32],
         }
     }

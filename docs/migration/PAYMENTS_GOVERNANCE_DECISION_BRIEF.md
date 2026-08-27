@@ -92,3 +92,8 @@ Two items are genuine trade-offs rather than clean wins, and both should be deci
 ---
 
 # STATUS: **B′ SELECTED — PENDING LEGAL/FINANCE APPROVAL**
+
+- Payments architecture/design: finished.
+- Payments prototype: finished.
+- Payments live integration validation: pending.
+- Production Payments: still gated by legal/finance/security/PG-5.

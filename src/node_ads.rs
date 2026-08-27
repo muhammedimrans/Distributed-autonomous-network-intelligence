@@ -354,6 +354,7 @@ impl NodeAd {
             weight: 100,
             online: true,
             ed25519_pk: hex::encode(self.signing_pk),
+            ml_dsa65_pk: String::new(),
             x25519_pk: hex::encode(self.x25519_pk),
             ml_kem_768: self.ml_kem_768.map(hex::encode).unwrap_or_default(),
             fingerprint: String::new(),

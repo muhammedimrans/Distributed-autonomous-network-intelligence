@@ -105,6 +105,7 @@ impl PeerStore {
                 weight: 50,
                 online: true,
                 ed25519_pk: String::new(),
+                ml_dsa65_pk: String::new(),
                 x25519_pk: String::new(),
                 ml_kem_768: String::new(),
                 fingerprint: String::new(),

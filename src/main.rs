@@ -30,6 +30,10 @@ mod kdf;
 mod handshake_codec;
 mod handshake_engine;
 mod handshake_runtime;
+#[cfg(feature = "payments_bprime")]
+mod payments_bprime;
+#[cfg(feature = "payments_bprime")]
+mod bprime_bridge;
 mod daemon;
 mod deep_tests;
 mod dht;
