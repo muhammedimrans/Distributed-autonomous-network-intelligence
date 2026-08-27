@@ -101,7 +101,9 @@ What is frozen here, regardless of type: the payload is always exactly 1280 byte
 | `0x0D` | `INTRO` | Hidden service introduce. |
 | `0x0E` | `RENDEZVOUS` | Hidden service rendezvous. |
 | `0x0F` | `RECEIPT` | Signed bandwidth receipt — architecture §16.4. |
-| `0x10–0x7F` | reserved | Future v3.x. MUST be treated as an unrecognised type (discard) until registered here by ADR. |
+| `0x10` | `BPRIME_INCREMENT_CLOSE` | B′ bilateral increment-closure proposal, client → Guard. Payload layout: §5.5 (ADR 0027). |
+| `0x11` | `BPRIME_INCREMENT_ACK` | B′ increment-closure status, Guard → client. Payload layout: §5.6 (ADR 0027). |
+| `0x12–0x7F` | reserved | Future v3.x. MUST be treated as an unrecognised type (discard) until registered here by ADR. |
 | `0x81` | `CREATED` | Response to `CREATE`. Layout: `spec/handshake.md` §4. |
 | `0x82` | `EXTENDED` | Response to `EXTEND`. Same layout as `CREATED`. |
 | `0x83–0xFF` | reserved | Future response variants. Same rule as `0x10–0x7F`. |
@@ -232,6 +234,82 @@ Vectors: pending implementation (ADR 0010 Consequences) — CLAUDE.md
 rule 3 (test vectors before implementation) applies when that work
 starts; none exist yet because no implementation has landed under this
 schema.
+
+### 5.5 `BPRIME_INCREMENT_CLOSE` (`0x10`) payload — FROZEN (ADR 0027)
+
+Reassembled (post-§6-fragmentation) content, variable length. This
+message rides the circuit's existing authenticated hop-0 V3 session
+(same key/MAC/replay coverage as `DATA`) and MUST NOT be forwarded past
+the receiving hop — see ADR 0027 §15 invariant 3.
+
+```
+ offset  size   field               type          validity
+ ------  ----   ------------------  ------------  --------
+      0     1   credential_present  u8            0x00 or 0x01. Any other value is malformed
+                                                    — reject, do not parse further.
+      1     ?   credential_pubkey   DualPublicKey  Present iff credential_present = 0x01.
+                                                    u16 BE len(ml_dsa65) ‖ ml_dsa65 bytes ‖
+                                                    32-byte ed25519 bytes.
+      ?    16   nonce               [u8;16]        Per-increment uniqueness.
+      ?     8   epoch_id            u64 BE
+      ?     2   version             u16 BE
+      ?     ?   client_sig          DualSignature  u16 BE len(ml_dsa65) ‖ ml_dsa65 sig bytes ‖
+                                                    64-byte ed25519 sig bytes.
+```
+
+Guard identity and P1 denomination are never present in this payload —
+Guard identity is implicit in the circuit carrying the message;
+denomination is a single network-fixed value from configuration/
+consensus. `credential_present = 0x01` is REQUIRED on the first `CLOSE`
+sent on a given authenticated circuit and MAY be `0x00` on any `CLOSE`
+sent after the sender has received at least one `BPRIME_INCREMENT_ACK`
+on that same circuit (ADR 0027 §9).
+
+**Malformed handling:** any length-prefix value that does not match the
+receiver's ML-DSA-65 verifier's expected input length, any truncated
+field, or any trailing bytes inconsistent with the declared structure —
+reject the message (silent discard, `spec/wire.md` §0), never partially
+parse, never guess a default.
+
+**Maximum logical size:** ~5.4 KB with `credential_present = 0x01`
+(1 + ~1986 + 16 + 8 + 2 + ~3373), ~3.4 KB without — both exceed one
+cell's 1268 B fragment-content capacity and MUST use §6 fragmentation
+(steady-state 3 cells, first-use 5 cells).
+
+Vectors: `spec/vectors/bprime_increment_close.json`.
+
+### 5.6 `BPRIME_INCREMENT_ACK` (`0x11`) payload — FROZEN (ADR 0027)
+
+Single cell, `FLAG_FRAGMENT` MUST be clear — content 25 B, zero-padded to
+1280 B.
+
+```
+ offset  size  field      type       validity
+ ------  ----  ---------  ---------  --------
+      0    16  nonce      [u8;16]    Echoes the `CLOSE` this acks.
+     16     8  epoch_id   u64 BE     Echoes the `CLOSE` this acks.
+     24     1  status     u8         MUST be one of the values below. Any other
+                                       value is malformed — reject.
+     25  1255  padding    [u8;1255]  MUST be all zero on send; MUST NOT be
+                                       checked on receive.
+```
+
+| `status` | Name | Meaning |
+|---|---|---|
+| `0x01` | `Accepted` | Increment durably accepted into the Guard's pending store. |
+| `0x02` | `RejectedOptimisticWindowExhausted` | P4 `K` window exhausted for this credential/Guard stream. |
+| `0x03` | `RejectedVersionNotAccepted` | P9 version policy does not currently accept this `version` for new increments. |
+| `0x04` | `RejectedSignatureInvalid` | Bilateral signature verification failed. |
+| `0x05` | `RejectedDuplicateNullifier` | This exact increment was already accepted — treat as a successful, terminal confirmation, not an error (ADR 0027 §9). |
+
+Exact 1:1 mapping to the existing, unmodified
+`payments_bprime::acceptance::AcceptanceOutcome` enum. `ACK` is
+informational only: it MUST NOT be treated as authorization by any
+component, and no accounting state may be created from an `ACK` alone
+(ADR 0027 §15 invariant 5) — the only durable acceptance record is the
+Guard's own pending store, populated before the `ACK` is ever sent.
+
+Vectors: `spec/vectors/bprime_increment_ack.json`.
 
 ---
 

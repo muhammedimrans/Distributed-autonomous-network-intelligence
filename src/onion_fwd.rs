@@ -612,37 +612,55 @@ mod tests {
         use crate::wire_cell::verify_header_mac;
 
         // 4 hops: Guard (0), Mix1 (1), Mix2 (2), Exit (3)
+        // `V3SessionKeys` gained replay/keepalive/e2e/pad/loop/ratchet fields
+        // since this fixture was written (it previously listed
+        // fwd/bwd/hdr/seq/salt/cover, three of which no longer exist) — the
+        // ordinal byte-per-field pattern is preserved and extended so every
+        // field across all 4 hops stays distinct, which is all this
+        // round-trip peeling test relies on.
         let keys_hop0 = V3SessionKeys {
             fwd: [0x10; 32],
             bwd: [0x11; 32],
             hdr: [0x12; 32],
-            seq: [0x13; 32],
-            salt: [0x14; 32],
-            cover: [0x15; 32],
+            replay: [0x13; 32],
+            keepalive: [0x14; 32],
+            e2e: [0x15; 32],
+            pad: [0x16; 32],
+            r#loop: [0x17; 32],
+            ratchet: [0x18; 32],
         };
         let keys_hop1 = V3SessionKeys {
             fwd: [0x20; 32],
             bwd: [0x21; 32],
             hdr: [0x22; 32],
-            seq: [0x23; 32],
-            salt: [0x24; 32],
-            cover: [0x25; 32],
+            replay: [0x23; 32],
+            keepalive: [0x24; 32],
+            e2e: [0x25; 32],
+            pad: [0x26; 32],
+            r#loop: [0x27; 32],
+            ratchet: [0x28; 32],
         };
         let keys_hop2 = V3SessionKeys {
             fwd: [0x30; 32],
             bwd: [0x31; 32],
             hdr: [0x32; 32],
-            seq: [0x33; 32],
-            salt: [0x34; 32],
-            cover: [0x35; 32],
+            replay: [0x33; 32],
+            keepalive: [0x34; 32],
+            e2e: [0x35; 32],
+            pad: [0x36; 32],
+            r#loop: [0x37; 32],
+            ratchet: [0x38; 32],
         };
         let keys_hop3 = V3SessionKeys {
             fwd: [0x40; 32],
             bwd: [0x41; 32],
             hdr: [0x42; 32],
-            seq: [0x43; 32],
-            salt: [0x44; 32],
-            cover: [0x45; 32],
+            replay: [0x43; 32],
+            keepalive: [0x44; 32],
+            e2e: [0x45; 32],
+            pad: [0x46; 32],
+            r#loop: [0x47; 32],
+            ratchet: [0x48; 32],
         };
 
         let session_keys = vec![keys_hop0.clone(), keys_hop1.clone(), keys_hop2.clone(), keys_hop3.clone()];

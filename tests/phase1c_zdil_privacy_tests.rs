@@ -82,37 +82,40 @@ fn test_k_anonymity_50_sample_threshold_enforcement() {
     let mut rng = StdRng::seed_from_u64(12345);
     let bucket = 1800;
 
+    // `RawHandshakeObservation` implements `Drop` (zeroizes on drop — a
+    // real security property), so Rust forbids moving fields out of it via
+    // `..Default::default()` functional-update syntax (E0509). Building via
+    // `default()` then assigning fields individually has the same effect
+    // without a partial move.
+
     // ASN 10: 49 samples (MUST be dropped / grouped below k=50)
     for _ in 0..49 {
-        pipeline.ingest_handshake(RawHandshakeObservation {
-            asn_hint: Some(10),
-            transport: ZdilTransportId::Tls13,
-            success: true,
-            timestamp_secs: bucket + 5,
-            ..Default::default()
-        });
+        let mut obs = RawHandshakeObservation::default();
+        obs.asn_hint = Some(10);
+        obs.transport = ZdilTransportId::Tls13;
+        obs.success = true;
+        obs.timestamp_secs = bucket + 5;
+        pipeline.ingest_handshake(obs);
     }
 
     // ASN 20: 50 samples (MUST be included at k=50)
     for _ in 0..50 {
-        pipeline.ingest_handshake(RawHandshakeObservation {
-            asn_hint: Some(20),
-            transport: ZdilTransportId::Quic,
-            success: true,
-            timestamp_secs: bucket + 10,
-            ..Default::default()
-        });
+        let mut obs = RawHandshakeObservation::default();
+        obs.asn_hint = Some(20);
+        obs.transport = ZdilTransportId::Quic;
+        obs.success = true;
+        obs.timestamp_secs = bucket + 10;
+        pipeline.ingest_handshake(obs);
     }
 
     // ASN 30: 250 samples (MUST be included at k=250 with Bucket200Plus)
     for _ in 0..250 {
-        pipeline.ingest_handshake(RawHandshakeObservation {
-            asn_hint: Some(30),
-            transport: ZdilTransportId::RawUdp,
-            success: false,
-            timestamp_secs: bucket + 15,
-            ..Default::default()
-        });
+        let mut obs = RawHandshakeObservation::default();
+        obs.asn_hint = Some(30);
+        obs.transport = ZdilTransportId::RawUdp;
+        obs.success = false;
+        obs.timestamp_secs = bucket + 15;
+        pipeline.ingest_handshake(obs);
     }
 
     let approved = pipeline.flush_approved_record(&mut rng);
@@ -216,13 +219,12 @@ fn test_approved_record_feed_to_tier1_memory() {
     let bucket = 900;
 
     for _ in 0..100 {
-        pipeline.ingest_handshake(RawHandshakeObservation {
-            asn_hint: Some(13335),
-            transport: ZdilTransportId::Tls13,
-            success: true,
-            timestamp_secs: bucket + 10,
-            ..Default::default()
-        });
+        let mut obs = RawHandshakeObservation::default();
+        obs.asn_hint = Some(13335);
+        obs.transport = ZdilTransportId::Tls13;
+        obs.success = true;
+        obs.timestamp_secs = bucket + 10;
+        pipeline.ingest_handshake(obs);
     }
 
     let approved = pipeline.flush_approved_record(&mut rng);
@@ -231,7 +233,10 @@ fn test_approved_record_feed_to_tier1_memory() {
     let store = MultiTierMemoryStore::new_in_memory("test-relay");
     approved.feed_to_memory_store(&store);
 
-    assert_eq!(store.tier1_len(), 1);
+    // `tier1_len()` no longer exists; `drain_tier1_observations()` is the
+    // current API for inspecting tier1 contents (it also clears them, but
+    // nothing in this test reads tier1 state afterward, so that's safe).
+    assert_eq!(store.drain_tier1_observations().len(), 1);
     let snap = store.get_snapshot();
     assert_eq!(snap.node_id, "test-relay");
 }
@@ -243,13 +248,12 @@ fn test_canonical_delta_generation_from_approved_record() {
     let bucket = 3600;
 
     for _ in 0..80 {
-        pipeline.ingest_handshake(RawHandshakeObservation {
-            asn_hint: Some(15169),
-            transport: ZdilTransportId::Quic,
-            success: true,
-            timestamp_secs: bucket + 50,
-            ..Default::default()
-        });
+        let mut obs = RawHandshakeObservation::default();
+        obs.asn_hint = Some(15169);
+        obs.transport = ZdilTransportId::Quic;
+        obs.success = true;
+        obs.timestamp_secs = bucket + 50;
+        pipeline.ingest_handshake(obs);
     }
 
     let approved = pipeline.flush_approved_record(&mut rng);

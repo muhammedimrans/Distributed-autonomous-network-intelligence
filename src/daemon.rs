@@ -291,6 +291,16 @@ struct DaemonState {
     >,
     /// R12: Shared vanguard manager — pre-selected L2/L3 relay sets for HS circuit anonymity.
     pub(crate) vanguard_manager: std::sync::Arc<crate::hs_vanguard::HsVanguardManager>,
+    /// B′ Payments prototype client-side bridge — see `bprime_bridge.rs`'s
+    /// module doc. `None` whenever B′ is disabled (the default), whenever
+    /// no VPN session is active, or whenever B′-enabled but the session
+    /// was established without it (durable state lock contention, no
+    /// `$HOME`, etc. — never a reason to fail VPN connect). `Mutex`-guarded
+    /// rather than living inside `VpnState::Connected` so
+    /// `spawn_health_monitor`'s rebuild callback can reach it without
+    /// threading a new parameter through every `VpnState` match arm.
+    #[cfg(feature = "payments_bprime")]
+    pub(crate) bprime: std::sync::Arc<tokio::sync::Mutex<Option<crate::bprime_bridge::ClientBridge>>>,
 }
 
 impl DaemonState {
@@ -307,6 +317,8 @@ impl DaemonState {
             vanguard_manager: std::sync::Arc::new(
                 crate::hs_vanguard::HsVanguardManager::load_or_new(),
             ),
+            #[cfg(feature = "payments_bprime")]
+            bprime: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -819,6 +831,22 @@ fn spawn_health_monitor(
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
                             }
+                            // B′ Section 6 — P10 rebuild notification. Only
+                            // this success arm ever reaches here; the `Err`
+                            // arm below never does, so a failed/retried
+                            // rebuild never double-counts `R`.
+                            #[cfg(feature = "payments_bprime")]
+                            if let Some(guard_hop) = new_core.path.hops.first() {
+                                if let Some(guard_id) = crate::bprime_bridge::guard_id_from_hop(guard_hop) {
+                                    let s = state.lock().await;
+                                    let bprime = s.bprime.clone();
+                                    drop(s);
+                                    let mut guard = bprime.lock().await;
+                                    if let Some(bridge) = guard.as_mut() {
+                                        bridge.on_circuit_rebuilt(guard_id, new_core.v3_cid);
+                                    }
+                                }
+                            }
                             let mut mc = core.write().await;
                             mc.circuits[idx] = new_core;
                             missed[idx] = 0;
@@ -828,6 +856,42 @@ fn spawn_health_monitor(
                                 "[health] Circuit[{}] rebuild failed: {} — will retry",
                                 idx, e
                             );
+                        }
+                    }
+                }
+            }
+
+            // ── ADR 0027 §9 — B′ CLOSE retry sweep ──────────────────────────
+            // Once per health-check tick (not per-circuit): resend any
+            // still-unacknowledged CLOSE past its retry window, verbatim
+            // (same nonce, same signature — `ClientBridge::retry_due_closes`
+            // never re-signs, matching Phase 8's explicit "never generate a
+            // new signature merely because ACK was lost"). A no-op whenever
+            // B′ is disabled or not compiled in.
+            #[cfg(feature = "payments_bprime")]
+            {
+                let bprime = state.lock().await.bprime.clone();
+                let due = {
+                    let mut g = bprime.lock().await;
+                    g.as_mut()
+                        .map(|b| b.retry_due_closes(std::time::Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS)))
+                        .unwrap_or_default()
+                };
+                if !due.is_empty() {
+                    let c = core.read().await;
+                    for (retry_cid, cells) in due {
+                        if let Some(circ) = c.circuits.iter().find(|circ| circ.is_v3_ready() && circ.v3_cid == retry_cid) {
+                            if let Some(v3_sess) = circ.v3_sessions() {
+                                let first_addr = circ.path.hops[0].address;
+                                for raw in cells {
+                                    if let Ok(mut cc) = crate::wire_cell::WireCell::parse(&raw) {
+                                        cc.routing.cid = retry_cid;
+                                        cc.routing.sequence = circ.v3_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        cc.transport.header_mac = crate::wire_cell::compute_header_mac(&v3_sess[0].hdr, &cc.transport, &cc.routing);
+                                        let _ = circ.socket.send_to(&cc.serialize(), first_addr).await;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2472,6 +2536,53 @@ async fn start_vpn(
         });
     }
 
+    // ── B′ Payments prototype: client-side session establishment ───────────
+    // Section 3/6 of the B′↔V3 integration — one `ConcurrencyState` for
+    // this daemon connection's B′ credential, opened with one stream per
+    // already-built circuit's actual entry Guard (`circ.path.hops[0]`,
+    // sourced from verified consensus — never a handshake message). A
+    // no-op unless `payments_bprime` is compiled in AND
+    // `BPrimeConfig::enabled` (defaults `false`) — see `bprime_bridge.rs`'s
+    // module doc for the full production-safety posture.
+    #[cfg(feature = "payments_bprime")]
+    {
+        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_only();
+        if bprime_config.enabled {
+            // Paired with the circuit's real `v3_cid` (not just the bare
+            // `GuardId` list) so `set_stream_cid` below can give every
+            // ADR-0027 CLOSE stream a real cid before any wire traffic
+            // — `establish`/`establish_in` run before that pairing would
+            // otherwise be available.
+            let guard_cids: Vec<(crate::payments_bprime::guard_binding::GuardId, [u8; 8])> = circuit_cores
+                .iter()
+                .filter_map(|c| {
+                    let hop = c.path.hops.first()?;
+                    let guard_id = crate::bprime_bridge::guard_id_from_hop(hop)?;
+                    Some((guard_id, c.v3_cid))
+                })
+                .collect();
+            let guards: Vec<crate::payments_bprime::guard_binding::GuardId> =
+                guard_cids.iter().map(|(g, _)| g.clone()).collect();
+            // Prototype-only client credential — see `bprime_bridge.rs`'s
+            // module doc "named gap: real bilateral increment signing" for
+            // why this is not a real issued credential: no credential-
+            // issuance system exists to integrate with yet, and fabricating
+            // one here would misrepresent this prototype as production-
+            // ready. Generated fresh per connect; never persisted as an
+            // identity a Guard could recognize across daemon restarts.
+            let credential = crate::payments_bprime::guard_binding::ClientCredentialId(
+                crate::payments_bprime::identity::DualKeyPair::generate_dev_test_only().public,
+            );
+            let mut bridge = crate::bprime_bridge::ClientBridge::establish(&bprime_config, credential, level, &guards);
+            if let Some(b) = bridge.as_mut() {
+                for (guard_id, cid) in &guard_cids {
+                    b.set_stream_cid(guard_id, *cid);
+                }
+            }
+            *state.lock().await.bprime.lock().await = bridge;
+        }
+    }
+
     let circuit_rotations = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let core = Arc::new(RwLock::new(MultiCircuit::new(circuit_cores)));
     let n_circuits_built = core.read().await.circuits.len();
@@ -2619,6 +2730,12 @@ async fn start_vpn(
         let ct = cancel.clone();
         let mut capture_rx = sphinx_pkt_rx;
         let outbound_level = level; // capture level for Sphinx decision
+        // B′ forward-cell observation (below) needs `state` inside this
+        // `'static` task; `state` itself is only `&Arc<...>` in this
+        // function, so an owned clone of the Arc is captured here, same as
+        // `core`/`bs`/`ct` just above.
+        #[cfg(feature = "payments_bprime")]
+        let state = state.clone();
 
         tokio::spawn(async move {
             let level = outbound_level; // shadow for use inside task
@@ -2691,6 +2808,38 @@ async fn start_vpn(
                                         } else {
                                             let _ = circ.socket.send_to(&cell_bytes, first_addr).await;
                                         }
+
+                                        // ADR 0027 §5/§9 — B′ forward-cell
+                                        // observation. Strictly after the
+                                        // real packet is already sent above,
+                                        // so this can never gate or delay
+                                        // packet forwarding itself (Phase 8's
+                                        // explicit requirement) — a no-op
+                                        // unless `bprime_config.enabled`
+                                        // (checked once, at session
+                                        // establishment, by whether
+                                        // `state.bprime` holds `Some`).
+                                        #[cfg(feature = "payments_bprime")]
+                                        if let Some(guard_hop) = circ.path.hops.first() {
+                                            if let Some(guard_id) = crate::bprime_bridge::guard_id_from_hop(guard_hop) {
+                                                let bprime = state.lock().await.bprime.clone();
+                                                let mut g = bprime.lock().await;
+                                                if let Some(bridge) = g.as_mut() {
+                                                    if let Some(close_cells) = bridge.observe_forward_cell(&guard_id) {
+                                                        drop(g);
+                                                        for raw in close_cells {
+                                                            if let Ok(mut c) = crate::wire_cell::WireCell::parse(&raw) {
+                                                                c.routing.cid = cid;
+                                                                c.routing.sequence = circ.v3_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                                c.transport.header_mac = crate::wire_cell::compute_header_mac(&v3_sess[0].hdr, &c.transport, &c.routing);
+                                                                let _ = circ.socket.send_to(&c.serialize(), first_addr).await;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         continue;
                                     }
                                     Err(_e) => {
@@ -2946,6 +3095,10 @@ async fn start_vpn(
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
         let socks5_v3_flows = socks5_v3_flows.clone();
+        // ADR 0027 §5.6 ACK delivery (below) needs `state` inside this
+        // `'static` task — see the outbound task's identical clone above.
+        #[cfg(feature = "payments_bprime")]
+        let state = state.clone();
 
         tokio::spawn(async move {
             // Runtime-4: one reassembly state machine for the general V3
@@ -3170,6 +3323,49 @@ async fn start_vpn(
                                     continue;
                                 }
                             }
+                        }
+
+                        // ── ADR 0027 §5.6 — BPRIME_INCREMENT_ACK ────────────
+                        // Same authentication tier as the Data return path
+                        // above (header_mac + client-side backward replay
+                        // window), then delivered to `ClientBridge` — never
+                        // treated as authorization on its own, matching
+                        // Phase 8's explicit "must not create accounting
+                        // from ACK alone" (that only ever happens
+                        // Guard-side, in `node_loop.rs`).
+                        #[cfg(feature = "payments_bprime")]
+                        if cell.transport.packet_type == crate::wire_cell::WirePacketType::BPrimeIncrementAck {
+                            let ack_info: Option<(crate::payments_bprime::guard_binding::GuardId, [u8; 16])> = {
+                                let c = core.read().await;
+                                let matching_circ = c.circuits.iter().find(|circ| {
+                                    circ.is_v3_ready() && circ.v3_cid == cell.routing.cid
+                                });
+                                matching_circ.and_then(|circ| {
+                                    let v3_sess = circ.v3_sessions()?;
+                                    let guard_hdr_key = &v3_sess[0].hdr;
+                                    if !crate::wire_cell::verify_header_mac(guard_hdr_key, &cell.transport, &cell.routing) {
+                                        return None;
+                                    }
+                                    if !circ.check_v3_bwd_replay(cell.routing.sequence) {
+                                        return None;
+                                    }
+                                    let (nonce, _epoch_id, _status) =
+                                        crate::wire_cell::decode_bprime_increment_ack_payload(&cell.payload).ok()?;
+                                    let guard_hop = circ.path.hops.first()?;
+                                    let guard_id = crate::bprime_bridge::guard_id_from_hop(guard_hop)?;
+                                    Some((guard_id, nonce))
+                                })
+                            };
+                            if let Some((guard_id, nonce)) = ack_info {
+                                let bprime = state.lock().await.bprime.clone();
+                                let mut g = bprime.lock().await;
+                                if let Some(bridge) = g.as_mut() {
+                                    bridge.on_ack_received(&guard_id, nonce);
+                                }
+                            } else {
+                                crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            }
+                            continue;
                         }
                     }
                 }
@@ -4989,6 +5185,20 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
     {
         let mut s = state.lock().await;
         s.dht = None;
+    }
+    // B′ Section 3 — session-end window boundary. `session_ended = true`
+    // unconditionally clears the credential's active-stream/rebuild-count
+    // state (the earlier of session end or epoch boundary, per
+    // `ConcurrencyState::maybe_reset`'s doc) and persists it, then drops
+    // the bridge — the next connect calls `ClientBridge::establish` fresh.
+    #[cfg(feature = "payments_bprime")]
+    {
+        let bprime = state.lock().await.bprime.clone();
+        let mut guard = bprime.lock().await;
+        if let Some(bridge) = guard.as_mut() {
+            bridge.on_window_boundary(true, 0, 0);
+        }
+        *guard = None;
     }
     if let Some(t) = token {
         // Disconnect ordering per spec:

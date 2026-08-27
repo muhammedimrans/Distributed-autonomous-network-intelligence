@@ -124,6 +124,96 @@ pub fn decode_node_secret_bytes_hex(hex_str: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// ADR 0027 §7 — the relay's real long-term ML-DSA-65 + Ed25519 identity,
+/// loaded once from the on-disk `node.toml` this module already writes.
+/// Exposes exactly the two seeds the B′ Guard-side bridge needs to produce
+/// `guard_sig` over a `GuardBoundIncrement` (`crypto::dual_sign`) and the
+/// matching public key for `GuardId`/`DualPublicKey`. Deliberately does not
+/// touch or expose X25519/ML-KEM-768 secret material — B′ has no use for
+/// them, and ADR 0027 §11/§15 forbid this path from widening into existing
+/// V3 authentication.
+///
+/// Gated identically to `payments_bprime`/`bprime_bridge` themselves (see
+/// `main.rs`/`lib.rs` module declarations): a default build without the
+/// `payments_bprime` feature never compiles this in, so it can never widen
+/// the default relay's runtime behavior.
+#[cfg(feature = "payments_bprime")]
+pub struct LoadedNodeIdentity {
+    pub ml_dsa65_pk: Vec<u8>,
+    pub ed25519_pk: [u8; 32],
+    ml_dsa65_seed: [u8; crate::crypto::MLDSA65_SEED_LEN],
+    ed25519_seed: [u8; 32],
+}
+
+#[cfg(feature = "payments_bprime")]
+impl LoadedNodeIdentity {
+    /// The Guard's dual public key, in the exact shape
+    /// `payments_bprime::guard_binding::GuardId` wraps.
+    pub fn dual_public_key(&self) -> crate::payments_bprime::identity::DualPublicKey {
+        crate::payments_bprime::identity::DualPublicKey {
+            ml_dsa65: self.ml_dsa65_pk.clone(),
+            ed25519: self.ed25519_pk,
+        }
+    }
+
+    /// Sign with the relay's real long-term identity — the same dual-sign
+    /// primitive `DualKeyPair::sign` uses client-side
+    /// (`crate::crypto::dual_sign`), just backed by this relay's actual
+    /// on-disk seeds instead of a generated/derived credential.
+    pub fn sign(&self, message: &[u8]) -> crate::crypto::DualSignature {
+        crate::crypto::dual_sign(&self.ml_dsa65_seed, &self.ed25519_seed, message)
+            .expect("relay identity dual_sign must not fail: seeds are always well-formed")
+    }
+}
+
+/// Load the relay's real identity from `~/.zero_protocol/node.toml` for use
+/// by the B′ Guard-side bridge (ADR 0027 §7). Returns `None` (never panics,
+/// never fabricates identity material) when `node.toml` is missing,
+/// unparseable, predates dual-sign (`ml_dsa65_pk`/`ml_dsa65_sk` empty — see
+/// `NodeIdentity`'s own doc), or the key-protect passphrase is wrong/unset
+/// for a wrapped secret (`decode_node_secret_key_hex` returns `None` in
+/// that case; this function does not fall back to fabricating a key).
+///
+/// This is a pure read of the file `install_node` already writes — it does
+/// not create, rotate, or modify `node.toml`, and it does not touch
+/// `signing_pk`/`x25519_*`/`ml_kem_768_*` beyond what's needed to locate the
+/// two fields this function actually returns.
+#[cfg(feature = "payments_bprime")]
+pub fn load_node_identity_for_bprime() -> Option<LoadedNodeIdentity> {
+    load_node_identity_for_bprime_from(&config_dir())
+}
+
+/// Directory-parameterized form of [`load_node_identity_for_bprime`] — the
+/// real entry point calls this with [`config_dir`]; `#[cfg(test)]` call
+/// sites pass an isolated temp directory instead of touching
+/// `~/.zero_protocol`, mirroring `bprime_bridge.rs`'s own
+/// `establish`/`establish_in` split.
+#[cfg(feature = "payments_bprime")]
+pub fn load_node_identity_for_bprime_from(dir: &std::path::Path) -> Option<LoadedNodeIdentity> {
+    let path = dir.join("node.toml");
+    let content = std::fs::read_to_string(path).ok()?;
+    let cfg: NodeConfig = toml::from_str(&content).ok()?;
+    let id = cfg.identity;
+
+    if id.ml_dsa65_pk.is_empty() || id.ml_dsa65_sk.is_empty() {
+        return None;
+    }
+
+    let ml_dsa65_pk = hex::decode(&id.ml_dsa65_pk).ok()?;
+    let ml_dsa65_seed = decode_node_secret_key_hex(&id.ml_dsa65_sk)?;
+
+    let ed25519_pk_vec = hex::decode(&id.signing_pk).ok()?;
+    let ed25519_pk: [u8; 32] = ed25519_pk_vec.try_into().ok()?;
+    let ed25519_seed = decode_node_secret_key_hex(&id.signing_sk)?;
+
+    Some(LoadedNodeIdentity {
+        ml_dsa65_pk,
+        ed25519_pk,
+        ml_dsa65_seed,
+        ed25519_seed,
+    })
+}
+
 /// Generate a fresh node identity (Ed25519 + ML-DSA-65 + X25519 + ML-KEM-768
 /// keypairs — architecture §3.3's admission pipeline names all four).
 pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
@@ -611,4 +701,92 @@ pub fn register_node_offline_check() -> crate::bootstrap_registry::NodeRegistrat
     crate::bootstrap_registry::NodeRegistrationStatus::ok(
         "identity valid, admission configured — ready to register",
     )
+}
+
+// =====================================================================
+// ADR 0027 §7 — B′ Guard identity loading tests. Isolated temp
+// directories only (never `~/.zero_protocol`), mirroring
+// `bprime_bridge/tests.rs`'s own `temp_dir` pattern.
+// =====================================================================
+#[cfg(all(test, feature = "payments_bprime"))]
+mod bprime_identity_tests {
+    use super::*;
+
+    fn temp_config_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "node_install_bprime_test_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_node_config(dir: &std::path::Path, role: NodeRole) {
+        let identity = generate_identity(role, "127.0.0.1:9001".to_string());
+        let cfg = NodeConfig {
+            identity,
+            admission_token: None,
+            dir_url: String::new(),
+            log_level: "info".to_string(),
+        };
+        let toml_str = toml::to_string_pretty(&cfg).unwrap();
+        std::fs::write(dir.join("node.toml"), toml_str).unwrap();
+    }
+
+    #[test]
+    fn load_identity_missing_file_returns_none() {
+        let dir = temp_config_dir("missing");
+        assert!(load_node_identity_for_bprime_from(&dir).is_none());
+    }
+
+    #[test]
+    fn load_identity_roundtrips_real_generated_identity() {
+        let dir = temp_config_dir("roundtrip");
+        write_test_node_config(&dir, NodeRole::Guard);
+        let loaded = load_node_identity_for_bprime_from(&dir).expect("real dual-sign identity must load");
+        assert_eq!(loaded.ml_dsa65_pk.len(), crate::crypto::MLDSA65_PK_LEN);
+    }
+
+    // --- Phase 12 item 15: Guard signature generation ---
+    #[test]
+    fn guard_signs_with_real_relay_identity_and_verifies() {
+        let dir = temp_config_dir("sign");
+        write_test_node_config(&dir, NodeRole::Guard);
+        let loaded = load_node_identity_for_bprime_from(&dir).unwrap();
+
+        let msg = b"adr-0027-guard-signature-test-message";
+        let sig = loaded.sign(msg);
+        assert!(crate::payments_bprime::identity::verify(&loaded.dual_public_key(), msg, &sig));
+
+        // Wrong message must not verify — sanity that this isn't a
+        // no-op/always-true stub.
+        assert!(!crate::payments_bprime::identity::verify(
+            &loaded.dual_public_key(),
+            b"a different message entirely",
+            &sig
+        ));
+    }
+
+    // --- Phase 12 item 16: wrong Guard rejection ---
+    #[test]
+    fn signature_from_one_guard_identity_does_not_verify_against_another() {
+        let dir_a = temp_config_dir("guard_a");
+        let dir_b = temp_config_dir("guard_b");
+        write_test_node_config(&dir_a, NodeRole::Guard);
+        write_test_node_config(&dir_b, NodeRole::Guard);
+        let a = load_node_identity_for_bprime_from(&dir_a).unwrap();
+        let b = load_node_identity_for_bprime_from(&dir_b).unwrap();
+        assert_ne!(a.dual_public_key(), b.dual_public_key());
+
+        let msg = b"binding message covering guard+client+value+epoch+nonce";
+        let sig_a = a.sign(msg);
+        assert!(
+            !crate::payments_bprime::identity::verify(&b.dual_public_key(), msg, &sig_a),
+            "Guard A's signature must not verify against Guard B's identity"
+        );
+    }
 }

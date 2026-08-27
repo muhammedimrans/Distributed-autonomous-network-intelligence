@@ -37,6 +37,17 @@ pub struct RemoteNode {
     pub online: bool,
     #[serde(default)]
     pub ed25519_pk: String,
+    /// Hex-encoded ML-DSA-65 relay identity public key — the same key
+    /// `fingerprint` is a BLAKE2b-256 hash of. Empty for nodes sourced
+    /// outside verified consensus, same convention as `ed25519_pk`.
+    /// Carried through `nodelist_from_consensus` (not previously plumbed
+    /// past `RelayDescriptor.identity`) so a B′ prototype bridge can
+    /// construct the entry Guard's full dual-key identity
+    /// (`payments_bprime::guard_binding::GuardId`) from verified-consensus
+    /// data only, per CLAUDE.md's relay-key-handling invariant — never
+    /// from a handshake message.
+    #[serde(default)]
+    pub ml_dsa65_pk: String,
     #[serde(default)]
     pub x25519_pk: String,
     /// 1184 B ML-KEM-768 encapsulation key, hex — same convention as
@@ -118,6 +129,7 @@ impl RemoteNode {
             uptime: 1.0,
             online: true,
             ed25519_pk: String::new(),
+            ml_dsa65_pk: String::new(),
             x25519_pk: String::new(),
             ml_kem_768: String::new(),
             // DHT gossip carries no verified consensus descriptor — §4.1
@@ -580,6 +592,12 @@ fn nodelist_from_consensus(doc: &crate::dirauth::ConsensusDocument) -> NodeList 
             .find(|k| k.alg == "ed25519")
             .map(|k| k.key.clone())
             .unwrap_or_default();
+        let ml_dsa65 = r
+            .identity
+            .iter()
+            .find(|k| k.alg == crate::descriptor::ALG_ML_DSA65)
+            .map(|k| k.key.clone())
+            .unwrap_or_default();
         let x = r.onion_keys.x25519.clone();
         let mlkem = validated_ml_kem_768_hex(&r.onion_keys.ml_kem_768);
         let roles = &r.roles;
@@ -600,6 +618,7 @@ fn nodelist_from_consensus(doc: &crate::dirauth::ConsensusDocument) -> NodeList 
             weight: 100,
             online: true,
             ed25519_pk: ed,
+            ml_dsa65_pk: ml_dsa65,
             x25519_pk: x,
             ml_kem_768: mlkem,
             fingerprint: r.fingerprint.clone(),
@@ -643,6 +662,10 @@ pub struct HopInfo {
     pub public_key: String,
     pub node_type: String,
     pub ed25519_pk: String,
+    /// Hex-encoded ML-DSA-65 relay identity public key — see
+    /// `RemoteNode.ml_dsa65_pk`'s doc for why this exists. Empty for hops
+    /// sourced outside verified consensus.
+    pub ml_dsa65_pk: String,
     pub x25519_pk: String,
     /// 1184 B ML-KEM-768 encapsulation key, hex — F-032 Layer B.
     pub ml_kem_768: String,
@@ -1234,6 +1257,7 @@ fn make_hop(node: &RemoteNode) -> HopInfo {
         public_key: node.public_key.clone(),
         node_type: node.node_type.clone(),
         ed25519_pk: node.ed25519_pk.clone(),
+        ml_dsa65_pk: node.ml_dsa65_pk.clone(),
         x25519_pk: node.x25519_pk.clone(),
         ml_kem_768: node.ml_kem_768.clone(),
         fingerprint: node.fingerprint.clone(),
@@ -1347,6 +1371,7 @@ mod f031_revocation_wiring_tests {
             shared_random: String::new(),
             revocations,
             network_attribution: vec![],
+            merkle_knowledge_root: None,
             signatures: vec![],
         }
     }
@@ -1454,6 +1479,7 @@ mod network_attribution_wiring_tests {
             shared_random: String::new(),
             revocations: vec![],
             network_attribution,
+            merkle_knowledge_root: None,
             signatures: vec![],
         }
     }
@@ -1557,6 +1583,7 @@ mod f032_ml_kem_768_fingerprint_wiring_tests {
             shared_random: String::new(),
             revocations: vec![],
             network_attribution: vec![],
+            merkle_knowledge_root: None,
             signatures: vec![],
         }
     }
@@ -1747,6 +1774,7 @@ mod as_provider_diversity_tests {
             weight: 100,
             online: true,
             ed25519_pk: String::new(),
+            ml_dsa65_pk: String::new(),
             x25519_pk: String::new(),
             ml_kem_768: String::new(),
             fingerprint: fingerprint.to_string(),
@@ -2017,6 +2045,7 @@ mod stake_weighting_tests {
             weight: 100,
             online: true,
             ed25519_pk: String::new(),
+            ml_dsa65_pk: String::new(),
             x25519_pk: String::new(),
             ml_kem_768: String::new(),
             fingerprint: String::new(),

@@ -25,6 +25,13 @@ default = []
 # Enables TrustedAuthoritySet::dev_fixture and ZERO_DEV_DIRAUTH=1 opt-in.
 # Must NEVER be a default feature — F-019.
 dev-fixtures = []
+# Enables the B′ Payments (PAY-001 Rev 2) prototype module tree
+# (src/payments_bprime/). Non-revenue-bearing prototype only — see
+# docs/migration/PAYMENTS_FINAL_ADR.md §17. Must NEVER be a default
+# feature: production payment/settlement implementation is NOT
+# AUTHORIZED, and this feature's absence from `default` is part of how
+# that is enforced at build time, not just at runtime.
+payments_bprime = []
 
 [dependencies]
 argon2 = "0.5"

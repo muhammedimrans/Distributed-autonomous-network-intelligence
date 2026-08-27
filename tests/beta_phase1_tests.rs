@@ -29,6 +29,7 @@ fn make_remote_node(address: &str, weight: u32) -> RemoteNode {
         weight,
         online: true,
         ed25519_pk: String::new(),
+        ml_dsa65_pk: String::new(),
         x25519_pk: String::new(),
         ml_kem_768: String::new(),
         fingerprint: String::new(),

@@ -67,6 +67,17 @@ pub mod mtu;
 pub mod hs_v3;
 pub mod economics;
 pub mod proof_of_relay;
+#[cfg(feature = "payments_bprime")]
+pub mod payments_bprime;
+// ADR 0027 — brings `bprime_bridge::tests` (client/Guard-bridge B′ wire
+// integration tests) into the `--lib` test target, matching
+// `payments_bprime`'s own gating exactly. Previously declared only in
+// `main.rs`, so those tests were unreachable via `cargo test --lib`; every
+// dependency this module has (`directory`, `handshake_codec`, `privacy`,
+// `wire_cell`, `node_install`, `payments_bprime`) is already `pub mod` here,
+// so this is a pure visibility fix, not a new dependency edge.
+#[cfg(feature = "payments_bprime")]
+pub mod bprime_bridge;
 pub mod url_validation;
 pub mod zero_dns;
 pub mod zdil;

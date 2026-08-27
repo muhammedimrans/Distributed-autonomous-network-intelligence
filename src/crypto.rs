@@ -208,6 +208,15 @@ pub fn ed25519_generate_keypair() -> ([u8; 32], [u8; 32]) {
     (sk.verifying_key().to_bytes(), sk.to_bytes())
 }
 
+/// Derives the Ed25519 verifying (public) key deterministically from a
+/// 32-byte seed — standard Ed25519 key generation, not a new primitive.
+/// Used by B′'s per-Guard credential derivation (ADR 0027 §4), mirroring
+/// `descriptor::ml_dsa65_pk_from_seed`'s existing role for ML-DSA-65.
+pub fn ed25519_pk_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    use ed25519_dalek::SigningKey;
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
 /// Sign with an Ed25519 seed. NEW wrapper alongside existing dalek call sites.
 pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     use ed25519_dalek::{Signer, SigningKey};
@@ -225,10 +234,53 @@ pub fn ed25519_verify(verifying_key: &[u8; 32], message: &[u8], signature: &[u8;
 }
 
 /// Dual-signature container: ML-DSA-65 + Ed25519 (architecture §5.3).
+///
+/// `Serialize`/`Deserialize` (manual, below — not derived) exist only for
+/// the B′ payments prototype's durable-persistence use
+/// (`payments_bprime::persistence`, feature-gated) — purely additive, no
+/// change to how this type is signed, verified, or used anywhere else in
+/// the codebase. Manual, not `#[derive(...)]`, because this crate's `serde`
+/// version only implements `Serialize`/`Deserialize` for fixed-size arrays
+/// up to a small bound, well short of `[u8; 64]`; encoding both fields as
+/// hex strings sidesteps that limit without a new dependency and matches
+/// the same convention already used for `payments_bprime::identity::DualPublicKey`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DualSignature {
     pub ml_dsa65: Vec<u8>,
     pub ed25519: [u8; 64],
+}
+
+impl serde::Serialize for DualSignature {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        serializer.serialize_str(&format!("{}.{}", hex(&self.ml_dsa65), hex(&self.ed25519)))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DualSignature {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        fn unhex(s: &str) -> Result<Vec<u8>, String> {
+            if s.len() % 2 != 0 {
+                return Err(format!("odd-length hex string ({} chars)", s.len()));
+            }
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| format!("invalid hex byte at offset {i}: {e}")))
+                .collect()
+        }
+        let s = String::deserialize(deserializer)?;
+        let (ml_hex, ed_hex) = s
+            .split_once('.')
+            .ok_or_else(|| serde::de::Error::custom("DualSignature: expected \"<hex>.<hex>\""))?;
+        let ml_dsa65 = unhex(ml_hex).map_err(serde::de::Error::custom)?;
+        let ed25519_vec = unhex(ed_hex).map_err(serde::de::Error::custom)?;
+        let ed25519: [u8; 64] = ed25519_vec
+            .try_into()
+            .map_err(|v: Vec<u8>| serde::de::Error::custom(format!("ed25519: expected 64 bytes, got {}", v.len())))?;
+        Ok(DualSignature { ml_dsa65, ed25519 })
+    }
 }
 
 /// Produce both ML-DSA-65 and Ed25519 signatures over the same message.

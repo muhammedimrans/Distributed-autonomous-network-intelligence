@@ -752,6 +752,7 @@ mod directory_tests {
             weight: 100,
             online: true,
             ed25519_pk: String::new(),
+            ml_dsa65_pk: String::new(),
             x25519_pk: String::new(),
             ml_kem_768: String::new(),
             // Empty fingerprint/family never trigger a diversity match —
