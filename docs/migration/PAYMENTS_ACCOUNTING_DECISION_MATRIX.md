@@ -31,7 +31,7 @@
 | **C** | Relay pool calculation | **F / D** | **Structure decided:** per-increment rate `α·P`, `α < 1`, enforced at payout. **Value and base undecided** (gross vs. net of fees, refunds, chargebacks, tax) | Finance + Governance |
 | **D** | Voucher batch size | **O** | Weekly batching direction retained; count undecided | Governance |
 | **E** | Voucher expiry | **O** | Epoch-scoped; exact length, grace window undecided. No carry-forward (a balance is a long-lived linkable object) | Governance |
-| **F** | Ticket / increment unit | **O (numeric only)** | **Structure DECIDED:** hybrid time-or-byte increment — hard time threshold OR hard byte threshold, whichever fires first, closes one increment at full value `P`; both caps mandatory; thresholds network-wide constants; byte counter transient, per increment, per Guard-stream. **Numeric denomination (P1), time threshold, and byte threshold (P2) remain undecided** | Governance + Product |
+| **F** | Ticket / increment unit | **O** | 1-hour lease retained. **Increment denomination and interval are P1/P2, undecided.** Byte cap undecided — required so cost per unit is bounded under the `α` cap | Governance + Product |
 | **G** | Ticket redemption semantics | **D** | Committee CAS on nullifier; threshold-signed ticket; Guard verifies locally. Two-phase reserve/commit **SUPERSEDED** — Guard never holds a voucher | — |
 | **H** | Reward-per-unit formula | **D** | **Resolved structurally.** `α·P` per increment at the treasury. Quality factors allocate only; role shares partition only. No formula can exceed the cap | — |
 | **I** | Reputation weighting | **D (negative)** | **Reputation is not a payment input under B′.** Client-reported handshake failures must never influence payout. Retained for selection and admission only | Protocol |
@@ -42,8 +42,8 @@
 | **N** | Refunds / chargebacks | **L** | Undecided and structurally hard. Issued vouchers cannot be clawed back without breaking unlinkability. Needs a policy answer, not a technical one | Legal + Finance |
 | **O** | Fraud / slashing | **O** | Covert DA probing retained. Bond size, slash magnitude, appeal path, probe frequency undecided | Governance |
 | **P** | Duplicate redemption | **D** | Nullifier CAS, first writer wins | — |
-| **Q** | Concurrent redemption | **O (numeric only)** | **Structure DECIDED (P10):** bounded simultaneous streams `C = circuit_count()` — 1 for L1/L2, 3 for L3, source-evidenced from `daemon.rs`/`privacy.rs`, not designed; bounded cumulative unreconciled rebuild streams `R`, reset at the earlier of session end or the P7 epoch boundary; no cross-Guard transfer (P3 binds each increment to one Guard); loss bound `MAX_LOSS = (C+R)×K×P` per reconciliation window; `K`/`R` uniform across privacy levels (a level-dependent value would require disclosing privacy level to the enforcing Guard, a new fingerprint). **Numeric `R` undecided**, gated on S3 + F-7 | Protocol |
-| **R** | Accounting persistence | **I** | **Scope reduced.** Per-Guard balance + payout idempotency log alongside the existing spend registry. Store not chosen. **P8 (now structurally decided) additionally requires a Guard-local pending-increment store** (`PENDING → BATCHED → REDEEMED / QUARANTINED`), distinct from this treasury-side set — see `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` §2c / I-9b | Protocol + Finance |
+| **Q** | Concurrent redemption | **O** | P10. Whether one session may spend to two Guards; spend-registry semantics | Protocol |
+| **R** | Accounting persistence | **I** | **Scope reduced.** Per-Guard balance + payout idempotency log alongside the existing spend registry. Store not chosen | Protocol + Finance |
 | **S** | Accounting replication / consensus | **I** | Constraint unchanged: no central user-payment database, no bespoke consensus. Amended Property 9 permits a contractor payout register. Store not chosen | Protocol |
 | **T** | Restart / recovery | **I** | **Still required, still unanswered.** Crash recovery, snapshot, reconciliation after partition, double-payout prevention across restart | Protocol |
 | **U** | Auditability | **I** | Covert probing retained. Ledger auditability: who verifies payouts, against what, with what proof — undecided | Protocol + Finance |
@@ -83,25 +83,6 @@
 | 10. Payout | Architecture absent | **Idempotency log required** (R, T) |
 
 > **Accounting is SIMPLIFIED, not eliminated.**
-
----
-
-## Interior pool ledger / epoch allocation state — newly named explicitly
-
-Previously implicit inside ADR §7 item 6 ("interior allocation + quality/probe state"). Named as its own state item here because it is the accounting object P6 writes into and I-7 must implement.
-
-| Property | Design |
-|---|---|
-| **Data model** | Per-epoch accumulator: `ρ_interior·α·P` credited as each entry-Guard redemption clears (§ ADR 7); a per-relay probe/receipt evidence table keyed by `(relay_id, epoch_id)` feeding P6's `w_i` computation; a disbursement record once `w_i` is computed at epoch close |
-| **Ownership** | Treasury / DA administrative function (capacity-measurement and rate-application role, §4.1) — never the client, never a single relay |
-| **Lifecycle** | Opens at epoch start; accumulates contributions from entry-Guard redemptions throughout the epoch; probe/receipt evidence collected in parallel; closes at epoch boundary once `w_i` is computable for every relay with sufficient evidence; disburses `ρ_interior·α·P·w_i` per relay; unallocated remainder (`1 − Σw_i`) is **not** carried forward or redistributed (P6, no cross-epoch smoothing) |
-| **Epoch boundary** | Shared anchor with P7 redemption cadence and P10's rebuild-cap reset — same boundary, not a coincidence |
-| **Idempotency** | Disbursement keyed by `(relay_id, epoch_id)`; a replayed disbursement for an already-closed `(relay_id, epoch_id)` pair is a no-op, not a duplicate credit |
-| **Restart behavior** | The accumulator and evidence table must be durable before epoch close is acknowledged; a restart mid-epoch resumes accumulation from last-durable state, never from zero (would under-pay relays already evidenced) and never by re-deriving from redemption logs alone (would lose evidence-table state) |
-| **Failure recovery** | If probe/receipt evidence is incomplete at epoch close for some relays (S6/P6 fail-closed default), those relays receive `w_i = 0` for that epoch — pool remainder is not disbursed, not redistributed, not carried forward |
-| **Reconciliation semantics** | This ledger reconciles against entry-Guard redemptions (inflow) and P6-computed disbursements (outflow); it does **not** reconcile against any client-side or session-side record — no client/session/ticket identity ever enters this ledger, by the same exclusion P6 already establishes |
-
-**This state item requires I-7 (P6 dependency) and is tracked as I-9 in `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` §6.** No source code exists for it; design only, per this master task's Phase 4 scope — implementation remains unauthorized pending the same gates as the rest of B′.
 
 ---
 

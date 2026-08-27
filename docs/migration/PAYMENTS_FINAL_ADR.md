@@ -122,16 +122,9 @@ Decentralization claims remain true and must be reframed as **privacy/trust** cl
 
 **Cross-document consistency.** If the consensus document currently carries both admission data and trust-anchor material under one signature, splitting produces two artifacts that can be paired inconsistently — a stale admin document with a current log root. The trust-anchor signature must cover a hash of the corresponding administrative document, or both must carry a shared monotonic epoch that clients verify. **This must be designed before the split, not discovered during it.**
 
-### 4.4 Code-level status — VERIFIED: MAJOR REFACTOR REQUIRED
+### 4.4 Code-level status — NOT VERIFIED
 
-**The repository audit has now been performed** (`src/dirauth/{mod.rs,trust.rs,consensus.rs,intake.rs,sr.rs,verify.rs}`). Finding:
-
-- `ConsensusDocument` (`consensus.rs`) bundles administrative fields (`relays`, `bandwidth_weights`, `families`, `network_attribution` — populated by `intake.rs::ingest_relay_descriptor`) and the trust-anchor field (`shared_random`, produced by `sr.rs`'s commit-reveal beacon) in **one struct under one `signatures: Vec<SignatureEntry>`**.
-- `verify_consensus`/`verify_consensus_raw` (`verify.rs`) verify that single signature set against **one** `TrustedAuthoritySet` (`trust.rs`) — one k-of-n root key set, loaded from `dirauth_roots.toml`, failing closed if absent. There is no second, independently-scoped key set for trust-anchor material.
-- **Answer to the decisive question:** yes — any DirAuth key in the single `TrustedAuthoritySet` that can sign the administrative content can, by construction, sign the trust-anchor content, because they are the same signature over the same document. No code-level boundary exists between the two function categories today.
-- No slashing, capacity-measurement, guard-set-construction, or payout/rate-application code exists anywhere in source (confirmed by targeted search). A `crate::admission` module exists but implements relay-operator publication admission (a token allowlist gating `NodeAd` publication), not PG-5's DA-administrative guard-set/economic admission — the naming overlap is coincidental, not evidence of the administrative function.
-
-**Conclusion: PG-5 Option B currently requires a major refactor**, not a configuration or key-relabeling change — confirmed, not merely presumed. See §6a of `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` for the minimum separation plan. `PG5_DA_IMPLEMENTATION_STRUCTURE_AUDIT.md`'s procedure is superseded by this direct verification; that document should be marked executed rather than pending.
+**No claim of code-level compatibility is made.** The repository audit determining whether administrative and trust-anchor functions currently share an authority identity, keys, modules, or processes **has not been performed** — no source was accessible. The decisive open question: *can any single Zero-controlled key unilaterally produce a trust-anchor statement?* Until answered, PG-5 Option B is an architectural decision, not an implemented state. See `PG5_DA_IMPLEMENTATION_STRUCTURE_AUDIT.md`.
 
 ---
 
@@ -216,7 +209,6 @@ ServiceEvidence accounting; service-evidence Merkle aggregation; reward-accrual 
 | 4 | Aggregate issuance totals per key epoch | No |
 | 5 | Deferred-revenue / accounting aggregate | No |
 | 6 | Interior allocation + quality/probe state | No |
-| 7 | **Interior pool ledger / epoch allocation state** — accumulates `ρ_interior·α·P` per epoch, disbursed per relay as `w_i` (P6) becomes available at epoch close | **Yes** — newly named explicitly; see `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` §6 (I-9) for the data-model design |
 
 Epoch close becomes a **balance snapshot**, not a computation.
 
@@ -278,22 +270,22 @@ Interior non-forwarding is detected by loop probes, which the Loopix-style archi
 
 ---
 
-## 11. Open protocol decisions — STRUCTURE CLOSED, NUMBERS NOT YET APPROVED
+## 11. Open protocol decisions — NOT YET APPROVED
 
-**No numeric values are invented. Structural (qualitative) decisions below are closed; every numeric parameter they reference remains open and gated as marked.**
+**No values are invented. Blank means undecided.**
 
-| # | Decision | Structural status | Numeric status |
-|---|---|---|---|
-| P1 | Increment denomination | **DECIDED** — single, fixed denomination network-wide (multiple/continuous denominations would recreate the tier-linkability defect at every spend) | OPEN — FINANCE (F-4-adjacent) |
-| P2 | Increment size / interval | **DECIDED** — hybrid: hard time threshold OR hard byte threshold, whichever fires first, closes exactly one increment at full value `P` regardless of trigger; both caps mandatory (neither alone is sufficient — one bounds Guard resource-hold, the other bounds value-per-price); byte counter is transient, per increment, per Guard-stream; thresholds are network-wide constants | OPEN — needs real session duration/volume distributions (testnet-measured) |
-| P3 | Lock / transfer construction and key binding | **DECIDED** — binds to the Guard's existing long-term relay identity key (reuse of the existing dual-sign pattern), with bilateral client+Guard spend authorization; unbound/bearer construction explicitly disqualified as incompatible with non-transferability | — (construction, not a numeric parameter) |
-| P4 | Optimistic acceptance limit | **DECIDED** — small, fixed, per-(client-credential, Guard)-pair optimistic window, locally enforced with no network call, reconciled at batch redemption; sets the double-spend loss bound jointly with P10 | OPEN — `K`, gated on F-7 (Finance loss-budget approval) and S3 (security review) |
-| P5 | Treasury role shares `ρ` | **DECIDED** — `ρ = {ρ_entry, ρ_interior}`, normalized, sums to 1, partitions `α·P` only (never scales it) | OPEN — FINANCE (F-4-adjacent) |
-| P6 | Interior quality-gating function | **DECIDED** — conjunctive combination of independent PoB-style probing and real-signature adjacent-hop bilateral receipts, producing `w_i ∈ [0,1]` with `Σw_i ≤ 1`; `interior_payout_i = ρ_interior·α·P·w_i`; reputation and client-linked signals excluded by construction; fails closed on missing/insufficient evidence; `proof_of_relay.rs`'s existing placeholder-signature path is not reused as-is | OPEN — probe frequency, minimum evidence threshold, normalization parameters; SECURITY REVIEW required |
-| P7 | Redemption batching, cadence, timing decorrelation | **DECIDED** — epoch-aligned primary anchor with bounded randomized jitter; shares its epoch boundary with P10's cumulative-rebuild reset | OPEN — epoch length, jitter window; SECURITY REVIEW (S6) |
-| P8 | Guard-side retention limit (required by amendment 5.10) | **DECIDED** — four-state local lifecycle per accepted increment (PENDING → BATCHED → REDEEMED / QUARANTINED), orthogonal to P4/P10's transient acceptance-rate state; raw signed material deleted immediately on REDEEMED (aggregate `GuardBalanceLedger` balance is the only thing that survives); QUARANTINED (disputed/rejected) material retained only for a bounded window then deleted; an absolute backstop escalates any PENDING/BATCHED record older than `epoch_of_accrual + N_grace` epochs to QUARANTINED, sharing P7's epoch anchor, so retention cannot grow unbounded even under a permanently unreachable treasury; enforceable entirely locally, no synchronous treasury/committee lookup required | OPEN — `N_grace` (retry/dispute-window length); shares its structural class with P9's grace window |
-| P9 | Increment/receipt version migration for unspent increments | **DECIDED** — version is carried by a versioned domain-separation tag embedded directly in the signed message (already present in the prototype as `"zero-bprime-increment-v1"`/`"zero-bprime-receipt-v1"`), not a separate field; because the tag is part of the signed bytes, cross-version replay and downgrade are prevented by construction (an old-tag signature is cryptographically meaningless under new-tag verification, and a Guard that has upgraded never signs under an old tag again); activation is a network-wide, coordinated flag-day at an epoch boundary — never per-Guard, never mid-epoch — coordinated via the same administrative/consensus mechanism already responsible for other network-wide parameter application (PG-5 §4.1); exactly one version is ever active for **new acceptance**; at most one immediately-prior version may remain active **redemption-only** during a bounded grace window (same structural class as P8's `N_grace`); rollback is implemented as a forward migration to a newly-tagged version, never a reversion to an old tag; version migration is kept independent of P1 — a version bump never implicitly changes what `P` is worth | OPEN — grace-window length; the specific network mechanism that formally triggers activation (implementation/governance detail) |
-| P10 | Concurrency semantics | **DECIDED** — simultaneous streams bounded by `C = circuit_count()` (1 for L1/L2, 3 for L3 — source-evidenced from `daemon.rs`/`privacy.rs`, not designed); cumulative unreconciled rebuild streams bounded by `R`, reset at the earlier of session end or the epoch boundary shared with P7; no cross-Guard increment transfer (each increment bound to one Guard by P3); `MAX_LOSS = (C+R)×K×P` per reconciliation window (algebraically `C·K·P + R·K·P`, additive form retained for analytic separability); K and R are **uniform across all privacy levels** — a level-dependent K/R would require either an explicit privacy-level disclosure to the enforcing Guard or unreliable inference, either of which creates a new fingerprint that does not exist today; any exposure asymmetry between L3 and L1/L2 is addressed at pricing/treasury-allocation, not by varying security parameters | OPEN — `R`; SECURITY REVIEW (S3) must review the complete state machine including reset-boundary correctness |
+| # | Decision |
+|---|---|
+| P1 | Increment denomination |
+| P2 | Increment size / interval |
+| P3 | Lock / transfer construction and key binding |
+| P4 | Optimistic acceptance limit (sets the double-spend loss bound; pairs with F-7) |
+| P5 | Treasury role shares `ρ` |
+| P6 | Interior quality-gating function |
+| P7 | Redemption batching, cadence, timing decorrelation |
+| P8 | Guard-side retention limit (required by amendment 5.10) |
+| P9 | Ticket / increment version migration for unspent increments |
+| P10 | Concurrency semantics |
 
 ### Carried forward, still unresolved
 - `tier` field in the ticket — **linkability defect**, not a preference
@@ -365,18 +357,18 @@ Retained and maintained:
 
 ---
 
-## 15. Repository code status — RE-VERIFIED THIS SESSION
+## 15. Repository code status
 
-Source was directly greped/read this session (`src/economics.rs`, `src/proof_of_relay.rs`, `src/accounting.rs`, `src/credentials.rs`, `src/double_spend.rs`, `src/link_handshake.rs`, `src/main.rs`, `src/lib.rs`). Findings below replace the earlier carried-forward, not-re-verified status.
+**No source was accessible during this consolidation.** Findings below are carried from earlier engagement material and are **not re-verified**.
 
-| Module | Status | Evidence | Action |
-|---|---|---|---|
-| `economics.rs` | Fully unwired — **zero external callers found anywhere in `src/`** | `grep economics::` outside the file itself: no results | Do not delete; do not wire into B′ |
-| `proof_of_relay.rs` | Fully unwired — **zero external callers**; placeholder signing (`sign_dummy`/`verify_dummy`) confirmed present | `grep proof_of_relay::` outside the file: no results; `sign_dummy`/`verify_dummy` present at lines 83/121 | Do not delete; not the B′ payment proof; must not be reused as-is for P6 (placeholder signatures, not real) |
-| `accounting.rs` | **Live and actively wired** — called from `daemon.rs`, `node_loop.rs`, `main.rs`, `hs_listener.rs`, `operational_monitor.rs`, `node_ops.rs`, `alpha_validation.rs`, `forwarder.rs` | Direct call-site grep, 15+ call sites | Do not delete; implements the pre-B′ self-reported/capacity-based model, not B′'s ledger; do not wire into B′ as-is |
-| `credentials.rs` / `double_spend.rs` / `link_handshake.rs` | **Internally connected to each other** (`link_handshake.rs` imports both `credentials::` and `double_spend::DoubleSpendRegistry`) **but disconnected from the live daemon path** — no caller in `daemon.rs`, `node_loop.rs`, or `main.rs` | Direct call-site grep | Evaluate for primitive reuse only (e.g. blind-issuance / nullifier patterns); do not activate as the B′ payment path |
+| Module | Status | Action |
+|---|---|---|
+| `economics.rs` | Older, unwired economics component | Do not delete; do not wire into B′ |
+| `proof_of_relay.rs` | Unwired; measures a relay-to-relay property, not Guard-served-ticket attribution | Do not delete; not the B′ payment proof |
+| `accounting.rs` | Live, but does not represent the final B′ architecture | Do not delete; not the B′ ledger |
+| Credentials / double-spend / link-handshake | Older Architecture-A style components | Evaluate for primitive reuse only |
 
-**The DA implementation split (§4.4) has now been verified directly — see the updated §4.4** above; it is no longer a separate pending action.
+**The DA implementation split must be verified separately before any code-level claim is made** (§4.4).
 
 ---
 

@@ -46,7 +46,7 @@ Client pays **only** the entry Guard. Per-hop client payment is rejected.
 
 DA operators must not hold issuance-federation or redemption-committee roles.
 
-**Code-level compatibility has now been verified — confirms major refactor required.** `ConsensusDocument` bundles administrative fields (relay listings, bandwidth weights, families, network attribution) and the trust-anchor field (shared-random beacon output) under one `signatures` list, checked against one `TrustedAuthoritySet`. Any key authorized to sign the administrative content is, today, the same key authorized to sign the trust-anchor content — no code-level boundary exists. See `PAYMENTS_FINAL_ADR.md` §4.4 and `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` §6a for the verified finding and the minimum separation plan.
+**Code-level compatibility is NOT verified.** The audit has not been performed.
 
 ---
 
@@ -83,7 +83,7 @@ The characterization depends heavily on the principal-vs-marketplace model, whic
 | 5 | Restart/recovery for the settlement register | No |
 | 6 | DA implementation structure audit | No |
 | 7 | S1–S6 security review | No — blocks production |
-| 8 | P1–P10 protocol decisions | No — **structural form of all of P1–P10 now DECIDED** (P8 retention lifecycle and P9 version migration closed most recently); all numeric values remain open regardless of structural status |
+| 8 | P1–P10 protocol decisions | No |
 
 ---
 

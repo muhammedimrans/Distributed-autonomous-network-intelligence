@@ -67,7 +67,7 @@ The Payments programme was previously blocked on **service attribution**: no way
 | Restart/recovery for the settlement register | Implementation | No |
 | DA implementation structure audit | Implementation | No |
 | S1–S6 security review | Security | No — blocks production |
-| P1–P10 protocol decisions | Protocol | No — structural form of all of P1–P10 now decided (P8 retention lifecycle and P9 version migration closed most recently); all numeric values remain open |
+| P1–P10 protocol decisions | Protocol | No |
 
 ---
 
