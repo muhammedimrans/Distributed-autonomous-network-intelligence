@@ -930,3 +930,123 @@ Going forward, this file should be updated alongside each commit/push in
 this line of work, per explicit user instruction — not left for another
 multi-week gap. Treat this section as the catch-up baseline; append new
 dated entries below it rather than editing it.
+
+---
+
+## 2026-08-28 — PG-5 dev/test Administrative-DA + Trust-Anchor harness implemented
+
+Follow-on to the PG-5 governance decision package above (classification
+**B — implementation can start with explicit dev-test placeholders**).
+Builds the smallest runnable dev/test PG-5 Option B network: real
+Administrative DA + Trust Anchor services, with the load-bearing security
+property — trust anchor independently re-derives and byte-compares before
+signing — actually implemented and tested (previously only designed).
+
+**NOT production PG-5.** Every headcount/threshold is `DEV_TEST_ONLY`;
+production values remain governance-gated exactly as this document's PG-5
+entries above already record. No `spec/` change, no ADR, no wire-format
+addition beyond reusing two already-specified shapes verbatim (see below).
+
+### What was built
+
+- **`src/dirauth/dev_admin_da.rs`** (new) — 5 admin-DA identities
+  (`ADMIN_DA_COUNT_DEV_TEST_ONLY=5`, `ADMIN_K_DEV_TEST_ONLY=3` = `floor(n/2)+1`,
+  ADR 0005's formula reused unchanged), domain-separated dev key derivation
+  (`zero-pg5-dev-admin-da-v1`), `DevAdminDaState::submit_descriptor()` with
+  freshness/replay rejection and DEV_TEST_ONLY per-fingerprint + global
+  rate limits (checked before signature verification, deliberately), and
+  `produce_vote()`. 11 tests.
+- **`src/dirauth/dev_trust_anchor.rs`** (new) — 5 trust-anchor identities
+  (`TRUST_ANCHOR_COUNT_DEV_TEST_ONLY=5`, `TRUST_K_DEV_TEST_ONLY=3`),
+  independently domain-separated dev keys (`zero-pg5-dev-trust-anchor-v1`
+  — distinctness proven by test, not just asserted). `validate_candidate()`
+  implements the full pre-sign contract: verifies every admin vote
+  signature against a roster, rebuilds `AggregateContext` **only from the
+  trust anchor's own held chain state** (never from the candidate/caller —
+  this is what makes "cannot reduce ADMIN_K" structurally true, not just
+  policy), re-runs `aggregate()` on the original vote set, and
+  byte-for-byte JCS-compares the result against the candidate — refusing
+  to sign (`AggregationMismatch`) on any tamper, proven directly by test.
+  `ValidatedConsensusBody` is a newtype with a private field; `sign()`
+  accepts only that type — the trust-anchor-cannot-sign-a-raw-candidate
+  property is enforced by the type system, not convention. 16 tests.
+- **`src/dirauth/dev_pg5_service.rs`** (new) — the network-facing layer:
+  - `AdminDaSubmissionServer` — real `POST /submit` HTTP endpoint per
+    admin DA, reusing the existing `RelayDescriptor` JSON shape verbatim
+    (no new wire format).
+  - `start_publication_server` — real `GET /api/v1/consensus` HTTP
+    endpoint, byte-identical URL/response shape to `dev_consensus_service.rs`,
+    serving an already trust-anchor-signed document (never builds or signs
+    one itself).
+  - The admin-DA→trust-anchor vote handoff and inter-trust-anchor signing
+    coordination are deliberately **not** put on any wire — no such
+    protocol exists in `spec/`, so `run_pg5_round()` (test-only
+    orchestration) performs both as in-process calls, per CLAUDE.md rule 1.
+  - 19 tests: publication/submission endpoint behavior (items 27–30),
+    real end-to-end client verification through the **unmodified**
+    `DirectoryClient::fetch_nodes() → verify_consensus_raw() →
+    fresh_consensus_hash()` path using a `dirauth_roots.toml` built from
+    the harness's own trust-anchor roster — not `TrustedAuthoritySet::dev_fixture()`
+    (item 31), tamper rejection (item 32), admin/trust-anchor roster
+    non-overlap (item 33), threshold fail-closed behavior (items 34–35),
+    DHT-cannot-become-authoritative structural check (item 36), round
+    determinism for replay detection (item 37), and a direct proof that a
+    malicious candidate builder cannot smuggle a lowered `ADMIN_K` past a
+    trust anchor whose held state says otherwise (item 38) — plus a full
+    5-of-5 end-to-end scenario and six failure-mode variations (1/2/3
+    admin DAs offline, 1/2/3 trust anchors offline), each asserting the
+    correct threshold behavior.
+- **`src/dirauth/consensus.rs`** — added `AggregateContext.previous_revocations:
+  Vec<String>`, folded into the revocation set union in `aggregate()` —
+  closes the "silent un-revocation" gap identified in this document's
+  governance decision package (a revocation no longer vanishes just
+  because no admin DA re-votes it in a later period). No un-revocation
+  mechanism is introduced; that remains open and governance-gated.
+  4 pre-existing tests updated for the new field; all still pass unchanged.
+
+### Explicitly NOT done (per this task's own constraints, matching this
+### document's existing PG-5 entries)
+
+- No production-readiness claim; no production authority keys deployed;
+  no unresolved governance decision (headcounts, transparency-log scope,
+  key custody) implemented as final policy.
+- No installation/operator document written yet.
+- B′, V3 WireCell/handshake, DHT semantics, hidden services: untouched
+  (verified via `git diff --stat` — only `consensus.rs`/`mod.rs` modified,
+  three new files added).
+- Transparency logging: not implemented, not faked — the trust anchor's
+  `validate_candidate` has an explicit `policy` extension point (step 19)
+  documented as the boundary where a real transparency-log check would
+  attach, deliberately left as always-accept in the dev harness.
+- Randomness: reuses `sr.rs`'s existing commit/reveal primitives
+  unchanged (item 22 test) — no new beacon.
+
+### Validation run this session
+
+- `cargo check --lib` and `--features dev-fixtures`: both clean.
+- `cargo test --lib`: 596 passed pre-existing baseline / 648 passed with
+  this task's additions (52 new: 11 + 16 + 19 in the three new modules,
+  plus updated `consensus.rs` tests) — **one pre-existing failure**,
+  `transport::tests::test_obfs_v3_entropy_guarantee`, confirmed via
+  `git stash` to fail identically on the pre-task baseline — unrelated to
+  this work, not a regression.
+- `cargo test --lib --features dev-fixtures`: 648 passed, same one
+  pre-existing unrelated failure.
+- `cargo clippy --lib` and `--features dev-fixtures`: no errors.
+- `dirauth::dev_pg5_service` module (the one touching the process-wide
+  `LIVE_TIP`/`LIVE_FRESHNESS` singletons) re-run 3× to confirm no flake
+  from shared test state, guarded with the same reset-at-boundaries
+  convention `directory.rs`'s own singleton tests established.
+
+### What is still pending / not started (from here)
+
+- Real multi-process bring-up of the 10-role dev topology (this session's
+  topology is one Tokio runtime standing up real sockets for each role,
+  not 10 separate OS processes) — sufficient to prove the wire contracts
+  and the security property, not a deployment rehearsal.
+- The operator-facing installation/runbook document (explicitly deferred
+  per this task's own constraint).
+- Every governance value this document's PG-5 entries already list as
+  OPEN or DEFAULT-RECOMMENDATION-ONLY remains exactly that — nothing in
+  this session's code changes or resolves a governance question, by
+  design.
