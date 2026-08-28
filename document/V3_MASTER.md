@@ -765,3 +765,168 @@ One thing checked and confirmed sound: the `None`-dir_pubkey failure path (`daem
 
 **Required close-out:** its own ADR before implementation starts, resolving: how DirAuths independently observe and agree on a relay's first-seen date (and whether/how that's schema-represented in the consensus document); confirmation that the exclusion-gate shape (not a weight factor) is correct before any code is written. Not decided or implemented here.  
 **Not this finding:** F-023 (stake weighting — genuinely plumbing-scoped, formula and thresholds fully specified, no new trust-model question); F-055 (stake's unverified-self-report gap — a related but distinct shape, since stake_weight's arithmetic can safely proceed over an unverified value without itself creating a new exploitable bypass, unlike probation where an unverified age claim directly defeats the mechanism).
+
+---
+
+## Session summary — 2026-08-14 through 2026-08-28
+
+This file went untouched for two weeks while work continued on branch
+`claude/zero-protocol-v3-audit-8kxac9`. Nothing above this line was
+re-verified or edited — appended per this repo's own append-only
+convention. This section is a catch-up index, not a replacement for the
+individual PR/commit history or the full reports it summarizes (all still
+live under `docs/migration/` and `document/decisions/`).
+
+### B′ payments — implemented and shipped
+
+- **B′ selected and implemented** as Zero Protocol's payments architecture:
+  non-transferable, per-Guard, self-derived client credentials (root secret
+  + Guard fingerprint → HKDF → `DualKeyPair::derive_guard_scoped`), no
+  issuer, no blind-signature step. `src/payments_bprime/*`,
+  `src/bprime_bridge.rs`.
+- **ADR 0027** (`document/decisions/0027-bprime-increment-closure-wire-messages.md`)
+  — `BPRIME_INCREMENT_CLOSE`/`BPRIME_INCREMENT_ACK` wire messages
+  (`WirePacketType` 0x10/0x11), full client↔Guard increment-closure
+  protocol, encode/decode in `wire_cell.rs`, test vectors in
+  `spec/vectors/`.
+- Guard-side (`node_loop.rs`) and client-side (`bprime_bridge.rs`, `daemon.rs`)
+  wiring complete: increment observation/acceptance, health-monitor/P10
+  circuit-rebuild integration, `FileDurableStore` persistence, redemption/
+  epoch-tick integration, crash-consistency (`persistence.rs`/`recovery.rs`
+  with intent records, write-boundary regression tests).
+- **Governance decisions recorded, not yet legally cleared:**
+  `docs/migration/PAYMENTS_FINAL_ADR.md` (Rev 2), `PAYMENTS_FINAL_ARCHITECTURE_DECISION.md`
+  — B′ selected pending legal/finance approval; PG-5 Option B adopted for
+  DirAuth governance (administrative/trust-anchor split); commercial model
+  = Zero as principal VPN service provider. **Primary legal gate L1**
+  (service-credit vs. regulated stored-value characterization) is the one
+  blocker that reverses B′ if it fails — **not resolved, counsel
+  confirmation required.**
+- **Status line, current and accurate as of this session** (also recorded
+  in `docs/migration/PAYMENTS_FINAL_ADR.md` and
+  `PAYMENTS_GOVERNANCE_DECISION_BRIEF.md`):
+  Payments architecture/design: **finished**. Payments prototype:
+  **finished**. Payments live integration validation: **pending**.
+  Production Payments: **still gated by legal/finance/security/PG-5.**
+
+### Legacy payment code — retired (governance), then deleted (code)
+
+Full audit trail: `docs/migration/FINAL_LEGACY_CODE_RETIREMENT_AUDIT.md`,
+`SRC_DEAD_CODE_AND_REMOVAL_CATALOG.md` (flagged unreliable — do not trust),
+`document/decisions/0015-*.md` §6, `document/decisions/0017-*.md` §4.
+
+- **Retired and deleted from source** (governance-approved, then code
+  removed): `src/credentials.rs` (blind-RSA anonymous credentials),
+  `src/double_spend.rs`, `src/link_handshake.rs` (pre-V3 handshake,
+  superseded by `handshake_engine.rs`/`handshake_runtime.rs`),
+  `src/economics.rs` (50/50 revenue split — superseded by
+  `payments_bprime::treasury::RoleShares`; its sublinear reward curve
+  conflicted with a frozen B′ anti-Sybil rule, "no volume-proportional
+  subsidy, ever"), `src/proof_of_relay.rs` **implementation** (its
+  `sign_dummy`/`verify_dummy` were never real signatures).
+- **Concept retained**, code deleted: the adjacent-relay bilateral
+  min-reconciliation receipt model (`proof_of_relay.rs`'s design, not its
+  code) — canonical home is now `docs/migration/PAYMENTS_FINAL_ADR.md` §14,
+  the only existing design for interior Mix/Exit compensation (a problem
+  B′ itself doesn't address). Any future implementation must use real
+  signatures (`crypto::dual_sign`/`ed25519_sign`), never the deleted
+  dummy scheme.
+- **`src/accounting.rs` explicitly retained, unaffected** — active
+  production bandwidth/contribution tracking, unrelated to the retired
+  reward-model code or to B′'s ledger.
+- Two dedicated test files + their vector fixtures deleted alongside
+  (`tests/phase7_anonymous_credentials_*`, `tests/phase9_economics_accounting_*`) —
+  no independent regression coverage lost (B′ has its own
+  `BilateralReceipt`/`reconcile_receipts` coverage in
+  `payments_bprime::quality`).
+- Commits: `257cc7d` (governance docs), `e3cc483` (code deletion).
+
+### Authoritative node / DirAuth dependency — audited, then fixed
+
+Full report: `docs/migration/V3_AUTHORITATIVE_NODE_DIRAUTH_DEPENDENCY_AUDIT.md`.
+
+- **Verdict: production V3 requires authoritative consensus — DHT cannot
+  replace it.** Every V3 handshake call site (client, and Guard/Mix/Exit
+  alike via the shared `node_loop.rs` receive path) fails closed on an
+  empty `live_consensus_tip`, regardless of `--directory=dht` mode. DHT
+  supplies relay *discovery* only — no consensus-shaped record type
+  exists in it at all.
+- **Gap found and fixed this session:** the cached consensus tip was
+  validated at fetch time but never re-checked for expiry on read.
+  **Fixed** (commit `f9724d4`): new `dirauth::observation::ConsensusFreshness`
+  cache `(period, hash, valid_until_unix)`, written atomically alongside
+  the existing tip on every successful fetch, reusing the document's own
+  already-computed `valid_until + MAX_CLOCK_SKEW_SECS` boundary (no new
+  duration invented). New single authoritative helper
+  `dirauth::fresh_consensus_hash(now_unix)` now gates all three V3
+  handshake call sites (`daemon.rs` ×2 client-side, `node_loop.rs`
+  relay-side). 12 new tests, full validation matrix green (one
+  pre-existing, unrelated `transport.rs` entropy-test failure, unchanged).
+- `dev_consensus_service.rs` reconfirmed development-only (compile-feature
+  + runtime-env double-gated, absent from production binaries).
+
+### PG-5 (DirAuth administrative/trust-anchor split) — designed, not built
+
+Full reports: this session's "PG-5 Implementation Size Analysis" and
+"PG-5 Administrative DA ↔ Trust-Anchor Contract" turns (not yet written to
+a standalone `docs/migration/` file — summarized here; re-run/re-request
+if the full text is needed and not found elsewhere).
+
+- **Headline finding:** `src/dirauth/` is a verification-and-schema
+  library, not a monolithic authority to split. No DirAuth-producing code
+  path (`aggregate()`, `ConsensusVote` construction, production consensus
+  signing) has any production caller anywhere in this repository. PG-5 is
+  "build the authority from reusable primitives," not "split an existing
+  service."
+- **Contract defined (read-only, not implemented):** administrative DA
+  produces `relays[]`/`network_attribution[]`/`revocations[]`/`params{}`/
+  commit-reveal-carrying votes; trust-anchor's core new obligation is to
+  **independently re-run `aggregate()` on the received vote set and refuse
+  to sign on any mismatch** — the one security mechanism this whole split
+  depends on, currently unimplemented anywhere, including in
+  `dev_consensus_service.rs` (which signs a document it built directly,
+  not one it re-derived).
+- **No wire/schema change required** — `ConsensusDocument`/`ConsensusVote`
+  already sufficient. `ADMIN_K`/`TRUST_K` already separable via existing
+  `AggregateContext.k`/`TrustedAuthoritySet.k` fields, just not yet
+  assigned values.
+- **Open governance questions, unresolved by any existing document:**
+  `ADMIN_K` value, `TRUST_K` value/cardinality, which "transparency log"
+  concept PG-5 means (ADR-0023's `merkle_knowledge_root` vs. ADR 0006 Part
+  B's public consensus history — F-020 above, still open), a
+  revocation-consistency rule (no-silent-un-revocation, unspecified
+  anywhere), relay-submission replay/rate-limit policy.
+- **Classification: B — specific governance questions remain**, not a
+  reopened architecture and not yet implementation-ready.
+
+### What is still pending / not started
+
+- **L1 legal characterization of B′'s increment** — the one blocker that
+  reverses the payments architecture decision if it fails. Not this
+  project's to resolve in code.
+- **PG-5 governance values** (`ADMIN_K`, `TRUST_K`, transparency-log scope,
+  revocation-consistency rule, relay-submission policy) — listed above.
+- **PG-5 actual implementation** (administrative DA service, trust-anchor
+  service, relay→DirAuth submission channel) — none exist; explicitly not
+  built this session (read-only design only, per each task's own
+  instruction).
+- **Consensus-fetch.rs** (ADR 0008 in-network `CONSENSUS_REQ`/`RESP`) —
+  still dead code, mid-flight per an Accepted ADR, not legacy; not
+  finished, not removed.
+- **F-020** (public transparency log, ADR 0006 Part B) — still open, now
+  additionally entangled with the PG-5 transparency-log naming ambiguity
+  above.
+- **F-021/F-022** (bandwidth-measurement fraud-resistance) — still open,
+  directly inherited by PG-5's "administrative capacity measurement"
+  function with no new mitigation proposed this session.
+- Everything else already tracked as Open above this line in this
+  document (F-001, F-002, F-003, F-008/F-008a, F-009/F-015, F-014/F-014a,
+  F-017, F-020–F-028, F-031 remainder, F-035, F-036(b), F-037, F-039, F-052,
+  F-054's sweep, F-056) — **not touched, not re-verified, this session**.
+
+### Housekeeping note for future sessions
+
+Going forward, this file should be updated alongside each commit/push in
+this line of work, per explicit user instruction — not left for another
+multi-week gap. Treat this section as the catch-up baseline; append new
+dated entries below it rather than editing it.
