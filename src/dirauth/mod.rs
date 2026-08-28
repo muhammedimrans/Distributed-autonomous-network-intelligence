@@ -19,6 +19,8 @@ pub mod dev_admin_da;
 #[cfg(feature = "dev-fixtures")]
 pub mod dev_pg5_config;
 #[cfg(feature = "dev-fixtures")]
+pub mod dev_pg5_process;
+#[cfg(feature = "dev-fixtures")]
 pub mod dev_pg5_service;
 #[cfg(feature = "dev-fixtures")]
 pub mod dev_trust_anchor;

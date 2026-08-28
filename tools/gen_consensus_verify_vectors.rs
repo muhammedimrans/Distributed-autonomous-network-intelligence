@@ -92,6 +92,15 @@ fn unsigned_body(period: u64, prev: &str) -> ConsensusDocument {
         bandwidth_weights: BTreeMap::from([("Wgg".into(), 1u64)]),
         shared_random: SHARED_RANDOM_PLACEHOLDER.into(),
         revocations: vec![],
+        // Pre-existing gap unrelated to this session's PG-5 work: ADR
+        // 0010/0023 added these two fields after this tool's fixture was
+        // written; both already default via `#[serde(default, ...)]` on
+        // the struct, so `vec![]`/`None` introduces no new semantics —
+        // fixed here only because it otherwise blocks `cargo test
+        // --features dev-fixtures` from building at all (this bin is
+        // `required-features = ["dev-fixtures"]`).
+        network_attribution: vec![],
+        merkle_knowledge_root: None,
         signatures: vec![],
     }
 }

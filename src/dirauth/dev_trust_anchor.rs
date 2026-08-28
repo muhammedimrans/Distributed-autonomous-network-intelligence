@@ -93,6 +93,20 @@ impl DevTrustAnchorIdentity {
     /// why that matters).
     pub fn dev_fixture(i: u8) -> Self {
         let (ml_dsa65_seed, ed25519_seed) = dev_trust_anchor_seeds(i);
+        Self::from_seeds(format!("trust-anchor-0{i}"), ml_dsa65_seed, ed25519_seed)
+    }
+
+    /// Build an identity from EXPLICIT seed material rather than deriving
+    /// it from a fixture index — used by [`super::dev_pg5_process`]'s
+    /// CLI/process layer so a running process's identity comes from its
+    /// own loaded key file, never silently from `dev_fixture(i)`.
+    /// `dev_fixture` above is just this constructor applied to the
+    /// fixed, public, index-derived seeds — no duplicated derivation.
+    pub fn from_seeds(
+        key_id: String,
+        ml_dsa65_seed: [u8; MLDSA65_SEED_LEN],
+        ed25519_seed: [u8; 32],
+    ) -> Self {
         let ml_dsa65_pk = {
             use ml_dsa::Keypair;
             ml_dsa65_signing_key_from_seed(&ml_dsa65_seed)
@@ -106,7 +120,7 @@ impl DevTrustAnchorIdentity {
             SigningKey::from_bytes(&ed25519_seed).verifying_key().to_bytes()
         };
         Self {
-            key_id: format!("trust-anchor-0{i}"),
+            key_id,
             ml_dsa65_seed,
             ed25519_seed,
             ml_dsa65_pk,

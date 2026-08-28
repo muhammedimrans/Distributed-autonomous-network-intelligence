@@ -105,6 +105,21 @@ impl DevAdminDaIdentity {
     /// keys ever changing (see `dev_pg5_service.rs`'s scale-up tests).
     pub fn dev_fixture(i: u8) -> Self {
         let (ml_dsa65_seed, ed25519_seed) = dev_admin_da_seeds(i);
+        Self::from_seeds(format!("admin-da-0{i}"), ml_dsa65_seed, ed25519_seed)
+    }
+
+    /// Build an identity from EXPLICIT seed material rather than deriving
+    /// it from a fixture index — the loading primitive
+    /// [`super::dev_pg5_process`]'s CLI/process layer uses so a running
+    /// process's identity comes from its own loaded key file, never
+    /// silently from `dev_fixture(i)`. `dev_fixture` above is just this
+    /// constructor applied to the fixed, public, index-derived seeds —
+    /// no duplicated key-derivation logic.
+    pub fn from_seeds(
+        key_id: String,
+        ml_dsa65_seed: [u8; MLDSA65_SEED_LEN],
+        ed25519_seed: [u8; 32],
+    ) -> Self {
         let ml_dsa65_pk = {
             use ml_dsa::Keypair;
             ml_dsa65_signing_key_from_seed(&ml_dsa65_seed)
@@ -118,7 +133,7 @@ impl DevAdminDaIdentity {
             SigningKey::from_bytes(&ed25519_seed).verifying_key().to_bytes()
         };
         Self {
-            key_id: format!("admin-da-0{i}"),
+            key_id,
             ml_dsa65_seed,
             ed25519_seed,
             ml_dsa65_pk,

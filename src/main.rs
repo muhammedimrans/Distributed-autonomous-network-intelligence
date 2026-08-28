@@ -239,6 +239,187 @@ async fn main() {
             }
         }
 
+        Some("admin-da") => {
+            #[cfg(feature = "dev-fixtures")]
+            {
+                match args.get(2).map(String::as_str) {
+                    Some("keygen") => {
+                        let out = args.windows(2).find(|w| w[0] == "--out").map(|w| std::path::PathBuf::from(&w[1]));
+                        let key_id = args.windows(2).find(|w| w[0] == "--key-id").map(|w| w[1].clone());
+                        let index: Option<u8> = args
+                            .windows(2)
+                            .find(|w| w[0] == "--index")
+                            .and_then(|w| w[1].parse().ok());
+                        match (out, key_id) {
+                            (Some(out), Some(key_id)) => {
+                                if let Err(e) =
+                                    dirauth::dev_pg5_process::keygen(dirauth::dev_pg5_process::ROLE_ADMIN_DA, key_id, index, &out)
+                                {
+                                    eprintln!("[admin-da keygen] {e}");
+                                    std::process::exit(1);
+                                }
+                                println!("wrote DEV_TEST_ONLY admin-DA key material to {}", out.display());
+                            }
+                            _ => {
+                                eprintln!("Usage: zero admin-da keygen --out <path> --key-id <id> [--index N]");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Some("start") => {
+                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let Some(config_path) = config_path else {
+                            eprintln!("Usage: zero admin-da start --config <path>");
+                            std::process::exit(1);
+                        };
+                        let config = match dirauth::dev_pg5_process::AdminDaConfig::load(&config_path) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[admin-da] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        let handle = match dirauth::dev_pg5_process::run_admin_da_process(config).await {
+                            Ok(h) => h,
+                            Err(e) => {
+                                eprintln!("[admin-da] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        let _ = tokio::signal::ctrl_c().await;
+                        eprintln!("[admin-da] shutdown requested");
+                        handle.abort();
+                    }
+                    _ => {
+                        eprintln!("Usage: zero admin-da <keygen|start> ...");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(feature = "dev-fixtures"))]
+            {
+                eprintln!(
+                    "admin-da requires a build with --features dev-fixtures \
+                     (development/testnet only — never available in a production build)"
+                );
+                std::process::exit(1);
+            }
+        }
+
+        Some("trust-anchor") => {
+            #[cfg(feature = "dev-fixtures")]
+            {
+                match args.get(2).map(String::as_str) {
+                    Some("keygen") => {
+                        let out = args.windows(2).find(|w| w[0] == "--out").map(|w| std::path::PathBuf::from(&w[1]));
+                        let key_id = args.windows(2).find(|w| w[0] == "--key-id").map(|w| w[1].clone());
+                        let index: Option<u8> = args
+                            .windows(2)
+                            .find(|w| w[0] == "--index")
+                            .and_then(|w| w[1].parse().ok());
+                        match (out, key_id) {
+                            (Some(out), Some(key_id)) => {
+                                if let Err(e) = dirauth::dev_pg5_process::keygen(
+                                    dirauth::dev_pg5_process::ROLE_TRUST_ANCHOR,
+                                    key_id,
+                                    index,
+                                    &out,
+                                ) {
+                                    eprintln!("[trust-anchor keygen] {e}");
+                                    std::process::exit(1);
+                                }
+                                println!("wrote DEV_TEST_ONLY trust-anchor key material to {}", out.display());
+                            }
+                            _ => {
+                                eprintln!("Usage: zero trust-anchor keygen --out <path> --key-id <id> [--index N]");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Some("run-once") => {
+                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let Some(config_path) = config_path else {
+                            eprintln!("Usage: zero trust-anchor run-once --config <path>");
+                            std::process::exit(1);
+                        };
+                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let period = now_unix / 3600;
+                        match dirauth::dev_pg5_process::run_trust_anchor_once(config, period, now_unix).await {
+                            Ok((addr, doc, handle)) => {
+                                println!(
+                                    "[trust-anchor] DEV_TEST_ONLY — published period={} relays={} on {addr}",
+                                    doc.period,
+                                    doc.relays.len()
+                                );
+                                tokio::select! {
+                                    _ = handle => {}
+                                    _ = tokio::signal::ctrl_c() => {
+                                        eprintln!("[trust-anchor] shutdown requested");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Some("start") => {
+                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let interval_secs: u64 = args
+                            .windows(2)
+                            .find(|w| w[0] == "--interval-secs")
+                            .and_then(|w| w[1].parse().ok())
+                            .unwrap_or(10);
+                        let Some(config_path) = config_path else {
+                            eprintln!("Usage: zero trust-anchor start --config <path> [--interval-secs N]");
+                            std::process::exit(1);
+                        };
+                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        tokio::select! {
+                            r = dirauth::dev_pg5_process::run_trust_anchor_process(config, interval_secs) => {
+                                if let Err(e) = r {
+                                    eprintln!("[trust-anchor] {e}");
+                                    std::process::exit(1);
+                                }
+                            }
+                            _ = tokio::signal::ctrl_c() => {
+                                eprintln!("[trust-anchor] shutdown requested");
+                            }
+                        }
+                    }
+                    _ => {
+                        eprintln!("Usage: zero trust-anchor <keygen|run-once|start> ...");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(feature = "dev-fixtures"))]
+            {
+                eprintln!(
+                    "trust-anchor requires a build with --features dev-fixtures \
+                     (development/testnet only — never available in a production build)"
+                );
+                std::process::exit(1);
+            }
+        }
+
         Some("client") => {
             let level = parse_level(args.get(2).map(String::as_str).unwrap_or("2"));
             client::run_client_with_directory(&level.as_u8().to_string(), &dir_url).await;
