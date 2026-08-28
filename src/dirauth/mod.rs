@@ -10,6 +10,17 @@ pub mod trust;
 pub mod verify;
 pub mod vote;
 
+/// PG-5 dev/test administrative-DA and trust-anchor harness — see each
+/// module's own doc comment. NOT production PG-5; production headcounts,
+/// key custody, and rate-limit policy remain governance-gated (see
+/// `document/V3_MASTER.md`'s PG-5 governance-decision-package entries).
+#[cfg(feature = "dev-fixtures")]
+pub mod dev_admin_da;
+#[cfg(feature = "dev-fixtures")]
+pub mod dev_pg5_service;
+#[cfg(feature = "dev-fixtures")]
+pub mod dev_trust_anchor;
+
 pub use consensus::{
     aggregate, AggregateContext, AggregateError, ConsensusDocument, PARAM_DEFAULTS,
 };

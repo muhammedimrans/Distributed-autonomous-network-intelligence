@@ -59,6 +59,16 @@ pub struct AggregateContext {
     pub trusted_voters: BTreeSet<String>,
     /// Commits from period `P` votes targeting this Aggregate's period (`P+1`).
     pub prior_period_commits: BTreeMap<String, SrCommit>,
+    /// PG-5 dev/provisional revocation carry-forward (see
+    /// `document/V3_MASTER.md`'s PG-5 governance-decision-package entry):
+    /// the previous period's consensus `revocations`, folded into this
+    /// period's union so a revocation does not silently vanish merely
+    /// because no admin DA re-voted it. This is the smallest rule that
+    /// closes the "silent un-revocation" gap without inventing an
+    /// un-revocation mechanism — there is still no way to remove an entry
+    /// once carried forward, by design; that remains a separate, open,
+    /// governance-gated question. Empty for genesis / no prior document.
+    pub previous_revocations: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,8 +480,12 @@ pub fn aggregate(
     }
     let families: Vec<Vec<String>> = fam_seen.into_iter().collect();
 
-    // --- revocations set union ---
-    let mut rev: BTreeSet<String> = BTreeSet::new();
+    // --- revocations set union, PG-5 dev/provisional carry-forward ---
+    // Seed with the previous period's revocations (ctx.previous_revocations)
+    // BEFORE folding in this period's votes, so an entry no admin DA
+    // re-votes this period is not silently dropped. See
+    // AggregateContext::previous_revocations' doc comment.
+    let mut rev: BTreeSet<String> = ctx.previous_revocations.iter().cloned().collect();
     for v in &votes {
         for r in &v.revocations {
             rev.insert(r.clone());
@@ -588,6 +602,7 @@ mod tests {
             previous_shared_random: None,
             trusted_voters: BTreeSet::new(),
             prior_period_commits: BTreeMap::new(),
+            previous_revocations: Vec::new(),
         };
         let got = aggregate(&votes, &ctx).unwrap_or_else(|e| panic!("{id}: aggregate: {e}"));
         let exp = &case["expected"];
@@ -669,6 +684,7 @@ mod tests {
                     previous_shared_random: None,
                     trusted_voters: BTreeSet::new(),
                     prior_period_commits: BTreeMap::new(),
+                    previous_revocations: Vec::new(),
                 },
             )
             .unwrap()
@@ -756,6 +772,7 @@ mod tests {
             previous_shared_random: None,
             trusted_voters: BTreeSet::new(),
             prior_period_commits: BTreeMap::new(),
+            previous_revocations: Vec::new(),
         };
         let original: Vec<ConsensusVote> = case["votes"]
             .as_array()
@@ -864,6 +881,7 @@ mod tests {
             previous_shared_random: None,
             trusted_voters: BTreeSet::new(),
             prior_period_commits: BTreeMap::new(),
+            previous_revocations: Vec::new(),
         };
         let got = aggregate(&votes, &ctx).unwrap_or_else(|e| panic!("{id}: aggregate: {e}"));
 
