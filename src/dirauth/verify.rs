@@ -185,7 +185,12 @@ fn count_dual_valid_authorities(
 }
 
 /// Parse `YYYY-MM-DDTHH:MM:SSZ` only (ADR 0005 / §2.3 format).
-fn parse_rfc3339_z(s: &str) -> Result<u64, String> {
+///
+/// `pub(crate)` (not private) so `directory.rs` can reuse this exact parser
+/// when computing a fetched consensus's authorized expiry for
+/// `dirauth::observation::live_consensus_freshness` — the read-time
+/// freshness fix must not duplicate or reimplement RFC3339 parsing.
+pub(crate) fn parse_rfc3339_z(s: &str) -> Result<u64, String> {
     if !s.ends_with('Z') || s.len() != 20 {
         return Err(format!("expected YYYY-MM-DDTHH:MM:SSZ, got {s}"));
     }

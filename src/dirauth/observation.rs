@@ -68,6 +68,62 @@ pub fn live_consensus_tip() -> ConsensusTip {
     LIVE_TIP.get_or_init(new_consensus_tip).clone()
 }
 
+/// `(period, hash, valid_until_unix)` — companion to [`ConsensusTip`],
+/// adding the fetched document's own authorized expiry so read-time
+/// consumers (the V3 handshake gates) can enforce freshness without
+/// re-deriving or widening the window `verify_consensus` step 6 already
+/// established at fetch time. `valid_until_unix` is that step's own
+/// `until.saturating_add(MAX_CLOCK_SKEW_SECS)` boundary, computed once by
+/// the fetch caller (`directory.rs::fetch_nodes`) and stored verbatim —
+/// never a newly invented duration. Written atomically with the plain
+/// `(period, hash)` `ConsensusTip` on every successful fetch, and only on
+/// that path, so a rejected replacement (malformed, bad signature,
+/// rollback, equivocation) never touches either cache — the existing
+/// verify-then-write control flow already guarantees this "all or
+/// nothing" property; this type participates in it rather than adding a
+/// second one.
+pub type ConsensusFreshness = std::sync::Arc<std::sync::RwLock<Option<(u64, [u8; 32], u64)>>>;
+
+/// A genuinely fresh, independent freshness cell — mirrors
+/// [`new_consensus_tip`] for callers/tests that want isolation from the
+/// process-wide singleton.
+pub fn new_consensus_freshness() -> ConsensusFreshness {
+    std::sync::Arc::new(std::sync::RwLock::new(None))
+}
+
+static LIVE_FRESHNESS: std::sync::OnceLock<ConsensusFreshness> = std::sync::OnceLock::new();
+
+/// Process-wide singleton, same shape/lifecycle as [`live_consensus_tip`].
+pub fn live_consensus_freshness() -> ConsensusFreshness {
+    LIVE_FRESHNESS.get_or_init(new_consensus_freshness).clone()
+}
+
+/// The single authoritative "is there a currently-valid consensus hash to
+/// bind a V3 handshake transcript to" check. Every V3 handshake call site
+/// — client (`daemon.rs`) and relay (`node_loop.rs`), all three relay
+/// roles alike — MUST read through this instead of `live_consensus_tip()`
+/// directly. Fails closed (`None`) both when no consensus has ever been
+/// fetched (`live_consensus_freshness()` empty — identical to the prior
+/// behavior) and now also when the held one has passed its own authorized
+/// validity window (`now_unix > valid_until_unix`) — CLAUDE.md "never
+/// downgrade silently": an expired tip must stop being usable, not keep
+/// being trusted merely because no newer document has arrived yet.
+///
+/// `now_unix` is injected (not read internally), matching
+/// `verify_consensus`'s own convention, so callers and tests can supply a
+/// deterministic clock instead of this function reading wall-clock time
+/// itself.
+pub fn fresh_consensus_hash(now_unix: u64) -> Option<[u8; 32]> {
+    let freshness = live_consensus_freshness();
+    let guard = freshness.read().ok()?;
+    let (_period, hash, valid_until_unix) = (*guard)?;
+    if now_unix <= valid_until_unix {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
 /// Bounded per-period hash set. Oldest periods are dropped when over capacity.
 #[derive(Debug, Default, Clone)]
 pub struct ObservedConsensusHashes {
@@ -218,5 +274,125 @@ mod tests {
             .observe(0, [1u8; 32], ObservationSource::Test)
             .is_ok());
         assert!(s.is_empty());
+    }
+}
+
+/// Consensus freshness fix — `fresh_consensus_hash()` unit tests.
+///
+/// These are the "TASK 10" items that exercise the shared authoritative
+/// helper directly, covering both the client (`daemon.rs`) and relay
+/// (`node_loop.rs`) call sites at once, since neither adds any expiry
+/// logic of its own — both now just call this function. Items 5-8 (fetch/
+/// replacement semantics: malformed, invalid signature, rollback,
+/// equivocation) are covered separately in `directory.rs`'s
+/// `consensus_hash_singleton_tests` (dev-fixtures gated — they need a
+/// real signed document and a real HTTP responder); items 1-4, 9, 10, 12
+/// live here since they only need the freshness cache itself. Item 11
+/// (B′ Guard identity) is covered by the existing, unmodified
+/// `bprime_bridge::tests::test_6_guard_id_from_hop_requires_both_keys` —
+/// `guard_id_from_hop` reads `HopInfo` fields only and has no dependency
+/// on this cache, so it needed no new test, only confirmation it still
+/// passes unchanged (see the validation run).
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+
+    /// Guards the process-wide `LIVE_FRESHNESS` singleton the same way
+    /// `directory.rs`'s `LIVE_TIP_TEST_LOCK` guards `LIVE_TIP` — added now,
+    /// per this codebase's established precedent for any shared singleton
+    /// touched by tests, rather than discovered later as a flaky-test bug.
+    static FRESHNESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn set_freshness(period: u64, hash: [u8; 32], valid_until_unix: u64) {
+        let freshness = live_consensus_freshness();
+        let mut g = freshness.write().unwrap();
+        *g = Some((period, hash, valid_until_unix));
+    }
+
+    fn clear_freshness() {
+        let freshness = live_consensus_freshness();
+        let mut g = freshness.write().unwrap();
+        *g = None;
+    }
+
+    /// TASK 10 item 1 — no consensus → fail closed.
+    #[test]
+    fn no_consensus_fails_closed() {
+        let _guard = FRESHNESS_TEST_LOCK.lock().unwrap();
+        clear_freshness();
+        assert_eq!(fresh_consensus_hash(1_000_000), None);
+    }
+
+    /// TASK 10 item 2 — valid, unexpired consensus → accepted.
+    #[test]
+    fn valid_unexpired_consensus_is_accepted() {
+        let _guard = FRESHNESS_TEST_LOCK.lock().unwrap();
+        let hash = [0x11u8; 32];
+        set_freshness(500, hash, 2_000_000);
+        assert_eq!(fresh_consensus_hash(1_000_000), Some(hash));
+        clear_freshness();
+    }
+
+    /// TASK 10 item 3 — expired consensus → fail closed, one second past
+    /// its own authorized boundary (already includes MAX_CLOCK_SKEW_SECS,
+    /// folded in once by the writer — this function must not apply skew a
+    /// second time).
+    #[test]
+    fn expired_consensus_fails_closed() {
+        let _guard = FRESHNESS_TEST_LOCK.lock().unwrap();
+        let hash = [0x22u8; 32];
+        set_freshness(500, hash, 1_000_000);
+        assert_eq!(fresh_consensus_hash(1_000_001), None);
+        clear_freshness();
+    }
+
+    /// `now == valid_until_unix` is still inside the window (inclusive
+    /// boundary) — the exact edge the read-time check must get right.
+    #[test]
+    fn boundary_now_equal_to_valid_until_is_still_accepted() {
+        let _guard = FRESHNESS_TEST_LOCK.lock().unwrap();
+        let hash = [0x33u8; 32];
+        set_freshness(500, hash, 1_000_000);
+        assert_eq!(fresh_consensus_hash(1_000_000), Some(hash));
+        clear_freshness();
+    }
+
+    /// TASK 10 item 4 — old but still-valid consensus + authority
+    /// temporarily unavailable → continue. No write happens between these
+    /// reads (simulating an unreachable authority — nothing re-fetches);
+    /// repeated reads must keep succeeding, unchanged, until expiry.
+    /// Matches TASK 4's required principle verbatim: "VALID OLD TIP MAY BE
+    /// USED UNTIL ITS EXISTING AUTHORIZED VALIDITY WINDOW EXPIRES."
+    #[test]
+    fn old_but_still_valid_consensus_continues_across_simulated_authority_outage() {
+        let _guard = FRESHNESS_TEST_LOCK.lock().unwrap();
+        let hash = [0x44u8; 32];
+        set_freshness(500, hash, 5_000_000);
+        assert_eq!(fresh_consensus_hash(1_000_000), Some(hash));
+        assert_eq!(fresh_consensus_hash(2_000_000), Some(hash));
+        assert_eq!(fresh_consensus_hash(4_999_999), Some(hash));
+        assert_eq!(
+            fresh_consensus_hash(5_000_001),
+            None,
+            "must NOT extend validity merely because the network stayed offline \
+             through the boundary — fail closed the instant the authorized \
+             window is actually crossed"
+        );
+        clear_freshness();
+    }
+
+    /// TASK 10 item 12 — restart with no persistent cache → requires a
+    /// fresh authority fetch. A newly constructed `ConsensusFreshness`
+    /// (standing in for "process just restarted") starts empty regardless
+    /// of what the shared singleton holds, proving there is no hidden
+    /// durable backing store a restart could accidentally inherit from.
+    #[test]
+    fn restart_with_no_persistent_cache_requires_a_fresh_fetch() {
+        let fresh = new_consensus_freshness();
+        assert!(
+            fresh.read().unwrap().is_none(),
+            "a freshly constructed freshness cell must start empty — there is \
+             no disk-backed persistence in this codebase for it to inherit from"
+        );
     }
 }

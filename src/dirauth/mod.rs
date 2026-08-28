@@ -15,7 +15,8 @@ pub use consensus::{
 };
 pub use intake::{ingest_relay_descriptor, IntakeError};
 pub use observation::{
-    live_consensus_tip, new_consensus_tip, EquivocationDetected, ObservationSource,
+    fresh_consensus_hash, live_consensus_freshness, live_consensus_tip, new_consensus_freshness,
+    new_consensus_tip, ConsensusFreshness, EquivocationDetected, ObservationSource,
     ObservedConsensusHashes, ConsensusTip,
 };
 pub use sr::{
