@@ -1552,12 +1552,21 @@ pub async fn run_node_typed_with_monitor(
             if let Ok(cell) = crate::wire_cell::WireCell::parse(&buf[..len]) {
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Create {
                     // Runtime-2 (relay mirror fix): bind the transcript to a
-                    // verified, non-zero consensus hash only. No zero/default
-                    // substitution — if this relay's own consensus_tip is not
-                    // yet populated, fail closed exactly like any other V3
-                    // handshake error (spec §9.7): emit no response, do not
-                    // downgrade, do not establish a session.
-                    let Some(consensus_hash) = consensus_tip.read().ok().and_then(|g| *g).map(|(_, h)| h) else {
+                    // verified, non-zero, UNEXPIRED consensus hash only. No
+                    // zero/default substitution — if this relay's own
+                    // consensus is not yet populated OR has passed its own
+                    // authorized validity window, fail closed exactly like
+                    // any other V3 handshake error (spec §9.7): emit no
+                    // response, do not downgrade, do not establish a
+                    // session. Consensus freshness fix: fresh_consensus_hash()
+                    // is the single authoritative freshness-checked read —
+                    // shared with the client-side gate in daemon.rs — reused
+                    // here rather than re-deriving expiry logic.
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let Some(consensus_hash) = crate::dirauth::fresh_consensus_hash(now_unix) else {
                         crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
                         continue;
                     };

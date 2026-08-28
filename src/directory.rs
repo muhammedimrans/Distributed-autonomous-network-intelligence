@@ -482,6 +482,28 @@ impl DirectoryClient {
                         if let Ok(mut tip) = self.tip.write() {
                             *tip = Some((doc.period, out));
                         }
+                        // Consensus freshness fix: store this document's own
+                        // authorized expiry alongside the tip, using the
+                        // exact same boundary verify_consensus step 6 just
+                        // checked (`valid_until` + MAX_CLOCK_SKEW_SECS) —
+                        // never a newly invented duration. Written only on
+                        // this same successful-fetch path as `tip`, so a
+                        // rejected replacement (malformed, bad signature,
+                        // rollback) never touches it either. A parse
+                        // failure here cannot happen for a document that
+                        // just passed verify_consensus_raw (which parses
+                        // this same field via the same helper); skip the
+                        // write rather than panic if it somehow did — no
+                        // panics on consensus-derived input, per CLAUDE.md.
+                        if let Ok(valid_until_unix) =
+                            crate::dirauth::verify::parse_rfc3339_z(&doc.valid_until)
+                        {
+                            let latest_unix =
+                                valid_until_unix.saturating_add(crate::dirauth::MAX_CLOCK_SKEW_SECS);
+                            if let Ok(mut fresh) = crate::dirauth::live_consensus_freshness().write() {
+                                *fresh = Some((doc.period, out, latest_unix));
+                            }
+                        }
                         if let Ok(mut obs) = self.observations.lock() {
                             if let Err(e) = obs.observe(
                                 doc.period,
@@ -1927,6 +1949,13 @@ mod consensus_hash_singleton_tests {
             shared_random: String::new(),
             revocations: vec![],
             network_attribution: vec![],
+            // Pre-existing gap unrelated to this task's freshness fix: ADR
+            // 0023 added this field after this fixture was written; fixed
+            // here only because it otherwise blocks this whole dev-fixtures
+            // test module (including this task's new tests) from
+            // compiling. `None` is the field's own already-established
+            // default (`#[serde(default)]`) — no new semantics introduced.
+            merkle_knowledge_root: None,
             signatures: vec![],
         };
         let msg = doc.canonical_bytes().expect("canonical_bytes");
@@ -2025,6 +2054,314 @@ mod consensus_hash_singleton_tests {
              merely that both clients compile against the same type"
         );
 
+        std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
+    }
+
+    /// Same signing pattern as `signed_bootstrap_document()`, generalized to
+    /// an explicit `period` so the rollback test (item 7 below) can produce
+    /// a second, independently valid k=3-signed document at a period that
+    /// is NOT later than the first one — the only way to legitimately
+    /// exercise `PeriodRollback` rather than a signature/parse failure.
+    /// Duplicates ~15 lines of the existing fixture rather than changing
+    /// that fixture's signature, per this task's "do not modify unrelated
+    /// tests" instruction.
+    fn signed_document_at_period(period: u64) -> crate::dirauth::ConsensusDocument {
+        use crate::descriptor::{ALG_ED25519, ALG_ML_DSA65, SignatureEntry};
+        let (valid_from, valid_until) = crate::dirauth::consensus::validity_window(period);
+        let mut doc = crate::dirauth::ConsensusDocument {
+            doc_type: "zero-consensus".to_string(),
+            schema: 3,
+            protocol_versions: vec!["3.0".to_string()],
+            min_client_version: "3.0.0".to_string(),
+            period,
+            valid_from,
+            valid_until,
+            prev_hash: String::new(),
+            params: Default::default(),
+            relays: vec![],
+            families: vec![],
+            bandwidth_weights: Default::default(),
+            shared_random: String::new(),
+            revocations: vec![],
+            network_attribution: vec![],
+            // Pre-existing gap unrelated to this task's freshness fix: ADR
+            // 0023 added this field after this fixture was written; fixed
+            // here only because it otherwise blocks this whole dev-fixtures
+            // test module (including this task's new tests) from
+            // compiling. `None` is the field's own already-established
+            // default (`#[serde(default)]`) — no new semantics introduced.
+            merkle_knowledge_root: None,
+            signatures: vec![],
+        };
+        let msg = doc.canonical_bytes().expect("canonical_bytes");
+        for i in 1u8..=3 {
+            let (ml_seed, ed_seed) = crate::dirauth::trust::fixture_seeds(i);
+            let dual = crate::crypto::dual_sign(&ml_seed, &ed_seed, &msg).expect("dual_sign");
+            doc.signatures.push(SignatureEntry {
+                alg: ALG_ML_DSA65.to_string(),
+                key_id: format!("da-0{i}"),
+                sig: hex::encode(&dual.ml_dsa65),
+            });
+            doc.signatures.push(SignatureEntry {
+                alg: ALG_ED25519.to_string(),
+                key_id: format!("da-0{i}"),
+                sig: hex::encode(dual.ed25519),
+            });
+        }
+        doc
+    }
+
+    /// Serve `body` as a single `200 OK` response on a fresh local port,
+    /// once, then the listener drops. Returns the base URL to point a
+    /// `DirectoryClient` at.
+    async fn spawn_once(body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut conn, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = conn.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+                let _ = conn.write_all(&body).await;
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Read the live freshness cache directly — same pattern as
+    /// `DirectoryClient::consensus_hash()`, but for `(period, hash,
+    /// valid_until_unix)` rather than just `(period, hash)`, since
+    /// `DirectoryClient` has no accessor for it (nothing in production
+    /// code needs one — only `fresh_consensus_hash()` reads it).
+    fn live_freshness_snapshot() -> Option<(u64, [u8; 32], u64)> {
+        crate::dirauth::live_consensus_freshness()
+            .read()
+            .ok()
+            .and_then(|g| *g)
+    }
+
+    /// Reset the shared `LIVE_TIP`/`LIVE_FRESHNESS` singletons to a clean
+    /// bootstrap (`None`) state. Every test below that performs a real,
+    /// expected-to-succeed `fetch_nodes()` call needs `current_period==0`
+    /// (bootstrapping — the jump/rollback cap is skipped, per
+    /// `verify_consensus`'s own step 4) so its own real, wall-clock-hour-
+    /// locked document is accepted regardless of what an earlier test in
+    /// this same process run left behind — periods only ever increase, and
+    /// two tests constructed within the same real hour cannot both be
+    /// "later" than each other. Called under `LIVE_TIP_TEST_LOCK`, at both
+    /// the start (isolate this test from any predecessor) and the end
+    /// (isolate the pre-existing `two_separately_constructed_clients_...`
+    /// test — and any test that runs after this one — in turn), so this
+    /// file's four new fetch-semantics tests can coexist with each other
+    /// and with that unmodified pre-existing test in any execution order.
+    fn reset_shared_consensus_state() {
+        if let Ok(mut t) = crate::dirauth::live_consensus_tip().write() {
+            *t = None;
+        }
+        if let Ok(mut f) = crate::dirauth::live_consensus_freshness().write() {
+            *f = None;
+        }
+    }
+
+    /// TASK 10 item 5 — failed re-fetch while an old tip is still valid
+    /// must retain the old tip AND its freshness entry, not clear either.
+    #[tokio::test]
+    async fn failed_refetch_retains_old_tip_and_freshness() {
+        let _env_guard = ENV_MUTEX.lock().unwrap();
+        let _tip_guard = LIVE_TIP_TEST_LOCK.lock().unwrap();
+        std::env::set_var(crate::dirauth::DEV_DIRAUTH_ENV, "1");
+        reset_shared_consensus_state();
+
+        let doc = signed_bootstrap_document();
+        let body = serde_json::to_vec(&doc).expect("serialize");
+        let base_url = spawn_once(body).await;
+        let client = DirectoryClient::new(&base_url);
+        assert!(client.fetch_nodes().await.is_ok(), "first fetch must succeed");
+
+        let good_hash = client.consensus_hash();
+        let good_freshness = live_freshness_snapshot();
+        assert!(good_hash.is_some(), "precondition: a real tip is now held");
+        assert!(good_freshness.is_some(), "precondition: a real freshness entry is now held");
+
+        // Second fetch: nothing listening on this port — Unreachable.
+        let unreachable = DirectoryClient::new("http://127.0.0.1:1");
+        let second = unreachable.fetch_nodes().await;
+        assert!(
+            matches!(second, Err(DirectoryFetchError::Unreachable(_))),
+            "expected Unreachable, got {second:?}"
+        );
+
+        assert_eq!(
+            client.consensus_hash(),
+            good_hash,
+            "tip must be unchanged after an unrelated client's failed fetch"
+        );
+        assert_eq!(
+            live_freshness_snapshot(),
+            good_freshness,
+            "freshness entry must be unchanged after an unrelated client's failed fetch"
+        );
+
+        reset_shared_consensus_state();
+        std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
+    }
+
+    /// TASK 10 item 6 — an invalid replacement (tampered signature) must be
+    /// rejected and must NOT overwrite the valid old tip/freshness.
+    #[tokio::test]
+    async fn invalid_replacement_is_rejected_old_tip_retained() {
+        let _env_guard = ENV_MUTEX.lock().unwrap();
+        let _tip_guard = LIVE_TIP_TEST_LOCK.lock().unwrap();
+        std::env::set_var(crate::dirauth::DEV_DIRAUTH_ENV, "1");
+        reset_shared_consensus_state();
+
+        let doc = signed_bootstrap_document();
+        let body = serde_json::to_vec(&doc).expect("serialize");
+        let base_url = spawn_once(body).await;
+        let client = DirectoryClient::new(&base_url);
+        assert!(client.fetch_nodes().await.is_ok(), "first fetch must succeed");
+        let good_hash = client.consensus_hash();
+        let good_freshness = live_freshness_snapshot();
+
+        // Same client (continuity state intact), a second document with one
+        // signature byte flipped — must fail InsufficientThreshold/
+        // signature verification, never partially apply.
+        let mut tampered = signed_document_at_period(doc.period + 1);
+        let sig_hex = &mut tampered.signatures[0].sig;
+        let mut raw = hex::decode(&sig_hex).unwrap();
+        raw[0] ^= 0x01;
+        *sig_hex = hex::encode(raw);
+        let tampered_body = serde_json::to_vec(&tampered).expect("serialize");
+        let base_url_2 = spawn_once(tampered_body).await;
+        let client_2 = DirectoryClient::new(&base_url_2);
+        // Route client_2 through the same continuity state as `client` by
+        // reading via the shared singleton instead — but fetch_nodes()
+        // needs its own trusted/base_url; the shared LIVE_TIP is what we
+        // assert on, which is what matters here (same singleton `client`
+        // wrote to above).
+        let second = client_2.fetch_nodes().await;
+        assert!(
+            matches!(second, Err(DirectoryFetchError::Rejected(_))),
+            "expected Rejected (signature/threshold failure), got {second:?}"
+        );
+
+        assert_eq!(
+            client.consensus_hash(),
+            good_hash,
+            "tip must retain the first, valid document after a rejected replacement"
+        );
+        assert_eq!(
+            live_freshness_snapshot(),
+            good_freshness,
+            "freshness entry must retain the first, valid document's expiry after a \
+             rejected replacement"
+        );
+
+        reset_shared_consensus_state();
+        std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
+    }
+
+    /// TASK 10 item 7 — a period-rollback replacement must be rejected and
+    /// must NOT overwrite the valid old tip/freshness.
+    #[tokio::test]
+    async fn rollback_replacement_is_rejected_old_tip_retained() {
+        let _env_guard = ENV_MUTEX.lock().unwrap();
+        let _tip_guard = LIVE_TIP_TEST_LOCK.lock().unwrap();
+        std::env::set_var(crate::dirauth::DEV_DIRAUTH_ENV, "1");
+        reset_shared_consensus_state();
+
+        let doc = signed_bootstrap_document();
+        let body = serde_json::to_vec(&doc).expect("serialize");
+        let base_url = spawn_once(body).await;
+        let client = DirectoryClient::new(&base_url);
+        assert!(client.fetch_nodes().await.is_ok(), "first fetch must succeed");
+        let good_hash = client.consensus_hash();
+        let good_freshness = live_freshness_snapshot();
+
+        // A genuinely, fully valid k=3 signature — but at the SAME period
+        // as the one just accepted, which is a rollback (period must be
+        // strictly greater than the currently-held one).
+        let rollback_doc = signed_document_at_period(doc.period);
+        let rollback_body = serde_json::to_vec(&rollback_doc).expect("serialize");
+        let base_url_2 = spawn_once(rollback_body).await;
+        let client_2 = DirectoryClient::new(&base_url_2);
+        let second = client_2.fetch_nodes().await;
+        assert!(
+            matches!(
+                second,
+                Err(DirectoryFetchError::Rejected(crate::dirauth::ConsensusVerifyError::PeriodRollback { .. }))
+            ),
+            "expected PeriodRollback, got {second:?}"
+        );
+
+        assert_eq!(
+            client.consensus_hash(),
+            good_hash,
+            "tip must retain the first document after a rejected rollback"
+        );
+        assert_eq!(
+            live_freshness_snapshot(),
+            good_freshness,
+            "freshness entry must retain the first document's expiry after a rejected rollback"
+        );
+
+        reset_shared_consensus_state();
+        std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
+    }
+
+    /// TASK 10 item 8 — conflicting documents for the same period
+    /// (equivocation) must still be rejected exactly as before this fix;
+    /// this task did not touch `dirauth/observation.rs`'s equivocation
+    /// logic, only added the freshness write alongside the existing tip
+    /// write, so this is a non-regression check, not new behavior.
+    #[tokio::test]
+    async fn conflicting_documents_still_trigger_equivocation() {
+        let _env_guard = ENV_MUTEX.lock().unwrap();
+        let _tip_guard = LIVE_TIP_TEST_LOCK.lock().unwrap();
+        std::env::set_var(crate::dirauth::DEV_DIRAUTH_ENV, "1");
+        reset_shared_consensus_state();
+
+        // Must be a real, current period — an arbitrary/far-future one
+        // would be rejected by ValidityWindow before verify ever reaches
+        // the equivocation check, which only runs on the success path.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let period = now / 3600;
+        let doc = signed_document_at_period(period);
+        let body = serde_json::to_vec(&doc).expect("serialize");
+        let base_url = spawn_once(body).await;
+        let client = DirectoryClient::new(&base_url);
+
+        // Inject a different, peer-advertised hash for the SAME period
+        // this fetch is about to accept — the pre-existing ADR 0006
+        // equivocation cross-check, unmodified by this task.
+        let conflicting_hash = [0xEEu8; 32];
+        client
+            .observe_keepalive(doc.period, conflicting_hash)
+            .expect("first observation for a fresh period must succeed");
+
+        let result = client.fetch_nodes().await;
+        assert!(
+            matches!(result, Err(DirectoryFetchError::Equivocation(_))),
+            "expected Equivocation, got {result:?}"
+        );
+
+        // This test's own document's (period, hash) was written to the
+        // shared tip/freshness singletons before the equivocation check
+        // ran (a pre-existing quirk this task did not change — see the
+        // freshness-write comment in fetch_nodes) — reset so a later test
+        // (including the pre-existing, unmodified
+        // two_separately_constructed_clients_share_the_tip_after_one_fetches)
+        // isn't affected by it.
+        reset_shared_consensus_state();
         std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
     }
 }

@@ -4169,25 +4169,34 @@ async fn build_one_circuit(
             let epoch = 0u16;
             let network_id = 1u32;
             // Runtime-2: bind the transcript to the same verified consensus
-            // state the relay reads (node_loop.rs's `consensus_tip.read()`),
-            // never a placeholder. Fail closed if no verified consensus has
-            // been fetched yet — no zero/default substitution, no silent
-            // fallback to a classical handshake for this hop.
+            // state the relay reads (node_loop.rs's freshness-checked
+            // read), never a placeholder. Fail closed if no verified,
+            // unexpired consensus is held — no zero/default substitution,
+            // no silent fallback to a classical handshake for this hop.
+            // Consensus freshness fix: fresh_consensus_hash() enforces the
+            // document's own authorized validity window on every read, not
+            // just at fetch time — see dirauth/observation.rs.
             let consensus_hash = match v3_consensus_hash {
                 Some(h) => h,
-                None => match crate::dirauth::live_consensus_tip().read().ok().and_then(|g| *g) {
-                    Some((_period, hash)) => {
-                        v3_consensus_hash = Some(hash);
-                        hash
+                None => {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match crate::dirauth::fresh_consensus_hash(now_unix) {
+                        Some(hash) => {
+                            v3_consensus_hash = Some(hash);
+                            hash
+                        }
+                        None => {
+                            return Err(format!(
+                                "V3 handshake fail-closed for hop {} ({}): no verified, unexpired consensus available (live_consensus_tip is empty or its validity window has passed) — refusing to bind transcript to a placeholder hash",
+                                i + 1,
+                                hop_addr
+                            ));
+                        }
                     }
-                    None => {
-                        return Err(format!(
-                            "V3 handshake fail-closed for hop {} ({}): no verified consensus available (live_consensus_tip is empty) — refusing to bind transcript to a placeholder hash",
-                            i + 1,
-                            hop_addr
-                        ));
-                    }
-                },
+                }
             };
 
             eprintln!(
@@ -4541,19 +4550,26 @@ pub async fn build_one_circuit_v3(
     let mut guard_v3_cid = [0u8; 8];
 
     // Runtime-2: bind every hop's transcript to the same verified consensus
-    // state the relay reads (node_loop.rs's `consensus_tip.read()`), fetched
+    // state the relay reads (node_loop.rs's freshness-checked read), fetched
     // once so all hops in this circuit share one network-state snapshot.
-    // Fail closed if no verified consensus has been fetched yet — no
-    // zero/default substitution, no silent fallback.
-    let consensus_hash: [u8; 32] =
-        match crate::dirauth::live_consensus_tip().read().ok().and_then(|g| *g) {
-            Some((_period, hash)) => hash,
+    // Fail closed if no verified, unexpired consensus is held — no
+    // zero/default substitution, no silent fallback. Consensus freshness
+    // fix: fresh_consensus_hash() enforces the document's own authorized
+    // validity window on every read, not just at fetch time.
+    let consensus_hash: [u8; 32] = {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match crate::dirauth::fresh_consensus_hash(now_unix) {
+            Some(hash) => hash,
             None => {
                 return Err(
-                    "V3 handshake fail-closed: no verified consensus available (live_consensus_tip is empty) — refusing to bind transcript to a placeholder hash".to_string(),
+                    "V3 handshake fail-closed: no verified, unexpired consensus available (live_consensus_tip is empty or its validity window has passed) — refusing to bind transcript to a placeholder hash".to_string(),
                 );
             }
-        };
+        }
+    };
 
     let stun_external: Option<std::net::SocketAddr> = if needs_stun {
         let hop_addrs: Vec<std::net::SocketAddr> = path
