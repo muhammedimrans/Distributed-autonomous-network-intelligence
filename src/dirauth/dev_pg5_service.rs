@@ -30,13 +30,14 @@
 
 #![cfg(feature = "dev-fixtures")]
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::descriptor::RelayDescriptor;
 use crate::dirauth::consensus::ConsensusDocument;
-use crate::dirauth::dev_admin_da::DevAdminDaState;
+use crate::dirauth::dev_admin_da::{save_admin_durable_state, DevAdminDaState};
 
 // ---------------------------------------------------------------------------
 // Section 5 — dev relay-submission endpoint (admin-DA side)
@@ -64,7 +65,11 @@ async fn respond(
 /// Minimal, deliberately non-pipelined single-request read — matches the
 /// same minimal HTTP handling already used by `dev_consensus_service.rs`'s
 /// `handle_conn`. Not a general-purpose HTTP server.
-async fn handle_submit_conn(mut conn: tokio::net::TcpStream, state: Arc<Mutex<DevAdminDaState>>) {
+async fn handle_submit_conn(
+    mut conn: tokio::net::TcpStream,
+    state: Arc<Mutex<DevAdminDaState>>,
+    state_dir: Option<PathBuf>,
+) {
     let mut buf = vec![0u8; 65536];
     let n = match conn.read(&mut buf).await {
         Ok(n) if n > 0 => n,
@@ -92,7 +97,20 @@ async fn handle_submit_conn(mut conn: tokio::net::TcpStream, state: Arc<Mutex<De
         .as_secs();
     let result = {
         let mut s = state.lock().expect("admin-DA state mutex poisoned");
-        s.submit_descriptor(&desc, now_unix)
+        let result = s.submit_descriptor(&desc, now_unix);
+        // Persist synchronously, still under the lock, so there is no
+        // window where a submission is acknowledged 200 OK but a crash
+        // immediately after loses it — see `dev_pg5_process.rs`'s
+        // persistence module docs (item 1/2 of this task).
+        if result.is_ok() {
+            if let Some(dir) = &state_dir {
+                let durable = s.durable_state();
+                if let Err(e) = save_admin_durable_state(dir, &durable) {
+                    eprintln!("[admin-da] WARNING: failed to persist durable state to {}: {e}", dir.display());
+                }
+            }
+        }
+        result
     };
     match result {
         Ok(()) => {
@@ -117,9 +135,15 @@ impl AdminDaSubmissionServer {
     /// Binds `bind`, spawns the accept loop, and returns immediately with
     /// the real bound address (so `:0` ephemeral-port callers, e.g.
     /// tests, learn the actual port) and a handle to stop the server.
+    /// `state_dir`, when `Some`, is where every successfully accepted
+    /// submission's durable state (see [`crate::dirauth::dev_admin_da::DevAdminDaDurableState`])
+    /// is synchronously persisted before the 200 OK response is sent —
+    /// `None` (existing test call sites) keeps the prior in-memory-only
+    /// behavior unchanged.
     pub async fn start(
         bind: &str,
         state: Arc<Mutex<DevAdminDaState>>,
+        state_dir: Option<PathBuf>,
     ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
@@ -128,7 +152,8 @@ impl AdminDaSubmissionServer {
                 match listener.accept().await {
                     Ok((conn, _)) => {
                         let st = state.clone();
-                        tokio::spawn(handle_submit_conn(conn, st));
+                        let dir = state_dir.clone();
+                        tokio::spawn(handle_submit_conn(conn, st, dir));
                     }
                     Err(_) => break,
                 }
@@ -168,9 +193,10 @@ pub async fn submit_descriptor_over_http(
 // Section 11 — dev consensus-publication endpoint (trust-anchor side)
 // ---------------------------------------------------------------------------
 
-async fn handle_consensus_conn(mut conn: tokio::net::TcpStream, body: Arc<Vec<u8>>) {
+async fn handle_consensus_conn(mut conn: tokio::net::TcpStream, state: Arc<PublicationState>) {
     let mut buf = [0u8; 1024];
     let _ = conn.read(&mut buf).await;
+    let body = state.current_bytes();
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
@@ -179,32 +205,134 @@ async fn handle_consensus_conn(mut conn: tokio::net::TcpStream, body: Arc<Vec<u8
     let _ = conn.write_all(&body).await;
 }
 
+/// Why [`PublicationState::update`] refused to replace the currently
+/// served consensus — every variant is a REFUSAL, never a partial or
+/// silent replacement (task §6/§8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicationUpdateError {
+    /// `candidate.signatures` was empty — this function's one structural
+    /// invariant: only ever serve a document that has actually been
+    /// signed (by [`super::dev_trust_anchor::sign`] or an equivalent
+    /// multi-process merge), never a raw candidate.
+    Unsigned,
+    /// `candidate.period` is not strictly newer than what is currently
+    /// served, AND is not a byte-identical resubmission of the exact
+    /// same period's document — i.e. either a real rollback attempt, or
+    /// a conflicting fork proposed for a period already settled. A
+    /// byte-identical resubmission at the SAME period (e.g. a retried
+    /// publish after a transient network failure) is tolerated as a
+    /// harmless no-op, not an error.
+    NotNewer { current_period: u64, candidate_period: u64 },
+}
+
+impl std::fmt::Display for PublicationUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsigned => write!(f, "refusing to publish an unsigned candidate"),
+            Self::NotNewer { current_period, candidate_period } => write!(
+                f,
+                "refusing rollback/fork: candidate period {candidate_period} is not newer than currently served period {current_period}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PublicationUpdateError {}
+
+/// The mutable state backing [`start_publication_server`]'s `GET
+/// /api/v1/consensus` response (task §6's "publication refresh"). A
+/// `std::sync::RwLock` so concurrent readers (every incoming HTTP
+/// request) never block each other or a slow writer for long — writes
+/// are rare (one per trust-anchor round) and cheap (a `Vec` swap).
+///
+/// Deliberately does NOT re-run trust-anchor validation itself:
+/// `update`'s caller (`run_trust_anchor_round`'s already-tested pipeline,
+/// or a multi-process signature merge that itself calls
+/// `count_dual_valid_authorities`) is what establishes trustworthiness.
+/// This type's only job is "serve the latest one, and never regress" —
+/// exactly the two properties §6/§8 ask this layer to add.
+pub struct PublicationState(std::sync::RwLock<(ConsensusDocument, Arc<Vec<u8>>)>);
+
+impl PublicationState {
+    pub fn new(initial: ConsensusDocument) -> Arc<Self> {
+        let bytes = Arc::new(serde_json::to_vec(&initial).expect("ConsensusDocument serializes"));
+        Arc::new(Self(std::sync::RwLock::new((initial, bytes))))
+    }
+
+    /// Cheap: a lock-guarded `Arc` clone, never a full re-serialize.
+    pub fn current_bytes(&self) -> Arc<Vec<u8>> {
+        self.0.read().expect("publication state lock poisoned").1.clone()
+    }
+
+    pub fn current_period(&self) -> u64 {
+        self.0.read().expect("publication state lock poisoned").0.period
+    }
+
+    pub fn current_document(&self) -> ConsensusDocument {
+        self.0.read().expect("publication state lock poisoned").0.clone()
+    }
+
+    /// Replace the currently served consensus with `candidate` — only if
+    /// `candidate` is signed and its period is newer than (or a
+    /// byte-identical resubmission of) what is currently served. Holds
+    /// the write lock only across the comparison + swap, never across
+    /// any I/O or validation.
+    pub fn update(&self, candidate: ConsensusDocument) -> Result<(), PublicationUpdateError> {
+        if candidate.signatures.is_empty() {
+            return Err(PublicationUpdateError::Unsigned);
+        }
+        let bytes = serde_json::to_vec(&candidate).expect("ConsensusDocument serializes");
+        let mut guard = self.0.write().expect("publication state lock poisoned");
+        if candidate.period < guard.0.period {
+            return Err(PublicationUpdateError::NotNewer {
+                current_period: guard.0.period,
+                candidate_period: candidate.period,
+            });
+        }
+        if candidate.period == guard.0.period {
+            if bytes.as_slice() != guard.1.as_slice() {
+                return Err(PublicationUpdateError::NotNewer {
+                    current_period: guard.0.period,
+                    candidate_period: candidate.period,
+                });
+            }
+            return Ok(()); // idempotent no-op resubmission
+        }
+        *guard = (candidate, Arc::new(bytes));
+        Ok(())
+    }
+}
+
 /// Serve an already trust-anchor-signed [`ConsensusDocument`] at
 /// `GET /api/v1/consensus` — the same URL and response shape
 /// `dev_consensus_service.rs` already proves [`crate::directory::DirectoryClient`]
-/// consumes via its unmodified production fetch/verify path. Differs from
-/// that sibling service ONLY in provenance: `doc` here MUST already be the
-/// output of [`super::dev_trust_anchor::sign`] — this function builds and
-/// signs nothing itself.
+/// consumes via its unmodified production fetch/verify path. `doc` here
+/// MUST already be signed — this function builds and signs nothing
+/// itself. Returns the shared [`PublicationState`] so a caller can later
+/// call `.update()` to refresh what is served (task §6) without
+/// restarting the listener — `DirectoryClient`'s fetch path is
+/// completely unaware of and unchanged by this: it still just performs
+/// one `GET` and gets back whatever is currently being served.
 pub async fn start_publication_server(
     bind: &str,
     doc: ConsensusDocument,
-) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
-    let body = Arc::new(serde_json::to_vec(&doc).expect("ConsensusDocument serializes"));
+) -> std::io::Result<(std::net::SocketAddr, Arc<PublicationState>, tokio::task::JoinHandle<()>)> {
+    let state = PublicationState::new(doc);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
+    let st = state.clone();
     let handle = tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((conn, _)) => {
-                    let b = body.clone();
-                    tokio::spawn(handle_consensus_conn(conn, b));
+                    let s = st.clone();
+                    tokio::spawn(handle_consensus_conn(conn, s));
                 }
                 Err(_) => break,
             }
         }
     });
-    Ok((addr, handle))
+    Ok((addr, state, handle))
 }
 
 // ---------------------------------------------------------------------------
@@ -450,7 +578,7 @@ mod tests {
             now(),
         )
         .expect("round");
-        let (addr, _handle) =
+        let (addr, _state, _handle) =
             start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
                 .await
                 .expect("bind");
@@ -473,7 +601,7 @@ mod tests {
     #[tokio::test]
     async fn test_28_submission_endpoint_accepts_valid_descriptor() {
         let state = Arc::new(Mutex::new(DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1))));
-        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone())
+        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
             .await
             .expect("bind");
         let desc = one_relay_desc("203.0.121.2");
@@ -488,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn test_29_submission_endpoint_rejects_rate_limited() {
         let state = Arc::new(Mutex::new(DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1))));
-        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone())
+        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
             .await
             .expect("bind");
         let desc = one_relay_desc("203.0.121.3");
@@ -505,7 +633,7 @@ mod tests {
     #[tokio::test]
     async fn test_30_submission_endpoint_rejects_malformed_body_without_crashing() {
         let state = Arc::new(Mutex::new(DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1))));
-        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone())
+        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
             .await
             .expect("bind");
 
@@ -599,7 +727,7 @@ mod tests {
             now(),
         )
         .expect("round");
-        let (addr, _handle) =
+        let (addr, _state, _handle) =
             start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
                 .await
                 .expect("bind");
@@ -645,7 +773,7 @@ mod tests {
         .expect("round");
         let mut tampered = outcome.signed_doc.clone();
         tampered.min_client_version = "9.9.9".to_string();
-        let (addr, _handle) = start_publication_server("127.0.0.1:0", tampered)
+        let (addr, _state, _handle) = start_publication_server("127.0.0.1:0", tampered)
             .await
             .expect("bind");
         let url = format!("http://{addr}");
@@ -859,7 +987,7 @@ mod tests {
         assert_eq!(outcome.admin_votes_used, 5);
         assert_eq!(outcome.trust_anchor_signers, 3); // TRUST_K, not all online
 
-        let (addr, _handle) =
+        let (addr, _state, _handle) =
             start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
                 .await
                 .expect("bind");
@@ -1317,7 +1445,7 @@ mod tests {
         let outcome = run_pg5_round(&descs, 5, &all_online(5), 5, &all_online(5), current_period(), now())
             .expect("n=5 full operation");
         assert!(!AuthorityPoolConfig::new(5).unwrap().is_below_bft_safe_minimum());
-        let (addr, _handle) = start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
+        let (addr, _state, _handle) = start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
             .await
             .expect("bind");
         let url = format!("http://{addr}");
@@ -1404,7 +1532,7 @@ mod tests {
 
         let outcome = run_pg5_round(&descs, 3, &[1, 2, 3], 3, &[1, 2, 3], current_period(), now())
             .expect("n=3 round with mixed roles");
-        let (addr, _handle) = start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
+        let (addr, _state, _handle) = start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
             .await
             .expect("bind");
         let url = format!("http://{addr}");

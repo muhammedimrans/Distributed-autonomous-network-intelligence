@@ -133,7 +133,11 @@ pub fn verify_consensus(
     Ok(())
 }
 
-fn count_dual_valid_authorities(
+/// `pub(crate)` (not `pub`) so `dev_pg5_process.rs`'s multi-process
+/// trust-anchor signature merge can reuse the EXACT SAME distinct-signer
+/// threshold count a client already runs — no bespoke re-implementation
+/// of dedup/unknown-signer/forged-signature handling for that feature.
+pub(crate) fn count_dual_valid_authorities(
     doc: &ConsensusDocument,
     trusted: &TrustedAuthoritySet,
     message: &[u8],

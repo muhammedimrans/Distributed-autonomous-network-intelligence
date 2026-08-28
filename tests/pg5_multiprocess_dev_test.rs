@@ -227,6 +227,9 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
             trust_k: 1,
             admin_vote_endpoints: vec![format!("http://127.0.0.1:{admin_vote_port}/vote")],
             admin_measurement_endpoints: vec![],
+            partial_signing: false,
+            partial_signing_bind: "127.0.0.1:0".to_string(),
+            partial_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-state"),
         },
@@ -384,6 +387,9 @@ async fn test_trust_anchor_refuses_admin_da_key() {
             trust_k: 1,
             admin_vote_endpoints: vec![],
             admin_measurement_endpoints: vec![],
+            partial_signing: false,
+            partial_signing_bind: "127.0.0.1:0".to_string(),
+            partial_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{}", free_port()),
             state_dir: dir.join("state"),
         },
@@ -561,6 +567,9 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
             trust_k: 1,
             admin_vote_endpoints: vote_endpoints,
             admin_measurement_endpoints: measurement_endpoints,
+            partial_signing: false,
+            partial_signing_bind: "127.0.0.1:0".to_string(),
+            partial_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-state"),
         },
@@ -618,5 +627,330 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
     reset_consensus_singletons();
     drop(admin_children);
     drop(trust_child);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finalize-PG5 §4/§5/§12 — the REAL independent multi-process trust
+/// threshold, with every participant a genuinely separate OS process:
+/// one `zero admin-da start`, THREE `zero trust-anchor partial-sign`
+/// (indices 1/2/3, one local signer key each — the concrete "one OS
+/// process = one independent signer" property), and one
+/// `zero trust-anchor merge-once` that fetches all three real `/partial`
+/// HTTP responses and merges them into one threshold-satisfying signed
+/// consensus, which a REAL `DirectoryClient` (this test's own process)
+/// then verifies via the completely unmodified production
+/// fetch/verify path. No in-process shortcut anywhere in this chain.
+#[tokio::test]
+async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold() {
+    let _singleton_guard = SINGLETON_LOCK.lock().unwrap();
+    reset_consensus_singletons();
+
+    let dir = std::env::temp_dir().join(format!("zero-pg5-ta-merge-{}-{}", std::process::id(), now()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // --- Admin DA: real process, one accepted relay.
+    let (admin_authority, ml_seed, ed_seed) = admin_trusted_authority(1, "admin-da-01");
+    let admin_key_path = dir.join("admin-da-01.key.toml");
+    zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
+        role: ROLE_ADMIN_DA.to_string(),
+        key_id: "admin-da-01".to_string(),
+        ml_dsa65_seed_hex: hex::encode(ml_seed),
+        ed25519_seed_hex: hex::encode(ed_seed),
+    }
+    .save(&admin_key_path)
+    .expect("save admin key");
+
+    let admin_submission_port = free_port();
+    let admin_vote_port = free_port();
+    let admin_cfg_path = dir.join("admin-da-01.toml");
+    write_toml(
+        &admin_cfg_path,
+        &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            authority_id: "admin-da-01".to_string(),
+            key_path: admin_key_path,
+            admin_roster: vec![admin_authority.clone()],
+            admin_k: 1,
+            submission_bind: format!("127.0.0.1:{admin_submission_port}"),
+            vote_export_bind: format!("127.0.0.1:{admin_vote_port}"),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
+            state_dir: dir.join("admin-state"),
+        },
+    );
+    let admin_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args(["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn admin-da process"),
+    );
+    let vote_url = format!("http://127.0.0.1:{admin_vote_port}/vote");
+    assert!(wait_for_http_ok(&vote_url).await, "admin-da process did not come up in time");
+
+    let identity = generate_identity(NodeRole::Guard, "203.0.151.1:9001".to_string());
+    let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
+    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}").parse().unwrap();
+    let status = submit_descriptor_over_http(submit_addr, &desc).await.expect("POST /submit");
+    assert_eq!(status, 200);
+
+    // --- Three REAL, independent `zero trust-anchor partial-sign`
+    // processes (n=3, trust_k=floor(3/2)+1=2), each with exactly ONE
+    // local signer key.
+    let trust_roster: Vec<TrustedAuthority> = (1..=3u8).map(trust_trusted_authority).collect();
+    let trust_k = 2usize; // floor(3/2)+1 — the unmodified governance formula.
+    let mut partial_children = Vec::new();
+    let mut partial_endpoints = Vec::new();
+    for i in 1u8..=3 {
+        let key_path = dir.join(format!("trust-{i}.key.toml"));
+        let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
+        zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
+            role: ROLE_TRUST_ANCHOR.to_string(),
+            key_id: format!("trust-anchor-0{i}"),
+            ml_dsa65_seed_hex: hex::encode(ml_seed_t),
+            ed25519_seed_hex: hex::encode(ed_seed_t),
+        }
+        .save(&key_path)
+        .expect("save trust key");
+
+        let partial_port = free_port();
+        partial_endpoints.push(format!("http://127.0.0.1:{partial_port}/partial"));
+        let cfg_path = dir.join(format!("trust-{i}.toml"));
+        write_toml(
+            &cfg_path,
+            &zero_protocol::dirauth::dev_pg5_process::TrustAnchorConfig {
+                authority_id: format!("trust-anchor-0{i}"),
+                signer_key_paths: vec![key_path],
+                admin_roster: vec![admin_authority.clone()],
+                admin_k: 1,
+                trust_roster: trust_roster.clone(),
+                trust_k,
+                admin_vote_endpoints: vec![vote_url.clone()],
+                admin_measurement_endpoints: vec![],
+                partial_signing: true,
+                partial_signing_bind: format!("127.0.0.1:{partial_port}"),
+                partial_endpoints: vec![],
+                publication_bind: "127.0.0.1:0".to_string(),
+                state_dir: dir.join(format!("trust-{i}-state")),
+            },
+        );
+        partial_children.push(KillOnDrop(
+            Command::new(zero_bin())
+                .args(["trust-anchor", "partial-sign", "--config", cfg_path.to_str().unwrap()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn trust-anchor partial-sign process"),
+        ));
+    }
+    for url in &partial_endpoints {
+        assert!(wait_for_http_ok(url).await, "partial-sign process did not come up on {url} in time");
+    }
+
+    // --- A FOURTH real process: `zero trust-anchor merge-once`, which
+    // fetches all three `/partial` endpoints over real HTTP and merges
+    // them.
+    let merge_key_path = dir.join("trust-merge.key.toml");
+    // The merge process still needs A signer key file to construct a
+    // valid TrustAnchorConfig (`load()`'s validate() requires it even in
+    // partial_signing mode — exactly 1), but merge-once never actually
+    // uses it to sign; it only merges peers' already-signed partials.
+    // Reuse trust-anchor-01's own key file/identity for this field.
+    std::fs::copy(dir.join("trust-1.key.toml"), &merge_key_path).unwrap();
+    let publication_port = free_port();
+    let merge_cfg_path = dir.join("trust-merge.toml");
+    write_toml(
+        &merge_cfg_path,
+        &zero_protocol::dirauth::dev_pg5_process::TrustAnchorConfig {
+            authority_id: "trust-anchor-01".to_string(),
+            signer_key_paths: vec![merge_key_path],
+            admin_roster: vec![admin_authority.clone()],
+            admin_k: 1,
+            trust_roster: trust_roster.clone(),
+            trust_k,
+            admin_vote_endpoints: vec![],
+            admin_measurement_endpoints: vec![],
+            partial_signing: true,
+            partial_signing_bind: "127.0.0.1:0".to_string(),
+            partial_endpoints: partial_endpoints.clone(),
+            publication_bind: format!("127.0.0.1:{publication_port}"),
+            state_dir: dir.join("trust-merge-state"),
+        },
+    );
+    let merge_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args(["trust-anchor", "merge-once", "--config", merge_cfg_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn trust-anchor merge-once process"),
+    );
+
+    let consensus_url = format!("http://127.0.0.1:{publication_port}/api/v1/consensus");
+    assert!(
+        wait_for_http_ok(&consensus_url).await,
+        "merge-once process did not publish on {consensus_url} in time — \
+         3 real independent trust-anchor processes failed to reach trust_k=2"
+    );
+
+    // --- Verify with a REAL DirectoryClient trusting the 3-member trust
+    // roster, exactly as the other real-process tests in this file do.
+    let _home_guard = HOME_LOCK.lock().unwrap();
+    let tmp_home = std::env::temp_dir().join(format!("zero-pg5-ta-merge-home-{}-{}", std::process::id(), now()));
+    let cfg_dir = tmp_home.join(".zero_protocol");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let roster = TrustedAuthoritySet { authorities: trust_roster, k: trust_k };
+    write_toml(&cfg_dir.join("dirauth_roots.toml"), &roster);
+    let prev_home = std::env::var("HOME").ok();
+    std::env::set_var("HOME", &tmp_home);
+    let base_url = format!("http://127.0.0.1:{publication_port}");
+    let client = zero_protocol::directory::DirectoryClient::new(&base_url);
+    match prev_home {
+        Some(h) => std::env::set_var("HOME", h),
+        None => std::env::remove_var("HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&tmp_home);
+
+    let nodes = client
+        .fetch_nodes()
+        .await
+        .expect("DirectoryClient must verify a consensus signed by 3 genuinely independent OS processes");
+    assert_eq!(nodes.guards.len(), 1);
+
+    reset_consensus_singletons();
+    drop(admin_child);
+    drop(partial_children);
+    drop(merge_child);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// §4 failure case (real process): merging with only ONE of the three
+/// independent processes reachable must fail closed — the `merge-once`
+/// process must exit non-zero / never publish, never fabricate a
+/// below-threshold consensus.
+#[tokio::test]
+async fn test_real_merge_once_below_threshold_fails_closed() {
+    let dir = std::env::temp_dir().join(format!("zero-pg5-ta-merge-fail-{}-{}", std::process::id(), now()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (admin_authority, ml_seed, ed_seed) = admin_trusted_authority(1, "admin-da-01");
+    let admin_key_path = dir.join("admin-da-01.key.toml");
+    zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
+        role: ROLE_ADMIN_DA.to_string(),
+        key_id: "admin-da-01".to_string(),
+        ml_dsa65_seed_hex: hex::encode(ml_seed),
+        ed25519_seed_hex: hex::encode(ed_seed),
+    }
+    .save(&admin_key_path)
+    .expect("save admin key");
+    let admin_submission_port = free_port();
+    let admin_vote_port = free_port();
+    let admin_cfg_path = dir.join("admin-da-01.toml");
+    write_toml(
+        &admin_cfg_path,
+        &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            authority_id: "admin-da-01".to_string(),
+            key_path: admin_key_path,
+            admin_roster: vec![admin_authority.clone()],
+            admin_k: 1,
+            submission_bind: format!("127.0.0.1:{admin_submission_port}"),
+            vote_export_bind: format!("127.0.0.1:{admin_vote_port}"),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
+            state_dir: dir.join("admin-state"),
+        },
+    );
+    let admin_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args(["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn admin-da process"),
+    );
+    let vote_url = format!("http://127.0.0.1:{admin_vote_port}/vote");
+    assert!(wait_for_http_ok(&vote_url).await);
+    let identity = generate_identity(NodeRole::Guard, "203.0.151.2:9001".to_string());
+    let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
+    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}").parse().unwrap();
+    submit_descriptor_over_http(submit_addr, &desc).await.expect("POST /submit");
+
+    let trust_roster: Vec<TrustedAuthority> = (1..=3u8).map(trust_trusted_authority).collect();
+    let trust_k = 2usize;
+    let key_path = dir.join("trust-1.key.toml");
+    let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
+    zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
+        role: ROLE_TRUST_ANCHOR.to_string(),
+        key_id: "trust-anchor-01".to_string(),
+        ml_dsa65_seed_hex: hex::encode(ml_seed_t),
+        ed25519_seed_hex: hex::encode(ed_seed_t),
+    }
+    .save(&key_path)
+    .expect("save trust key");
+    let partial_port = free_port();
+    let partial_cfg_path = dir.join("trust-1.toml");
+    write_toml(
+        &partial_cfg_path,
+        &zero_protocol::dirauth::dev_pg5_process::TrustAnchorConfig {
+            authority_id: "trust-anchor-01".to_string(),
+            signer_key_paths: vec![key_path.clone()],
+            admin_roster: vec![admin_authority.clone()],
+            admin_k: 1,
+            trust_roster: trust_roster.clone(),
+            trust_k,
+            admin_vote_endpoints: vec![vote_url.clone()],
+            admin_measurement_endpoints: vec![],
+            partial_signing: true,
+            partial_signing_bind: format!("127.0.0.1:{partial_port}"),
+            partial_endpoints: vec![],
+            publication_bind: "127.0.0.1:0".to_string(),
+            state_dir: dir.join("trust-1-state"),
+        },
+    );
+    let partial_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args(["trust-anchor", "partial-sign", "--config", partial_cfg_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn partial-sign process"),
+    );
+    let partial_url = format!("http://127.0.0.1:{partial_port}/partial");
+    assert!(wait_for_http_ok(&partial_url).await);
+
+    // ONLY this one process's partial is reachable — well below trust_k=2.
+    let publication_port = free_port();
+    let merge_cfg_path = dir.join("trust-merge.toml");
+    write_toml(
+        &merge_cfg_path,
+        &zero_protocol::dirauth::dev_pg5_process::TrustAnchorConfig {
+            authority_id: "trust-anchor-01".to_string(),
+            signer_key_paths: vec![key_path],
+            admin_roster: vec![admin_authority],
+            admin_k: 1,
+            trust_roster,
+            trust_k,
+            admin_vote_endpoints: vec![],
+            admin_measurement_endpoints: vec![],
+            partial_signing: true,
+            partial_signing_bind: "127.0.0.1:0".to_string(),
+            partial_endpoints: vec![partial_url],
+            publication_bind: format!("127.0.0.1:{publication_port}"),
+            state_dir: dir.join("trust-merge-state"),
+        },
+    );
+    let mut merge_child = Command::new(zero_bin())
+        .args(["trust-anchor", "merge-once", "--config", merge_cfg_path.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn merge-once process");
+    let status = tokio::task::spawn_blocking(move || merge_child.wait()).await.unwrap().expect("wait");
+    assert!(!status.success(), "merge-once with only 1-of-3 (below trust_k=2) must exit non-zero, never publish");
+
+    drop(admin_child);
+    drop(partial_child);
     let _ = std::fs::remove_dir_all(&dir);
 }

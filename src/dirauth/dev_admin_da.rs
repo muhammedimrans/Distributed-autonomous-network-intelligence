@@ -24,6 +24,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::crypto::{dual_sign, ml_dsa65_signing_key_from_seed, MLDSA65_SEED_LEN};
 use crate::descriptor::{RelayDescriptor, SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
 use crate::dirauth::intake::ingest_relay_descriptor;
@@ -333,6 +335,33 @@ impl DevAdminDaState {
             .collect()
     }
 
+    /// Snapshot exactly the DURABLE subset of this state — see
+    /// [`DevAdminDaDurableState`]'s own doc comment for which fields
+    /// that is and why. Cheap clone; called after every state-mutating
+    /// operation by `super::dev_pg5_process`'s persistence layer.
+    pub fn durable_state(&self) -> DevAdminDaDurableState {
+        DevAdminDaDurableState {
+            accepted: self.accepted.clone(),
+            measurements: self.measurements.clone(),
+        }
+    }
+
+    /// Restore a previously snapshotted durable state into a freshly
+    /// constructed `Self` (i.e. right after `DevAdminDaState::new`,
+    /// before any servers start accepting traffic) — called by
+    /// `super::dev_pg5_process::run_admin_da_process` on startup when a
+    /// prior state file exists. Deliberately does NOT restore
+    /// `last_submit_attempt`/`global_submits` — those are TRANSIENT
+    /// rate-limit bookkeeping, not required for "reject
+    /// replayed/stale descriptors correctly" (that property depends
+    /// only on `accepted`'s stored `published` timestamps, restored
+    /// here) or for "continue producing correct votes" (which reads
+    /// `accepted`/`measurements`, both restored here).
+    pub fn restore_durable_state(&mut self, durable: DevAdminDaDurableState) {
+        self.accepted = durable.accepted;
+        self.measurements = durable.measurements;
+    }
+
     /// Build and dual-sign a `ConsensusVote` from currently-accepted
     /// listings. `randomness` is the caller-supplied commit/reveal pair
     /// (produced via `crate::dirauth::sr::commit_reveal_from_rn`, reused
@@ -375,6 +404,73 @@ impl DevAdminDaState {
             .expect("dev fixture dual_sign must succeed — fixed, valid seed material");
         vote
     }
+}
+
+// ---------------------------------------------------------------------------
+// DEV_TEST_ONLY restart-safe persistence — see `super::dev_pg5_process`'s
+// module docs for the full DURABLE/DERIVED/TRANSIENT classification this
+// task requires. Summary for THIS module's state:
+//
+// - `accepted` (relay listings + their `published` timestamps) — DURABLE.
+//   Losing this on restart would let a replayed/stale descriptor be
+//   re-admitted as if it were new (the freshness check in
+//   `submit_descriptor` compares against the LAST accepted `published`
+//   value, which must survive a restart to keep meaning anything), and
+//   would silently drop relays out of this Admin DA's votes.
+// - `measurements` (signed capacity measurements) — DURABLE, for the same
+//   reason: losing them would silently regress `produce_vote()`'s
+//   bandwidth claims back to the relay's own unmeasured self-claim.
+// - `last_submit_attempt` / `global_submits` (DEV_TEST_ONLY rate-limit
+//   bookkeeping) — deliberately TRANSIENT, NOT persisted. Resetting a
+//   rate-limit window on restart weakens a resource-abuse convenience
+//   control, not a security or correctness invariant this task's restart
+//   tests depend on — persisting it would be exactly the
+//   "full production disaster-recovery system" this task says not to
+//   build.
+// - `identity` — NOT persisted here at all; it is DERIVED at process
+//   startup from the operator's own key file (`DevKeyMaterial::load`,
+//   `super::dev_pg5_process`), which is already the durable source of
+//   truth. Duplicating key material into a second on-disk location would
+//   violate "do not persist cryptographic secrets unless the current
+//   architecture explicitly requires it."
+// ---------------------------------------------------------------------------
+
+/// The DURABLE subset of [`DevAdminDaState`] — plain JSON, no
+/// cryptographic secrets, written by `super::dev_pg5_process`'s
+/// persistence layer via [`DevAdminDaState::durable_state`] and restored
+/// via [`DevAdminDaState::restore_durable_state`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DevAdminDaDurableState {
+    pub accepted: HashMap<String, (RelayListing, u64)>,
+    pub measurements: HashMap<String, crate::dirauth::dev_measure::MeasurementRecord>,
+}
+
+/// Plain-JSON filename this Admin DA's durable state is written under,
+/// inside its configured `state_dir`.
+const ADMIN_DURABLE_STATE_FILENAME: &str = "admin_durable_state.json";
+
+/// Atomically write `durable` into `state_dir` (temp file + rename, so a
+/// crash mid-write can never leave a half-written, corrupt state file —
+/// the previous good file, if any, is left untouched until the rename
+/// succeeds). DEV_TEST_ONLY plain JSON, not a production storage engine.
+pub fn save_admin_durable_state(state_dir: &std::path::Path, durable: &DevAdminDaDurableState) -> std::io::Result<()> {
+    let _ = std::fs::create_dir_all(state_dir);
+    let final_path = state_dir.join(ADMIN_DURABLE_STATE_FILENAME);
+    let tmp_path = state_dir.join(format!("{ADMIN_DURABLE_STATE_FILENAME}.tmp"));
+    let raw = serde_json::to_vec(durable).expect("DevAdminDaDurableState serializes");
+    std::fs::write(&tmp_path, raw)?;
+    std::fs::rename(&tmp_path, &final_path)
+}
+
+/// Load a previously saved durable state from `state_dir`. `None` if no
+/// state file exists (fresh start) OR if the file is unreadable/malformed
+/// — a corrupt or missing state file fails closed into "start empty"
+/// rather than panicking a restart, since an empty admin-DA state is
+/// always a SAFE (if less complete) starting point, never an unsafe one.
+pub fn load_admin_durable_state(state_dir: &std::path::Path) -> Option<DevAdminDaDurableState> {
+    let path = state_dir.join(ADMIN_DURABLE_STATE_FILENAME);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Convenience: sign an already-built vote content with an explicit

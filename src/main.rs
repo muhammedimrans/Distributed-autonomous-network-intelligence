@@ -404,8 +404,79 @@ async fn main() {
                             }
                         }
                     }
+                    Some("partial-sign") => {
+                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let Some(config_path) = config_path else {
+                            eprintln!("Usage: zero trust-anchor partial-sign --config <path>");
+                            std::process::exit(1);
+                        };
+                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        match dirauth::dev_pg5_process::run_trust_anchor_partial_signing_process(config).await {
+                            Ok(handle) => {
+                                println!(
+                                    "[trust-anchor] DEV_TEST_ONLY — serving GET /partial on {}",
+                                    handle.partial_addr
+                                );
+                                tokio::signal::ctrl_c().await.ok();
+                                eprintln!("[trust-anchor] shutdown requested");
+                                handle.abort();
+                            }
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Some("merge-once") => {
+                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let Some(config_path) = config_path else {
+                            eprintln!("Usage: zero trust-anchor merge-once --config <path> [--period N]");
+                            std::process::exit(1);
+                        };
+                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let period: u64 = args
+                            .windows(2)
+                            .find(|w| w[0] == "--period")
+                            .and_then(|w| w[1].parse().ok())
+                            .unwrap_or(now_unix / 3600);
+                        match dirauth::dev_pg5_process::run_trust_anchor_merge_once(config, period).await {
+                            Ok((addr, doc, handle)) => {
+                                println!(
+                                    "[trust-anchor] DEV_TEST_ONLY — merged and published period={} relays={} on {addr}",
+                                    doc.period,
+                                    doc.relays.len()
+                                );
+                                tokio::select! {
+                                    _ = handle => {}
+                                    _ = tokio::signal::ctrl_c() => {
+                                        eprintln!("[trust-anchor] shutdown requested");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
                     _ => {
-                        eprintln!("Usage: zero trust-anchor <keygen|run-once|start> ...");
+                        eprintln!("Usage: zero trust-anchor <keygen|run-once|start|partial-sign|merge-once> ...");
                         std::process::exit(1);
                     }
                 }
