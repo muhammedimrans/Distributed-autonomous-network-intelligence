@@ -31,13 +31,15 @@ use crate::dirauth::sr::{SrCommit, SrReveal};
 use crate::dirauth::verify::parse_rfc3339_z;
 use crate::dirauth::vote::{ConsensusVote, RelayListing};
 
-/// DEV_TEST_ONLY administrative DA pool size. NOT a production decision —
-/// see `document/V3_MASTER.md`'s PG-5 escalation table (`ADMIN_DA_COUNT`
-/// is OPEN; no source assigns this role a production headcount).
-pub const ADMIN_DA_COUNT_DEV_TEST_ONLY: usize = 5;
-/// `floor(n/2)+1` at `ADMIN_DA_COUNT_DEV_TEST_ONLY` (ADR 0005's existing
-/// threshold formula, reused unchanged — only the headcount is dev-only).
-pub const ADMIN_K_DEV_TEST_ONLY: usize = 3;
+/// This module has no fixed pool size. The dev/test program is a gradual
+/// growth curve — `n = 1 → 2 → 3 → 4 → 5`, `5` being this program's
+/// MAXIMUM testnet population, never a default or a production decision
+/// — see [`super::dev_pg5_config`] for the shared `AuthorityPoolConfig`
+/// (`n`, derived `k = floor(n/2)+1`) every admin-DA-pool caller
+/// constructs and passes in explicitly. Nothing in this module hardcodes
+/// a headcount; see `document/V3_MASTER.md`'s PG-5 escalation table for
+/// why (`ADMIN_DA_COUNT` is OPEN — no source assigns this role a
+/// production headcount).
 
 /// DEV_TEST_ONLY per-fingerprint resubmission cooldown. Bounds processing
 /// cost of repeated resubmission even once freshness makes a resubmission
@@ -96,7 +98,11 @@ pub struct DevAdminDaIdentity {
 }
 
 impl DevAdminDaIdentity {
-    /// `i` in 1..=ADMIN_DA_COUNT_DEV_TEST_ONLY, `key_id` = "admin-da-0{i}".
+    /// `i` in `1..=`[`super::dev_pg5_config::DEV_TEST_ONLY_MAX_AUTHORITY_COUNT`],
+    /// `key_id` = "admin-da-0{i}". Key material is a pure function of `i`
+    /// alone — unaffected by how large the pool currently is, which is
+    /// exactly what lets the pool grow/shrink without existing members'
+    /// keys ever changing (see `dev_pg5_service.rs`'s scale-up tests).
     pub fn dev_fixture(i: u8) -> Self {
         let (ml_dsa65_seed, ed25519_seed) = dev_admin_da_seeds(i);
         let ml_dsa65_pk = {
@@ -429,16 +435,20 @@ mod tests {
 
     /// Item 7 — ADMIN_K aggregation (via the shared `aggregate()` primitive,
     /// exercised end-to-end in `dev_trust_anchor`'s own tests; here we only
-    /// prove the DEV_TEST_ONLY constants match the existing ADR 0005
-    /// formula, since this module owns the constants, not the aggregation
-    /// call itself).
+    /// prove `dev_pg5_config::derive_threshold` — the sole source this
+    /// pool's `k` ever comes from — matches ADR 0005's formula for every
+    /// n in this program's gradual-growth range, not just one fixed
+    /// headcount).
     #[test]
-    fn test_7_admin_k_matches_formula() {
-        assert_eq!(
-            ADMIN_K_DEV_TEST_ONLY,
-            ADMIN_DA_COUNT_DEV_TEST_ONLY / 2 + 1,
-            "floor(n/2)+1 per ADR 0005 — reused, not invented"
-        );
+    fn test_7_admin_k_matches_formula_for_every_program_n() {
+        use crate::dirauth::dev_pg5_config::derive_threshold;
+        for n in 1..=crate::dirauth::dev_pg5_config::DEV_TEST_ONLY_MAX_AUTHORITY_COUNT {
+            assert_eq!(
+                derive_threshold(n),
+                n / 2 + 1,
+                "floor(n/2)+1 per ADR 0005 — reused, not invented"
+            );
+        }
     }
 
     /// Item 8 — deterministic aggregation (same vote set → same document),

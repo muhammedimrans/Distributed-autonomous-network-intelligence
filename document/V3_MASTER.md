@@ -1050,3 +1050,66 @@ addition beyond reusing two already-specified shapes verbatim (see below).
   OPEN or DEFAULT-RECOMMENDATION-ONLY remains exactly that — nothing in
   this session's code changes or resolves a governance question, by
   design.
+
+---
+
+## 2026-08-28 (2) — PG-5 correction: gradual authority growth (n=1→5), not a fixed n=5
+
+The prior entry's dev harness had implicitly hardcoded a 5-member pool for
+both admin-DAs and trust-anchors. **Correction**: the intended dev/test
+program is a growth curve — `n = 1 → 2 → 3 → 4 → 5` — with `5` as this
+program's MAXIMUM testnet population, never a starting default and never a
+production decision either way. Refactored the harness to be
+n-parameterized so the SAME code supports every population size in that
+range without duplication.
+
+### What changed
+
+- **`src/dirauth/dev_pg5_config.rs`** (new): `DEV_TEST_ONLY_MAX_AUTHORITY_COUNT=5`,
+  `DEV_TEST_ONLY_INITIAL_AUTHORITY_COUNT=1`, `derive_threshold(n) = n/2+1`
+  (single source both pools use), `AuthorityPoolConfig{n,k}` (validated
+  constructor, `is_below_bft_safe_minimum()` for `n<3`). 5 tests.
+- **`src/dirauth/dev_admin_da.rs`** / **`dev_trust_anchor.rs`**: removed
+  the fixed `..._COUNT_DEV_TEST_ONLY=5` / `..._K_DEV_TEST_ONLY=3`
+  constants (CLAUDE.md rule 5 — delete the path replaced, no dual paths);
+  identity fixtures (`dev_fixture(i)`) were already pool-size-agnostic
+  (pure function of `i`), so no change was needed there.
+- **`src/dirauth/dev_pg5_service.rs`**: `run_pg5_round()` now takes
+  `admin_n`/`trust_n` explicitly (each validated via `AuthorityPoolConfig`,
+  each roster spanning exactly `1..=n`) instead of assuming a fixed 5;
+  `trust_anchor_roster(trust_n)` replaces the old fixed-5
+  `full_trust_anchor_roster()`. All 19 existing tests updated to the new
+  signature; ~28 new tests added covering: the exact threshold matrix
+  (n=1→k=1, n=2→k=2, n=3→k=2, n=4→k=3, n=5→k=3) via REAL rounds, not just
+  arithmetic; the full per-stage failure matrix from the task
+  specification (online-count succeed/fail boundary for every n,
+  admin/trust pools checked independently); pool independence (mismatched
+  admin/trust sizes, roster non-overlap); scale-up 1→2→3→4→5 (existing
+  key material provably unchanged across growth, via a real
+  `dev_fixture(1)` byte-comparison at every stage); an unadmitted
+  authority (valid key, but index outside the current roster) proven
+  unable to sign, distinct from a merely-offline one; authority removal
+  with three explicitly distinguished mechanisms (temporary offline vs.
+  permanent roster shrink vs. `TrustedAuthority.revoked` key revocation —
+  no new removal/revocation semantics invented); n<3 production
+  guardrails; n=5 full end-to-end operation through a real
+  `DirectoryClient`; cross-pool key isolation at matching indices; the
+  task's named mixed-population matrix (3/1, 3/2, 5/3, 3/5); and a mixed
+  Guard/Mix/Exit round proving both "V3 client" and "V3 relay" consume
+  the published document correctly (this codebase has one
+  `DirectoryClient`-based fetch path used by both roles — there is no
+  separate relay-side consensus consumer to test independently).
+
+### Documentation facts collected (installation document NOT written — per this task's explicit instruction)
+
+- **Configuring n=1..5**: `run_pg5_round(relay_descs, admin_n, online_admin, trust_n, online_trust_anchor, period, now_unix)` in `dev_pg5_service::topology` — pass `admin_n`/`trust_n` directly; `online_admin`/`online_trust_anchor` are 1-based fixture indices, a subset of `1..=n`.
+- **Adding an authority**: increase `n` and include its index in the `online_*` slice; its key material (`DevAdminDaIdentity::dev_fixture(i)` / `DevTrustAnchorIdentity::dev_fixture(i)`) is deterministic and pre-existing — no key generation step, no restart needed within this harness (it's an in-process function call, not a running daemon). A real deployment would need a restart/reconfiguration step; this harness doesn't model that operational cost.
+- **Removing an authority**: decrease `n` (permanent) or simply omit its index from `online_*` for one round (temporary); key revocation is the separate, already-existing `TrustedAuthority.revoked` flag.
+- **Threshold derivation**: `k = floor(n/2)+1`, single implementation in `dev_pg5_config::derive_threshold`, ADR 0005's formula, reused unchanged.
+- **Files touched**: `src/dirauth/{dev_pg5_config.rs (new), dev_admin_da.rs, dev_trust_anchor.rs, dev_pg5_service.rs, mod.rs}`.
+- **Ports/endpoints**: `AdminDaSubmissionServer` binds an ephemeral `POST /submit` per admin DA; `start_publication_server` binds an ephemeral `GET /api/v1/consensus` — both bind `127.0.0.1:0` in tests (real port assigned by the OS, returned to the caller).
+- **Key locations**: none on disk — all dev keys are derived in-memory, deterministically, from a domain-separated BLAKE2b seed (`zero-pg5-dev-admin-da-v1` / `zero-pg5-dev-trust-anchor-v1`) plus the 1-based fixture index. No key file, no key store, in this dev harness.
+- **State locations**: `DevAdminDaState` (in-memory, per admin-DA, holds accepted descriptors + rate-limit bookkeeping) and `dirauth_roots.toml` (only written by tests, to a temp `$HOME`, to exercise the real `TrustedAuthoritySet::load()` path).
+- **Startup order**: admin DAs accept descriptors → produce votes → an untrusted candidate-builder step calls `aggregate()` → trust anchors independently re-derive/validate/sign → publication server serves the result. All in-process function calls in this harness; a real topology would need admin DAs and trust anchors to actually run as separate processes/services with a real (yet-to-be-specified) transport between them.
+- **Restart/reconfiguration**: this harness has no persistent process to restart — each `run_pg5_round()` call is a fresh, self-contained round. A real service would need an explicit restart to pick up a roster change (no hot-rotation semantics exist or are implied here, per this task's own instruction not to invent any).
+- **Health/status**: none implemented — out of scope for this dev/test harness; `RoundOutcome`'s `admin_pool`/`trust_pool` fields are the closest analogue (post-hoc round result, not a live health check).
