@@ -180,6 +180,11 @@ pub struct DevAdminDaState {
     last_submit_attempt: HashMap<String, u64>,
     /// Timestamps of all submissions within the tracked global window.
     global_submits: Vec<u64>,
+    /// This Admin DA's own signed capacity measurements, fingerprint ->
+    /// latest record. See `super::dev_measure` for the measurement type
+    /// and probing pipeline — this field is populated only by
+    /// `record_measurement`, never by `submit_descriptor`.
+    measurements: HashMap<String, crate::dirauth::dev_measure::MeasurementRecord>,
 }
 
 impl DevAdminDaState {
@@ -189,6 +194,7 @@ impl DevAdminDaState {
             accepted: HashMap::new(),
             last_submit_attempt: HashMap::new(),
             global_submits: Vec::new(),
+            measurements: HashMap::new(),
         }
     }
 
@@ -244,6 +250,87 @@ impl DevAdminDaState {
 
     pub fn accepted_count(&self) -> usize {
         self.accepted.len()
+    }
+
+    /// The network address this Admin DA would probe for `fingerprint`,
+    /// derived from the relay's own accepted, signature-verified
+    /// descriptor (its first advertised endpoint) — `None` if the
+    /// fingerprint was never accepted or has no endpoint. Deliberately a
+    /// separate, cheap, synchronous accessor so a caller can read this
+    /// under a short lock and perform the actual (async) probe outside
+    /// any lock — see `super::dev_pg5_process`'s probe orchestration.
+    pub fn probe_target_for(&self, fingerprint: &str) -> Option<std::net::SocketAddr> {
+        let (listing, _) = self.accepted.get(fingerprint)?;
+        let ep = listing.endpoints.first()?;
+        format!("{}:{}", ep.ip, ep.port).parse().ok()
+    }
+
+    /// Record the result of a probe this Admin DA itself performed:
+    /// builds and dual-signs a [`crate::dirauth::dev_measure::MeasurementRecord`],
+    /// validates it against this Admin DA's own checklist (defense in
+    /// depth — the Trust Anchor re-validates independently, see
+    /// `dev_pg5_process.rs`), stores it, and — the actual behavior
+    /// change this closes — OVERWRITES the stored listing's
+    /// `bandwidth.measured_mbps` with the measured value, so
+    /// `produce_vote()` (unchanged) now emits this Admin DA's own
+    /// measurement instead of the relay's self-published claim.
+    ///
+    /// Fails closed: an unknown fingerprint, or a record that doesn't
+    /// pass this Admin DA's own validation, is never stored and never
+    /// overwrites anything.
+    pub fn record_measurement(
+        &mut self,
+        fingerprint: &str,
+        period: u64,
+        now_unix: u64,
+        measured_mbps: u64,
+        duration_ms: u64,
+    ) -> Result<u64, crate::dirauth::dev_measure::MeasurementError> {
+        use crate::dirauth::dev_measure::{validate_measurement, MeasurementError, MeasurementRecord};
+
+        if !self.accepted.contains_key(fingerprint) {
+            return Err(MeasurementError::WrongRelay {
+                expected: fingerprint.to_string(),
+                found: String::new(),
+            });
+        }
+        let record = MeasurementRecord::new_signed(
+            fingerprint.to_string(),
+            period,
+            self.identity.key_id.clone(),
+            now_unix,
+            duration_ms,
+            measured_mbps,
+            &self.identity.ml_dsa65_seed,
+            &self.identity.ed25519_seed,
+        )
+        .map_err(|detail| MeasurementError::Malformed { detail })?;
+        validate_measurement(
+            &record,
+            fingerprint,
+            period,
+            now_unix,
+            &self.identity.ml_dsa65_pk,
+            &self.identity.ed25519_pk,
+        )?;
+
+        if let Some((listing, _)) = self.accepted.get_mut(fingerprint) {
+            listing.bandwidth.measured_mbps = measured_mbps;
+        }
+        self.measurements.insert(fingerprint.to_string(), record);
+        Ok(measured_mbps)
+    }
+
+    pub fn measurement_for(&self, fingerprint: &str) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
+        self.measurements.get(fingerprint)
+    }
+
+    pub fn measurements_for_period(&self, period: u64) -> Vec<crate::dirauth::dev_measure::MeasurementRecord> {
+        self.measurements
+            .values()
+            .filter(|m| m.period == period)
+            .cloned()
+            .collect()
     }
 
     /// Build and dual-sign a `ConsensusVote` from currently-accepted
@@ -520,5 +607,76 @@ mod tests {
         let vote_b = admin_b.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
         assert_ne!(vote_a.relays[0].fingerprint, vote_b.relays[0].fingerprint);
         assert_ne!(vote_a.voter, vote_b.voter);
+    }
+
+    // -----------------------------------------------------------------
+    // Capacity measurement — Admin DA-side probe result overriding the
+    // relay's self-claimed bandwidth in its own vote.
+    // -----------------------------------------------------------------
+
+    /// probe_target_for derives a real address from the accepted
+    /// descriptor's own advertised endpoint.
+    #[test]
+    fn test_probe_target_for_derived_from_accepted_descriptor() {
+        let identity = generate_identity(NodeRole::Guard, "203.0.113.50:9001".to_string());
+        let desc = build_self_descriptor(&identity).expect("build");
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        admin.submit_descriptor(&desc, now()).unwrap();
+        let addr = admin.probe_target_for(&desc.fingerprint).expect("target derived");
+        assert_eq!(addr.to_string(), "203.0.113.50:9001");
+        assert!(admin.probe_target_for("b2:unknown").is_none());
+    }
+
+    /// Item 16 — Admin DA -> vote flow: `record_measurement` overrides
+    /// the vote's `measured_mbps` with the Admin DA's own value, not the
+    /// relay's self-claim.
+    #[test]
+    fn test_record_measurement_overrides_vote_bandwidth() {
+        let identity = generate_identity(NodeRole::Guard, "203.0.113.51:9001".to_string());
+        let desc = build_self_descriptor(&identity).expect("build");
+        // `build_self_descriptor` always sets `measured_mbps: 0` (a relay
+        // never signs a self-claimed measured value — see descriptor.rs's
+        // own doc comment: "DirAuth-measured — never operator-claimed").
+        assert_eq!(desc.bandwidth.measured_mbps, 0);
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        admin.submit_descriptor(&desc, now()).unwrap();
+
+        let vote_before = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        assert_eq!(vote_before.relays[0].bandwidth.measured_mbps, 0);
+
+        let measured = admin
+            .record_measurement(&desc.fingerprint, 500, now(), 123, 456)
+            .expect("record measurement");
+        assert_eq!(measured, 123);
+
+        let vote_after = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        assert_eq!(
+            vote_after.relays[0].bandwidth.measured_mbps, 123,
+            "the Admin DA's own measurement must replace the relay's self-claim"
+        );
+        assert_eq!(admin.measurement_for(&desc.fingerprint).unwrap().measured_mbps, 123);
+    }
+
+    /// `record_measurement` for an unknown fingerprint is rejected and
+    /// stores nothing.
+    #[test]
+    fn test_record_measurement_unknown_relay_rejected() {
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        let result = admin.record_measurement("b2:unknown", 500, now(), 100, 10);
+        assert!(result.is_err());
+        assert!(admin.measurement_for("b2:unknown").is_none());
+    }
+
+    /// measurements_for_period only returns records for the requested
+    /// period.
+    #[test]
+    fn test_measurements_for_period_filters_correctly() {
+        let identity = generate_identity(NodeRole::Guard, "203.0.113.52:9001".to_string());
+        let desc = build_self_descriptor(&identity).expect("build");
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        admin.submit_descriptor(&desc, now()).unwrap();
+        admin.record_measurement(&desc.fingerprint, 500, now(), 100, 10).unwrap();
+        assert_eq!(admin.measurements_for_period(500).len(), 1);
+        assert_eq!(admin.measurements_for_period(501).len(), 0);
     }
 }

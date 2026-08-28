@@ -166,6 +166,9 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
             admin_k: 1,
             submission_bind: format!("127.0.0.1:{admin_submission_port}"),
             vote_export_bind: format!("127.0.0.1:{admin_vote_port}"),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
         },
     );
@@ -223,6 +226,7 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
             trust_roster: vec![trust_authority.clone()],
             trust_k: 1,
             admin_vote_endpoints: vec![format!("http://127.0.0.1:{admin_vote_port}/vote")],
+            admin_measurement_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-state"),
         },
@@ -313,6 +317,9 @@ async fn test_admin_da_port_collision_fails_closed() {
             admin_k: 1,
             submission_bind: format!("127.0.0.1:{held_port}"),
             vote_export_bind: format!("127.0.0.1:{}", free_port()),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         },
     );
@@ -376,6 +383,7 @@ async fn test_trust_anchor_refuses_admin_da_key() {
             trust_roster: vec![TrustedAuthority { key_id: "trust-anchor-01".to_string(), ..trust_authority }],
             trust_k: 1,
             admin_vote_endpoints: vec![],
+            admin_measurement_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{}", free_port()),
             state_dir: dir.join("state"),
         },
@@ -390,5 +398,225 @@ async fn test_trust_anchor_refuses_admin_da_key() {
     let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().expect("wait");
     assert!(!status.success(), "trust-anchor given an admin-DA-tagged key must refuse to run");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DEV/TEST capacity measurement + DirAuth probing — task §12's required
+/// extension of the real multi-process harness: THREE real, independent
+/// `zero admin-da start` OS processes, each configured with
+/// `probe_fingerprints` pointing at a real relay probe target (a
+/// `start_dev_probe_echo_server` listener running in THIS test process),
+/// so each Admin DA process performs its own real TCP probe on its own
+/// background loop and records its own signed `MeasurementRecord` —
+/// nothing here is caller-supplied. A real `zero trust-anchor run-once`
+/// OS process then fetches both `GET /vote` and `GET /measurements` from
+/// all three, verifies the measurement evidence, aggregates via the
+/// unmodified `lower_median`, signs, and a real `DirectoryClient`
+/// verifies the result — the full probe -> measurements -> votes ->
+/// aggregation -> Trust Anchor -> signed consensus -> DirectoryClient
+/// chain, entirely across real OS process boundaries.
+#[tokio::test]
+async fn test_real_multi_da_probing_and_measurement_evidence() {
+    let _singleton_guard = SINGLETON_LOCK.lock().unwrap();
+    reset_consensus_singletons();
+
+    let dir = std::env::temp_dir().join(format!("zero-pg5-measure-multiproc-{}-{}", std::process::id(), now()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // A real DEV_TEST_ONLY probe target, running in THIS test process —
+    // stands in for "a relay's network path" (see `dev_measure.rs`'s own
+    // doc comment on why this is not the real V3 relay wire protocol).
+    let (echo_addr, _echo_handle) =
+        zero_protocol::dirauth::dev_measure::start_dev_probe_echo_server("127.0.0.1:0")
+            .await
+            .expect("start echo probe target");
+
+    // The one relay all three Admin DAs will independently accept and
+    // probe — its endpoint IS the echo server, so real TCP probing
+    // against it actually succeeds.
+    let identity = generate_identity(NodeRole::Guard, echo_addr.to_string());
+    let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
+    let fingerprint = desc.fingerprint.clone();
+
+    let mut admin_roster = Vec::new();
+    let mut admin_seeds = Vec::new();
+    for i in 1u8..=3 {
+        let (authority, ml_seed, ed_seed) = admin_trusted_authority(i, &format!("admin-da-0{i}"));
+        admin_roster.push(authority);
+        admin_seeds.push((ml_seed, ed_seed));
+    }
+
+    let mut admin_children = Vec::new();
+    let mut vote_endpoints = Vec::new();
+    let mut measurement_endpoints = Vec::new();
+    let mut submission_addrs = Vec::new();
+    for (i, (ml_seed, ed_seed)) in (1u8..=3).zip(admin_seeds.into_iter()) {
+        let key_path = dir.join(format!("admin-da-0{i}.key.toml"));
+        DevKeyMaterial {
+            role: ROLE_ADMIN_DA.to_string(),
+            key_id: format!("admin-da-0{i}"),
+            ml_dsa65_seed_hex: hex::encode(ml_seed),
+            ed25519_seed_hex: hex::encode(ed_seed),
+        }
+        .save(&key_path)
+        .expect("save admin key");
+
+        let submission_port = free_port();
+        let vote_port = free_port();
+        let measurement_port = free_port();
+        submission_addrs.push(format!("127.0.0.1:{submission_port}"));
+        vote_endpoints.push(format!("http://127.0.0.1:{vote_port}/vote"));
+        measurement_endpoints.push(format!("http://127.0.0.1:{measurement_port}/measurements"));
+
+        let cfg_path = dir.join(format!("admin-da-0{i}.toml"));
+        write_toml(
+            &cfg_path,
+            &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+                authority_id: format!("admin-da-0{i}"),
+                key_path,
+                admin_roster: admin_roster.clone(),
+                admin_k: 2,
+                submission_bind: format!("127.0.0.1:{submission_port}"),
+                vote_export_bind: format!("127.0.0.1:{vote_port}"),
+                measurement_export_bind: format!("127.0.0.1:{measurement_port}"),
+                // Real background probing (task §4): each process
+                // independently probes this fingerprint on its own.
+                probe_fingerprints: vec![fingerprint.clone()],
+                probe_interval_secs: 1,
+                state_dir: dir.join(format!("admin-{i}-state")),
+            },
+        );
+
+        admin_children.push(KillOnDrop(
+            Command::new(zero_bin())
+                .args(["admin-da", "start", "--config", cfg_path.to_str().unwrap()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn admin-da process"),
+        ));
+    }
+
+    for url in &vote_endpoints {
+        assert!(wait_for_http_ok(url).await, "admin-da process did not come up on {url} in time");
+    }
+
+    // Submit the SAME relay descriptor to all three real Admin DA
+    // processes over HTTP, from this test process.
+    for addr_str in &submission_addrs {
+        let addr: std::net::SocketAddr = addr_str.parse().unwrap();
+        let status = submit_descriptor_over_http(addr, &desc).await.expect("POST /submit");
+        assert_eq!(status, 200, "relay descriptor must be accepted by every admin-da process");
+    }
+
+    // Wait for every process's OWN background probe loop to have
+    // recorded a real measurement — polled over `GET /measurements`,
+    // never assumed or injected by this test.
+    let period = now() / 3600;
+    for url in &measurement_endpoints {
+        let full_url = format!("{url}?period={period}");
+        let mut got = false;
+        for _ in 0..80 {
+            if let Ok(resp) = reqwest::get(&full_url).await {
+                if let Ok(records) =
+                    resp.json::<Vec<zero_protocol::dirauth::dev_measure::MeasurementRecord>>().await
+                {
+                    if !records.is_empty() {
+                        got = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert!(got, "admin-da process at {url} never recorded a real measurement via its own probe loop");
+    }
+
+    // --- Trust Anchor: real separate OS process, configured to require
+    // AND verify measurement evidence from all three Admin DAs.
+    let trust_identity = DevTrustAnchorIdentity::dev_fixture(1);
+    let trust_key_path = dir.join("trust-anchor-01.key.toml");
+    let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
+    DevKeyMaterial {
+        role: ROLE_TRUST_ANCHOR.to_string(),
+        key_id: "trust-anchor-01".to_string(),
+        ml_dsa65_seed_hex: hex::encode(ml_seed_t),
+        ed25519_seed_hex: hex::encode(ed_seed_t),
+    }
+    .save(&trust_key_path)
+    .expect("save trust-anchor key");
+
+    let publication_port = free_port();
+    let trust_authority = trust_trusted_authority(1);
+    assert_eq!(trust_authority.key_id, trust_identity.key_id);
+    let trust_cfg_path = dir.join("trust-anchor-01.toml");
+    write_toml(
+        &trust_cfg_path,
+        &zero_protocol::dirauth::dev_pg5_process::TrustAnchorConfig {
+            authority_id: "trust-anchor-01".to_string(),
+            signer_key_paths: vec![trust_key_path],
+            admin_roster: admin_roster.clone(),
+            admin_k: 2,
+            trust_roster: vec![trust_authority.clone()],
+            trust_k: 1,
+            admin_vote_endpoints: vote_endpoints,
+            admin_measurement_endpoints: measurement_endpoints,
+            publication_bind: format!("127.0.0.1:{publication_port}"),
+            state_dir: dir.join("trust-state"),
+        },
+    );
+
+    let trust_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args(["trust-anchor", "run-once", "--config", trust_cfg_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn trust-anchor process"),
+    );
+
+    let consensus_url = format!("http://127.0.0.1:{publication_port}/api/v1/consensus");
+    assert!(
+        wait_for_http_ok(&consensus_url).await,
+        "trust-anchor process did not publish on {consensus_url} in time \
+         (measurement-evidence verification may have rejected every vote)"
+    );
+
+    // --- Verify with a real DirectoryClient, exactly as the two-process
+    // test above does.
+    let _home_guard = HOME_LOCK.lock().unwrap();
+    let tmp_home =
+        std::env::temp_dir().join(format!("zero-pg5-measure-multiproc-home-{}-{}", std::process::id(), now()));
+    let cfg_dir = tmp_home.join(".zero_protocol");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let roster = TrustedAuthoritySet { authorities: vec![trust_authority], k: 1 };
+    write_toml(&cfg_dir.join("dirauth_roots.toml"), &roster);
+    let prev_home = std::env::var("HOME").ok();
+    std::env::set_var("HOME", &tmp_home);
+    let base_url = format!("http://127.0.0.1:{publication_port}");
+    let client = zero_protocol::directory::DirectoryClient::new(&base_url);
+    match prev_home {
+        Some(h) => std::env::set_var("HOME", h),
+        None => std::env::remove_var("HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&tmp_home);
+
+    let nodes = client
+        .fetch_nodes()
+        .await
+        .expect("DirectoryClient must verify the measurement-evidence-backed consensus");
+    assert_eq!(nodes.guards.len(), 1);
+    // Real probes of a real loopback echo server; the exact throughput
+    // varies with machine load, but a genuine, non-fabricated sample was
+    // taken and carried, unmodified, through lower_median aggregation —
+    // never a caller-supplied placeholder like `0` or a fixed constant.
+    assert!(
+        nodes.guards[0].bandwidth > 0,
+        "aggregated measured_mbps must come from a real probe, not a placeholder"
+    );
+
+    reset_consensus_singletons();
+    drop(admin_children);
+    drop(trust_child);
     let _ = std::fs::remove_dir_all(&dir);
 }

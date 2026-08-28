@@ -71,6 +71,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,6 +79,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::descriptor::RelayDescriptor;
 use crate::dirauth::consensus::{aggregate, AggregateContext, ConsensusDocument};
 use crate::dirauth::dev_admin_da::{dev_admin_da_seeds, DevAdminDaIdentity, DevAdminDaState};
+use crate::dirauth::dev_measure::{
+    probe_capacity_dev_test_only, validate_measurement, MeasurementRecord,
+    DEV_TEST_ONLY_PROBE_PAYLOAD_BYTES, DEV_TEST_ONLY_PROBE_TIMEOUT_SECS,
+};
 use crate::dirauth::dev_pg5_config::{derive_threshold, AuthorityPoolConfig, AuthorityPoolConfigError};
 use crate::dirauth::dev_pg5_service::{start_publication_server, AdminDaSubmissionServer};
 use crate::dirauth::dev_trust_anchor::{
@@ -282,7 +287,33 @@ pub struct AdminDaConfig {
     pub admin_k: usize,
     pub submission_bind: String,
     pub vote_export_bind: String,
+    /// `GET /measurements?period=N` listener — see [`start_measurement_export_server`].
+    /// Defaults to an ephemeral loopback port so existing configs/tests
+    /// that never mention it keep working unchanged.
+    #[serde(default = "default_measurement_export_bind")]
+    pub measurement_export_bind: String,
+    /// DEV_TEST_ONLY automatic background probing (task §4's "select
+    /// relay → probe" flow): fingerprints this Admin DA will periodically
+    /// probe via [`DevAdminDaState::probe_target_for`] (the relay's own
+    /// already-accepted descriptor endpoint) +
+    /// [`probe_capacity_dev_test_only`], storing the signed result via
+    /// [`DevAdminDaState::record_measurement`]. Empty (the default) means
+    /// no automatic probing at all — the unmodified pre-existing
+    /// behavior — so every config/test that never sets this is
+    /// unaffected.
+    #[serde(default)]
+    pub probe_fingerprints: Vec<String>,
+    #[serde(default = "default_probe_interval_secs")]
+    pub probe_interval_secs: u64,
     pub state_dir: PathBuf,
+}
+
+fn default_measurement_export_bind() -> String {
+    "127.0.0.1:0".to_string()
+}
+
+fn default_probe_interval_secs() -> u64 {
+    60
 }
 
 impl AdminDaConfig {
@@ -355,6 +386,17 @@ pub struct TrustAnchorConfig {
     /// `GET /vote` URLs (see `start_vote_export_server`) this trust
     /// anchor fetches administrative vote evidence from.
     pub admin_vote_endpoints: Vec<String>,
+    /// `GET /measurements` URLs (see `start_measurement_export_server`),
+    /// one per Admin DA process, that this trust anchor fetches signed
+    /// [`MeasurementRecord`] evidence from before accepting a vote's
+    /// `measured_mbps` claims (task §9). Not required to be positionally
+    /// aligned with `admin_vote_endpoints` — records are matched to
+    /// votes by `(measurer, target_fingerprint)`, not by list position.
+    /// Empty (the default) disables measurement-evidence verification
+    /// entirely, so every pre-existing config/test that never mentions
+    /// this field keeps behaving exactly as before it existed.
+    #[serde(default)]
+    pub admin_measurement_endpoints: Vec<String>,
     pub publication_bind: String,
     pub state_dir: PathBuf,
 }
@@ -451,23 +493,33 @@ impl TrustAnchorConfig {
 pub struct AdminDaProcessHandle {
     pub submission_addr: std::net::SocketAddr,
     pub vote_export_addr: std::net::SocketAddr,
+    pub measurement_export_addr: std::net::SocketAddr,
     pub state: Arc<Mutex<DevAdminDaState>>,
     submission_task: tokio::task::JoinHandle<()>,
     vote_export_task: tokio::task::JoinHandle<()>,
+    measurement_export_task: tokio::task::JoinHandle<()>,
+    /// `Some` only when `config.probe_fingerprints` was non-empty — see
+    /// `run_admin_da_process`.
+    probe_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AdminDaProcessHandle {
-    /// Block until either listener task ends (which, barring a bind-time
+    /// Block until a listener task ends (which, barring a bind-time
     /// accept-loop error, means forever — a real shutdown is a process
     /// kill/SIGINT, matching every other long-running `zero` subcommand's
-    /// lifecycle in this codebase).
+    /// lifecycle in this codebase). The background probe loop (if any)
+    /// runs forever by design and is not awaited here.
     pub async fn wait(self) {
-        let _ = tokio::join!(self.submission_task, self.vote_export_task);
+        let _ = tokio::join!(self.submission_task, self.vote_export_task, self.measurement_export_task);
     }
 
     pub fn abort(&self) {
         self.submission_task.abort();
         self.vote_export_task.abort();
+        self.measurement_export_task.abort();
+        if let Some(t) = &self.probe_task {
+            t.abort();
+        }
     }
 }
 
@@ -499,19 +551,106 @@ pub async fn run_admin_da_process(config: AdminDaConfig) -> Result<AdminDaProces
     let (vote_export_addr, vote_export_task) = start_vote_export_server(&config.vote_export_bind, state.clone())
         .await
         .map_err(|e| ProcessError::PortBind { detail: format!("vote-export bind {}: {e}", config.vote_export_bind) })?;
+    let (measurement_export_addr, measurement_export_task) =
+        start_measurement_export_server(&config.measurement_export_bind, state.clone())
+            .await
+            .map_err(|e| ProcessError::PortBind {
+                detail: format!("measurement-export bind {}: {e}", config.measurement_export_bind),
+            })?;
 
     eprintln!(
-        "[admin-da:{}] DEV_TEST_ONLY — submission on {submission_addr}, vote export on {vote_export_addr}",
+        "[admin-da:{}] DEV_TEST_ONLY — submission on {submission_addr}, vote export on {vote_export_addr}, \
+         measurement export on {measurement_export_addr}",
         config.authority_id
     );
+
+    let probe_task = if config.probe_fingerprints.is_empty() {
+        None
+    } else {
+        let probe_state = state.clone();
+        let fingerprints = config.probe_fingerprints.clone();
+        let interval_secs = config.probe_interval_secs;
+        let authority_id = config.authority_id.clone();
+        eprintln!(
+            "[admin-da:{authority_id}] DEV_TEST_ONLY — background probing enabled for {} fingerprint(s) every {interval_secs}s",
+            fingerprints.len()
+        );
+        Some(tokio::spawn(async move {
+            loop {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let period = now_unix / 3600;
+                for fingerprint in &fingerprints {
+                    if let Err(e) = probe_and_record(
+                        &probe_state,
+                        fingerprint,
+                        period,
+                        DEV_TEST_ONLY_PROBE_PAYLOAD_BYTES,
+                        Duration::from_secs(DEV_TEST_ONLY_PROBE_TIMEOUT_SECS),
+                    )
+                    .await
+                    {
+                        eprintln!("[admin-da:{authority_id}] probe of '{fingerprint}' failed: {e}");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+            }
+        }))
+    };
 
     Ok(AdminDaProcessHandle {
         submission_addr,
         vote_export_addr,
+        measurement_export_addr,
         state,
         submission_task,
         vote_export_task,
+        measurement_export_task,
+        probe_task,
     })
+}
+
+/// Task §4's "select relay → probe → MeasurementRecord → validate →
+/// store" orchestration, using the lock discipline
+/// [`DevAdminDaState::probe_target_for`]/[`probe_capacity_dev_test_only`]/
+/// [`DevAdminDaState::record_measurement`] were split into: a cheap sync
+/// lookup under lock, a lock-free async network probe, then a cheap sync
+/// store under lock. Never holds the mutex across an `.await`. Public so
+/// both the background probe loop above and tests can call it directly
+/// (e.g. to probe on demand rather than waiting for the interval).
+pub async fn probe_and_record(
+    state: &Arc<Mutex<DevAdminDaState>>,
+    fingerprint: &str,
+    period: u64,
+    payload_bytes: usize,
+    timeout: Duration,
+) -> Result<u64, ProcessError> {
+    let addr = {
+        let s = state.lock().expect("admin-DA state mutex poisoned");
+        s.probe_target_for(fingerprint)
+    }
+    .ok_or_else(|| ProcessError::Network {
+        detail: format!("no accepted descriptor/endpoint for fingerprint '{fingerprint}'"),
+    })?;
+
+    let (measured_mbps, duration_ms) = probe_capacity_dev_test_only(addr, payload_bytes, timeout)
+        .await
+        .map_err(|e| ProcessError::Network {
+            detail: format!("probe of '{fingerprint}' at {addr}: {e}"),
+        })?;
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut s = state.lock().expect("admin-DA state mutex poisoned");
+    s.record_measurement(fingerprint, period, now_unix, measured_mbps, duration_ms)
+        .map_err(|e| ProcessError::Network {
+            detail: format!("record_measurement('{fingerprint}'): {e}"),
+        })
 }
 
 /// `GET /vote?period=N` — serves this Admin DA's current signed
@@ -572,6 +711,67 @@ async fn handle_vote_export_conn(mut conn: tokio::net::TcpStream, state: Arc<Mut
     let _ = conn.write_all(&body).await;
 }
 
+/// `GET /measurements?period=N` — serves this Admin DA's own signed
+/// [`MeasurementRecord`]s for period `N` as a JSON array (empty array if
+/// none exist yet). Additive, non-wire-spec companion to
+/// [`start_vote_export_server`] — see `dev_measure.rs`'s module doc
+/// comment for why `MeasurementRecord` never became a `ConsensusVote`/
+/// `ConsensusDocument` field (CLAUDE.md rule 2: no `spec/` change without
+/// an ADR).
+pub async fn start_measurement_export_server(
+    bind: &str,
+    state: Arc<Mutex<DevAdminDaState>>,
+) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((conn, _)) => {
+                    let st = state.clone();
+                    tokio::spawn(handle_measurement_export_conn(conn, st));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((addr, handle))
+}
+
+async fn handle_measurement_export_conn(mut conn: tokio::net::TcpStream, state: Arc<Mutex<DevAdminDaState>>) {
+    let mut buf = vec![0u8; 4096];
+    let n = match conn.read(&mut buf).await {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let request_line = req.lines().next().unwrap_or("");
+    let period = request_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|target| target.split("period=").nth(1))
+        .and_then(|v| v.split(['&', ' ']).next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                / 3600
+        });
+    let records: Vec<MeasurementRecord> = {
+        let s = state.lock().expect("admin-DA state mutex poisoned");
+        s.measurements_for_period(period)
+    };
+    let body = serde_json::to_vec(&records).expect("Vec<MeasurementRecord> serializes");
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = conn.write_all(resp.as_bytes()).await;
+    let _ = conn.write_all(&body).await;
+}
+
 // ---------------------------------------------------------------------------
 // Trust Anchor process
 // ---------------------------------------------------------------------------
@@ -592,6 +792,111 @@ async fn fetch_vote(url: &str) -> Result<ConsensusVote, ProcessError> {
     serde_json::from_slice(&body).map_err(|e| ProcessError::Network {
         detail: format!("GET {url} parse ConsensusVote: {e}"),
     })
+}
+
+async fn fetch_measurements(url: &str) -> Result<Vec<MeasurementRecord>, ProcessError> {
+    let resp = reqwest::get(url)
+        .await
+        .map_err(|e| ProcessError::Network { detail: format!("GET {url}: {e}") })?;
+    if !resp.status().is_success() {
+        return Err(ProcessError::Network {
+            detail: format!("GET {url}: HTTP {}", resp.status()),
+        });
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| ProcessError::Network { detail: format!("GET {url} body: {e}") })?;
+    serde_json::from_slice(&body).map_err(|e| ProcessError::Network {
+        detail: format!("GET {url} parse Vec<MeasurementRecord>: {e}"),
+    })
+}
+
+/// Task §9's candidate-validation extension: for every relay listing in
+/// every fetched administrative vote, require a matching, independently
+/// verified [`MeasurementRecord`] from the SAME admin DA (`measurer ==
+/// vote.voter`) whose fingerprint, period, signature, and freshness all
+/// check out, AND whose `measured_mbps` matches exactly what that
+/// voter's own `RelayListing.bandwidth.measured_mbps` claims — i.e. a
+/// vote's bandwidth claim must be backed by that DA's own signed probe
+/// evidence, not an unmeasured or forged number. This is checked
+/// per-vote/per-relay evidence, distinct from (and in addition to) the
+/// pre-existing `validate_candidate`'s byte-for-byte re-derivation of
+/// `aggregate()` over the vote set, which already covers "aggregate
+/// result consistency".
+///
+/// Backward-compatible / opt-in: [`run_trust_anchor_round`] only calls
+/// this when `config.admin_measurement_endpoints` is non-empty, so every
+/// pre-existing test/config that never configured measurement endpoints
+/// keeps behaving exactly as before this function existed.
+fn verify_measurement_evidence(
+    votes: &[ConsensusVote],
+    measurements: &[MeasurementRecord],
+    admin_roster: &[TrustedAuthority],
+    period: u64,
+    now_unix: u64,
+) -> Result<(), ProcessError> {
+    let mut by_measurer_fp: BTreeMap<(&str, &str), &MeasurementRecord> = BTreeMap::new();
+    for m in measurements {
+        by_measurer_fp.insert((m.measurer.as_str(), m.target_fingerprint.as_str()), m);
+    }
+
+    for vote in votes {
+        for listing in &vote.relays {
+            let record = by_measurer_fp
+                .get(&(vote.voter.as_str(), listing.fingerprint.as_str()))
+                .ok_or_else(|| ProcessError::ValidationFailed {
+                    detail: format!(
+                        "admin DA '{}' vote claims measured_mbps={} for relay '{}' with no \
+                         supporting MeasurementRecord",
+                        vote.voter, listing.bandwidth.measured_mbps, listing.fingerprint
+                    ),
+                })?;
+
+            let authority = admin_roster
+                .iter()
+                .find(|a| a.key_id == vote.voter)
+                .ok_or_else(|| ProcessError::ValidationFailed {
+                    detail: format!("measurement evidence references unknown admin DA '{}'", vote.voter),
+                })?;
+            let ml_pk = hex::decode(&authority.ml_dsa65_pk_hex).map_err(|e| ProcessError::ValidationFailed {
+                detail: format!("admin roster '{}' ml_dsa65_pk_hex malformed: {e}", authority.key_id),
+            })?;
+            let ed_pk: [u8; 32] = hex::decode(&authority.ed25519_pk_hex)
+                .ok()
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(|| ProcessError::ValidationFailed {
+                    detail: format!("admin roster '{}' ed25519_pk_hex malformed", authority.key_id),
+                })?;
+
+            validate_measurement(record, &listing.fingerprint, period, now_unix, &ml_pk, &ed_pk).map_err(|e| {
+                ProcessError::ValidationFailed {
+                    detail: format!(
+                        "measurement evidence for relay '{}' from '{}' failed validation: {e}",
+                        listing.fingerprint, vote.voter
+                    ),
+                }
+            })?;
+
+            if record.measurer != vote.voter {
+                return Err(ProcessError::ValidationFailed {
+                    detail: format!(
+                        "measurement measurer '{}' does not match voter '{}'",
+                        record.measurer, vote.voter
+                    ),
+                });
+            }
+            if record.measured_mbps != listing.bandwidth.measured_mbps {
+                return Err(ProcessError::ValidationFailed {
+                    detail: format!(
+                        "measurement/vote inconsistency for relay '{}' from '{}': measurement={} vote={}",
+                        listing.fingerprint, vote.voter, record.measured_mbps, listing.bandwidth.measured_mbps
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// THE non-test orchestration function (Section 5's requirement): fetch
@@ -619,6 +924,18 @@ pub async fn run_trust_anchor_round(
             got: votes.len(),
             need: config.admin_k,
         });
+    }
+
+    if !config.admin_measurement_endpoints.is_empty() {
+        let mut measurements = Vec::new();
+        for url in &config.admin_measurement_endpoints {
+            let full_url = format!("{}?period={period}", url.trim_end_matches('/'));
+            match fetch_measurements(&full_url).await {
+                Ok(mut recs) => measurements.append(&mut recs),
+                Err(e) => eprintln!("[trust-anchor:{}] measurement fetch warning: {e}", config.authority_id),
+            }
+        }
+        verify_measurement_evidence(&votes, &measurements, &config.admin_roster, period, now_unix)?;
     }
 
     let trusted_voters: BTreeSet<String> = config.admin_roster.iter().map(|a| a.key_id.clone()).collect();
@@ -745,6 +1062,7 @@ pub type RelayDescriptorAlias = RelayDescriptor;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dirauth::dev_measure::start_dev_probe_echo_server;
     use crate::node_install::{generate_identity, NodeRole};
     use crate::relay_publish::build_self_descriptor;
     use std::io::Write as _;
@@ -805,6 +1123,9 @@ mod tests {
             admin_k: 2,
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
         let toml_str = toml::to_string(&cfg).unwrap();
@@ -863,6 +1184,9 @@ mod tests {
             admin_k: 1,
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
         let result = run_admin_da_process(cfg).await;
@@ -897,6 +1221,9 @@ mod tests {
             admin_k: 2,
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
         assert!(matches!(cfg.validate(), Err(ProcessError::InvalidRoster { .. })));
@@ -917,6 +1244,9 @@ mod tests {
             admin_k: 4,                       // wrong
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
         assert!(matches!(cfg.validate(), Err(ProcessError::InvalidThreshold { .. })));
@@ -937,6 +1267,9 @@ mod tests {
             admin_k: 2,
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
         let handle = run_admin_da_process(cfg).await.expect("process starts");
@@ -966,6 +1299,9 @@ mod tests {
                 admin_k: 2,
                 submission_bind: "127.0.0.1:0".to_string(),
                 vote_export_bind: "127.0.0.1:0".to_string(),
+                measurement_export_bind: "127.0.0.1:0".to_string(),
+                probe_fingerprints: vec![],
+                probe_interval_secs: 60,
                 state_dir: dir.join(format!("admin-{i}-state")),
             };
             let h = run_admin_da_process(cfg).await.expect("admin process starts");
@@ -997,6 +1333,7 @@ mod tests {
             trust_roster: trust_roster_of(1),
             trust_k: 1,
             admin_vote_endpoints: vote_endpoints,
+            admin_measurement_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
         };
@@ -1028,6 +1365,9 @@ mod tests {
             admin_k: 2,
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
         let handle = run_admin_da_process(cfg).await.unwrap();
@@ -1042,6 +1382,7 @@ mod tests {
             trust_roster: trust_roster_of(1),
             trust_k: 1,
             admin_vote_endpoints: vec![format!("http://{}/vote", handle.vote_export_addr)],
+            admin_measurement_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
         };
@@ -1076,6 +1417,9 @@ mod tests {
             admin_k: 1,
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
         };
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
@@ -1097,6 +1441,7 @@ mod tests {
             trust_roster: trust_roster_of(1),
             trust_k: 1,
             admin_vote_endpoints: vec![format!("http://{}/vote", admin_handle.vote_export_addr)],
+            admin_measurement_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
         };
@@ -1163,6 +1508,7 @@ mod tests {
             trust_roster: trust_roster_of(1),
             trust_k: 1,
             admin_vote_endpoints: vec![format!("http://{forged_addr}/vote")],
+            admin_measurement_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
         };
@@ -1208,6 +1554,9 @@ mod tests {
             admin_k: 1,
             submission_bind: "127.0.0.1:0".to_string(),
             vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
         let handle = run_admin_da_process(cfg).await.unwrap();
@@ -1240,6 +1589,9 @@ mod tests {
                 admin_k: k,
                 submission_bind: "127.0.0.1:0".to_string(),
                 vote_export_bind: "127.0.0.1:0".to_string(),
+                measurement_export_bind: "127.0.0.1:0".to_string(),
+                probe_fingerprints: vec![],
+                probe_interval_secs: 60,
                 state_dir: dir.join("state"),
             };
             cfg.validate().unwrap_or_else(|e| panic!("n={n} must validate: {e}"));
@@ -1262,6 +1614,7 @@ mod tests {
             trust_roster: trust_roster_of(1),
             trust_k: derive_threshold(1),
             admin_vote_endpoints: vec![],
+            admin_measurement_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("state"),
         };
@@ -1276,5 +1629,434 @@ mod tests {
     fn test_b_prime_remains_unchanged() {
         assert!(!crate::payments_bprime::config::PRODUCTION_SETTLEMENT_ENABLED);
         assert!(!crate::payments_bprime::config::BPrimeConfig::default().enabled);
+    }
+
+    // ===================================================================
+    // DEV/TEST capacity measurement + DirAuth probing.
+    //
+    // These tests exercise the additive plumbing this task adds on top
+    // of the already-tested `dev_measure.rs` (measurement record type +
+    // real TCP probe) and `dev_admin_da.rs` (`probe_target_for` /
+    // `record_measurement`) primitives: the `GET /measurements` export
+    // server, `probe_and_record`'s lock-discipline orchestration, and
+    // `verify_measurement_evidence`'s trust-anchor-side evidence check.
+    // ===================================================================
+
+    fn build_relay_at(bind_addr: &str) -> (crate::descriptor::RelayDescriptor, String) {
+        let identity = generate_identity(NodeRole::Guard, bind_addr.to_string());
+        let desc = build_self_descriptor(&identity).expect("build");
+        let fp = desc.fingerprint.clone();
+        (desc, fp)
+    }
+
+    // -----------------------------------------------------------------
+    // Backward compatibility — a TOML config written before this task's
+    // fields existed (i.e. omitting them entirely) must still load, with
+    // measurement-evidence verification and background probing both
+    // defaulting to fully OFF.
+    // -----------------------------------------------------------------
+    #[test]
+    fn test_toml_config_without_measurement_fields_still_loads_with_defaults() {
+        let dir = tmp_dir("toml-defaults");
+        let key_path = dir.join("admin-da-01.key.toml");
+        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
+        let fixture = DevAdminDaIdentity::dev_fixture(1);
+        let admin_toml = format!(
+            "authority_id = \"admin-da-01\"\n\
+             key_path = \"{key_path}\"\n\
+             admin_k = 1\n\
+             submission_bind = \"127.0.0.1:0\"\n\
+             vote_export_bind = \"127.0.0.1:0\"\n\
+             state_dir = \"{state_dir}\"\n\
+             \n\
+             [[admin_roster]]\n\
+             key_id = \"admin-da-01\"\n\
+             ml_dsa65_pk_hex = \"{ml_pk}\"\n\
+             ed25519_pk_hex = \"{ed_pk}\"\n\
+             revoked = false\n",
+            key_path = key_path.display(),
+            state_dir = dir.join("state").display(),
+            ml_pk = hex::encode(&fixture.ml_dsa65_pk),
+            ed_pk = hex::encode(fixture.ed25519_pk),
+        );
+        let admin_cfg_path = dir.join("admin.toml");
+        std::fs::write(&admin_cfg_path, admin_toml).unwrap();
+        let loaded = AdminDaConfig::load(&admin_cfg_path).expect("legacy-shaped config still loads");
+        assert_eq!(loaded.measurement_export_bind, "127.0.0.1:0");
+        assert!(loaded.probe_fingerprints.is_empty());
+        assert_eq!(loaded.probe_interval_secs, 60);
+
+        let trust_key = dir.join("trust-1.key.toml");
+        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        let trust_fixture = DevTrustAnchorIdentity::dev_fixture(1);
+        let ta_toml = format!(
+            "authority_id = \"trust-anchor-01\"\n\
+             signer_key_paths = [\"{trust_key}\"]\n\
+             admin_k = 1\n\
+             trust_k = 1\n\
+             admin_vote_endpoints = []\n\
+             publication_bind = \"127.0.0.1:0\"\n\
+             state_dir = \"{state_dir}\"\n\
+             \n\
+             [[admin_roster]]\n\
+             key_id = \"admin-da-01\"\n\
+             ml_dsa65_pk_hex = \"{ml_pk}\"\n\
+             ed25519_pk_hex = \"{ed_pk}\"\n\
+             revoked = false\n\
+             \n\
+             [[trust_roster]]\n\
+             key_id = \"{trust_key_id}\"\n\
+             ml_dsa65_pk_hex = \"{trust_ml_pk}\"\n\
+             ed25519_pk_hex = \"{trust_ed_pk}\"\n\
+             revoked = false\n",
+            trust_key = trust_key.display(),
+            state_dir = dir.join("trust-state").display(),
+            ml_pk = hex::encode(&fixture.ml_dsa65_pk),
+            ed_pk = hex::encode(fixture.ed25519_pk),
+            trust_key_id = trust_fixture.as_trusted_authority().key_id,
+            trust_ml_pk = trust_fixture.as_trusted_authority().ml_dsa65_pk_hex,
+            trust_ed_pk = trust_fixture.as_trusted_authority().ed25519_pk_hex,
+        );
+        let ta_cfg_path = dir.join("trust.toml");
+        std::fs::write(&ta_cfg_path, ta_toml).unwrap();
+        let ta_loaded = TrustAnchorConfig::load(&ta_cfg_path).expect("legacy-shaped trust config still loads");
+        assert!(ta_loaded.admin_measurement_endpoints.is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // `GET /measurements?period=N` export server + `fetch_measurements`
+    // round-trip a real signed `MeasurementRecord` across an HTTP
+    // boundary — the additive companion to the pre-existing `GET /vote`
+    // export/fetch pair.
+    // -----------------------------------------------------------------
+    #[tokio::test]
+    async fn test_measurement_export_endpoint_serves_and_fetches_records() {
+        let identity = DevAdminDaIdentity::dev_fixture(1);
+        let mut state = DevAdminDaState::new(identity);
+        let (desc, fingerprint) = build_relay_at("203.0.140.20:9001");
+        state.submit_descriptor(&desc, now()).unwrap();
+        let period = current_period();
+        state.record_measurement(&fingerprint, period, now(), 55, 40).unwrap();
+        let state = Arc::new(Mutex::new(state));
+        let (addr, _handle) = start_measurement_export_server("127.0.0.1:0", state).await.unwrap();
+
+        let records = fetch_measurements(&format!("http://{addr}/measurements?period={period}"))
+            .await
+            .expect("fetch succeeds");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].target_fingerprint, fingerprint);
+        assert_eq!(records[0].measured_mbps, 55);
+        assert_eq!(records[0].measurer, "admin-da-01");
+
+        // A different period sees no records — evidence is period-scoped.
+        let other = fetch_measurements(&format!("http://{addr}/measurements?period={}", period + 1))
+            .await
+            .expect("fetch succeeds");
+        assert!(other.is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // `probe_and_record` — the real lock -> unlock -> probe -> lock ->
+    // store orchestration, against a real `start_dev_probe_echo_server`
+    // listener (item: DirAuth-side probing, process-level measurement).
+    // -----------------------------------------------------------------
+    #[tokio::test]
+    async fn test_probe_and_record_against_real_echo_server() {
+        let (echo_addr, _echo_handle) = start_dev_probe_echo_server("127.0.0.1:0").await.unwrap();
+        let identity = DevAdminDaIdentity::dev_fixture(1);
+        let mut state = DevAdminDaState::new(identity);
+        let (desc, fingerprint) = build_relay_at(&echo_addr.to_string());
+        state.submit_descriptor(&desc, now()).unwrap();
+        let state = Arc::new(Mutex::new(state));
+
+        let period = current_period();
+        let measured = probe_and_record(&state, &fingerprint, period, 16_384, Duration::from_secs(5))
+            .await
+            .expect("real probe against a live echo server succeeds");
+
+        let s = state.lock().unwrap();
+        let record = s.measurement_for(&fingerprint).expect("measurement recorded");
+        assert_eq!(record.measured_mbps, measured);
+        let vote = s.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
+        assert_eq!(vote.relays[0].bandwidth.measured_mbps, measured);
+    }
+
+    // -----------------------------------------------------------------
+    // A probe against a relay with no live listener at its advertised
+    // endpoint must fail closed: no measurement is recorded, and the
+    // vote keeps whatever bandwidth value it had before (never a
+    // fabricated/partial value).
+    // -----------------------------------------------------------------
+    #[tokio::test]
+    async fn test_probe_and_record_unreachable_relay_fails_closed() {
+        // Reserve a port and immediately drop the listener so nothing is
+        // actually listening on it (loopback + unused port = refused/
+        // unreachable, deterministically, no external network needed).
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+
+        let identity = DevAdminDaIdentity::dev_fixture(1);
+        let mut state = DevAdminDaState::new(identity);
+        let (desc, fingerprint) = build_relay_at(&addr.to_string());
+        state.submit_descriptor(&desc, now()).unwrap();
+        let state = Arc::new(Mutex::new(state));
+
+        let period = current_period();
+        let result = probe_and_record(&state, &fingerprint, period, 16_384, Duration::from_secs(2)).await;
+        assert!(result.is_err(), "probing a dead endpoint must fail, not fabricate a value");
+
+        let s = state.lock().unwrap();
+        assert!(s.measurement_for(&fingerprint).is_none(), "a failed probe must not record anything");
+    }
+
+    // -----------------------------------------------------------------
+    // Multiple independent Admin DAs measuring the SAME relay feed the
+    // pre-existing, UNMODIFIED `lower_median` aggregation primitive —
+    // the task's own DA1=100/DA2=97/DA3=102 example, end to end through
+    // a real trust-anchor round with measurement-evidence verification
+    // turned on.
+    // -----------------------------------------------------------------
+    #[tokio::test]
+    async fn test_multi_da_lower_median_aggregation_via_real_measurements() {
+        let dir = tmp_dir("multi-da-measure");
+        let mut admin_addrs = Vec::new();
+        let mut vote_endpoints = Vec::new();
+        let mut measurement_endpoints = Vec::new();
+        let mut handles = Vec::new();
+        for i in 1u8..=3 {
+            let key_path = dir.join(format!("admin-{i}.key.toml"));
+            keygen(ROLE_ADMIN_DA, format!("admin-da-0{i}"), Some(i), &key_path).unwrap();
+            let cfg = AdminDaConfig {
+                authority_id: format!("admin-da-0{i}"),
+                key_path,
+                admin_roster: admin_roster_of(3),
+                admin_k: 2,
+                submission_bind: "127.0.0.1:0".to_string(),
+                vote_export_bind: "127.0.0.1:0".to_string(),
+                measurement_export_bind: "127.0.0.1:0".to_string(),
+                probe_fingerprints: vec![],
+                probe_interval_secs: 60,
+                state_dir: dir.join(format!("admin-{i}-state")),
+            };
+            let h = run_admin_da_process(cfg).await.expect("admin process starts");
+            admin_addrs.push(h.submission_addr);
+            vote_endpoints.push(format!("http://{}/vote", h.vote_export_addr));
+            measurement_endpoints.push(format!("http://{}/measurements", h.measurement_export_addr));
+            handles.push(h);
+        }
+
+        let (desc, fingerprint) = build_relay_at("203.0.140.30:9001");
+        for addr in &admin_addrs {
+            let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(*addr, &desc)
+                .await
+                .expect("post");
+            assert_eq!(status, 200);
+        }
+
+        let period = current_period();
+        let n = now();
+        // The task's own worked example: 100 / 97 / 102 Mbps.
+        let measured_values = [100u64, 97u64, 102u64];
+        for (h, mbps) in handles.iter().zip(measured_values.iter()) {
+            h.state.lock().unwrap().record_measurement(&fingerprint, period, n, *mbps, 100).unwrap();
+        }
+
+        let trust_key = dir.join("trust-1.key.toml");
+        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        let ta_cfg = TrustAnchorConfig {
+            authority_id: "trust-anchor-01".to_string(),
+            signer_key_paths: vec![trust_key],
+            admin_roster: admin_roster_of(3),
+            admin_k: 2,
+            trust_roster: trust_roster_of(1),
+            trust_k: 1,
+            admin_vote_endpoints: vote_endpoints,
+            admin_measurement_endpoints: measurement_endpoints,
+            publication_bind: "127.0.0.1:0".to_string(),
+            state_dir: dir.join("trust-state"),
+        };
+
+        let signed = run_trust_anchor_round(&ta_cfg, period, n)
+            .await
+            .expect("round succeeds with full measurement evidence");
+        assert_eq!(signed.relays.len(), 1);
+        // lower_median([97, 100, 102]) == 100 — the EXISTING, unmodified
+        // primitive, not new aggregation math.
+        assert_eq!(signed.relays[0].bandwidth.measured_mbps, 100);
+
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // `verify_measurement_evidence` exercised directly: the valid case,
+    // plus every fail-closed case section 9/13 require.
+    // -----------------------------------------------------------------
+    fn one_relay_state_with_measurement(
+        da_index: u8,
+        period: u64,
+        mbps: u64,
+    ) -> (ConsensusVote, MeasurementRecord) {
+        let identity = DevAdminDaIdentity::dev_fixture(da_index);
+        let mut state = DevAdminDaState::new(identity);
+        let (desc, fingerprint) = build_relay_at("203.0.140.40:9001");
+        state.submit_descriptor(&desc, now()).unwrap();
+        state.record_measurement(&fingerprint, period, now(), mbps, 10).unwrap();
+        let vote = state.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
+        let record = state.measurement_for(&fingerprint).cloned().unwrap();
+        (vote, record)
+    }
+
+    #[test]
+    fn test_verify_measurement_evidence_accepts_consistent_evidence() {
+        let period = current_period();
+        let (vote, record) = one_relay_state_with_measurement(1, period, 42);
+        let roster = admin_roster_of(1);
+        let result = verify_measurement_evidence(&[vote], &[record], &roster, period, now());
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn test_verify_measurement_evidence_rejects_vote_measurement_mismatch() {
+        let period = current_period();
+        let (mut vote, record) = one_relay_state_with_measurement(1, period, 42);
+        // Simulate a compromised/buggy Admin DA that signs a vote
+        // claiming a DIFFERENT bandwidth than its own measurement
+        // evidence supports — item 15's "modified candidate rejection".
+        vote.relays[0].bandwidth.measured_mbps = 999;
+        let roster = admin_roster_of(1);
+        let result = verify_measurement_evidence(&[vote], &[record], &roster, period, now());
+        match result {
+            Err(ProcessError::ValidationFailed { detail }) => {
+                assert!(detail.contains("inconsistency"), "{detail}");
+            }
+            other => panic!("expected ValidationFailed(inconsistency), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_verify_measurement_evidence_rejects_missing_evidence() {
+        let period = current_period();
+        let (vote, _record) = one_relay_state_with_measurement(1, period, 42);
+        let roster = admin_roster_of(1);
+        // No measurements at all — the vote's bandwidth claim has no
+        // supporting evidence.
+        let result = verify_measurement_evidence(&[vote], &[], &roster, period, now());
+        assert!(matches!(result, Err(ProcessError::ValidationFailed { .. })));
+    }
+
+    #[test]
+    fn test_verify_measurement_evidence_rejects_unauthorized_da() {
+        let period = current_period();
+        // DA index 1 produces the vote+measurement, but the trust
+        // anchor's roster only trusts a DIFFERENT admin DA (index 2) —
+        // the measurement's own measurer is not a roster member.
+        let (vote, record) = one_relay_state_with_measurement(1, period, 42);
+        let roster = vec![DevAdminDaIdentity::dev_fixture(2)]
+            .iter()
+            .map(|id| TrustedAuthority {
+                key_id: id.key_id.clone(),
+                ml_dsa65_pk_hex: hex::encode(&id.ml_dsa65_pk),
+                ed25519_pk_hex: hex::encode(id.ed25519_pk),
+                revoked: false,
+            })
+            .collect::<Vec<_>>();
+        let result = verify_measurement_evidence(&[vote], &[record], &roster, period, now());
+        match result {
+            Err(ProcessError::ValidationFailed { detail }) => {
+                assert!(detail.contains("unknown admin DA"), "{detail}");
+            }
+            other => panic!("expected ValidationFailed(unknown admin DA), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_verify_measurement_evidence_rejects_stale_evidence() {
+        let period = current_period();
+        let (vote, record) = one_relay_state_with_measurement(1, period, 42);
+        let roster = admin_roster_of(1);
+        // `now_unix` far in the future relative to `measured_at_unix`
+        // makes otherwise-valid evidence stale — the freshness check
+        // must still apply when evidence is consumed for trust-anchor
+        // validation, not just at Admin-DA record time.
+        let far_future = now() + crate::dirauth::dev_measure::DEV_TEST_ONLY_MEASUREMENT_MAX_AGE_SECS + 10;
+        let result = verify_measurement_evidence(&[vote], &[record], &roster, period, far_future);
+        assert!(matches!(result, Err(ProcessError::ValidationFailed { .. })));
+    }
+
+    // -----------------------------------------------------------------
+    // Duplicate measurements from the same Admin DA for the same relay
+    // don't accumulate — the latest signed record simply replaces the
+    // prior one, both in `measurement_for` and in what gets exported.
+    // -----------------------------------------------------------------
+    #[test]
+    fn test_duplicate_measurement_overrides_not_accumulates() {
+        let identity = DevAdminDaIdentity::dev_fixture(1);
+        let mut state = DevAdminDaState::new(identity);
+        let (desc, fingerprint) = build_relay_at("203.0.140.50:9001");
+        state.submit_descriptor(&desc, now()).unwrap();
+        let period = current_period();
+        state.record_measurement(&fingerprint, period, now(), 80, 50).unwrap();
+        state.record_measurement(&fingerprint, period, now(), 91, 50).unwrap();
+
+        let all = state.measurements_for_period(period);
+        assert_eq!(all.len(), 1, "a re-measurement replaces, it does not accumulate");
+        assert_eq!(state.measurement_for(&fingerprint).unwrap().measured_mbps, 91);
+        let vote = state.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
+        assert_eq!(vote.relays[0].bandwidth.measured_mbps, 91);
+    }
+
+    // -----------------------------------------------------------------
+    // `AdminDaConfig.probe_fingerprints` background-probing orchestration
+    // — the process actually performs "select relay -> probe" on its
+    // own, on an interval, without a test driving `probe_and_record`
+    // directly (task §4/§12's process-level probing requirement).
+    // -----------------------------------------------------------------
+    #[tokio::test]
+    async fn test_background_probe_loop_records_measurement_automatically() {
+        let (echo_addr, _echo_handle) = start_dev_probe_echo_server("127.0.0.1:0").await.unwrap();
+        let dir = tmp_dir("bg-probe");
+        let key_path = dir.join("admin-1.key.toml");
+        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
+        let (desc, fingerprint) = build_relay_at(&echo_addr.to_string());
+
+        let cfg = AdminDaConfig {
+            authority_id: "admin-da-01".to_string(),
+            key_path,
+            admin_roster: admin_roster_of(1),
+            admin_k: 1,
+            submission_bind: "127.0.0.1:0".to_string(),
+            vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![fingerprint.clone()],
+            probe_interval_secs: 1,
+            state_dir: dir.join("state"),
+        };
+        let handle = run_admin_da_process(cfg).await.unwrap();
+        let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(handle.submission_addr, &desc)
+            .await
+            .expect("post");
+        assert_eq!(status, 200);
+
+        let got = wait_until(
+            || handle.state.lock().unwrap().measurement_for(&fingerprint).is_some(),
+            50,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(got, "background probe loop must record a measurement within a few intervals");
+        handle.abort();
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool, attempts: u32, interval: std::time::Duration) -> bool {
+        for _ in 0..attempts {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(interval).await;
+        }
+        check()
     }
 }

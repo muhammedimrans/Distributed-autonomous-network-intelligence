@@ -17,6 +17,8 @@ pub mod vote;
 #[cfg(feature = "dev-fixtures")]
 pub mod dev_admin_da;
 #[cfg(feature = "dev-fixtures")]
+pub mod dev_measure;
+#[cfg(feature = "dev-fixtures")]
 pub mod dev_pg5_config;
 #[cfg(feature = "dev-fixtures")]
 pub mod dev_pg5_process;
