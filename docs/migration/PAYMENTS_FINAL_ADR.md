@@ -353,20 +353,30 @@ Retained and maintained:
 
 **Status line:** `FALLBACK — ACTIVE, contingent on L1. Do not archive. Re-validate if L1 is unanswered within one quarter.`
 
-**Surviving components regardless of L1:** the observer / multi-challenger layer, repointed at quality and subsidy (§10); the adjacent-relay bilateral receipt model for interior hop measurement.
+**Surviving components regardless of L1:** the observer / multi-challenger layer, repointed at quality and subsidy (§10); the adjacent-relay bilateral receipt model for interior hop measurement, detailed as follows (source: `src/proof_of_relay.rs`'s design, evaluated and preserved as concept only — see §15):
+
+1. **Bilateral min reconciliation.** Each of two adjacent relays reports its own cell count for the link between them; the verified claim for that link is `min(claimed_sent, claimed_received)` across the counter-signed pair — a unilateral claim without a matching counter-signature verifies to zero.
+2. **Adjacent-relay-only attribution.** A relay attests only to traffic exchanged with its immediate neighbor. No relay ever attests to anything about a full circuit, a client, or any hop beyond that one neighbor.
+3. **Capacity-normalized anti-fraud.** Claimed transfer is bounded against independently probed capacity (DirAuth active measurement) via a bounded overage factor, so a colluding pair cannot simply agree to inflate their mutual claim past what their measured capacity could plausibly support.
+4. **Privacy property.** Because attestation is strictly adjacent-relay-to-adjacent-relay, no relay ever needs to see or claim knowledge of the full circuit — this is the same privacy boundary the rest of the onion-routing design already depends on, not a new exception to it.
+5. **Implementation warning.** The existing `sign_dummy`/`verify_dummy` functions in `src/proof_of_relay.rs` are **not** the retained design — they are an unaudited SHA-256 keyed-hash placeholder, never a real signature scheme, and were never intended to ship. Any future implementation of this concept must use the codebase's real signature primitives (`crypto::dual_sign` / `crypto::ed25519_sign`).
 
 ---
 
 ## 15. Repository code status
 
-**No source was accessible during this consolidation.** Findings below are carried from earlier engagement material and are **not re-verified**.
+**Verified against source** (2026-08-27, this session's dead-code audit / primitive-reuse evaluation / governance-decision sequence — supersedes the "not re-verified" caveat this section previously carried).
 
 | Module | Status | Action |
 |---|---|---|
-| `economics.rs` | Older, unwired economics component | Do not delete; do not wire into B′ |
-| `proof_of_relay.rs` | Unwired; measures a relay-to-relay property, not Guard-served-ticket attribution | Do not delete; not the B′ payment proof |
-| `accounting.rs` | Live, but does not represent the final B′ architecture | Do not delete; not the B′ ledger |
-| Credentials / double-spend / link-handshake | Older Architecture-A style components | Evaluate for primitive reuse only |
+| `economics.rs` | Production-dead; no reusable helper; its sublinear subsidy model conflicts with B′'s frozen G-6 ("no volume-proportional subsidy, ever") | **RETIRED / pending code deletion** — ADR 0017 updated accordingly; do not wire into B′ |
+| `proof_of_relay.rs` | Production-dead as implementation; `sign_dummy`/`verify_dummy` is not reusable | **IMPLEMENTATION RETIRED / CONCEPT RETAINED** — adjacent-relay bilateral receipt model retained per §14 above; not the B′ payment proof |
+| `accounting.rs` | Active production (7+ live callers: `daemon.rs`, `node_loop.rs`, `forwarder.rs`, `hs_listener.rs`, `main.rs`, `operational_monitor.rs`, `alpha_validation.rs`, `node_ops.rs`); unrelated to any Payments ledger, legacy or B′ | **ACTIVE PRODUCTION / MUST RETAIN** — not a retirement candidate; not the B′ ledger |
+| `credentials.rs` | Production-dead; no reusable primitive; `U2048` engine has a demonstrated correctness bug and an unaudited timing side-channel | **RETIRED / pending code deletion** — ADR 0015 updated accordingly |
+| `double_spend.rs` | Production-dead; sole consumer (`link_handshake.rs`) is itself dead; duplicates functionality `payments_bprime`'s nullifier registry already provides | **RETIRED / pending code deletion** — ADR 0015 updated accordingly |
+| `link_handshake.rs` | Production-dead; fully superseded by the live V3 handshake (`handshake_engine.rs`/`handshake_runtime.rs`) | **RETIRED / pending code deletion** — ADR 0015 updated accordingly |
+
+**"Retired" here records the governance decision that these implementations are not part of the B′ or V3 architecture and are not authorized to be wired into either.** It does not mean the source has been deleted — `credentials.rs`, `double_spend.rs`, `link_handshake.rs`, `economics.rs`, and `proof_of_relay.rs` all remain present in the repository unchanged. Actual source/test deletion is a separate, not-yet-authorized implementation task, gated on the §18 sign-off table below (see also each retired module's ADR: `document/decisions/0015-phase-7-anonymous-credentials-and-blind-signatures.md` §6, `document/decisions/0017-phase-9-economics-and-accounting.md` §4).
 
 **The DA implementation split must be verified separately before any code-level claim is made** (§4.4).
 
