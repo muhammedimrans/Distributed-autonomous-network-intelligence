@@ -24,6 +24,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::crypto::{dual_sign, ml_dsa65_signing_key_from_seed, MLDSA65_SEED_LEN};
 use crate::descriptor::{RelayDescriptor, SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
 use crate::dirauth::intake::ingest_relay_descriptor;
@@ -31,13 +33,15 @@ use crate::dirauth::sr::{SrCommit, SrReveal};
 use crate::dirauth::verify::parse_rfc3339_z;
 use crate::dirauth::vote::{ConsensusVote, RelayListing};
 
-/// DEV_TEST_ONLY administrative DA pool size. NOT a production decision —
-/// see `document/V3_MASTER.md`'s PG-5 escalation table (`ADMIN_DA_COUNT`
-/// is OPEN; no source assigns this role a production headcount).
-pub const ADMIN_DA_COUNT_DEV_TEST_ONLY: usize = 5;
-/// `floor(n/2)+1` at `ADMIN_DA_COUNT_DEV_TEST_ONLY` (ADR 0005's existing
-/// threshold formula, reused unchanged — only the headcount is dev-only).
-pub const ADMIN_K_DEV_TEST_ONLY: usize = 3;
+/// This module has no fixed pool size. The dev/test program is a gradual
+/// growth curve — `n = 1 → 2 → 3 → 4 → 5`, `5` being this program's
+/// MAXIMUM testnet population, never a default or a production decision
+/// — see [`super::dev_pg5_config`] for the shared `AuthorityPoolConfig`
+/// (`n`, derived `k = floor(n/2)+1`) every admin-DA-pool caller
+/// constructs and passes in explicitly. Nothing in this module hardcodes
+/// a headcount; see `document/V3_MASTER.md`'s PG-5 escalation table for
+/// why (`ADMIN_DA_COUNT` is OPEN — no source assigns this role a
+/// production headcount).
 
 /// DEV_TEST_ONLY per-fingerprint resubmission cooldown. Bounds processing
 /// cost of repeated resubmission even once freshness makes a resubmission
@@ -96,9 +100,28 @@ pub struct DevAdminDaIdentity {
 }
 
 impl DevAdminDaIdentity {
-    /// `i` in 1..=ADMIN_DA_COUNT_DEV_TEST_ONLY, `key_id` = "admin-da-0{i}".
+    /// `i` in `1..=`[`super::dev_pg5_config::DEV_TEST_ONLY_MAX_AUTHORITY_COUNT`],
+    /// `key_id` = "admin-da-0{i}". Key material is a pure function of `i`
+    /// alone — unaffected by how large the pool currently is, which is
+    /// exactly what lets the pool grow/shrink without existing members'
+    /// keys ever changing (see `dev_pg5_service.rs`'s scale-up tests).
     pub fn dev_fixture(i: u8) -> Self {
         let (ml_dsa65_seed, ed25519_seed) = dev_admin_da_seeds(i);
+        Self::from_seeds(format!("admin-da-0{i}"), ml_dsa65_seed, ed25519_seed)
+    }
+
+    /// Build an identity from EXPLICIT seed material rather than deriving
+    /// it from a fixture index — the loading primitive
+    /// [`super::dev_pg5_process`]'s CLI/process layer uses so a running
+    /// process's identity comes from its own loaded key file, never
+    /// silently from `dev_fixture(i)`. `dev_fixture` above is just this
+    /// constructor applied to the fixed, public, index-derived seeds —
+    /// no duplicated key-derivation logic.
+    pub fn from_seeds(
+        key_id: String,
+        ml_dsa65_seed: [u8; MLDSA65_SEED_LEN],
+        ed25519_seed: [u8; 32],
+    ) -> Self {
         let ml_dsa65_pk = {
             use ml_dsa::Keypair;
             ml_dsa65_signing_key_from_seed(&ml_dsa65_seed)
@@ -112,7 +135,7 @@ impl DevAdminDaIdentity {
             SigningKey::from_bytes(&ed25519_seed).verifying_key().to_bytes()
         };
         Self {
-            key_id: format!("admin-da-0{i}"),
+            key_id,
             ml_dsa65_seed,
             ed25519_seed,
             ml_dsa65_pk,
@@ -159,6 +182,11 @@ pub struct DevAdminDaState {
     last_submit_attempt: HashMap<String, u64>,
     /// Timestamps of all submissions within the tracked global window.
     global_submits: Vec<u64>,
+    /// This Admin DA's own signed capacity measurements, fingerprint ->
+    /// latest record. See `super::dev_measure` for the measurement type
+    /// and probing pipeline — this field is populated only by
+    /// `record_measurement`, never by `submit_descriptor`.
+    measurements: HashMap<String, crate::dirauth::dev_measure::MeasurementRecord>,
 }
 
 impl DevAdminDaState {
@@ -168,6 +196,7 @@ impl DevAdminDaState {
             accepted: HashMap::new(),
             last_submit_attempt: HashMap::new(),
             global_submits: Vec::new(),
+            measurements: HashMap::new(),
         }
     }
 
@@ -225,6 +254,114 @@ impl DevAdminDaState {
         self.accepted.len()
     }
 
+    /// The network address this Admin DA would probe for `fingerprint`,
+    /// derived from the relay's own accepted, signature-verified
+    /// descriptor (its first advertised endpoint) — `None` if the
+    /// fingerprint was never accepted or has no endpoint. Deliberately a
+    /// separate, cheap, synchronous accessor so a caller can read this
+    /// under a short lock and perform the actual (async) probe outside
+    /// any lock — see `super::dev_pg5_process`'s probe orchestration.
+    pub fn probe_target_for(&self, fingerprint: &str) -> Option<std::net::SocketAddr> {
+        let (listing, _) = self.accepted.get(fingerprint)?;
+        let ep = listing.endpoints.first()?;
+        format!("{}:{}", ep.ip, ep.port).parse().ok()
+    }
+
+    /// Record the result of a probe this Admin DA itself performed:
+    /// builds and dual-signs a [`crate::dirauth::dev_measure::MeasurementRecord`],
+    /// validates it against this Admin DA's own checklist (defense in
+    /// depth — the Trust Anchor re-validates independently, see
+    /// `dev_pg5_process.rs`), stores it, and — the actual behavior
+    /// change this closes — OVERWRITES the stored listing's
+    /// `bandwidth.measured_mbps` with the measured value, so
+    /// `produce_vote()` (unchanged) now emits this Admin DA's own
+    /// measurement instead of the relay's self-published claim.
+    ///
+    /// Fails closed: an unknown fingerprint, or a record that doesn't
+    /// pass this Admin DA's own validation, is never stored and never
+    /// overwrites anything.
+    pub fn record_measurement(
+        &mut self,
+        fingerprint: &str,
+        period: u64,
+        now_unix: u64,
+        measured_mbps: u64,
+        duration_ms: u64,
+    ) -> Result<u64, crate::dirauth::dev_measure::MeasurementError> {
+        use crate::dirauth::dev_measure::{validate_measurement, MeasurementError, MeasurementRecord};
+
+        if !self.accepted.contains_key(fingerprint) {
+            return Err(MeasurementError::WrongRelay {
+                expected: fingerprint.to_string(),
+                found: String::new(),
+            });
+        }
+        let record = MeasurementRecord::new_signed(
+            fingerprint.to_string(),
+            period,
+            self.identity.key_id.clone(),
+            now_unix,
+            duration_ms,
+            measured_mbps,
+            &self.identity.ml_dsa65_seed,
+            &self.identity.ed25519_seed,
+        )
+        .map_err(|detail| MeasurementError::Malformed { detail })?;
+        validate_measurement(
+            &record,
+            fingerprint,
+            period,
+            now_unix,
+            &self.identity.ml_dsa65_pk,
+            &self.identity.ed25519_pk,
+        )?;
+
+        if let Some((listing, _)) = self.accepted.get_mut(fingerprint) {
+            listing.bandwidth.measured_mbps = measured_mbps;
+        }
+        self.measurements.insert(fingerprint.to_string(), record);
+        Ok(measured_mbps)
+    }
+
+    pub fn measurement_for(&self, fingerprint: &str) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
+        self.measurements.get(fingerprint)
+    }
+
+    pub fn measurements_for_period(&self, period: u64) -> Vec<crate::dirauth::dev_measure::MeasurementRecord> {
+        self.measurements
+            .values()
+            .filter(|m| m.period == period)
+            .cloned()
+            .collect()
+    }
+
+    /// Snapshot exactly the DURABLE subset of this state — see
+    /// [`DevAdminDaDurableState`]'s own doc comment for which fields
+    /// that is and why. Cheap clone; called after every state-mutating
+    /// operation by `super::dev_pg5_process`'s persistence layer.
+    pub fn durable_state(&self) -> DevAdminDaDurableState {
+        DevAdminDaDurableState {
+            accepted: self.accepted.clone(),
+            measurements: self.measurements.clone(),
+        }
+    }
+
+    /// Restore a previously snapshotted durable state into a freshly
+    /// constructed `Self` (i.e. right after `DevAdminDaState::new`,
+    /// before any servers start accepting traffic) — called by
+    /// `super::dev_pg5_process::run_admin_da_process` on startup when a
+    /// prior state file exists. Deliberately does NOT restore
+    /// `last_submit_attempt`/`global_submits` — those are TRANSIENT
+    /// rate-limit bookkeeping, not required for "reject
+    /// replayed/stale descriptors correctly" (that property depends
+    /// only on `accepted`'s stored `published` timestamps, restored
+    /// here) or for "continue producing correct votes" (which reads
+    /// `accepted`/`measurements`, both restored here).
+    pub fn restore_durable_state(&mut self, durable: DevAdminDaDurableState) {
+        self.accepted = durable.accepted;
+        self.measurements = durable.measurements;
+    }
+
     /// Build and dual-sign a `ConsensusVote` from currently-accepted
     /// listings. `randomness` is the caller-supplied commit/reveal pair
     /// (produced via `crate::dirauth::sr::commit_reveal_from_rn`, reused
@@ -267,6 +404,73 @@ impl DevAdminDaState {
             .expect("dev fixture dual_sign must succeed — fixed, valid seed material");
         vote
     }
+}
+
+// ---------------------------------------------------------------------------
+// DEV_TEST_ONLY restart-safe persistence — see `super::dev_pg5_process`'s
+// module docs for the full DURABLE/DERIVED/TRANSIENT classification this
+// task requires. Summary for THIS module's state:
+//
+// - `accepted` (relay listings + their `published` timestamps) — DURABLE.
+//   Losing this on restart would let a replayed/stale descriptor be
+//   re-admitted as if it were new (the freshness check in
+//   `submit_descriptor` compares against the LAST accepted `published`
+//   value, which must survive a restart to keep meaning anything), and
+//   would silently drop relays out of this Admin DA's votes.
+// - `measurements` (signed capacity measurements) — DURABLE, for the same
+//   reason: losing them would silently regress `produce_vote()`'s
+//   bandwidth claims back to the relay's own unmeasured self-claim.
+// - `last_submit_attempt` / `global_submits` (DEV_TEST_ONLY rate-limit
+//   bookkeeping) — deliberately TRANSIENT, NOT persisted. Resetting a
+//   rate-limit window on restart weakens a resource-abuse convenience
+//   control, not a security or correctness invariant this task's restart
+//   tests depend on — persisting it would be exactly the
+//   "full production disaster-recovery system" this task says not to
+//   build.
+// - `identity` — NOT persisted here at all; it is DERIVED at process
+//   startup from the operator's own key file (`DevKeyMaterial::load`,
+//   `super::dev_pg5_process`), which is already the durable source of
+//   truth. Duplicating key material into a second on-disk location would
+//   violate "do not persist cryptographic secrets unless the current
+//   architecture explicitly requires it."
+// ---------------------------------------------------------------------------
+
+/// The DURABLE subset of [`DevAdminDaState`] — plain JSON, no
+/// cryptographic secrets, written by `super::dev_pg5_process`'s
+/// persistence layer via [`DevAdminDaState::durable_state`] and restored
+/// via [`DevAdminDaState::restore_durable_state`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DevAdminDaDurableState {
+    pub accepted: HashMap<String, (RelayListing, u64)>,
+    pub measurements: HashMap<String, crate::dirauth::dev_measure::MeasurementRecord>,
+}
+
+/// Plain-JSON filename this Admin DA's durable state is written under,
+/// inside its configured `state_dir`.
+const ADMIN_DURABLE_STATE_FILENAME: &str = "admin_durable_state.json";
+
+/// Atomically write `durable` into `state_dir` (temp file + rename, so a
+/// crash mid-write can never leave a half-written, corrupt state file —
+/// the previous good file, if any, is left untouched until the rename
+/// succeeds). DEV_TEST_ONLY plain JSON, not a production storage engine.
+pub fn save_admin_durable_state(state_dir: &std::path::Path, durable: &DevAdminDaDurableState) -> std::io::Result<()> {
+    let _ = std::fs::create_dir_all(state_dir);
+    let final_path = state_dir.join(ADMIN_DURABLE_STATE_FILENAME);
+    let tmp_path = state_dir.join(format!("{ADMIN_DURABLE_STATE_FILENAME}.tmp"));
+    let raw = serde_json::to_vec(durable).expect("DevAdminDaDurableState serializes");
+    std::fs::write(&tmp_path, raw)?;
+    std::fs::rename(&tmp_path, &final_path)
+}
+
+/// Load a previously saved durable state from `state_dir`. `None` if no
+/// state file exists (fresh start) OR if the file is unreadable/malformed
+/// — a corrupt or missing state file fails closed into "start empty"
+/// rather than panicking a restart, since an empty admin-DA state is
+/// always a SAFE (if less complete) starting point, never an unsafe one.
+pub fn load_admin_durable_state(state_dir: &std::path::Path) -> Option<DevAdminDaDurableState> {
+    let path = state_dir.join(ADMIN_DURABLE_STATE_FILENAME);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Convenience: sign an already-built vote content with an explicit
@@ -429,16 +633,20 @@ mod tests {
 
     /// Item 7 — ADMIN_K aggregation (via the shared `aggregate()` primitive,
     /// exercised end-to-end in `dev_trust_anchor`'s own tests; here we only
-    /// prove the DEV_TEST_ONLY constants match the existing ADR 0005
-    /// formula, since this module owns the constants, not the aggregation
-    /// call itself).
+    /// prove `dev_pg5_config::derive_threshold` — the sole source this
+    /// pool's `k` ever comes from — matches ADR 0005's formula for every
+    /// n in this program's gradual-growth range, not just one fixed
+    /// headcount).
     #[test]
-    fn test_7_admin_k_matches_formula() {
-        assert_eq!(
-            ADMIN_K_DEV_TEST_ONLY,
-            ADMIN_DA_COUNT_DEV_TEST_ONLY / 2 + 1,
-            "floor(n/2)+1 per ADR 0005 — reused, not invented"
-        );
+    fn test_7_admin_k_matches_formula_for_every_program_n() {
+        use crate::dirauth::dev_pg5_config::derive_threshold;
+        for n in 1..=crate::dirauth::dev_pg5_config::DEV_TEST_ONLY_MAX_AUTHORITY_COUNT {
+            assert_eq!(
+                derive_threshold(n),
+                n / 2 + 1,
+                "floor(n/2)+1 per ADR 0005 — reused, not invented"
+            );
+        }
     }
 
     /// Item 8 — deterministic aggregation (same vote set → same document),
@@ -495,5 +703,76 @@ mod tests {
         let vote_b = admin_b.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
         assert_ne!(vote_a.relays[0].fingerprint, vote_b.relays[0].fingerprint);
         assert_ne!(vote_a.voter, vote_b.voter);
+    }
+
+    // -----------------------------------------------------------------
+    // Capacity measurement — Admin DA-side probe result overriding the
+    // relay's self-claimed bandwidth in its own vote.
+    // -----------------------------------------------------------------
+
+    /// probe_target_for derives a real address from the accepted
+    /// descriptor's own advertised endpoint.
+    #[test]
+    fn test_probe_target_for_derived_from_accepted_descriptor() {
+        let identity = generate_identity(NodeRole::Guard, "203.0.113.50:9001".to_string());
+        let desc = build_self_descriptor(&identity).expect("build");
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        admin.submit_descriptor(&desc, now()).unwrap();
+        let addr = admin.probe_target_for(&desc.fingerprint).expect("target derived");
+        assert_eq!(addr.to_string(), "203.0.113.50:9001");
+        assert!(admin.probe_target_for("b2:unknown").is_none());
+    }
+
+    /// Item 16 — Admin DA -> vote flow: `record_measurement` overrides
+    /// the vote's `measured_mbps` with the Admin DA's own value, not the
+    /// relay's self-claim.
+    #[test]
+    fn test_record_measurement_overrides_vote_bandwidth() {
+        let identity = generate_identity(NodeRole::Guard, "203.0.113.51:9001".to_string());
+        let desc = build_self_descriptor(&identity).expect("build");
+        // `build_self_descriptor` always sets `measured_mbps: 0` (a relay
+        // never signs a self-claimed measured value — see descriptor.rs's
+        // own doc comment: "DirAuth-measured — never operator-claimed").
+        assert_eq!(desc.bandwidth.measured_mbps, 0);
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        admin.submit_descriptor(&desc, now()).unwrap();
+
+        let vote_before = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        assert_eq!(vote_before.relays[0].bandwidth.measured_mbps, 0);
+
+        let measured = admin
+            .record_measurement(&desc.fingerprint, 500, now(), 123, 456)
+            .expect("record measurement");
+        assert_eq!(measured, 123);
+
+        let vote_after = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        assert_eq!(
+            vote_after.relays[0].bandwidth.measured_mbps, 123,
+            "the Admin DA's own measurement must replace the relay's self-claim"
+        );
+        assert_eq!(admin.measurement_for(&desc.fingerprint).unwrap().measured_mbps, 123);
+    }
+
+    /// `record_measurement` for an unknown fingerprint is rejected and
+    /// stores nothing.
+    #[test]
+    fn test_record_measurement_unknown_relay_rejected() {
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        let result = admin.record_measurement("b2:unknown", 500, now(), 100, 10);
+        assert!(result.is_err());
+        assert!(admin.measurement_for("b2:unknown").is_none());
+    }
+
+    /// measurements_for_period only returns records for the requested
+    /// period.
+    #[test]
+    fn test_measurements_for_period_filters_correctly() {
+        let identity = generate_identity(NodeRole::Guard, "203.0.113.52:9001".to_string());
+        let desc = build_self_descriptor(&identity).expect("build");
+        let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
+        admin.submit_descriptor(&desc, now()).unwrap();
+        admin.record_measurement(&desc.fingerprint, 500, now(), 100, 10).unwrap();
+        assert_eq!(admin.measurements_for_period(500).len(), 1);
+        assert_eq!(admin.measurements_for_period(501).len(), 0);
     }
 }

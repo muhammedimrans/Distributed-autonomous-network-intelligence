@@ -35,16 +35,18 @@ use crate::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet, MAX_CLOCK_SKE
 use crate::dirauth::verify::parse_rfc3339_z;
 use crate::dirauth::vote::ConsensusVote;
 
-/// DEV_TEST_ONLY trust-anchor pool size. NOT a production decision — see
-/// `document/V3_MASTER.md`'s PG-5 escalation table (`TRUST_ANCHOR_COUNT`
-/// carries only a DEFAULT RECOMMENDATION, formally unratified pending
-/// `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md`'s item "X").
-pub const TRUST_ANCHOR_COUNT_DEV_TEST_ONLY: usize = 5;
-/// `floor(n/2)+1` at `TRUST_ANCHOR_COUNT_DEV_TEST_ONLY` — the formula
-/// itself (ADR 0005 / architecture §2.2) is reused unchanged; only the
-/// headcount is dev-only. `TRUST_K > 1` is independently DECIDED by
-/// governance text ("threshold-signed") regardless of the exact count.
-pub const TRUST_K_DEV_TEST_ONLY: usize = 3;
+/// This module has no fixed pool size either — same gradual-growth
+/// program as [`super::dev_admin_da`] (`n = 1 → 2 → 3 → 4 → 5`, `5` being
+/// this program's MAXIMUM testnet population, not a default), via the
+/// SAME shared [`super::dev_pg5_config::AuthorityPoolConfig`] type,
+/// constructed and passed in independently of the admin-DA pool's own
+/// `n` (the two pools are never assumed equal — see
+/// `document/V3_MASTER.md`'s PG-5 escalation table: `TRUST_ANCHOR_COUNT`
+/// carries only a DEFAULT RECOMMENDATION, formally unratified). `TRUST_K
+/// > 1` is independently DECIDED by governance text ("threshold-signed")
+/// regardless of the exact count, which is why `n=1` here is explicitly
+/// flagged [`super::dev_pg5_config::DEV_TEST_ONLY_INSUFFICIENT_BFT_WARNING`] —
+/// dev/test bootstrap only, never production-safe.
 
 /// Domain-separation label for deriving dev trust-anchor key seeds —
 /// distinct from [`super::dev_admin_da::dev_admin_da_seeds`]'s own label.
@@ -84,9 +86,27 @@ pub struct DevTrustAnchorIdentity {
 }
 
 impl DevTrustAnchorIdentity {
-    /// `i` in 1..=TRUST_ANCHOR_COUNT_DEV_TEST_ONLY, key_id = "trust-anchor-0{i}".
+    /// `i` in `1..=`[`super::dev_pg5_config::DEV_TEST_ONLY_MAX_AUTHORITY_COUNT`],
+    /// key_id = "trust-anchor-0{i}". Key material is a pure function of
+    /// `i` alone, unaffected by current pool size (see
+    /// [`super::dev_admin_da::DevAdminDaIdentity::dev_fixture`]'s doc for
+    /// why that matters).
     pub fn dev_fixture(i: u8) -> Self {
         let (ml_dsa65_seed, ed25519_seed) = dev_trust_anchor_seeds(i);
+        Self::from_seeds(format!("trust-anchor-0{i}"), ml_dsa65_seed, ed25519_seed)
+    }
+
+    /// Build an identity from EXPLICIT seed material rather than deriving
+    /// it from a fixture index — used by [`super::dev_pg5_process`]'s
+    /// CLI/process layer so a running process's identity comes from its
+    /// own loaded key file, never silently from `dev_fixture(i)`.
+    /// `dev_fixture` above is just this constructor applied to the
+    /// fixed, public, index-derived seeds — no duplicated derivation.
+    pub fn from_seeds(
+        key_id: String,
+        ml_dsa65_seed: [u8; MLDSA65_SEED_LEN],
+        ed25519_seed: [u8; 32],
+    ) -> Self {
         let ml_dsa65_pk = {
             use ml_dsa::Keypair;
             ml_dsa65_signing_key_from_seed(&ml_dsa65_seed)
@@ -100,7 +120,7 @@ impl DevTrustAnchorIdentity {
             SigningKey::from_bytes(&ed25519_seed).verifying_key().to_bytes()
         };
         Self {
-            key_id: format!("trust-anchor-0{i}"),
+            key_id,
             ml_dsa65_seed,
             ed25519_seed,
             ml_dsa65_pk,
