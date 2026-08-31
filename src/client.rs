@@ -17,7 +17,7 @@ use tokio::net::UdpSocket;
 pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
     crypto::init();
 
-    let level = PrivacyLevel::from_str(level_str).unwrap_or_else(|| {
+    let level = PrivacyLevel::parse_level(level_str).unwrap_or_else(|| {
         eprintln!("Unknown level '{}'. Defaulting to L2.", level_str);
         PrivacyLevel::L2MultiHop
     });

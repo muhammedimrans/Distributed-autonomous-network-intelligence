@@ -478,54 +478,49 @@ impl DirectoryClient {
                 .map_err(DirectoryFetchError::Rejected)?;
 
                 // Update chain state after successful verify (step 8 "load").
-                match doc.canonical_bytes() {
-                    Ok(hash_bytes) => {
-                        use blake2::{
-                            digest::{Update, VariableOutput},
-                            Blake2bVar,
-                        };
-                        let mut h = Blake2bVar::new(32).expect("32");
-                        h.update(&hash_bytes);
-                        let mut out = [0u8; 32];
-                        let _ = h.finalize_variable(&mut out);
-                        if let Ok(mut tip) = self.tip.write() {
-                            *tip = Some((doc.period, out));
-                        }
-                        // Consensus freshness fix: store this document's own
-                        // authorized expiry alongside the tip, using the
-                        // exact same boundary verify_consensus step 6 just
-                        // checked (`valid_until` + MAX_CLOCK_SKEW_SECS) —
-                        // never a newly invented duration. Written only on
-                        // this same successful-fetch path as `tip`, so a
-                        // rejected replacement (malformed, bad signature,
-                        // rollback) never touches it either. A parse
-                        // failure here cannot happen for a document that
-                        // just passed verify_consensus_raw (which parses
-                        // this same field via the same helper); skip the
-                        // write rather than panic if it somehow did — no
-                        // panics on consensus-derived input, per CLAUDE.md.
-                        if let Ok(valid_until_unix) =
-                            crate::dirauth::verify::parse_rfc3339_z(&doc.valid_until)
-                        {
-                            let latest_unix = valid_until_unix
-                                .saturating_add(crate::dirauth::MAX_CLOCK_SKEW_SECS);
-                            if let Ok(mut fresh) =
-                                crate::dirauth::live_consensus_freshness().write()
-                            {
-                                *fresh = Some((doc.period, out, latest_unix));
-                            }
-                        }
-                        if let Ok(mut obs) = self.observations.lock() {
-                            if let Err(e) = obs.observe(
-                                doc.period,
-                                out,
-                                crate::dirauth::ObservationSource::DirectoryHttp,
-                            ) {
-                                return Err(DirectoryFetchError::Equivocation(e));
-                            }
+                if let Ok(hash_bytes) = doc.canonical_bytes() {
+                    use blake2::{
+                        digest::{Update, VariableOutput},
+                        Blake2bVar,
+                    };
+                    let mut h = Blake2bVar::new(32).expect("32");
+                    h.update(&hash_bytes);
+                    let mut out = [0u8; 32];
+                    let _ = h.finalize_variable(&mut out);
+                    if let Ok(mut tip) = self.tip.write() {
+                        *tip = Some((doc.period, out));
+                    }
+                    // Consensus freshness fix: store this document's own
+                    // authorized expiry alongside the tip, using the
+                    // exact same boundary verify_consensus step 6 just
+                    // checked (`valid_until` + MAX_CLOCK_SKEW_SECS) —
+                    // never a newly invented duration. Written only on
+                    // this same successful-fetch path as `tip`, so a
+                    // rejected replacement (malformed, bad signature,
+                    // rollback) never touches it either. A parse
+                    // failure here cannot happen for a document that
+                    // just passed verify_consensus_raw (which parses
+                    // this same field via the same helper); skip the
+                    // write rather than panic if it somehow did — no
+                    // panics on consensus-derived input, per CLAUDE.md.
+                    if let Ok(valid_until_unix) =
+                        crate::dirauth::verify::parse_rfc3339_z(&doc.valid_until)
+                    {
+                        let latest_unix =
+                            valid_until_unix.saturating_add(crate::dirauth::MAX_CLOCK_SKEW_SECS);
+                        if let Ok(mut fresh) = crate::dirauth::live_consensus_freshness().write() {
+                            *fresh = Some((doc.period, out, latest_unix));
                         }
                     }
-                    Err(_) => {}
+                    if let Ok(mut obs) = self.observations.lock() {
+                        if let Err(e) = obs.observe(
+                            doc.period,
+                            out,
+                            crate::dirauth::ObservationSource::DirectoryHttp,
+                        ) {
+                            return Err(DirectoryFetchError::Equivocation(e));
+                        }
+                    }
                 }
 
                 crate::consensus_params::apply_verified_params(&doc.params);
@@ -995,93 +990,16 @@ pub fn select_path_require_v3(
     Ok(CircuitPath { hops })
 }
 
-pub(crate) fn apply_rep_filter(
-    nodes: &[RemoteNode],
-    rep: Option<&crate::reputation::ReputationStore>,
-) -> Vec<RemoteNode> {
-    nodes
-        .iter()
-        .filter(|n| n.online)
-        .filter(|n| {
-            if let Some(r) = rep {
-                // Use Ed25519 pubkey if available (Release 9), fall back to address.
-                let rep_key = if !n.ed25519_pk.is_empty() {
-                    n.ed25519_pk.clone()
-                } else {
-                    n.address.clone()
-                };
-                !r.is_blacklisted(&rep_key)
-            } else {
-                true
-            }
-        })
-        .map(|n| {
-            let mut owned = n.clone();
-            let rep_factor: f64 = if let Some(r) = rep {
-                let rep_key = if !n.ed25519_pk.is_empty() {
-                    n.ed25519_pk.clone()
-                } else {
-                    n.address.clone()
-                };
-                crate::reputation::rep_weight(r.score(&rep_key)) as f64
-            } else {
-                // No rep store given — leave the reputation term at the
-                // node's constructed baseline (100) rather than dropping it;
-                // bandwidth weighting still applies below regardless.
-                owned.weight as f64
-            };
-            // §4.2: multiply, not replace (F-034/Phase 3 Part 1) —
-            // bandwidth/stake weighting must layer on top of reputation,
-            // not overwrite it. .max(1.0) so a node is never fully zeroed
-            // out of pick_weighted's draw.
-            owned.weight = (rep_factor * bandwidth_factor(n.bandwidth) * stake_factor(n))
-                .round()
-                .max(1.0) as u32;
-            owned
-        })
-        .collect()
-}
-
-/// Ceiling for the §4.2 bandwidth weighting factor. Not consensus-sourced —
-/// no `PARAM_DEFAULTS` entry exists for this (would need its own vote if it
-/// ever should be). 1000 Mbps: a relay at or above this measured throughput
-/// gets the full 1.0 factor; below it, the factor scales linearly. Caps a
-/// single very-high-bandwidth relay from dominating the weighted draw, the
-/// same reason Tor's bandwidth-authority scanners cap per-relay contribution.
-const BANDWIDTH_CEILING_MBPS: u32 = 1000;
-
-/// §4.2 weighting, bandwidth term only. Capped ratio against
-/// `BANDWIDTH_CEILING_MBPS`, not raw Mbps — an uncapped raw value would let
-/// one very-high-bandwidth relay dominate selection on its own. Floors at
-/// 0.05 rather than 0: F-021 found no live bandwidth-probing exists yet, so
-/// `measured_mbps` may currently sit at a default for every relay — an
-/// unmeasured relay should be deprioritized, not excluded outright.
-pub(crate) fn bandwidth_factor(measured_mbps: u32) -> f64 {
-    (measured_mbps as f64 / BANDWIDTH_CEILING_MBPS as f64).clamp(0.05, 1.0)
-}
-
-/// §4.2 weighting, stake term. `s_min` is the role-appropriate minimum
-/// (§16.3: role-relative tiers, F-023) — sublinear by design: doubling
-/// stake buys `sqrt(2)`x weight, not 2x, so buying 50% of path-selection
-/// share costs 4x the stake of buying 25% (architecture §4.2's own
-/// stated reasoning). `.min(1.0)`, not `.clamp()`, since amount/s_min
-/// is never negative (both operands are non-negative by construction —
-/// `amount` is clamped to ≥0.0 at the call site below before this is
-/// ever invoked).
-pub(crate) fn stake_weight(amount: f64, s_min: u64) -> f64 {
-    (amount / s_min as f64).sqrt().min(1.0)
-}
-
-/// Which `PARAM_DEFAULTS` `min_stake_*` entry applies to a given
-/// `RemoteNode.node_type`. §16.3's stake tiers table has Mix/Guard/
-/// Exit/Bridge; `node_type`'s actual value set (see its own doc comment)
-/// is guard/relay/mix/exit — no "bridge", since `RemoteNode` has no
-/// bridge role at all, so no `min_stake_bridge` param exists (no
-/// consumer to wire it into, same discipline as F-026). "relay" is not
-/// a §16.3 tier by name — treated here as equivalent to "mix": both are
-/// non-edge middle hops with the same trust/exposure profile (the L2
-/// guard→relay→exit topology already treats "relay" as L3's "mix"
-/// position). An explicit choice, not a silent default.
+// The §4.2 stake/bandwidth weighting formulas and the RemoteNode -> HopInfo
+// mapper below were superseded in production by
+// `path_selection::SublinearWeightCalculator` (identical formulas) and are
+// no longer reachable from non-test code — deleted there per CLAUDE.md's
+// "delete the path you replaced". Kept here, `#[cfg(test)]`-only, because
+// this file's own test modules (`use super::*`) still exercise these exact
+// functions directly (RemoteNode -> HopInfo field-mapping correctness, and
+// the stake-weighting formula's edge cases) independently of
+// path_selection.rs's own coverage.
+#[cfg(test)]
 fn min_stake_for_role(node_type: &str) -> u64 {
     match node_type {
         "guard" => crate::consensus_params::min_stake_guard(),
@@ -1090,40 +1008,33 @@ fn min_stake_for_role(node_type: &str) -> u64 {
     }
 }
 
-/// §4.2 weighting, stake term, applied to a `RemoteNode`. Parses
-/// `stake.amount` at point of use, not at construction/deserialization
-/// time — matching this project's existing convention for descriptor
-/// fields (hex-string keys are decoded where consumed, not where
-/// loaded).
-///
-/// Two distinct failure shapes, deliberately handled differently —
-/// caught by a real, pre-existing test
-/// (`release6_reputation_tests::select_path_prefers_high_rep_node_given_choice`)
-/// after an initial "0.0 for any parse failure" version silently
-/// flattened bandwidth/reputation weighting network-wide, since nearly
-/// every real node today has no stake data at all (no live stake system
-/// exists yet — B-2 is an open business decision, F-055's `proof` is
-/// never verified) and this factor is MULTIPLIED into the same product
-/// as bandwidth/reputation — a 0.0 here zeroes the whole weight, not
-/// just this term, defeating selection entirely until stake is real:
-/// - **Empty `amount`** ("not populated yet", true for virtually every
-///   node today) → neutral `1.0`. Does not touch the product, so
-///   bandwidth/reputation remain the only live differentiators until a
-///   real stake mechanism exists — matching `apply_rep_filter`'s own
-///   "no rep store given → leave the baseline term, don't drop it"
-///   precedent just above.
-/// - **Non-empty but unparseable `amount`** (corrupted/adversarial
-///   data, a genuinely different and much rarer case) → `stake_weight`
-///   0.0, the strong fail-safe. `apply_rep_filter`'s `.max(1.0)` on the
-///   final combined weight still keeps the node in `pick_weighted`'s
-///   draw — deprioritized, never structurally excluded.
-pub(crate) fn stake_factor(n: &RemoteNode) -> f64 {
+#[cfg(test)]
+fn stake_weight(amount: f64, s_min: u64) -> f64 {
+    (amount / s_min as f64).sqrt().min(1.0)
+}
+
+#[cfg(test)]
+fn stake_factor(n: &RemoteNode) -> f64 {
     if n.stake.amount.is_empty() {
         return 1.0;
     }
     let amount: f64 = n.stake.amount.parse::<f64>().unwrap_or(0.0).max(0.0);
     let s_min = min_stake_for_role(&n.node_type);
     stake_weight(amount, s_min)
+}
+
+#[cfg(test)]
+fn make_hop(node: &RemoteNode) -> HopInfo {
+    HopInfo {
+        address: node.address.parse().unwrap(),
+        public_key: node.public_key.clone(),
+        node_type: node.node_type.clone(),
+        ed25519_pk: node.ed25519_pk.clone(),
+        ml_dsa65_pk: node.ml_dsa65_pk.clone(),
+        x25519_pk: node.x25519_pk.clone(),
+        ml_kem_768: node.ml_kem_768.clone(),
+        fingerprint: node.fingerprint.clone(),
+    }
 }
 
 /// Minimal identity a §4.1 diversity check needs. Implemented by
@@ -1246,55 +1157,6 @@ pub(crate) fn diversity_narrow<'a, C: DiversityIdentity, X: DiversityIdentity>(
         .collect()
 }
 
-/// §4.1's guard/exit country rule (the first clause of the trailing
-/// sentence: "guard and exit MUST NOT be in the same country"). Unlike
-/// rules 1-5, this is positional — it applies only between the guard and
-/// exit roles, not to any two arbitrary hops — so it cannot live inside
-/// `violates_diversity`'s role-blind pairwise shape (F-045). Narrows an
-/// exit candidate pool against the already-chosen guard only. Same
-/// "known(both) required" semantics as the AS/provider checks: unknown
-/// never matches, on either side, including unknown-vs-unknown.
-pub(crate) fn narrow_exit_by_guard_country<'a, E: DiversityIdentity, G: DiversityIdentity>(
-    exit_pool: &[&'a E],
-    guard: &G,
-) -> Vec<&'a E> {
-    exit_pool
-        .iter()
-        .copied()
-        .filter(
-            |e| match (guard.network_attribution(), e.network_attribution()) {
-                (Some(a), Some(b)) => a.country != b.country,
-                _ => true,
-            },
-        )
-        .collect()
-}
-
-/// Like pick_weighted but skips addresses already in `used`.
-/// Falls back to pick_weighted (allowing reuse) if no distinct node exists,
-/// logging a warning so the operator knows the pool is too small.
-fn pick_excluding<'a>(
-    nodes: &[&'a RemoteNode],
-    used: &std::collections::HashSet<String>,
-) -> Option<&'a RemoteNode> {
-    let candidates: Vec<&RemoteNode> = nodes
-        .iter()
-        .copied()
-        .filter(|n| !used.contains(&n.address))
-        .collect();
-    if candidates.is_empty() {
-        // Pool too small — reuse a node and warn
-        if !nodes.is_empty() {
-            eprintln!(
-                "[path] WARNING: node pool too small for distinct hops                  ({} candidates, {} already used) — reusing a node.                  Add more nodes for full anonymity.",
-                nodes.len(), used.len()
-            );
-        }
-        return pick_weighted(nodes);
-    }
-    pick_weighted(&candidates)
-}
-
 pub(crate) fn pick_weighted<'a>(nodes: &[&'a RemoteNode]) -> Option<&'a RemoteNode> {
     if nodes.is_empty() {
         return None;
@@ -1312,19 +1174,6 @@ pub(crate) fn pick_weighted<'a>(nodes: &[&'a RemoteNode]) -> Option<&'a RemoteNo
         rng_val -= w;
     }
     nodes.last().copied()
-}
-
-fn make_hop(node: &RemoteNode) -> HopInfo {
-    HopInfo {
-        address: node.address.parse().unwrap(),
-        public_key: node.public_key.clone(),
-        node_type: node.node_type.clone(),
-        ed25519_pk: node.ed25519_pk.clone(),
-        ml_dsa65_pk: node.ml_dsa65_pk.clone(),
-        x25519_pk: node.x25519_pk.clone(),
-        ml_kem_768: node.ml_kem_768.clone(),
-        fingerprint: node.fingerprint.clone(),
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1282,19 +1282,23 @@ mod directory_tests {
 
     #[test]
     fn bandwidth_factor_scales_and_caps() {
-        use crate::directory::bandwidth_factor;
+        use crate::path_selection::SublinearWeightCalculator as W;
         assert_eq!(
-            bandwidth_factor(0),
+            W::bandwidth_factor(0),
             0.05,
             "zero measured bandwidth floors at 0.05, isn't zeroed out"
         );
         assert!(
-            (bandwidth_factor(500) - 0.5).abs() < 1e-9,
+            (W::bandwidth_factor(500) - 0.5).abs() < 1e-9,
             "500/1000 ceiling = 0.5"
         );
-        assert_eq!(bandwidth_factor(1000), 1.0, "at the ceiling, factor is 1.0");
         assert_eq!(
-            bandwidth_factor(5_000),
+            W::bandwidth_factor(1000),
+            1.0,
+            "at the ceiling, factor is 1.0"
+        );
+        assert_eq!(
+            W::bandwidth_factor(5_000),
             1.0,
             "above the ceiling, factor caps at 1.0, doesn't exceed it"
         );
@@ -1302,7 +1306,7 @@ mod directory_tests {
 
     #[test]
     fn rep_filter_bandwidth_differentiates_weight_without_rep_store() {
-        use crate::directory::apply_rep_filter;
+        use crate::path_selection::SublinearWeightCalculator as W;
         let low = RemoteNode {
             bandwidth: 0,
             ..node("1.0.0.1:9001", "guard")
@@ -1311,12 +1315,13 @@ mod directory_tests {
             bandwidth: 1000,
             ..node("2.0.0.2:9002", "guard")
         };
-        let out = apply_rep_filter(&[low, high], None);
+        let low_weight = W::calculate_weight(&low, None);
+        let high_weight = W::calculate_weight(&high, None);
         assert!(
-            out[0].weight < out[1].weight,
+            low_weight < high_weight,
             "higher measured bandwidth must yield higher weight even with no rep store: {} vs {}",
-            out[0].weight,
-            out[1].weight
+            low_weight,
+            high_weight
         );
     }
 }
@@ -1791,9 +1796,9 @@ mod privacy_invariants {
     #[test]
     fn l4_cannot_be_selected() {
         assert_eq!(PrivacyLevel::from_u8(4), None);
-        assert_eq!(PrivacyLevel::from_str("4"), None);
-        assert_eq!(PrivacyLevel::from_str("l4"), None);
-        assert_eq!(PrivacyLevel::from_str("full"), None);
+        assert_eq!(PrivacyLevel::parse_level("4"), None);
+        assert_eq!(PrivacyLevel::parse_level("l4"), None);
+        assert_eq!(PrivacyLevel::parse_level("full"), None);
     }
 }
 

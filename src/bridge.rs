@@ -10,7 +10,6 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 
 use crate::crypto::{dual_sign, dual_verify, DualSignature, MLDSA65_SEED_LEN};
 use crate::transport::{TransportError, TransportId};
@@ -92,7 +91,7 @@ impl BridgeDescriptor {
             dirauth_signature: DirAuthSignature {
                 auth_id,
                 sig_ml_dsa65: hex::encode(&dual_sig.ml_dsa65),
-                sig_ed25519: hex::encode(&dual_sig.ed25519),
+                sig_ed25519: hex::encode(dual_sig.ed25519),
             },
         })
     }
@@ -182,11 +181,11 @@ impl BridgePartition {
     }
 
     /// Select bridge subset assigned to a specific slice.
-    pub fn slice_bridges<'a>(
-        bridges: &'a [BridgeDescriptor],
+    pub fn slice_bridges(
+        bridges: &[BridgeDescriptor],
         slice_idx: usize,
         num_slices: usize,
-    ) -> Vec<&'a BridgeDescriptor> {
+    ) -> Vec<&BridgeDescriptor> {
         if num_slices <= 1 {
             return bridges.iter().collect();
         }

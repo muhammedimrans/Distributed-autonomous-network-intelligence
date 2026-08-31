@@ -18,7 +18,7 @@ use crate::tun::{self, CLIENT_TUN_IP, TUN_MTU};
 pub async fn run_vpn(level_str: &str, dir_url: &str) {
     crypto::init();
 
-    let level = PrivacyLevel::from_str(level_str).unwrap_or(PrivacyLevel::L2MultiHop);
+    let level = PrivacyLevel::parse_level(level_str).unwrap_or(PrivacyLevel::L2MultiHop);
 
     println!("╔═══════════════════════════════════════════════════");
     println!("║  Zero Protocol VPN — Level {}", level);

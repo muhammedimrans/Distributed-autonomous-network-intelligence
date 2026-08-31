@@ -65,11 +65,43 @@ jobs:
   # of pre-existing warnings in tests/examples/tools that predate this task
   # and are out of scope to silence here (would mean editing test/example
   # source well beyond "genuine formatting corrections") — see the CI
-  # finalization task's final response for the concrete count. --lib and
-  # --bin zero are error-clean; -D warnings is intentionally NOT set below,
-  # since the pre-existing warning debt lives inside --lib/--bin zero too
-  # (dead_code, deprecated API usage) and turning every one into a hard CI
-  # failure is a separate, larger cleanup this task does not authorize.
+  # finalization task's final response for the concrete count.
+  #
+  # `--lib -- -D warnings` is genuinely clean (verified against Rust
+  # 1.98.0/clippy 0.1.98, the version CI actually floats to via
+  # dtolnay/rust-toolchain@stable — no rust-toolchain(.toml) pins a version,
+  # so this repo always builds against whatever "stable" is at CI run time).
+  # A prior pass fixed the 114 lint violations that appeared under the
+  # newer clippy (unused imports, deprecated chacha20 Array::from_slice
+  # call sites migrated to the non-deprecated From<[u8;N]>/TryFrom API,
+  # explicit-auto-deref, manual div_ceil/is_multiple_of/clamp, a
+  # superseded path-selection weighting cluster in directory.rs deleted
+  # outright per CLAUDE.md's "delete the path you replaced" now that
+  # path_selection.rs's SublinearWeightCalculator is the live
+  # implementation, `too_many_arguments` on protocol/crypto hot-path
+  # functions accepted via localized allows, one `pub(crate)`-only module
+  # (consensus_index.rs) allowed at the file level because it's consumed
+  # exclusively by node_loop.rs — declared in main.rs only, so invisible
+  # to this --lib compilation of the same source file as a separate crate).
+  #
+  # `--bin zero -- -D warnings` is NOT enabled: it surfaces ~100+
+  # `dead_code` warnings that are not lint debt but a real, pre-existing
+  # integration gap — entire modules (zdil's discovery-layer subsystem in
+  # full: memory/params/privacy_filter/ring_buffer/delta/canary/
+  # aggregation; hs_v3's hidden-service-v3 address/vanguard/PoW types;
+  # most of wire_cell's newer cell encode/decode including the B′
+  # increment-close/ack wire messages; mtu's segmentation/ICMP handling;
+  # dirauth's vote/aggregation/sr/intake pipeline; key_protect's
+  # MlDsa65SigningKey; parts of guard.rs, traffic_shaping.rs,
+  # path_selection.rs, obs.rs) are fully implemented and exercised by
+  # --lib's own test suite, but daemon.rs/node_loop.rs (declared in
+  # main.rs only, not lib.rs) don't yet call into them at runtime. Turning
+  # this into a hard CI failure would force either deleting large amounts
+  # of working, spec-conformant, tested code, or wiring a dozen
+  # unconnected subsystems into the live daemon loop — both far beyond a
+  # lint-only pass and not something to do unilaterally. Left exactly as
+  # before (no -D warnings on this one step) until that integration work
+  # is deliberately scoped as its own task.
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -90,7 +122,7 @@ jobs:
           restore-keys: |
             rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-
       - name: Clippy (lib)
-        run: cargo clippy --lib
+        run: cargo clippy --lib -- -D warnings
       - name: Clippy (bin zero)
         run: cargo clippy --bin zero
 

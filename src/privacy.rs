@@ -45,7 +45,7 @@ impl PrivacyLevel {
     pub const L3_MAXIMUM: Self = Self::L3SelectiveMix;
 
     /// Parse from a CLI string ("1"/"l1"/"fast"/"direct" etc.)
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse_level(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "1" | "l1" | "fast" | "direct" => Some(Self::L1Direct),
             "2" | "l2" | "standard" | "multihop" => Some(Self::L2MultiHop),
@@ -460,12 +460,15 @@ mod tests {
 
     #[test]
     fn from_str_aliases() {
-        assert_eq!(PrivacyLevel::from_str("l1"), Some(PrivacyLevel::L1Direct));
         assert_eq!(
-            PrivacyLevel::from_str("direct"),
+            PrivacyLevel::parse_level("l1"),
             Some(PrivacyLevel::L1Direct)
         );
-        assert_eq!(PrivacyLevel::from_str("garbage"), None);
+        assert_eq!(
+            PrivacyLevel::parse_level("direct"),
+            Some(PrivacyLevel::L1Direct)
+        );
+        assert_eq!(PrivacyLevel::parse_level("garbage"), None);
     }
 
     /// C3-1: L4 (ADR 0014 "Dead Code & Migration" — `L4FullMix` removed) must no
@@ -477,9 +480,9 @@ mod tests {
     /// `.ok_or_else(...)?` — none of which were changed by this removal).
     #[test]
     fn l4_cannot_be_selected() {
-        assert_eq!(PrivacyLevel::from_str("4"), None);
-        assert_eq!(PrivacyLevel::from_str("l4"), None);
-        assert_eq!(PrivacyLevel::from_str("full"), None);
+        assert_eq!(PrivacyLevel::parse_level("4"), None);
+        assert_eq!(PrivacyLevel::parse_level("l4"), None);
+        assert_eq!(PrivacyLevel::parse_level("full"), None);
         assert_eq!(PrivacyLevel::from_u8(4), None);
     }
 
@@ -582,18 +585,17 @@ mod tests {
 
     #[test]
     fn mean_delay_matches_lambda() {
-        for level in [PrivacyLevel::L3SelectiveMix] {
-            let lambda = level.lambda_ms();
-            let mean = level.mean_mix_delay_ms();
-            let expected = 1.0 / lambda;
-            assert!(
-                (mean - expected).abs() < 0.0001,
-                "{}: mean_mix_delay_ms {:.4} != 1/lambda {:.4}",
-                level,
-                mean,
-                expected
-            );
-        }
+        let level = PrivacyLevel::L3SelectiveMix;
+        let lambda = level.lambda_ms();
+        let mean = level.mean_mix_delay_ms();
+        let expected = 1.0 / lambda;
+        assert!(
+            (mean - expected).abs() < 0.0001,
+            "{}: mean_mix_delay_ms {:.4} != 1/lambda {:.4}",
+            level,
+            mean,
+            expected
+        );
     }
 
     #[test]

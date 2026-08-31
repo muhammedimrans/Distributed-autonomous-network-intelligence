@@ -1335,8 +1335,8 @@ impl HiddenServiceDescriptor {
             .expect("correct output size");
 
         let cipher = XChaCha20Poly1305::new_from_slice(&enc_key).ok()?;
-        let enc_nonce = XNonce::from_slice(&enc_nonce_bytes);
-        let encrypted_intro_points = cipher.encrypt(enc_nonce, plain.as_slice()).ok()?;
+        let enc_nonce = XNonce::from(enc_nonce_bytes);
+        let encrypted_intro_points = cipher.encrypt(&enc_nonce, plain.as_slice()).ok()?;
 
         // Fresh random 16-byte replay nonce (distinct from the AEAD nonce).
         let mut replay_nonce = [0u8; 16];
@@ -1390,9 +1390,9 @@ impl HiddenServiceDescriptor {
             .expect("correct output size");
 
         let cipher = XChaCha20Poly1305::new_from_slice(&enc_key).ok()?;
-        let nonce = XNonce::from_slice(&nonce_bytes);
+        let nonce = XNonce::from(nonce_bytes);
         let plain = cipher
-            .decrypt(nonce, self.encrypted_intro_points.as_slice())
+            .decrypt(&nonce, self.encrypted_intro_points.as_slice())
             .ok()?;
 
         if plain.is_empty() {

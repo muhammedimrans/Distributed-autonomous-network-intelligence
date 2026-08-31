@@ -8,6 +8,14 @@
 //! new trust source. Per CLAUDE.md's relay-key-handling invariant, this is
 //! the ONLY place next-hop identity or address is ever resolved from —
 //! never from the wire.
+//!
+//! `pub(crate)`-only and consumed exclusively by `node_loop.rs`, which is
+//! declared in `main.rs` only (the `zero` binary's module tree) and not in
+//! `lib.rs`. `cargo clippy --lib` compiles this file as part of the
+//! separate `zero_protocol` library crate, where nothing calls into it —
+//! hence the file-level allow, matching the same lib/bin split already
+//! documented on `bridge.rs`/`transport_selector.rs`.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

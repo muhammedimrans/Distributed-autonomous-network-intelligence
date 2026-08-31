@@ -36,7 +36,7 @@ pub const HEADER_SIZE: usize = 4 + EPOCH_SIZE + NONCE_SIZE;
 ///
 /// Spec: `spec/wire.md` §1 — cell payload is 1280 B (transport 16 + routing 24
 /// + payload 1280 = 1320 total). Re-exports `handshake_codec::CELL_PAYLOAD_LEN`
-/// (the definition site) — not a second literal.
+///   (the definition site) — not a second literal.
 pub use crate::handshake_codec::CELL_PAYLOAD_LEN as FIXED_CELL_PAYLOAD;
 
 /// Pad `payload` to exactly `FIXED_CELL_PAYLOAD` bytes.

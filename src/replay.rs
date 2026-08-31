@@ -58,7 +58,7 @@ impl ReplayWindow {
             Ok(d) => d,
             Err(_) => return rw,
         };
-        for chunk in data.chunks_exact(24) {
+        for chunk in data.as_chunks::<24>().0 {
             let mut arr = [0u8; 24];
             arr.copy_from_slice(chunk);
             if rw.seen.insert(arr) {

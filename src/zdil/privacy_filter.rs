@@ -169,7 +169,7 @@ pub fn compute_epoch(timestamp_secs: u64) -> u64 {
 /// Checks if a given timestamp falls exactly on a 15-minute boundary.
 #[inline]
 pub fn is_bucket_boundary(timestamp_secs: u64) -> bool {
-    timestamp_secs % TIME_BUCKET_INTERVAL_SECS == 0
+    timestamp_secs.is_multiple_of(TIME_BUCKET_INTERVAL_SECS)
 }
 
 // ── Coarse Spatial Grouping & ASN Resolution (ADR-0020 §3.2) ────────────────
@@ -515,11 +515,10 @@ impl TelemetryPrivacyPipeline {
     pub fn flush_approved_record<R: Rng>(&self, rng: &mut R) -> ApprovedTelemetryRecord {
         let state = {
             let mut active = self.current_bucket.write().expect("lock poisoned");
-            let snap = std::mem::replace(
+            std::mem::replace(
                 &mut *active,
                 BucketAggregationState::new(compute_timestamp_bucket(Self::unix_now_secs())),
-            );
-            snap
+            )
         };
 
         self.transform_bucket_to_approved_record(rng, state)

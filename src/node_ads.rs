@@ -417,7 +417,7 @@ pub async fn announce_self(
         dht.replicate_value(&record).await;
         eprintln!(
             "[node_ads] NodeAd published: role={} addr={}",
-            &ad.role, &ad.address
+            ad.role, ad.address
         );
     }
 }
@@ -561,7 +561,7 @@ pub async fn publish_descriptor(
     // Domain must end with ".zero" to pass ZeroDnsRecord::verify() in try_store.
     // Use a deterministic ".zero" domain derived from the service pubkey so both
     // publish and lookup agree on the same dht_key_for_domain() storage key.
-    let domain = format!("hs{}.zero", hex::encode(&descriptor.service_pubkey));
+    let domain = format!("hs{}.zero", hex::encode(descriptor.service_pubkey));
     let value = hex::encode(descriptor.to_bytes());
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -680,7 +680,7 @@ pub async fn lookup_descriptor(
             );
             spk
         };
-    let desc_domain = format!("hs{}.zero", hex::encode(&service_pubkey));
+    let desc_domain = format!("hs{}.zero", hex::encode(service_pubkey));
     let desc_lookup_key = dht_key_for_domain(&desc_domain);
     eprintln!(
         "[lookup_descriptor] step2 desc_domain={} key={}",

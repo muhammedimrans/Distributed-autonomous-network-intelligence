@@ -80,7 +80,7 @@ impl<T: Zeroize + Clone> EphemeralRingBuffer<T> {
     /// Creates a new ephemeral ring buffer with bounded capacity and TTL.
     pub fn new(capacity: usize, ttl_seconds: u64) -> Self {
         let clamped_ttl_secs = ttl_seconds.clamp(TIER1_MIN_TTL_SECS, TIER1_MAX_TTL_SECS);
-        let clamped_capacity = capacity.max(1).min(TIER1_MAX_CAPACITY);
+        let clamped_capacity = capacity.clamp(1, TIER1_MAX_CAPACITY);
 
         let mut buf = Vec::with_capacity(clamped_capacity);
         for _ in 0..clamped_capacity {

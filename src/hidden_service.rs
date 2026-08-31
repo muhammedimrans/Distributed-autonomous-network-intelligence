@@ -251,9 +251,9 @@ impl HiddenService {
         let mut nonce_bytes = [0u8; 24];
         nh.finalize_variable(&mut nonce_bytes[..]).ok()?;
 
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&enc_key[..]));
-        let nonce = XNonce::from_slice(&nonce_bytes[..]);
-        let plain = cipher.decrypt(nonce, &encrypted_payload[32..]).ok()?;
+        let cipher = XChaCha20Poly1305::new(&Key::from(enc_key));
+        let nonce = XNonce::from(nonce_bytes);
+        let plain = cipher.decrypt(&nonce, &encrypted_payload[32..]).ok()?;
 
         // Plaintext layout:
         // rp_addr_len(1) || rp_addr(rp_addr_len) || rp_node_id(32) || cookie(32)

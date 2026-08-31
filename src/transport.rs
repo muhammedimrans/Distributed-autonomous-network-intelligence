@@ -480,7 +480,7 @@ impl TransportConn for ObfsConn {
         use rand::RngCore;
         let mut nonce = [0u8; OBFS_NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
-        let padding_len = (rand::random::<usize>() % (OBFS_MAX_PADDING + 1));
+        let padding_len = rand::random::<usize>() % (OBFS_MAX_PADDING + 1);
         let frame = ObfsTransport::wrap_cell(cell, &self.node_secret, &nonce, padding_len);
         self.socket.send(&frame).await?;
         Ok(())
@@ -643,7 +643,7 @@ pub fn tls_unwrap(data: &[u8]) -> Option<Vec<u8>> {
         if data[pos] != TLS_APP_DATA {
             return None;
         }
-        if &data[pos + 1..pos + 3] != TLS_VERSION {
+        if data[pos + 1..pos + 3] != TLS_VERSION {
             return None;
         }
         let len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;

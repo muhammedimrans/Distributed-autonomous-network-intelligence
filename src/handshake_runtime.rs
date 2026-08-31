@@ -19,10 +19,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use zeroize::Zeroize;
 
 use crate::handshake_codec::{
-    parse, serialize, HandshakeMessage, CELL_PAYLOAD_LEN, PROTOCOL_VERSION_ZP3, SUITE_ZP3_A,
+    parse, serialize, HandshakeMessage, PROTOCOL_VERSION_ZP3, SUITE_ZP3_A,
 };
 use crate::handshake_engine::{
     client_complete, client_initiate, relay_process_create, HandshakeError, V3SessionKeys,
@@ -205,6 +204,7 @@ fn verified_err(message: String) -> V3HandshakeError {
 /// keys come from the verified consensus, never the wire, so these cannot occur
 /// from ordinary network loss) — see
 /// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`.
+#[allow(clippy::too_many_arguments)] // each param is a distinct handshake-runtime input; restructuring the protocol hot path is out of scope for a lint-only pass
 pub async fn client_handshake_v3(
     socket: &UdpSocket,
     hop_addr: SocketAddr,
@@ -267,7 +267,7 @@ pub async fn client_handshake_v3(
                 hop_addr
             )));
         }
-        let (n, from_addr) =
+        let (n, _from_addr) =
             match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
                 Ok(Ok((n, addr))) => (n, addr),
                 Ok(Err(e)) => {
@@ -408,6 +408,7 @@ pub fn relay_handle_v3_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handshake_codec::CELL_PAYLOAD_LEN;
 
     #[test]
     fn test_derive_link_hdr_key_symmetric() {

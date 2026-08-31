@@ -665,7 +665,7 @@ mod tests {
             let direction = entry["direction"].as_u64().unwrap() as u8;
             let hop_index = entry["hop_index"].as_u64().unwrap() as u8;
             let epoch = entry["epoch"].as_u64().unwrap() as u16;
-            let sequence = entry["sequence"].as_u64().unwrap() as u64;
+            let sequence = entry["sequence"].as_u64().unwrap();
             let key_hex = entry["key"].as_str().unwrap();
             let inner_len = entry["inner_len"].as_u64().unwrap() as u16;
             let ip_packet_hex = entry["ip_packet"].as_str().unwrap();

@@ -148,7 +148,7 @@ pub fn compute_shared_random(
         return SHARED_RANDOM_PLACEHOLDER.to_string();
     }
     let mut pairs = eligible.to_vec();
-    pairs.sort_by(|a, b| a.1.cmp(&b.1)); // by REVEAL bytes ascending
+    pairs.sort_by_key(|p| p.1); // by REVEAL bytes ascending
 
     let mut concat = Vec::new();
     for (id, rev) in &pairs {

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -108,7 +108,7 @@ impl TransportSelector {
     pub fn calculate_backoff(attempt: usize) -> Duration {
         let exp = 2u64.saturating_pow(attempt.min(6) as u32);
         let raw_ms = (BASE_BACKOFF_MS * exp).min(MAX_BACKOFF_MS);
-        let jitter = (rand::random::<u64>() % (raw_ms / 4 + 1));
+        let jitter = rand::random::<u64>() % (raw_ms / 4 + 1);
         Duration::from_millis(raw_ms + jitter)
     }
 

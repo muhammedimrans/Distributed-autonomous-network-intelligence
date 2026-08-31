@@ -851,12 +851,12 @@ pub fn encrypt_backup_json(json_bytes: &[u8], password: &str) -> Result<String, 
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
 
     let raw_key = derive_backup_key(password, &salt);
-    let key = Key::from_slice(&raw_key);
-    let cipher = XChaCha20Poly1305::new(key);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let key = Key::from(raw_key);
+    let cipher = XChaCha20Poly1305::new(&key);
+    let nonce = XNonce::from(nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(nonce, json_bytes)
+        .encrypt(&nonce, json_bytes)
         .map_err(|e| format!("encryption failed: {}", e))?;
 
     let backup = EncryptedBackup {
@@ -885,20 +885,20 @@ pub fn decrypt_backup_json(encrypted_json: &str, password: &str) -> Result<Vec<u
 
     let nonce_bytes =
         hex::decode(&backup.nonce).map_err(|e| format!("invalid nonce hex: {}", e))?;
-    if nonce_bytes.len() != 24 {
-        return Err(format!("nonce must be 24 bytes, got {}", nonce_bytes.len()));
-    }
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let nonce_bytes: [u8; 24] = nonce_bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| format!("nonce must be 24 bytes, got {}", v.len()))?;
+    let nonce = XNonce::from(nonce_bytes);
 
     let ciphertext =
         hex::decode(&backup.ciphertext).map_err(|e| format!("invalid ciphertext hex: {}", e))?;
 
     let raw_key = derive_backup_key(password, &salt);
-    let key = Key::from_slice(&raw_key);
-    let cipher = XChaCha20Poly1305::new(key);
+    let key = Key::from(raw_key);
+    let cipher = XChaCha20Poly1305::new(&key);
 
     cipher
-        .decrypt(nonce, ciphertext.as_slice())
+        .decrypt(&nonce, ciphertext.as_slice())
         .map_err(|_| "decryption failed — wrong password or corrupted ciphertext".to_string())
 }
 

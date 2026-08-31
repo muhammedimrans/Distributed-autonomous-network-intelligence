@@ -1604,7 +1604,7 @@ async fn node_upgrade(args: &[String]) {
 }
 
 fn parse_level(s: &str) -> PrivacyLevel {
-    PrivacyLevel::from_str(s).unwrap_or(PrivacyLevel::L2MultiHop)
+    PrivacyLevel::parse_level(s).unwrap_or(PrivacyLevel::L2MultiHop)
 }
 
 fn print_dns_usage() {

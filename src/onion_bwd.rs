@@ -229,6 +229,7 @@ pub fn exit_open(
 /// backward cells — the same wire-level mechanism this function always
 /// exposed via `exit_seal`'s own parameters, just not previously threaded
 /// through by any caller.
+#[allow(clippy::too_many_arguments)] // each param is a distinct backward-cell input required by exit_seal; restructuring the data-plane hot path is out of scope for a lint-only pass
 pub fn build_exit_return_cell_with_nonce(
     exit_session: &crate::handshake_engine::V3SessionKeys,
     header_mac_key: &[u8; 32],
@@ -303,6 +304,7 @@ pub fn build_exit_return_cell(
 /// across multiple backward cells. No cryptographic primitive below
 /// `exit_seal`/`apply_layer` was touched — this only threads two
 /// already-existing parameters through that no caller previously used.
+#[allow(clippy::too_many_arguments)] // each param is a distinct backward-cell input required by exit_seal; restructuring the data-plane hot path is out of scope for a lint-only pass
 pub fn build_exit_return_cell_segment(
     exit_session: &crate::handshake_engine::V3SessionKeys,
     header_mac_key: &[u8; 32],

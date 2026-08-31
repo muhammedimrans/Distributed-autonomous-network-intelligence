@@ -99,7 +99,6 @@ pub struct ZdilMemoryMetrics {
 /// Complete multi-tier memory subsystem combining Tier 1 (Ephemeral RAM)
 /// and Tier 2 (Persistent Local Snapshot Store), backed by Tier 3 (Compiled Constants).
 pub struct MultiTierMemoryStore {
-    node_id: String,
     db_path: PathBuf,
     pub tier1_telemetry: EphemeralRingBuffer<TransportObservation>,
     snapshot: RwLock<Tier2KnowledgeSnapshot>,
@@ -121,7 +120,6 @@ impl MultiTierMemoryStore {
             ..Default::default()
         };
         Self {
-            node_id: node_id.to_string(),
             db_path: PathBuf::from("/dev/null"),
             tier1_telemetry: EphemeralRingBuffer::new(1024, 30),
             snapshot: RwLock::new(snapshot),
@@ -143,28 +141,28 @@ impl MultiTierMemoryStore {
                             "[zdil::memory] Corrupt or outdated schema in {} — initializing fresh",
                             path.display()
                         );
-                        let mut snap = Tier2KnowledgeSnapshot::default();
-                        snap.node_id = node_id.to_string();
-                        snap.last_updated = Self::unix_now();
-                        snap
+                        Tier2KnowledgeSnapshot {
+                            node_id: node_id.to_string(),
+                            last_updated: Self::unix_now(),
+                            ..Default::default()
+                        }
                     }
                 },
-                Err(_) => {
-                    let mut snap = Tier2KnowledgeSnapshot::default();
-                    snap.node_id = node_id.to_string();
-                    snap.last_updated = Self::unix_now();
-                    snap
-                }
+                Err(_) => Tier2KnowledgeSnapshot {
+                    node_id: node_id.to_string(),
+                    last_updated: Self::unix_now(),
+                    ..Default::default()
+                },
             }
         } else {
-            let mut snap = Tier2KnowledgeSnapshot::default();
-            snap.node_id = node_id.to_string();
-            snap.last_updated = Self::unix_now();
-            snap
+            Tier2KnowledgeSnapshot {
+                node_id: node_id.to_string(),
+                last_updated: Self::unix_now(),
+                ..Default::default()
+            }
         };
 
         Self {
-            node_id: node_id.to_string(),
             db_path: path,
             tier1_telemetry: EphemeralRingBuffer::new(capacity, ttl_seconds),
             snapshot: RwLock::new(snapshot),

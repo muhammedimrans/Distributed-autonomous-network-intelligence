@@ -54,7 +54,7 @@ pub enum ConsensusFetchOutcome {
     /// Responder confirmed the client's already-verified tip.
     Unchanged,
     /// New document passed `verify_consensus_raw`.
-    Accepted(ConsensusDocument),
+    Accepted(Box<ConsensusDocument>),
 }
 
 /// Apply a parsed RESP under ADR 0008 §4.
@@ -62,6 +62,7 @@ pub enum ConsensusFetchOutcome {
 /// - `None` body (caller saw silence) → [`ConsensusFetchAcceptError::Silence`].
 /// - `UNCHANGED` → accept only if `held` is `Some` and equals `req_held_*`.
 /// - `FULL_DOCUMENT` → always [`verify_consensus_raw`] before accept.
+#[allow(clippy::too_many_arguments)] // each param is a distinct consensus-verification input; a param struct would obscure the spec-mandated argument order without reducing risk
 pub fn accept_consensus_resp(
     body: Option<&ConsensusRespBody>,
     held: Option<&HeldVerifiedConsensus>,
@@ -86,7 +87,7 @@ pub fn accept_consensus_resp(
         ConsensusRespBody::FullDocument(raw) => {
             let doc = verify_consensus_raw(raw, trusted, current_period, prev_hash, now_unix)
                 .map_err(ConsensusFetchAcceptError::Verify)?;
-            Ok(ConsensusFetchOutcome::Accepted(doc))
+            Ok(ConsensusFetchOutcome::Accepted(Box::new(doc)))
         }
     }
 }

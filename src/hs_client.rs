@@ -70,9 +70,9 @@ pub fn build_introduce2_payload(
     plain.extend_from_slice(&ts.to_le_bytes());
     plain.extend_from_slice(&nonce_rand);
 
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&enc_key[..]));
-    let nonce = XNonce::from_slice(&nonce_bytes[..]);
-    let ciphertext = cipher.encrypt(nonce, plain.as_slice()).ok()?;
+    let cipher = XChaCha20Poly1305::new(&Key::from(enc_key));
+    let nonce = XNonce::from(nonce_bytes);
+    let ciphertext = cipher.encrypt(&nonce, plain.as_slice()).ok()?;
 
     // Prepend client_eph_pk to encrypted payload (so service can do ECDH)
     let mut payload = Vec::with_capacity(32 + ciphertext.len());
@@ -143,8 +143,8 @@ pub fn encrypt_cs(k_cs: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8
     nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
     let mut nb = [0u8; 24];
     nh.finalize_variable(&mut nb).ok()?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(k_cs));
-    cipher.encrypt(XNonce::from_slice(&nb), data).ok()
+    let cipher = XChaCha20Poly1305::new(&Key::from(*k_cs));
+    cipher.encrypt(&XNonce::from(nb), data).ok()
 }
 
 /// Decrypt application data from service to client using k_sc.
@@ -158,8 +158,8 @@ pub fn decrypt_sc(k_sc: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8
     nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
     let mut nb = [0u8; 24];
     nh.finalize_variable(&mut nb).ok()?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(k_sc));
-    cipher.decrypt(XNonce::from_slice(&nb), data).ok()
+    let cipher = XChaCha20Poly1305::new(&Key::from(*k_sc));
+    cipher.decrypt(&XNonce::from(nb), data).ok()
 }
 
 #[cfg(test)]

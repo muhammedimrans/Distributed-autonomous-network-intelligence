@@ -56,9 +56,9 @@ pub fn encrypt_argon2(plaintext: &[u8], passphrase: &[u8]) -> Vec<u8> {
     rand::thread_rng().fill_bytes(&mut salt);
     let derived = argon2id_derive(passphrase, &salt);
     let nonce: [u8; 24] = rand::random();
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&derived));
+    let cipher = XChaCha20Poly1305::new(&Key::from(derived));
     let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), plaintext)
+        .encrypt(&XNonce::from(nonce), plaintext)
         .expect("encrypt_argon2: encryption infallible with valid key/nonce");
 
     // Layout: MAGIC[4] + method[1] + salt[16] + nonce[24] + ciphertext
@@ -90,8 +90,8 @@ pub fn decrypt_argon2(blob: &[u8], passphrase: &[u8]) -> Option<Vec<u8>> {
     let nonce: [u8; 24] = blob[21..45].try_into().ok()?;
     let ct = &blob[45..];
     let derived = argon2id_derive(passphrase, salt);
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&derived));
-    cipher.decrypt(XNonce::from_slice(&nonce), ct).ok()
+    let cipher = XChaCha20Poly1305::new(&Key::from(derived));
+    cipher.decrypt(&XNonce::from(nonce), ct).ok()
 }
 
 // ── Windows DPAPI ─────────────────────────────────────────────────────────────

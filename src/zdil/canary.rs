@@ -20,13 +20,12 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::zdil::memory::MultiTierMemoryStore;
 use crate::zdil::params::{ActiveZdilParameters, ParameterExtractionError, ZdilParameterManager};
-use crate::zdil::types::{CanaryPhase, CanaryState, MerkleKnowledgeState, ZDIL_PROTOCOL_VERSION};
+use crate::zdil::types::{CanaryPhase, CanaryState, MerkleKnowledgeState};
 
 // ── ADR-0025 Bounded Constants & Thresholds ─────────────────────────────────
 
@@ -417,7 +416,7 @@ impl CanaryRolloutController {
 
         // Deterministic sampling: 1 in 10 test probes (10%)
         let count = self.canary_probes_counter.fetch_add(1, Ordering::Relaxed);
-        (count % 10) == 0
+        count.is_multiple_of(10)
     }
 
     /// Resolves active parameters for a given probe / connection context.

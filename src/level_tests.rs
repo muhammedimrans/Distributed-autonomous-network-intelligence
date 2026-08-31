@@ -315,31 +315,40 @@ mod tests {
 
     #[test]
     fn from_str_parses_all_aliases() {
-        assert_eq!(PrivacyLevel::from_str("1"), Some(PrivacyLevel::L1Direct));
-        assert_eq!(PrivacyLevel::from_str("l1"), Some(PrivacyLevel::L1Direct));
+        assert_eq!(PrivacyLevel::parse_level("1"), Some(PrivacyLevel::L1Direct));
         assert_eq!(
-            PrivacyLevel::from_str("direct"),
+            PrivacyLevel::parse_level("l1"),
             Some(PrivacyLevel::L1Direct)
         );
-        assert_eq!(PrivacyLevel::from_str("2"), Some(PrivacyLevel::L2MultiHop));
-        assert_eq!(PrivacyLevel::from_str("l2"), Some(PrivacyLevel::L2MultiHop));
         assert_eq!(
-            PrivacyLevel::from_str("3"),
+            PrivacyLevel::parse_level("direct"),
+            Some(PrivacyLevel::L1Direct)
+        );
+        assert_eq!(
+            PrivacyLevel::parse_level("2"),
+            Some(PrivacyLevel::L2MultiHop)
+        );
+        assert_eq!(
+            PrivacyLevel::parse_level("l2"),
+            Some(PrivacyLevel::L2MultiHop)
+        );
+        assert_eq!(
+            PrivacyLevel::parse_level("3"),
             Some(PrivacyLevel::L3SelectiveMix)
         );
         assert_eq!(
-            PrivacyLevel::from_str("l3"),
+            PrivacyLevel::parse_level("l3"),
             Some(PrivacyLevel::L3SelectiveMix)
         );
-        assert_eq!(PrivacyLevel::from_str("bad"), None);
+        assert_eq!(PrivacyLevel::parse_level("bad"), None);
     }
 
     /// C3-1: none of L4's old string spellings resolve anymore.
     #[test]
     fn from_str_four_no_longer_selectable() {
-        assert_eq!(PrivacyLevel::from_str("4"), None);
-        assert_eq!(PrivacyLevel::from_str("l4"), None);
-        assert_eq!(PrivacyLevel::from_str("full"), None);
+        assert_eq!(PrivacyLevel::parse_level("4"), None);
+        assert_eq!(PrivacyLevel::parse_level("l4"), None);
+        assert_eq!(PrivacyLevel::parse_level("full"), None);
     }
 
     // ── L3 Poisson parameters match spec ──────────────────────────────────────

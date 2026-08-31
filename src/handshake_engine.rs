@@ -283,22 +283,22 @@ pub fn client_complete(
     // Verify auth tag — constant-time comparison (spec §7 auth step).
     // This is the single most security-critical line: a non-constant-time
     // comparison here would leak the master secret via timing.
-    let expected_auth = derive_key(&*ms, "auth", pending.hop_index, pending.epoch, &th);
+    let expected_auth = derive_key(&ms, "auth", pending.hop_index, pending.epoch, &th);
     if !bool::from(created.auth_tag.ct_eq(&*expected_auth)) {
         return Err(HandshakeError::AuthTagMismatch);
     }
 
     // Auth tag verified — derive all 9 session keys (spec §6 label table).
     let session_keys = V3SessionKeys {
-        fwd: *derive_key(&*ms, "fwd", pending.hop_index, pending.epoch, &th),
-        bwd: *derive_key(&*ms, "bwd", pending.hop_index, pending.epoch, &th),
-        hdr: *derive_key(&*ms, "hdr", pending.hop_index, pending.epoch, &th),
-        replay: *derive_key(&*ms, "replay", pending.hop_index, pending.epoch, &th),
-        keepalive: *derive_key(&*ms, "keepalive", pending.hop_index, pending.epoch, &th),
-        e2e: *derive_key(&*ms, "e2e", pending.hop_index, pending.epoch, &th),
-        pad: *derive_key(&*ms, "pad", pending.hop_index, pending.epoch, &th),
-        r#loop: *derive_key(&*ms, "loop", pending.hop_index, pending.epoch, &th),
-        ratchet: *derive_key(&*ms, "ratchet", pending.hop_index, pending.epoch, &th),
+        fwd: *derive_key(&ms, "fwd", pending.hop_index, pending.epoch, &th),
+        bwd: *derive_key(&ms, "bwd", pending.hop_index, pending.epoch, &th),
+        hdr: *derive_key(&ms, "hdr", pending.hop_index, pending.epoch, &th),
+        replay: *derive_key(&ms, "replay", pending.hop_index, pending.epoch, &th),
+        keepalive: *derive_key(&ms, "keepalive", pending.hop_index, pending.epoch, &th),
+        e2e: *derive_key(&ms, "e2e", pending.hop_index, pending.epoch, &th),
+        pad: *derive_key(&ms, "pad", pending.hop_index, pending.epoch, &th),
+        r#loop: *derive_key(&ms, "loop", pending.hop_index, pending.epoch, &th),
+        ratchet: *derive_key(&ms, "ratchet", pending.hop_index, pending.epoch, &th),
     };
 
     Ok(session_keys)
@@ -321,6 +321,7 @@ pub fn client_complete(
 ///
 /// On any error, the caller MUST tear down the circuit, zeroize all partial
 /// key material, and produce no distinguishable response (spec §9.7).
+#[allow(clippy::too_many_arguments)] // each param is a distinct handshake input mandated by spec §9.7; restructuring the protocol hot path is out of scope for a lint-only pass
 pub fn relay_process_create(
     create: &CreatePayload,
     relay_static_x25519_sk: &[u8; 32],
@@ -359,7 +360,7 @@ pub fn relay_process_create(
         &relay_eph_sk_bytes,
         relay_eph_pk_bytes,
         relay_mlkem_ct,
-        &*ss_pq,
+        &ss_pq,
     )
 }
 
@@ -373,6 +374,7 @@ pub fn relay_process_create(
 /// `relay_eph_pk_bytes`, `relay_mlkem_ct`, `ss_pq`) so that test vectors can
 /// reproduce the full computation exactly.  Production code calls
 /// `relay_process_create`, which generates fresh ephemerals and invokes this.
+#[allow(clippy::too_many_arguments)] // mirrors relay_process_create's spec-mandated inputs plus test-only ephemeral overrides; restructuring the protocol hot path is out of scope for a lint-only pass
 pub(crate) fn relay_process_create_inner(
     create: &CreatePayload,
     relay_static_x25519_sk: &[u8; 32],
@@ -449,19 +451,19 @@ pub(crate) fn relay_process_create_inner(
     drop(ikm);
 
     // auth_tag — sent in CREATED; NOT retained in V3SessionKeys.
-    let auth_tag = derive_key(&*ms, "auth", hop_index, epoch, &th);
+    let auth_tag = derive_key(&ms, "auth", hop_index, epoch, &th);
 
     // Derive all 9 V3SessionKeys fields — spec §6 label table, minus auth.
     let session_keys = V3SessionKeys {
-        fwd: *derive_key(&*ms, "fwd", hop_index, epoch, &th),
-        bwd: *derive_key(&*ms, "bwd", hop_index, epoch, &th),
-        hdr: *derive_key(&*ms, "hdr", hop_index, epoch, &th),
-        replay: *derive_key(&*ms, "replay", hop_index, epoch, &th),
-        keepalive: *derive_key(&*ms, "keepalive", hop_index, epoch, &th),
-        e2e: *derive_key(&*ms, "e2e", hop_index, epoch, &th),
-        pad: *derive_key(&*ms, "pad", hop_index, epoch, &th),
-        r#loop: *derive_key(&*ms, "loop", hop_index, epoch, &th),
-        ratchet: *derive_key(&*ms, "ratchet", hop_index, epoch, &th),
+        fwd: *derive_key(&ms, "fwd", hop_index, epoch, &th),
+        bwd: *derive_key(&ms, "bwd", hop_index, epoch, &th),
+        hdr: *derive_key(&ms, "hdr", hop_index, epoch, &th),
+        replay: *derive_key(&ms, "replay", hop_index, epoch, &th),
+        keepalive: *derive_key(&ms, "keepalive", hop_index, epoch, &th),
+        e2e: *derive_key(&ms, "e2e", hop_index, epoch, &th),
+        pad: *derive_key(&ms, "pad", hop_index, epoch, &th),
+        r#loop: *derive_key(&ms, "loop", hop_index, epoch, &th),
+        ratchet: *derive_key(&ms, "ratchet", hop_index, epoch, &th),
     };
 
     let created = CreatedPayload {

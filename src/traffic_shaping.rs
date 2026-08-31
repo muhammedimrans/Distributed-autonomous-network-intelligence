@@ -21,11 +21,12 @@ pub const MIN_RATE_STEP_HOLD_SECS: u64 = 60;
 // ---------------------------------------------------------------------------
 
 /// The standard 4-step rate ladder for link-level constant-rate shaping.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RateLadderStep {
     /// Step 0: 50 cells/s (~0.5 Mbit/s) — Mobile / metered links (~8 MB/h idle cost)
     Step0_50 = 0,
     /// Step 1: 200 cells/s (~2.0 Mbit/s) — Default standard (~33 MB/h idle cost)
+    #[default]
     Step1_200 = 1,
     /// Step 2: 800 cells/s (~8.0 Mbit/s) — High bandwidth (~130 MB/h idle cost)
     Step2_800 = 2,
@@ -74,12 +75,6 @@ impl RateLadderStep {
     pub fn nominal_mbps(&self) -> f64 {
         // 1320 bytes * 8 bits * cells/s / 1,000,000
         (CELL_TOTAL_LEN as f64 * 8.0 * self.cells_per_sec() as f64) / 1_000_000.0
-    }
-}
-
-impl Default for RateLadderStep {
-    fn default() -> Self {
-        Self::Step1_200
     }
 }
 

@@ -400,6 +400,7 @@ pub struct PathSelector;
 
 impl PathSelector {
     /// Selects an end-to-end circuit path conforming to the requested `profile`.
+    #[allow(clippy::too_many_arguments)] // each param is a distinct path-selection input; restructuring is out of scope for a lint-only pass
     pub fn select_path(
         profile: PathProfile,
         guards: &[RemoteNode],

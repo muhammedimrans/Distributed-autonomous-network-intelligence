@@ -42,7 +42,7 @@ pub fn hkdf_expand(prk: &[u8; 64], info: &[u8], length: usize) -> Zeroizing<Vec<
         length
     );
     let hash_len = 64usize;
-    let n = (length + hash_len - 1) / hash_len;
+    let n = length.div_ceil(hash_len);
 
     let mut okm = Zeroizing::new(Vec::with_capacity(n * hash_len));
     let mut t_prev = Zeroizing::new(Vec::<u8>::with_capacity(hash_len));
@@ -78,7 +78,7 @@ pub fn hkdf_expand_raw(prk: &[u8], info: &[u8], length: usize) -> Zeroizing<Vec<
         length
     );
     let hash_len = 64usize;
-    let n = (length + hash_len - 1) / hash_len;
+    let n = length.div_ceil(hash_len);
 
     let mut okm = Zeroizing::new(Vec::with_capacity(n * hash_len));
     let mut t_prev = Zeroizing::new(Vec::<u8>::with_capacity(hash_len));

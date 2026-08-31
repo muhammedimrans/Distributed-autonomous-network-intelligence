@@ -7,7 +7,6 @@
 //! 4. In-place TCP MSS Clamping for IPv4 and IPv6 SYN/SYN-ACK segments with incremental checksum recalculation.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 /// Standard inner MTU for TUN interface and user payload (§10.1).
@@ -482,7 +481,7 @@ impl InnerSegmenter {
             return Err("max_chunk_size too small for header");
         }
 
-        let total_segments = (frame.len() + max_payload_per_chunk - 1) / max_payload_per_chunk;
+        let total_segments = frame.len().div_ceil(max_payload_per_chunk);
         if total_segments > MAX_INNER_SEGMENTS as usize {
             return Err("Payload exceeds maximum allowable inner segments (8)");
         }

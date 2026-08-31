@@ -77,7 +77,7 @@ impl HsAddressV3 {
     ) -> [u8; 2] {
         let mut hasher = Sha256::new();
         hasher.update(HS_V3_CHECKSUM_PREFIX);
-        hasher.update(&[version]);
+        hasher.update([version]);
         hasher.update(ml_dsa_pk_hash);
         hasher.update(ed25519_pk);
         let digest = hasher.finalize();
@@ -97,7 +97,7 @@ impl HsAddressV3 {
     }
 
     /// Parse and validate address from string (e.g. `xyz...abc.zero`).
-    pub fn from_str(addr: &str) -> Result<Self, &'static str> {
+    pub fn parse_address(addr: &str) -> Result<Self, &'static str> {
         let trimmed = addr.trim();
         if !trimmed.ends_with(HS_TLD) {
             return Err("Address does not have .zero suffix");
@@ -273,20 +273,15 @@ impl IntroPowChallenge {
 
     /// Solve PoW challenge on client (searches 32-bit nonce).
     pub fn solve(&self, max_iterations: u32) -> Option<u32> {
-        for nonce in 0..max_iterations {
-            if self.verify(nonce) {
-                return Some(nonce);
-            }
-        }
-        None
+        (0..max_iterations).find(|&nonce| self.verify(nonce))
     }
 
     /// Verify solution nonce against challenge.
     pub fn verify(&self, nonce: u32) -> bool {
         let mut hasher = Sha256::new();
         hasher.update(b"ZP3_INTRO_POW:");
-        hasher.update(&self.seed);
-        hasher.update(&nonce.to_be_bytes());
+        hasher.update(self.seed);
+        hasher.update(nonce.to_be_bytes());
         let digest = hasher.finalize();
 
         // Check leading zero bits
@@ -322,7 +317,7 @@ mod tests {
         let onion_str = addr.to_onion_address();
 
         assert!(onion_str.ends_with(".zero"));
-        let parsed = HsAddressV3::from_str(&onion_str).expect("parse failed");
+        let parsed = HsAddressV3::parse_address(&onion_str).expect("parse failed");
         assert_eq!(addr, parsed);
     }
 
@@ -338,7 +333,7 @@ mod tests {
         let first_char = if onion_str.starts_with('a') { 'b' } else { 'a' };
         onion_str.replace_range(0..1, &first_char.to_string());
 
-        let res = HsAddressV3::from_str(&onion_str);
+        let res = HsAddressV3::parse_address(&onion_str);
         assert!(res.is_err());
     }
 

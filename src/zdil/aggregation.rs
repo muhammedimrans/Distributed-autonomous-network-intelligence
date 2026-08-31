@@ -23,7 +23,6 @@ use blake2::{
     digest::{Update, VariableOutput},
     Blake2bVar,
 };
-use serde::{Deserialize, Serialize};
 use serde_json_canonicalizer::to_vec;
 
 use crate::zdil::delta::{

@@ -200,6 +200,7 @@ impl RelayDescriptor {
     }
 
     /// Build identity + fingerprint from raw public keys, leaving signatures empty.
+    #[allow(clippy::too_many_arguments)] // each param is a distinct descriptor field; restructuring into a param struct is out of scope for a lint-only pass
     pub fn from_parts(
         roles: Vec<String>,
         ml_dsa65_pk: &[u8],

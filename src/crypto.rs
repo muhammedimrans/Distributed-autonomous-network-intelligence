@@ -266,7 +266,7 @@ impl serde::Serialize for DualSignature {
 impl<'de> serde::Deserialize<'de> for DualSignature {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         fn unhex(s: &str) -> Result<Vec<u8>, String> {
-            if s.len() % 2 != 0 {
+            if !s.len().is_multiple_of(2) {
                 return Err(format!("odd-length hex string ({} chars)", s.len()));
             }
             (0..s.len())
@@ -383,8 +383,8 @@ pub fn decrypt_cell(key: &[u8; 32], cell: &Cell) -> Option<Vec<u8>> {
         aead::{Aead, KeyInit},
         Key, XChaCha20Poly1305, XNonce,
     };
-    XChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt(XNonce::from_slice(&cell.nonce), cell.ciphertext.as_ref())
+    XChaCha20Poly1305::new(&Key::from(*key))
+        .decrypt(&XNonce::from(cell.nonce), cell.ciphertext.as_ref())
         .ok()
 }
 
@@ -401,9 +401,9 @@ pub fn onion_encrypt(key: &[u8; 32], payload: &[u8], bound_nonce: Option<&[u8; 2
         Some(n) => *n,
         None => rand::random(),
     };
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = XChaCha20Poly1305::new(&Key::from(*key));
     let ciphertext = cipher
-        .encrypt(XNonce::from_slice(&nonce), payload)
+        .encrypt(&XNonce::from(nonce), payload)
         .expect("onion_encrypt: infallible with valid key/nonce");
     let mut out = nonce.to_vec(); // prepend 24-byte nonce
     out.extend_from_slice(&ciphertext);
@@ -420,8 +420,8 @@ pub fn onion_decrypt(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
     };
     let nonce: [u8; 24] = data[..24].try_into().ok()?;
     let ciphertext = &data[24..];
-    XChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt(XNonce::from_slice(&nonce), ciphertext)
+    XChaCha20Poly1305::new(&Key::from(*key))
+        .decrypt(&XNonce::from(nonce), ciphertext)
         .ok()
 }
 
@@ -443,8 +443,8 @@ pub fn encrypt_cell_with_nonce(
         Key, XChaCha20Poly1305, XNonce,
     };
     // Variable-length cell — payload is already padded by caller if needed.
-    let ciphertext = XChaCha20Poly1305::new(Key::from_slice(key))
-        .encrypt(XNonce::from_slice(&nonce), payload)
+    let ciphertext = XChaCha20Poly1305::new(&Key::from(*key))
+        .encrypt(&XNonce::from(nonce), payload)
         .expect("encrypt_cell_with_nonce: infallible with valid key/nonce");
     Cell {
         circuit_id,

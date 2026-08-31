@@ -26,6 +26,7 @@ type Blake2b256 = Blake2b<U32>;
 /// All integers are big-endian (spec §0 global convention).
 /// lp(x) = u16(len(x)) || x, big-endian (spec §0).
 /// Field order is mandatory and must not vary between implementations.
+#[allow(clippy::too_many_arguments)] // each param is a spec-mandated transcript field in a fixed order (spec §0); a param struct would obscure that order without reducing risk
 pub fn compute_th(
     network_id: u32,
     protocol_version: u16,

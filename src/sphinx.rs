@@ -371,9 +371,9 @@ fn build_sphinx_packet_inner(
         };
         let keys = derive_hop_keys(&secrets[i]);
         let nonce = sphinx_payload_nonce(&keys.k_pay); // C04-1: non-zero per-key nonce
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&keys.k_pay));
+        let cipher = XChaCha20Poly1305::new(&Key::from(keys.k_pay));
         enc_payload = cipher
-            .encrypt(XNonce::from_slice(&nonce), enc_payload.as_ref())
+            .encrypt(&XNonce::from(nonce), enc_payload.as_ref())
             .expect("sphinx payload encrypt: infallible with valid key/nonce");
     }
 
@@ -468,8 +468,8 @@ pub fn process_sphinx_packet(packet: &SphinxPacket, node_sk: &[u8; 32]) -> Sphin
             Key, XChaCha20Poly1305, XNonce,
         };
         let nonce = sphinx_payload_nonce(&keys.k_pay); // C04-1: non-zero per-key nonce
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&keys.k_pay));
-        match cipher.decrypt(XNonce::from_slice(&nonce), packet.payload.as_ref()) {
+        let cipher = XChaCha20Poly1305::new(&Key::from(keys.k_pay));
+        match cipher.decrypt(&XNonce::from(nonce), packet.payload.as_ref()) {
             Ok(p) => p,
             Err(_) => return SphinxProcessResult::Invalid,
         }
