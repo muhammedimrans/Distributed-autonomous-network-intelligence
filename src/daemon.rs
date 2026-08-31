@@ -4583,32 +4583,160 @@ pub async fn build_one_circuit_v3(
         None
     };
 
-    for i in 0..path.hops.len() {
+    if path.hops.is_empty() {
+        return Err("V3 circuit build: empty path".to_string());
+    }
+
+    // ADR 0028: the client dials ONLY the Guard directly (spec/handshake.md
+    // §2's telescoping diagram). Every subsequent hop is reached via a
+    // relay-mediated EXTEND — the client never opens a direct network
+    // connection to Mix1/Mix2/Exit, matching the architecture document's
+    // threat model (only the Guard learns the client's real address) that
+    // the prior direct-dial-every-hop implementation violated. The Guard
+    // leg itself is unchanged: a real CREATE, exactly as before.
+    let guard_addr = path.hops[0].address;
+    let (guard_x25519, guard_mlkem, guard_fp) = crate::handshake_runtime::extract_hop_v3_keys(&path.hops[0]);
+    let guard_cid: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
+    let network_id = 1u32;
+    let epoch = 0u16;
+
+    match crate::handshake_runtime::client_handshake_v3(
+        &socket,
+        guard_addr,
+        0,
+        guard_cid,
+        epoch,
+        network_id,
+        &guard_fp,
+        &guard_x25519,
+        &guard_mlkem,
+        &consensus_hash,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(v3_keys) => {
+            rep.record_handshake_ok(&guard_addr.to_string());
+            let transitional_sess = crate::crypto::SessionKeys {
+                transport_send: v3_keys.fwd,
+                transport_recv: v3_keys.bwd,
+                circuit_key: v3_keys.hdr,
+            };
+            sessions.push(transitional_sess);
+            v3_sessions_vec.push(v3_keys);
+            cert_verified_hops.push(true);
+            guard_v3_cid = guard_cid;
+        }
+        Err(e) => {
+            rep.record_handshake_err(&guard_addr.to_string(), e.class);
+            return Err(format!("V3 handshake failed for hop 1: {}", e));
+        }
+    }
+
+    let v3_sequence = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+    for i in 1..path.hops.len() {
         let hop = &path.hops[i];
-        let hop_addr = hop.address;
-        let hop_addr_str = hop_addr.to_string();
-
+        let hop_addr_str = hop.address.to_string();
         let (static_x25519, static_mlkem, fp) = crate::handshake_runtime::extract_hop_v3_keys(hop);
-        let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
-        let epoch = 0u16;
-        let network_id = 1u32;
-        // consensus_hash: fetched once above this loop (fail-closed).
 
-        match crate::handshake_runtime::client_handshake_v3(
-            &socket,
-            hop_addr,
-            i as u8,
-            cid_bytes,
-            epoch,
+        let (mut create_payload, pending) = crate::handshake_engine::client_initiate(
             network_id,
-            &fp,
-            &static_x25519,
-            &static_mlkem,
-            &consensus_hash,
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        {
+            crate::handshake_codec::PROTOCOL_VERSION_ZP3,
+            crate::handshake_codec::SUITE_ZP3_A,
+            crate::handshake_engine::SUPPORTED_CAPS,
+            i as u8,
+            epoch,
+        );
+        create_payload.next_hop_fingerprint = fp;
+        let extend_bytes = crate::handshake_codec::serialize(
+            &crate::handshake_codec::HandshakeMessage::Extend(create_payload),
+        );
+
+        // Layer under every ALREADY-established hop's fwd key except the one
+        // being extended to (it has no session yet — that's what this EXTEND
+        // establishes). For i==1 (extending to Mix1) that's zero layers —
+        // Guard receives the EXTEND as plaintext and processes it directly,
+        // exactly as it processes CREATE today.
+        let seq = v3_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Exclude v3_sessions_vec's LAST entry — that's the hop currently
+        // being extended to (the terminal/extending relay for THIS EXTEND),
+        // which must see plaintext, not a layer under its own key.
+        let layering_sessions = &v3_sessions_vec[..v3_sessions_vec.len() - 1];
+        let layered = crate::onion_fwd::build_client_extend_payload(
+            layering_sessions, epoch, seq, &extend_bytes,
+        );
+
+        let mut extend_cell = crate::wire_cell::WireCell {
+            transport: crate::wire_cell::TransportHeader {
+                version: crate::wire_cell::PROTOCOL_VERSION,
+                packet_type: crate::wire_cell::WirePacketType::Extend,
+                flags: 0,
+                reserved: 0,
+                header_mac: [0u8; 8],
+            },
+            routing: crate::wire_cell::RoutingHeader {
+                cid: guard_v3_cid,
+                sequence: seq,
+                epoch,
+                reserved: [0u8; 6],
+            },
+            payload: layered,
+        };
+        // Always sent directly to Guard — the client only ever has one
+        // network peer, the Guard; Guard's own hdr key (client-shared, same
+        // as CREATE/CREATED) authenticates this leg, unchanged.
+        extend_cell.transport.header_mac = crate::wire_cell::compute_header_mac(
+            &v3_sessions_vec[0].hdr,
+            &extend_cell.transport,
+            &extend_cell.routing,
+        );
+
+        if socket.send_to(&extend_cell.serialize(), guard_addr).await.is_err() {
+            return Err(format!("V3 EXTEND send failed for hop {}", i + 1));
+        }
+
+        let mut recv_buf = [0u8; 65536];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let extended_cell = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("V3 EXTEND timeout for hop {}", i + 1));
+            }
+            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
+                Ok(Ok((n, resp_from)))
+                    if resp_from == guard_addr
+                        && n == crate::wire_cell::CELL_TOTAL_LEN
+                        && recv_buf[0] == crate::wire_cell::PROTOCOL_VERSION
+                        && recv_buf[1] == crate::wire_cell::WirePacketType::Extended.as_u8() =>
+                {
+                    match crate::wire_cell::WireCell::parse(&recv_buf[..n]) {
+                        Ok(c) if c.routing.cid == guard_v3_cid => break c,
+                        Ok(_) => continue,
+                        Err(_) => continue,
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => return Err(format!("V3 EXTEND recv error for hop {}: {}", i + 1, e)),
+                Err(_) => {
+                    return Err(format!("V3 EXTEND timeout for hop {}", i + 1));
+                }
+            }
+        };
+
+        // Same exclusion as the forward EXTEND build above: the terminal
+        // hop's own bwd layer is never applied to EXTENDED in the first
+        // place (build_extended_return_cell), so it must not be peeled here.
+        let peeled = crate::onion_bwd::client_peel_extended_cell(layering_sessions, &extended_cell)
+            .map_err(|e| format!("V3 EXTENDED peel failed for hop {}: {:?}", i + 1, e))?;
+        let created_payload = match crate::handshake_codec::parse(&peeled) {
+            Ok(crate::handshake_codec::HandshakeMessage::Extended(p)) => p,
+            other => return Err(format!("V3 EXTENDED parse failed for hop {}: {:?}", i + 1, other)),
+        };
+
+        match crate::handshake_engine::client_complete(
+            pending, &created_payload, &fp, &static_x25519, &static_mlkem, &consensus_hash,
+        ) {
             Ok(v3_keys) => {
                 rep.record_handshake_ok(&hop_addr_str);
                 let transitional_sess = crate::crypto::SessionKeys {
@@ -4619,13 +4747,13 @@ pub async fn build_one_circuit_v3(
                 sessions.push(transitional_sess);
                 v3_sessions_vec.push(v3_keys);
                 cert_verified_hops.push(true);
-                if i == 0 {
-                    guard_v3_cid = cid_bytes;
-                }
             }
             Err(e) => {
-                rep.record_handshake_err(&hop_addr_str, e.class);
-                return Err(format!("V3 handshake failed for hop {}: {}", i + 1, e));
+                rep.record_handshake_err(
+                    &hop_addr_str,
+                    crate::reputation::HandshakeFailureClass::Verified,
+                );
+                return Err(format!("V3 EXTENDED handshake failed for hop {}: {:?}", i + 1, e));
             }
         }
     }
@@ -4637,7 +4765,7 @@ pub async fn build_one_circuit_v3(
         v3_sessions: Some(Arc::new(v3_sessions_vec)),
         v3_ready: true,
         v3_cid: guard_v3_cid,
-        v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        v3_sequence,
         v3_epoch: 0,
         path: path_arc,
         socket,

@@ -669,6 +669,66 @@ const MAX_PENDING: usize = 4096;
 const PENDING_HANDSHAKE_TTL_SECS: u64 = 30;
 const PROBE_DECRYPT_SCAN_LIMIT: usize = 256;
 
+/// ADR 0028: resolve the correct `header_mac` key for traffic to/from
+/// `peer_addr` on a V3 session.
+///
+/// If `peer_addr` matches a relay in this node's own verified consensus,
+/// the two relays authenticate the link with the static-ECDH key from
+/// `handshake_runtime::derive_link_hdr_key` — never with the session's own
+/// client-shared `hdr` (per ADR 0028's security requirement, an extending
+/// relay must never hold the next hop's real session secrets). If
+/// `peer_addr` is not a known relay, it is the real end-user client talking
+/// directly to hop 0 — `session_hdr` (that session's own key, unchanged
+/// from pre-ADR-0028 behavior) is correct as-is.
+async fn resolve_hop_hdr_key(
+    consensus_index: &RwLock<crate::consensus_index::ConsensusNodeIndex>,
+    my_static_x25519_sk: &[u8; 32],
+    my_fingerprint: &[u8; 32],
+    peer_addr: SocketAddr,
+    session_hdr: &[u8; 32],
+) -> Option<[u8; 32]> {
+    let peer = {
+        let idx = consensus_index.read().await;
+        idx.resolve_address(&peer_addr).cloned()
+    };
+    match peer {
+        Some(peer) => {
+            let peer_x25519: [u8; 32] = hex::decode(&peer.x25519_pk)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())?;
+            let peer_fp = crate::consensus_index::fingerprint_string_to_digest(&peer.fingerprint)?;
+            crate::handshake_runtime::derive_link_hdr_key(
+                my_static_x25519_sk,
+                &peer_x25519,
+                my_fingerprint,
+                &peer_fp,
+            )
+        }
+        None => Some(*session_hdr),
+    }
+}
+
+/// ADR 0028: `v3_relay_sessions` is keyed only by each session's own
+/// upstream-facing CID. A cell arriving on the *downstream* leg of a
+/// telescoped circuit (i.e. from a relay this hop itself extended toward)
+/// carries the CID this relay chose for that leg — `downstream_cid`, never a
+/// key in `v3_relay_sessions` directly. `downstream_cid_index` is the
+/// reverse map (downstream_cid -> own cid) populated wherever
+/// `sess.downstream_cid` is assigned; this resolves an inbound wire CID to
+/// the key `v3_relay_sessions` actually uses, so every packet-type branch
+/// finds the same session regardless of which leg the cell arrived on.
+fn resolve_relay_session_cid(
+    wire_cid: &[u8; 8],
+    v3_relay_sessions: &HashMap<[u8; 8], crate::circuit::V3RelaySession>,
+    downstream_cid_index: &HashMap<[u8; 8], [u8; 8]>,
+) -> [u8; 8] {
+    if v3_relay_sessions.contains_key(wire_cid) {
+        *wire_cid
+    } else {
+        downstream_cid_index.get(wire_cid).copied().unwrap_or(*wire_cid)
+    }
+}
+
 /// Insert into `pending`, first sweeping TTL-expired entries and evicting the
 /// oldest surviving entry if at capacity. `pending_order` may contain
 /// addresses already removed via a completed handshake (`pending.remove`) —
@@ -707,6 +767,7 @@ pub(crate) fn evict_stale_v3_relay_sessions(
     v3_relay_sessions: &mut HashMap<[u8; 8], crate::circuit::V3RelaySession>,
     v3_sessions: &mut HashMap<SocketAddr, std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
     v3_sessions_cid: &mut HashMap<[u8; 8], std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
+    downstream_cid_index: &mut HashMap<[u8; 8], [u8; 8]>,
     now: Instant,
 ) {
     let ttl = Duration::from_secs(V3_SESSION_IDLE_TIMEOUT_SECS);
@@ -720,6 +781,10 @@ pub(crate) fn evict_stale_v3_relay_sessions(
         }
         is_active
     });
+    // Prune reverse-index entries whose owning session no longer exists —
+    // otherwise this map grows unbounded across circuit churn (hot-path
+    // rule: no unbounded allocation from network input).
+    downstream_cid_index.retain(|_, own_cid| v3_relay_sessions.contains_key(own_cid));
 
     // 2. Bound maximum capacity (LRU by last_active)
     if v3_relay_sessions.len() > MAX_V3_SESSIONS {
@@ -734,6 +799,7 @@ pub(crate) fn evict_stale_v3_relay_sessions(
             v3_sessions.remove(&upstream);
             v3_sessions_cid.remove(&cid);
         }
+        downstream_cid_index.retain(|_, own_cid| v3_relay_sessions.contains_key(own_cid));
     }
 }
 
@@ -870,7 +936,41 @@ pub async fn run_node_typed_with_monitor(
     // ── Register with directory (non-fatal) ───────────────────────────────
     let dir = DirectoryClient::new(dir_url);
     // ADR 0006: load consensus tip when directory is reachable (non-fatal).
-    let _ = dir.fetch_nodes().await;
+    // ADR 0028: retain the fetched NodeList (previously discarded — `let _
+    // = ...`) and index it by fingerprint/address so EXTEND processing can
+    // resolve a next-hop fingerprint against this relay's own verified
+    // consensus without ever trusting a wire-supplied address (CLAUDE.md:
+    // relay keys come from the verified consensus, never from a handshake
+    // message). Refreshed periodically below, same cadence class as the
+    // existing heartbeat task.
+    let consensus_index = Arc::new(RwLock::new(
+        match dir.fetch_nodes().await {
+            Ok(list) => crate::consensus_index::ConsensusNodeIndex::build(&list),
+            Err(_) => crate::consensus_index::ConsensusNodeIndex::default(),
+        },
+    ));
+    {
+        let dir_url = dir_url.to_string();
+        let idx = consensus_index.clone();
+        tokio::spawn(async move {
+            let dir = DirectoryClient::new(&dir_url);
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await; // skip first immediate tick (already fetched above)
+            loop {
+                interval.tick().await;
+                if let Ok(list) = dir.fetch_nodes().await {
+                    let built = crate::consensus_index::ConsensusNodeIndex::build(&list);
+                    *idx.write().await = built;
+                }
+                // On fetch failure: keep the last-known-good index rather than
+                // clearing it — matches this relay's own established
+                // authority-outage semantics (an already-verified index
+                // survives a transient directory outage; EXTEND processing
+                // still fails closed on its own freshness check via
+                // fresh_consensus_hash(), independent of this index).
+            }
+        });
+    }
     let consensus_tip = dir.consensus_tip();
     // ── DHT: create self-descriptor on a dedicated socket ───────────────────
     let dht_xpk: [u8; 32] = node_pk;
@@ -1310,6 +1410,9 @@ pub async fn run_node_typed_with_monitor(
         HashMap::new();
     let mut v3_relay_sessions: HashMap<[u8; 8], crate::circuit::V3RelaySession> =
         HashMap::new();
+    // ADR 0028: reverse index (downstream_cid -> own cid) for cells arriving
+    // on a telescoped circuit's downstream leg — see resolve_relay_session_cid.
+    let mut downstream_cid_index: HashMap<[u8; 8], [u8; 8]> = HashMap::new();
 
     // ── ADR 0027 §7 — B′ Guard-side bridge + real relay identity ────────────
     // A no-op unless `payments_bprime` is compiled in AND
@@ -1718,15 +1821,44 @@ pub async fn run_node_typed_with_monitor(
                                 downstream_cid: None,
                                 downstream_k_hdr: None,
                                 replay: crate::replay::SlidingReplayWindow::new(),
+                                bwd_replay: crate::replay::SlidingReplayWindow::new(),
+                                extended_bwd_replay: crate::replay::BoundedSequenceReplaySet::new(
+                                    crate::circuit::EXTENDED_REPLAY_CAPACITY,
+                                ),
                                 created_at: Instant::now(),
                                 last_active: Instant::now(),
-                                bwd_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                                // ADR 0028: telescoping means the backward
+                                // cells a single upstream relay's own
+                                // apply_relay_backward_layer() decrypts can
+                                // originate from several independent relay
+                                // sessions multiplexed onto one link (this
+                                // hop's own EXTENDED reply, a deeper hop's
+                                // EXTENDED relayed through it, Exit's Data
+                                // traffic) — all under that ONE upstream
+                                // relay's fixed (key, hop_index, epoch).
+                                // `sequence` is the only remaining tweak
+                                // input, so two sessions both starting their
+                                // local counter at a fixed 1 can produce a
+                                // genuine (key, tweak) collision the moment
+                                // both reach position 1 on the same link —
+                                // not merely a false replay match, an actual
+                                // keystream reuse across two different
+                                // plaintexts. Seeding from the same CSPRNG
+                                // already used for downstream_cid below
+                                // makes an actual collision between two
+                                // independently-initialized sessions
+                                // negligible, with no wire format or
+                                // primitive change — SlidingReplayWindow's
+                                // first-insert case accepts any u64 starting
+                                // value (see replay.rs).
+                                bwd_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(rand::random::<u64>())),
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
                             evict_stale_v3_relay_sessions(
                                 &mut v3_relay_sessions,
                                 &mut v3_sessions,
                                 &mut v3_sessions_cid,
+                                &mut downstream_cid_index,
                                 Instant::now(),
                             );
 
@@ -1758,6 +1890,319 @@ pub async fn run_node_typed_with_monitor(
                     }
                 }
 
+                // ── Zero Protocol V3 EXTEND (ADR 0028: relay-mediated telescoping) ──
+                //
+                // Two roles depending on this relay's position for the
+                // circuit named by `cell.routing.cid`:
+                //   - TRANSIT (sess.downstream is Some): peel this hop's own
+                //     fwd layer — the exact same call Data cells use — and
+                //     forward the cell downstream. The client never encrypts
+                //     a layer for the terminal/extending hop, so nothing is
+                //     peeled once the cell reaches it.
+                //   - TERMINAL (sess.downstream is None): this relay IS the
+                //     one being asked to extend. Resolve next_hop_fingerprint
+                //     against this relay's own verified consensus (never a
+                //     wire-supplied address), dumb-proxy the client's own
+                //     CreatePayload (unchanged ephemeral keys — this relay
+                //     never derives or holds the next hop's session secrets)
+                //     to the resolved address as a real CREATE, and return
+                //     the CREATED bytes upstream as EXTENDED.
+                if cell.transport.packet_type == crate::wire_cell::WirePacketType::Extend {
+                    let mut cell = cell.clone();
+                    if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
+                        let Some(verify_key) = resolve_hop_hdr_key(
+                            &consensus_index, &node_sk, &relay_fingerprint, from, &sess.keys.hdr,
+                        ).await else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            continue;
+                        };
+                        if !crate::wire_cell::verify_header_mac(&verify_key, &cell.transport, &cell.routing) {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            continue;
+                        }
+                        if !sess.replay.check_and_insert(cell.routing.sequence) {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                            continue;
+                        }
+                        sess.last_active = Instant::now();
+
+                        if sess.downstream.is_some() {
+                            // TRANSIT.
+                            if let Err(e) = crate::onion_fwd::peel_forward_layer(&sess.keys, sess.hop_index, &mut cell) {
+                                eprintln!("[{}] ⚠ V3 EXTEND peel_forward_layer failed: {:?}", bind, e);
+                                continue;
+                            }
+                            if let (Some(downstream_addr), Some(downstream_cid), Some(downstream_k_hdr)) =
+                                (sess.downstream, sess.downstream_cid, sess.downstream_k_hdr)
+                            {
+                                cell.routing.cid = downstream_cid;
+                                cell.transport.header_mac = crate::wire_cell::compute_header_mac(
+                                    &downstream_k_hdr,
+                                    &cell.transport,
+                                    &cell.routing,
+                                );
+                                let cell_bytes = cell.serialize();
+                                let _ = socket.send_to(&cell_bytes, downstream_addr).await;
+                                node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                                crate::obs::event_forward_relay();
+                            }
+                            continue;
+                        }
+
+                        // TERMINAL — this relay is being asked to extend.
+                        let extend_msg = match crate::handshake_codec::parse(&cell.payload) {
+                            Ok(crate::handshake_codec::HandshakeMessage::Extend(p)) => p,
+                            _ => {
+                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                continue;
+                            }
+                        };
+
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        // Freshness CHECK only — this relay never runs the
+                        // handshake crypto itself (dumb-proxy, see above), so
+                        // the resulting hash value is unused, unlike CREATE's
+                        // own gate which feeds it into relay_process_create.
+                        if crate::dirauth::fresh_consensus_hash(now_unix).is_none() {
+                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            continue;
+                        }
+
+                        // ADR 0028 §10/§12: resolve next_hop_fingerprint
+                        // against THIS relay's own verified, locally-retained
+                        // consensus. Unknown/revoked/malformed → fail closed.
+                        let next_hop = {
+                            let idx = consensus_index.read().await;
+                            idx.resolve_fingerprint(&extend_msg.next_hop_fingerprint).cloned()
+                        };
+                        let Some(next_hop) = next_hop else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                            continue;
+                        };
+                        if next_hop.revoked {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                            continue;
+                        }
+                        let Ok(next_hop_addr) = next_hop.address.parse::<SocketAddr>() else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                            continue;
+                        };
+                        let Some(next_hop_x25519) = hex::decode(&next_hop.x25519_pk).ok()
+                            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                            continue;
+                        };
+
+                        // Dumb-proxy the client's own CreatePayload (unchanged
+                        // ephemeral keys) toward the resolved next hop as a
+                        // real CREATE — this relay never accepts keys
+                        // "supplied blindly" for its OWN identity toward that
+                        // hop; it forwards exactly the client's own material
+                        // so the CLIENT (not this relay) ends up sharing
+                        // session secrets with the next hop.
+                        let downstream_create = crate::handshake_codec::CreatePayload {
+                            next_hop_fingerprint: [0u8; 32], // CREATE requires zero (ADR 0028)
+                            ..extend_msg.clone()
+                        };
+                        let downstream_cid: [u8; 8] = rand::random::<u64>().to_be_bytes();
+                        let next_hop_index = sess.hop_index + 1;
+                        let epoch = cell.routing.epoch;
+                        let sess_cid = sess.cid;
+                        let sess_upstream = sess.upstream;
+                        let sess_hop_index = sess.hop_index;
+                        let bwd_seq = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
+
+                        let create_bytes = crate::handshake_codec::serialize(
+                            &crate::handshake_codec::HandshakeMessage::Create(downstream_create),
+                        );
+                        let create_cell = crate::wire_cell::WireCell {
+                            transport: crate::wire_cell::TransportHeader {
+                                version: crate::wire_cell::PROTOCOL_VERSION,
+                                packet_type: crate::wire_cell::WirePacketType::Create,
+                                flags: 0,
+                                reserved: 0,
+                                header_mac: [0u8; 8],
+                            },
+                            routing: crate::wire_cell::RoutingHeader {
+                                cid: downstream_cid,
+                                sequence: next_hop_index as u64,
+                                epoch,
+                                reserved: [0u8; 6],
+                            },
+                            payload: create_bytes,
+                        };
+
+                        // Sent from the same shared socket every other cell on
+                        // this relay uses, so the next hop's own recorded
+                        // `upstream` (set once, at its CREATE time, to
+                        // whichever address the CREATE physically arrived
+                        // from) matches every future cell this relay forwards
+                        // to it. Known, documented limitation: this relay's
+                        // own inbound dispatch is blocked for up to the dial
+                        // timeout while awaiting CREATED below — acceptable
+                        // for this task's dev/test topology, not a
+                        // production concurrency model. See the completion
+                        // report.
+                        if socket.send_to(&create_cell.serialize(), next_hop_addr).await.is_err() {
+                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            continue;
+                        }
+
+                        let mut recv_buf = [0u8; 65536];
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        let created_cell = loop {
+                            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                break None;
+                            }
+                            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
+                                Ok(Ok((n, resp_from)))
+                                    if resp_from == next_hop_addr
+                                        && n == crate::wire_cell::CELL_TOTAL_LEN
+                                        && recv_buf[0] == crate::wire_cell::PROTOCOL_VERSION
+                                        && recv_buf[1] == crate::wire_cell::WirePacketType::Created.as_u8() =>
+                                {
+                                    match crate::wire_cell::WireCell::parse(&recv_buf[..n]) {
+                                        Ok(c) if c.routing.cid == downstream_cid => break Some(c),
+                                        _ => continue,
+                                    }
+                                }
+                                Ok(Ok(_)) => continue,
+                                _ => break None,
+                            }
+                        };
+                        let Some(created_cell) = created_cell else {
+                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            continue;
+                        };
+
+                        // The next hop replied with msg_type=CREATED (0x81) —
+                        // it processed this as an ordinary CREATE and has no
+                        // notion of telescoping. Re-tag the SAME CreatedPayload
+                        // fields as EXTENDED (0x82) before relaying it back;
+                        // the client's client_complete() only reads the typed
+                        // fields (relay_x25519_pk/relay_mlkem_ct/auth_tag),
+                        // never the msg_type byte, so this changes no crypto,
+                        // only the wire framing the client's parse() expects.
+                        let created_payload = match crate::handshake_codec::parse(&created_cell.payload) {
+                            Ok(crate::handshake_codec::HandshakeMessage::Created(p)) => p,
+                            _ => {
+                                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                                continue;
+                            }
+                        };
+                        let extended_payload = crate::handshake_codec::serialize(
+                            &crate::handshake_codec::HandshakeMessage::Extended(created_payload),
+                        );
+
+                        // Link key: static-ECDH between this relay and the
+                        // next hop — never the next hop's client-shared
+                        // session secrets (ADR 0028: "Guard never learns
+                        // Mix1 session secrets").
+                        let Some(downstream_k_hdr) = crate::handshake_runtime::derive_link_hdr_key(
+                            &node_sk, &next_hop_x25519, &relay_fingerprint, &extend_msg.next_hop_fingerprint,
+                        ) else {
+                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            continue;
+                        };
+
+                        if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
+                            sess.downstream = Some(next_hop_addr);
+                            sess.downstream_cid = Some(downstream_cid);
+                            sess.downstream_k_hdr = Some(downstream_k_hdr);
+                        }
+                        // Reverse index: cells this relay later receives from
+                        // next_hop_addr on downstream_cid (Data or Extended,
+                        // backward-transiting) must resolve back to this
+                        // session's own cid — see resolve_relay_session_cid.
+                        downstream_cid_index.insert(downstream_cid, sess_cid);
+
+                        let Some(upstream_link_key) = resolve_hop_hdr_key(
+                            &consensus_index, &node_sk, &relay_fingerprint, sess_upstream,
+                            &v3_relay_sessions.get(&cell.routing.cid).map(|s| s.keys.hdr).unwrap_or([0u8; 32]),
+                        ).await else {
+                            continue;
+                        };
+                        let extended_cell = crate::onion_bwd::build_extended_return_cell(
+                            &upstream_link_key, sess_cid, epoch, bwd_seq, &extended_payload,
+                        );
+                        let _ = socket.send_to(&extended_cell.serialize(), sess_upstream).await;
+                        let _ = sess_hop_index; // documents which hop this EXTEND was processed at
+                        crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
+                    }
+                    continue;
+                }
+
+                // ── Zero Protocol V3 EXTENDED Cell (backward transit only) ──────
+                // ADR 0028: an EXTENDED cell is only ever *originated* by the
+                // relay that was TERMINAL for the corresponding EXTEND (built
+                // and sent directly above via build_extended_return_cell — that
+                // send never re-enters this receive loop). Every relay this
+                // branch actually sees an Extended packet_type at is by
+                // construction an intermediate hop transiting somebody else's
+                // reply backward toward the client — mirrors the Data cell's
+                // is_backward path (apply this hop's own backward onion layer,
+                // rewrite cid to this hop's upstream-facing identity, forward),
+                // with no forward-direction case because EXTENDED never travels
+                // forward.
+                if cell.transport.packet_type == crate::wire_cell::WirePacketType::Extended {
+                    let mut cell = cell.clone();
+                    let lookup_cid = resolve_relay_session_cid(&cell.routing.cid, &v3_relay_sessions, &downstream_cid_index);
+                    if let Some(sess) = v3_relay_sessions.get_mut(&lookup_cid) {
+                        // Only this session's own downstream peer may hand back
+                        // an EXTENDED cell — any other source is spoofed.
+                        if sess.downstream != Some(from) {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            continue;
+                        }
+                        let Some(verify_key) = resolve_hop_hdr_key(
+                            &consensus_index, &node_sk, &relay_fingerprint, from, &sess.keys.hdr,
+                        ).await else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            continue;
+                        };
+                        if !crate::wire_cell::verify_header_mac(&verify_key, &cell.transport, &cell.routing) {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            continue;
+                        }
+                        // Always backward-direction (see comment above the
+                        // branch) — checked against extended_bwd_replay, a
+                        // window dedicated to EXTENDED traffic and kept
+                        // separate from bwd_replay's Data-cell space (see
+                        // V3RelaySession::extended_bwd_replay doc).
+                        if !sess.extended_bwd_replay.check_and_insert(cell.routing.sequence) {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                            continue;
+                        }
+                        sess.last_active = Instant::now();
+
+                        if let Err(e) = crate::onion_bwd::apply_relay_backward_layer(&sess.keys, sess.hop_index, &mut cell) {
+                            eprintln!("[{}] ⚠ V3 EXTENDED apply_relay_backward_layer failed: {:?}", bind, e);
+                            continue;
+                        }
+                        let Some(send_key) = resolve_hop_hdr_key(
+                            &consensus_index, &node_sk, &relay_fingerprint, sess.upstream, &sess.keys.hdr,
+                        ).await else {
+                            continue;
+                        };
+                        cell.routing.cid = sess.cid;
+                        cell.transport.header_mac = crate::wire_cell::compute_header_mac(
+                            &send_key,
+                            &cell.transport,
+                            &cell.routing,
+                        );
+                        let cell_bytes = cell.serialize();
+                        let _ = socket.send_to(&cell_bytes, sess.upstream).await;
+                        node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                        crate::obs::event_backward_relay_reply();
+                    }
+                    continue;
+                }
+
                 // ── Zero Protocol V3 Data Cell (Forward & Backward) ────────────
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Data {
                     // Cloned, not moved: the B′ `BPrimeIncrementClose` arm
@@ -1766,20 +2211,51 @@ pub async fn run_node_typed_with_monitor(
                     // unreachable whenever this Data branch's own `if` is
                     // compiled in ahead of it in the same `if`-chain.
                     let mut cell = cell.clone();
-                    if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
-                        // 1. Verify header MAC (spec §9.2 / §9.4)
-                        if !crate::wire_cell::verify_header_mac(&sess.keys.hdr, &cell.transport, &cell.routing) {
+                    // ADR 0028: a Data cell returning from this relay's own
+                    // downstream leg carries the downstream_cid this relay
+                    // chose, not its own upstream-facing cid — remap before
+                    // lookup so backward-transiting traffic finds the same
+                    // session forward traffic uses. See resolve_relay_session_cid.
+                    let lookup_cid = resolve_relay_session_cid(&cell.routing.cid, &v3_relay_sessions, &downstream_cid_index);
+                    if let Some(sess) = v3_relay_sessions.get_mut(&lookup_cid) {
+                        // 1. Verify header MAC (spec §9.2 / §9.4). ADR 0028: on
+                        // hop 1+, `from` is a relay peer authenticated via the
+                        // static-ECDH link key, not this session's own
+                        // client-shared `hdr` (which that relay never holds) —
+                        // resolve_hop_hdr_key picks the right one; on hop 0
+                        // (real client), it degrades to `sess.keys.hdr`
+                        // unchanged from pre-ADR-0028 behavior. MAC is verified
+                        // over the cell exactly as received (original wire
+                        // cid), matching what the sender computed.
+                        let Some(verify_key) = resolve_hop_hdr_key(
+                            &consensus_index, &node_sk, &relay_fingerprint, from, &sess.keys.hdr,
+                        ).await else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            continue;
+                        };
+                        if !crate::wire_cell::verify_header_mac(&verify_key, &cell.transport, &cell.routing) {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         }
-                        // 2. Sliding replay protection (spec §9.5)
-                        if !sess.replay.check_and_insert(cell.routing.sequence) {
+                        // 2. Sliding replay protection (spec §9.5). Forward
+                        // (upstream-originated) and backward (downstream leg
+                        // return traffic) cells are drawn from independent
+                        // sequence-number counters on the wire — see
+                        // V3RelaySession::bwd_replay — so which window is
+                        // checked must match the direction this cell is
+                        // actually travelling in, decided first from the
+                        // physical peer it arrived from.
+                        let is_backward = sess.downstream.map(|d| d == from).unwrap_or(false);
+                        let replay_ok = if is_backward {
+                            sess.bwd_replay.check_and_insert(cell.routing.sequence)
+                        } else {
+                            sess.replay.check_and_insert(cell.routing.sequence)
+                        };
+                        if !replay_ok {
                             crate::obs::event_discard(crate::obs::DiscardReason::Replay);
                             continue;
                         }
                         sess.last_active = Instant::now();
-
-                        let is_backward = sess.downstream.map(|d| d == from).unwrap_or(false);
 
                         if is_backward {
                             // BACKWARD RETURN PATH: (Exit -> Mix2 -> Mix1 -> Guard -> Client)
@@ -1787,8 +2263,18 @@ pub async fn run_node_typed_with_monitor(
                                 eprintln!("[{}] ⚠ V3 apply_relay_backward_layer failed: {:?}", bind, e);
                                 continue;
                             }
+                            let Some(send_key) = resolve_hop_hdr_key(
+                                &consensus_index, &node_sk, &relay_fingerprint, sess.upstream, &sess.keys.hdr,
+                            ).await else {
+                                continue;
+                            };
+                            // Rewrite to this relay's own upstream-facing cid
+                            // (never a bare re-send of the downstream_cid the
+                            // wire cell arrived with) — CLAUDE.md: never reuse
+                            // a Circuit ID across links.
+                            cell.routing.cid = sess.cid;
                             cell.transport.header_mac = crate::wire_cell::compute_header_mac(
-                                &sess.keys.hdr,
+                                &send_key,
                                 &cell.transport,
                                 &cell.routing,
                             );
@@ -1814,13 +2300,36 @@ pub async fn run_node_typed_with_monitor(
                                 if is_icmp_echo {
                                     if let Some(reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
                                         if reply.len() <= crate::onion_bwd::MAX_BWD_IP_LEN {
+                                            // ADR 0028: header_mac on this leg must use the
+                                            // upstream-peer-appropriate key (link key for a
+                                            // relay peer, session hdr for the real client at
+                                            // hop 0) — same resolution as the Data/Extend
+                                            // backward paths, not always sess.keys.hdr.
+                                            let icmp_key = resolve_hop_hdr_key(
+                                                &consensus_index, &node_sk, &relay_fingerprint,
+                                                sess.upstream, &sess.keys.hdr,
+                                            ).await.unwrap_or(sess.keys.hdr);
+                                            // ADR 0028: draw from this session's own
+                                            // monotonic bwd_sequence, exactly like the
+                                            // TCP/UDP path (V3ReplyCtx::bwd_sequence)
+                                            // — never reuse cell.routing.sequence (the
+                                            // FORWARD value). Every backward cell this
+                                            // session ever sends must share one
+                                            // coherent, monotonically-increasing
+                                            // sequence space so an upstream relay's
+                                            // SlidingReplayWindow (anchored once this
+                                            // session's own randomized start value is
+                                            // first seen) doesn't fall permanently out
+                                            // of range for a later reply that instead
+                                            // echoed back a small forward-side number.
+                                            let icmp_seq = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
                                             match crate::onion_bwd::build_exit_return_cell(
                                                 &sess.keys,
-                                                &sess.keys.hdr,
+                                                &icmp_key,
                                                 sess.hop_index,
                                                 sess.cid,
                                                 cell.routing.epoch,
-                                                cell.routing.sequence,
+                                                icmp_seq,
                                                 &reply,
                                             ) {
                                                 Ok(ret_cell) => {
@@ -1844,9 +2353,25 @@ pub async fn run_node_typed_with_monitor(
                                     // type, never the legacy reverse-route table.
                                     let proto = crate::ip_pkt::ip_protocol(&ip_pkt);
                                     if proto == 6 || proto == 17 {
+                                        // ADR 0028: sess.upstream is now this
+                                        // hop's physical peer, which for hop
+                                        // 1+ is another relay authenticated
+                                        // via the static-ECDH link key, never
+                                        // this session's client-shared hdr —
+                                        // same resolution the ICMP-echo reply
+                                        // above and the Data/Extended
+                                        // backward paths already use. Without
+                                        // this, every V3 TCP/UDP return cell
+                                        // from a telescoped circuit fails
+                                        // header_mac verification at the next
+                                        // hop upstream.
+                                        let tcp_udp_hdr_key = resolve_hop_hdr_key(
+                                            &consensus_index, &node_sk, &relay_fingerprint,
+                                            sess.upstream, &sess.keys.hdr,
+                                        ).await.unwrap_or(sess.keys.hdr);
                                         let v3_ctx = crate::forwarder::V3ReplyCtx {
                                             keys: sess.keys.clone(),
-                                            hdr_key: sess.keys.hdr,
+                                            hdr_key: tcp_udp_hdr_key,
                                             hop_index: sess.hop_index,
                                             cid: sess.cid,
                                             epoch: cell.routing.epoch,

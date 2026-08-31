@@ -331,6 +331,31 @@ pub fn build_client_forward_cell(
     Ok(build_forward_data_cell(&v3_sessions[0], guard_cid, epoch, sequence, payload))
 }
 
+/// ADR 0028: layer a serialized `HandshakeMessage::Extend` payload under the
+/// Adiantum fwd keys of every ALREADY-established hop strictly before the
+/// hop being extended to — i.e. `established_sessions` excludes the
+/// extending relay's own session (it doesn't have one yet; that's the whole
+/// point of this EXTEND). Each of those hops peels its own layer exactly as
+/// `peel_forward_layer` already does for `Data` cells (same function, same
+/// key, unchanged), so the extending relay receives the payload as
+/// plaintext with zero new onion machinery. No redundancy-header framing is
+/// applied — unlike IP traffic, `extend_payload` is already exactly
+/// `CELL_PAYLOAD_LEN` bytes and is authenticated by the handshake's own
+/// `auth_tag`, not by the §9.4 check tag.
+pub fn build_client_extend_payload(
+    established_sessions: &[V3SessionKeys],
+    epoch: u16,
+    sequence: u64,
+    extend_payload: &[u8; CELL_PAYLOAD_LEN],
+) -> [u8; CELL_PAYLOAD_LEN] {
+    let mut payload = *extend_payload;
+    for i in (0..established_sessions.len()).rev() {
+        let tweak = build_tweak(DIRECTION_FORWARD, i as u8, epoch, sequence);
+        let _ = encrypt(&established_sessions[i].fwd, &tweak, &mut payload);
+    }
+    payload
+}
+
 /// Peel one forward onion layer at a relay hop.
 pub fn peel_forward_layer(
     relay_session: &V3SessionKeys,

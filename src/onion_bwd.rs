@@ -334,6 +334,81 @@ pub fn apply_relay_backward_layer(
     )
 }
 
+/// ADR 0028: build the backward cell an extending relay sends toward the
+/// client carrying its own `HandshakeMessage::Extended` response.
+///
+/// Deliberately does **not** call `exit_seal`, and deliberately does **not**
+/// apply a `bwd` XOR layer under the originating hop's own session key —
+/// unlike `DATA`'s exit, whose bwd key the client already possesses (the
+/// circuit is already fully built before any Data cell flows), the
+/// ORIGINATING hop's own `V3SessionKeys` here is exactly what this EXTENDED
+/// message lets the client derive for the FIRST time via `client_complete`.
+/// Encrypting under a key the client doesn't have yet would make the
+/// message undecryptable, not more secure. `extended_payload`'s
+/// authenticity instead comes entirely from the handshake's own `auth_tag`
+/// (verified by the client's `client_complete`, spec/handshake.md §6-§7),
+/// exactly as `CREATED` needs no extra AEAD or XOR layer today. Every hop
+/// strictly BETWEEN the origin and the client still applies its own layer
+/// as the cell physically transits, via the unchanged, existing
+/// `apply_relay_backward_layer` — unmodified, reused exactly as for any
+/// other backward cell.
+pub fn build_extended_return_cell(
+    header_mac_key: &[u8; 32],
+    cid: [u8; 8],
+    epoch: u16,
+    sequence: u64,
+    extended_payload: &[u8; CELL_PAYLOAD_LEN],
+) -> crate::wire_cell::WireCell {
+    let payload = *extended_payload;
+
+    let routing = crate::wire_cell::RoutingHeader {
+        cid,
+        sequence,
+        epoch,
+        reserved: [0u8; 6],
+    };
+    let mut transport = crate::wire_cell::TransportHeader {
+        version: crate::wire_cell::PROTOCOL_VERSION,
+        packet_type: crate::wire_cell::WirePacketType::Extended,
+        flags: 0,
+        reserved: 0,
+        header_mac: [0u8; 8],
+    };
+    transport.header_mac = crate::wire_cell::compute_header_mac(header_mac_key, &transport, &routing);
+
+    crate::wire_cell::WireCell {
+        transport,
+        routing,
+        payload,
+    }
+}
+
+/// ADR 0028: client-side counterpart to `build_extended_return_cell` — peels
+/// the bwd layer of every hop STRICTLY BEFORE the one that originated this
+/// EXTENDED (i.e. the same `established_sessions` slice
+/// `build_client_extend_payload` used for the matching EXTEND), then
+/// returns the raw plaintext bytes for `handshake_codec::parse` to decode
+/// as `HandshakeMessage::Extended`. Unlike
+/// `client_peel_and_open_return_cell`, this never calls `exit_open` — see
+/// `build_extended_return_cell`'s doc comment for why no AEAD step belongs
+/// here.
+pub fn client_peel_extended_cell(
+    established_sessions: &[crate::handshake_engine::V3SessionKeys],
+    cell: &crate::wire_cell::WireCell,
+) -> Result<[u8; CELL_PAYLOAD_LEN], OnionBwdError> {
+    let mut payload = cell.payload;
+    for (hop_idx, hop_keys) in established_sessions.iter().enumerate() {
+        apply_layer(
+            &hop_keys.bwd,
+            hop_idx as u8,
+            cell.routing.epoch,
+            cell.routing.sequence,
+            &mut payload,
+        )?;
+    }
+    Ok(payload)
+}
+
 /// Client (receives WireCell from Guard): peels all hop layers and opens Exit AEAD.
 pub fn client_peel_and_open_return_cell(
     v3_sessions: &[crate::handshake_engine::V3SessionKeys],
@@ -689,6 +764,74 @@ mod tests {
             client_peel_and_open_return_cell(&sessions, &cell),
             Err(OnionBwdError::OpenFailed)
         );
+    }
+
+    #[test]
+    fn test_extend_extended_layering_roundtrip() {
+        // 3 already-established hops (Guard, Mix1, Mix2) extending to a 4th
+        // (Exit). The client layers the EXTEND under Guard+Mix1+Mix2's fwd
+        // keys (NOT Exit's — Exit has no session yet, that's what this
+        // EXTEND establishes); Mix2 (sess.downstream == None, terminal)
+        // must see plaintext after Guard and Mix1 each peel their own layer.
+        let guard_keys = make_test_session(0x10);
+        let mix1_keys = make_test_session(0x20);
+        let mix2_keys = make_test_session(0x30); // terminal hop for this EXTEND — no layer of its own
+        let established = vec![guard_keys.clone(), mix1_keys.clone()];
+
+        let epoch = 3u16;
+        let seq = 77u64;
+        let mut extend_payload = [0u8; CELL_PAYLOAD_LEN];
+        extend_payload[0] = 0x02; // MSG_EXTEND
+        extend_payload[100] = 0xAB; // stand-in for real handshake bytes
+
+        let layered = crate::onion_fwd::build_client_extend_payload(
+            &established, epoch, seq, &extend_payload,
+        );
+        assert_ne!(layered, extend_payload, "layering must change the ciphertext");
+
+        // Guard (hop 0) peels its layer, forwards downstream (unchanged from Data path).
+        let mut cell = crate::wire_cell::WireCell {
+            transport: crate::wire_cell::TransportHeader {
+                version: crate::wire_cell::PROTOCOL_VERSION,
+                packet_type: crate::wire_cell::WirePacketType::Extend,
+                flags: 0,
+                reserved: 0,
+                header_mac: [0u8; 8],
+            },
+            routing: crate::wire_cell::RoutingHeader {
+                cid: [0u8; 8],
+                sequence: seq,
+                epoch,
+                reserved: [0u8; 6],
+            },
+            payload: layered,
+        };
+        crate::onion_fwd::peel_forward_layer(&guard_keys, 0, &mut cell).expect("guard peel");
+        // Mix1 (hop 1) peels its layer.
+        crate::onion_fwd::peel_forward_layer(&mix1_keys, 1, &mut cell).expect("mix1 peel");
+        // Mix2 (hop 2, terminal — sess.downstream is None) sees plaintext directly, no peel.
+        assert_eq!(cell.payload, extend_payload, "terminal hop must recover the original EXTEND bytes");
+
+        // Mix2 originates EXTENDED — plaintext at the origin (mix2_keys is not
+        // yet known to the client, so no self-layer can or should be applied).
+        let mut extended_payload = [0u8; CELL_PAYLOAD_LEN];
+        extended_payload[0] = 0x82; // MSG_EXTENDED
+        extended_payload[200] = 0xCD;
+        let cid = [9u8; 8];
+        let mut ret_cell = build_extended_return_cell(
+            &guard_keys.hdr, cid, epoch, seq, &extended_payload,
+        );
+        assert_eq!(ret_cell.transport.packet_type, crate::wire_cell::WirePacketType::Extended);
+        let _ = &mix2_keys; // documents which hop conceptually originated this cell
+
+        // Mix1 and Guard each apply their own bwd layer as it transits back.
+        apply_relay_backward_layer(&mix1_keys, 1, &mut ret_cell).expect("mix1 bwd layer");
+        apply_relay_backward_layer(&guard_keys, 0, &mut ret_cell).expect("guard bwd layer");
+
+        // Client peels Guard+Mix1's layers (NOT Mix2's — Mix2 originated it).
+        let recovered = client_peel_extended_cell(&established, &ret_cell)
+            .expect("client peel extended");
+        assert_eq!(recovered, extended_payload, "client must recover the exact EXTENDED bytes");
     }
 
     #[test]

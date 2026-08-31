@@ -99,6 +99,63 @@ pub fn extract_hop_v3_keys(hop: &crate::directory::HopInfo) -> ([u8; 32], [u8; 1
     (static_x25519, static_mlkem, fingerprint)
 }
 
+/// ADR 0028 follow-on: derives the per-link `K_hdr` two ADJACENT RELAYS use
+/// to authenticate `header_mac` on cells one forwards to the other.
+///
+/// This is deliberately NOT part of the per-circuit `V3SessionKeys` key
+/// schedule (spec/handshake.md §6) — that schedule is end-to-end between the
+/// client and one specific hop, and CLAUDE.md/ADR 0028 both require that an
+/// extending relay never learn the next hop's client-shared session secrets
+/// (fwd/bwd/e2e/hdr/etc). A relay forwarding a cell to its downstream peer
+/// therefore cannot compute that peer's real session `hdr` key — only the
+/// peer's own `V3RelaySession` (built from the client's own handshake) can.
+///
+/// What two ADJACENT relays legitimately share, without any new handshake
+/// round trip and without touching client secrets, is their own long-term
+/// static X25519 identity keys — the exact same keys already published in
+/// the verified consensus and already used as the DH2 term in every circuit
+/// handshake. A static-static X25519 ECDH between them, run through the
+/// same HKDF (HMAC-SHA-512, `crate::kdf`) already used everywhere else in
+/// this codebase, gives both sides an identical 32-byte value with zero new
+/// primitives and zero new wire messages — reusing exactly what CLAUDE.md
+/// and this task's own constraints require ("no new cryptographic
+/// primitive", "reuse existing... do not duplicate").
+///
+/// `fingerprint_a`/`fingerprint_b` are hashed in sorted order so both
+/// directions of the same link derive the identical value regardless of
+/// which side's fingerprint is passed first.
+///
+/// Returns `None` on a low-order-point DH output (adversarial or malformed
+/// peer public key) — caller MUST silently discard, matching every other
+/// handshake failure in this module (spec §9.7).
+pub fn derive_link_hdr_key(
+    my_static_x25519_sk: &[u8; 32],
+    peer_static_x25519_pk: &[u8; 32],
+    my_fingerprint: &[u8; 32],
+    peer_fingerprint: &[u8; 32],
+) -> Option<[u8; 32]> {
+    use x25519_dalek::{PublicKey as X25519Pk, StaticSecret};
+    let sk = StaticSecret::from(*my_static_x25519_sk);
+    let pk = X25519Pk::from(*peer_static_x25519_pk);
+    let shared = sk.diffie_hellman(&pk);
+    if shared.as_bytes() == &[0u8; 32] {
+        return None;
+    }
+    let (a, b) = if my_fingerprint <= peer_fingerprint {
+        (my_fingerprint, peer_fingerprint)
+    } else {
+        (peer_fingerprint, my_fingerprint)
+    };
+    let mut info = Vec::with_capacity(64);
+    info.extend_from_slice(a);
+    info.extend_from_slice(b);
+    let prk = crate::kdf::hkdf_extract_raw(b"zero/v3.0/link-hdr", shared.as_bytes());
+    let okm = crate::kdf::hkdf_expand_raw(&prk[..], &info, 32);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&okm);
+    Some(out)
+}
+
 /// A `client_handshake_v3` failure, tagged with the
 /// `HandshakeFailureClass` the caller should report to `ReputationStore`.
 ///
@@ -324,6 +381,40 @@ pub fn relay_handle_v3_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_derive_link_hdr_key_symmetric() {
+        let (a_pk, a_sk) = crate::crypto::generate_keypair();
+        let (b_pk, b_sk) = crate::crypto::generate_keypair();
+        let fp_a = [0x11u8; 32];
+        let fp_b = [0x22u8; 32];
+
+        let from_a = derive_link_hdr_key(&a_sk, &b_pk, &fp_a, &fp_b).expect("a side");
+        let from_b = derive_link_hdr_key(&b_sk, &a_pk, &fp_b, &fp_a).expect("b side");
+        assert_eq!(from_a, from_b, "both adjacent relays must derive the identical link key");
+    }
+
+    #[test]
+    fn test_derive_link_hdr_key_differs_per_pair() {
+        let (a_pk, a_sk) = crate::crypto::generate_keypair();
+        let (b_pk, _b_sk) = crate::crypto::generate_keypair();
+        let (c_pk, _c_sk) = crate::crypto::generate_keypair();
+        let fp_a = [0x11u8; 32];
+        let fp_b = [0x22u8; 32];
+        let fp_c = [0x33u8; 32];
+
+        let key_ab = derive_link_hdr_key(&a_sk, &b_pk, &fp_a, &fp_b).unwrap();
+        let key_ac = derive_link_hdr_key(&a_sk, &c_pk, &fp_a, &fp_c).unwrap();
+        assert_ne!(key_ab, key_ac, "different peers must yield different link keys");
+    }
+
+    #[test]
+    fn test_derive_link_hdr_key_rejects_low_order_point() {
+        let (_pk, sk) = crate::crypto::generate_keypair();
+        let fp_a = [0x11u8; 32];
+        let fp_b = [0x22u8; 32];
+        assert_eq!(derive_link_hdr_key(&sk, &[0u8; 32], &fp_a, &fp_b), None);
+    }
 
     #[tokio::test]
     async fn test_v3_handshake_runtime_roundtrip() {

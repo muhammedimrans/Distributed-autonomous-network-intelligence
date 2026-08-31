@@ -60,11 +60,24 @@ Total: 1241 bytes of content, zero-padded to the full 1280-byte cell payload.
                                              from the RETRY cell (§8) when this CREATE is a retry response.
                                              The relay MUST verify this field in constant time before
                                              performing any asymmetric operation — see §8.
-   1241    39  padding            [u8;39]    MUST be all zero on send. MUST NOT be checked on receive beyond
-                                             length — receivers ignore its content.
+   1241    32  next_hop_fingerprint [u8;32]  ADR 0028. Raw BLAKE2b-256 digest of the next hop's ML-DSA-65
+                                             identity key — the same value `descriptor::
+                                             fingerprint_from_ml_dsa65_pk` represents, carried raw rather
+                                             than as the `"b2:"` + hex display string. MUST be all-zero
+                                             when msg_type = CREATE (0x01) — there is no next hop when
+                                             establishing the Guard leg. MUST be non-zero when msg_type =
+                                             EXTEND (0x02). The extending relay resolves this fingerprint
+                                             against its own locally verified consensus — never trusts an
+                                             address supplied on the wire (see CLAUDE.md, and §5 below).
+                                             Unknown, revoked, or zero-on-EXTEND / non-zero-on-CREATE MUST
+                                             fail closed (silent discard, no distinguishable response).
+   1273     7  reserved           [u8;7]     MUST be all zero on send. MUST NOT be checked on receive
+                                             beyond length — receivers ignore its content.
 ```
 
 `retry_cookie` MUST be all-zero in every `EXTEND` message — RETRY-based DoS protection operates at the guard relay before any circuit exists and does not apply to mid-circuit `EXTEND` messages, which already travel inside an authenticated onion.
+
+`next_hop_fingerprint` occupies the first 32 bytes of what was previously the fully-reserved 39-byte padding region (ADR 0028: `document/decisions/0028-extend-next-hop-identity.md`) — the trailing 7 bytes remain reserved under the same anti-ossification rule as §0. This field is not an input to `TH` (§5) or the key schedule (§6): it is routing instruction for the relay processing the `EXTEND`, evaluated entirely against that relay's own verified consensus, orthogonal to the end-to-end handshake between the client and the hop being extended to.
 
 Both `client_x25519_pk` and `client_mlkem_ek` MUST be freshly generated per handshake attempt. Reusing either across two `CREATE`/`EXTEND` messages — even to the same relay — is a protocol violation; it breaks the forward-secrecy property the whole key schedule (§6) depends on.
 

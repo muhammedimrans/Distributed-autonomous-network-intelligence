@@ -62,6 +62,7 @@ mod mix_local;
 mod morphing;
 mod nat;
 mod circuit;
+mod consensus_index;
 mod hs_relay;
 mod node_loop;
 mod packet;

@@ -1113,3 +1113,53 @@ range without duplication.
 - **Startup order**: admin DAs accept descriptors → produce votes → an untrusted candidate-builder step calls `aggregate()` → trust anchors independently re-derive/validate/sign → publication server serves the result. All in-process function calls in this harness; a real topology would need admin DAs and trust anchors to actually run as separate processes/services with a real (yet-to-be-specified) transport between them.
 - **Restart/reconfiguration**: this harness has no persistent process to restart — each `run_pg5_round()` call is a fresh, self-contained round. A real service would need an explicit restart to pick up a roster change (no hot-rotation semantics exist or are implied here, per this task's own instruction not to invent any).
 - **Health/status**: none implemented — out of scope for this dev/test harness; `RoundOutcome`'s `admin_pool`/`trust_pool` fields are the closest analogue (post-hoc round result, not a live health check).
+
+## 2026-08-31 — ADR 0028 implemented: relay-mediated EXTEND/EXTENDED telescoping
+
+Client now dials only the Guard directly; hops 2+ are reached via
+EXTEND/EXTENDED (spec/handshake.md §3), the relay resolving each next-hop
+address from its own verified consensus (never a client-supplied address,
+never the DHT). Real 4-role PG-5 testnet (Guard/Mix1/Mix2/Exit): circuit
+build + real SOCKS5/HTTP request-and-response confirmed end-to-end over 9
+consecutive full traffic passes.
+
+### What changed
+
+- **Wire**: `next_hop_fingerprint [u8;32]` at CREATE/EXTEND payload offset
+  1241 (spec/handshake.md §3; CREATE requires all-zero there, EXTEND
+  requires non-zero) — raw BLAKE2b-256 digest, same identity as
+  `fingerprint_from_ml_dsa65_pk()`. New vectors: `spec/vectors/handshake_codec.json`
+  (`extend`, `extended` entries).
+- **`consensus_index.rs`** (new): relay-local index over the verified
+  `NodeList` (fingerprint → node, address → node), built once at startup
+  and refreshed on a 60s interval; the sole authority EXTEND resolves a
+  next hop against.
+- **`node_loop.rs`**: EXTEND dispatch (TRANSIT peel-and-forward; TERMINAL
+  dumb-proxies the client's own unmodified ephemeral keys to the resolved
+  next hop as a real CREATE, so session secrets stay end-to-end
+  client↔hop — the extending relay never learns them); new EXTENDED
+  dispatch (backward-transit only — apply this hop's own bwd layer,
+  remap to this hop's own cid, forward upstream); static-ECDH
+  `derive_link_hdr_key` (`handshake_runtime.rs`) authenticates hop-to-hop
+  header_mac on both.
+- **`daemon.rs`**: `build_one_circuit_v3` no longer dials hops 2+ directly;
+  builds EXTEND, sends only to the Guard, peels EXTENDED through the
+  already-established hops (excluding the hop just added).
+- **Three latent bugs found only by real multi-hop traffic** (none
+  reachable pre-ADR-0028, since `sess.downstream` was always `None` when
+  the client dialed every hop itself): (1) a relay's downstream-leg wire
+  cid was never mapped back to its own upstream-facing session key —
+  fixed via a reverse index (`resolve_relay_session_cid`); (2) independent
+  relays' backward sequence counters both defaulting to a fixed `1`
+  produced genuine `(key, tweak)` reuse in `apply_relay_backward_layer`
+  once two sessions' cells shared a link — fixed by seeding
+  `bwd_sequence` from the CSPRNG already used for `downstream_cid`, plus
+  splitting EXTENDED's replay window from Data's (they're independent
+  origins and a `SlidingReplayWindow` anchors to whichever it sees
+  first); (3) the TCP/UDP return path and the ICMP-echo return path both
+  had leftover single-hop-era assumptions (client-shared `hdr` key;
+  reusing the forward sequence number) invalid once `sess.upstream` is a
+  relay peer instead of the real client.
+- **Not touched**: B′ (`payments_bprime`/`bprime_bridge`), PG-5 authority
+  implementation, DHT, hidden services — confirmed via `git diff --stat`
+  showing no changes to those paths.

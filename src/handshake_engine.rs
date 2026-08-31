@@ -148,6 +148,10 @@ pub fn client_initiate(
         client_x25519_pk,
         client_mlkem_ek,
         retry_cookie: [0u8; 16], // zero for fresh initiation (not a retry)
+        // ADR 0028: zero here (CREATE-shaped default); callers building an
+        // EXTEND overwrite this with the resolved next-hop fingerprint
+        // before serializing as HandshakeMessage::Extend.
+        next_hop_fingerprint: [0u8; 32],
     };
 
     let pending = ClientPendingHandshake {
@@ -536,6 +540,7 @@ mod tests {
             client_x25519_pk:  to_array(hex_decode(hf["client_x25519_pk"].as_str().unwrap())),
             client_mlkem_ek:   to_array(hex_decode(hf["client_mlkem_ek"].as_str().unwrap())),
             retry_cookie:      [0u8; 16],
+            next_hop_fingerprint: [0u8; 32],
         };
 
         // Relay ephemeral material from the vector (pre-generated, deterministic)
@@ -654,6 +659,7 @@ mod tests {
             client_x25519_pk,
             client_mlkem_ek,
             retry_cookie:      [0u8; 16],
+            next_hop_fingerprint: [0u8; 32],
         };
 
         let result1 = relay_process_create(
@@ -704,6 +710,7 @@ mod tests {
             client_x25519_pk:  [0u8; 32], // all-zero → low-order point
             client_mlkem_ek:   zero_mlkem,
             retry_cookie:      [0u8; 16],
+            next_hop_fingerprint: [0u8; 32],
         };
 
         let zero_mlkem_param = [0u8; 1184];
