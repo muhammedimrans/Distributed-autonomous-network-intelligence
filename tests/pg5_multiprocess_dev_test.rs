@@ -954,3 +954,203 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
     drop(partial_child);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Part A/E — the CONTINUOUS merger (`zero trust-anchor merge-start`) as
+/// a real, separate OS process: proves it isn't just a one-shot
+/// `merge-once` script action but an actual long-running process that
+/// keeps serving `GET /api/v1/consensus`, survives being killed and
+/// restarted (picking the SAME identity/config back up), and a real
+/// DirectoryClient can verify its output at any point.
+#[tokio::test]
+async fn test_real_continuous_merger_process_serves_and_restarts() {
+    let _singleton_guard = SINGLETON_LOCK.lock().unwrap();
+    reset_consensus_singletons();
+
+    let dir = std::env::temp_dir().join(format!("zero-pg5-merge-continuous-{}-{}", std::process::id(), now()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (admin_authority, ml_seed, ed_seed) = admin_trusted_authority(1, "admin-da-01");
+    let admin_key_path = dir.join("admin-da-01.key.toml");
+    zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
+        role: ROLE_ADMIN_DA.to_string(),
+        key_id: "admin-da-01".to_string(),
+        ml_dsa65_seed_hex: hex::encode(ml_seed),
+        ed25519_seed_hex: hex::encode(ed_seed),
+    }
+    .save(&admin_key_path)
+    .expect("save admin key");
+    let admin_submission_port = free_port();
+    let admin_vote_port = free_port();
+    let admin_cfg_path = dir.join("admin-da-01.toml");
+    write_toml(
+        &admin_cfg_path,
+        &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            authority_id: "admin-da-01".to_string(),
+            key_path: admin_key_path,
+            admin_roster: vec![admin_authority.clone()],
+            admin_k: 1,
+            submission_bind: format!("127.0.0.1:{admin_submission_port}"),
+            vote_export_bind: format!("127.0.0.1:{admin_vote_port}"),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
+            state_dir: dir.join("admin-state"),
+        },
+    );
+    let admin_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args(["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn admin-da process"),
+    );
+    let vote_url = format!("http://127.0.0.1:{admin_vote_port}/vote");
+    assert!(wait_for_http_ok(&vote_url).await);
+    let identity = generate_identity(NodeRole::Guard, "203.0.151.3:9001".to_string());
+    let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
+    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}").parse().unwrap();
+    submit_descriptor_over_http(submit_addr, &desc).await.expect("POST /submit");
+
+    let trust_roster: Vec<TrustedAuthority> = (1..=2u8).map(trust_trusted_authority).collect();
+    let trust_k = 2usize; // floor(2/2)+1
+    let mut partial_children = Vec::new();
+    let mut partial_endpoints = Vec::new();
+    for i in 1u8..=2 {
+        let key_path = dir.join(format!("trust-{i}.key.toml"));
+        let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
+        zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
+            role: ROLE_TRUST_ANCHOR.to_string(),
+            key_id: format!("trust-anchor-0{i}"),
+            ml_dsa65_seed_hex: hex::encode(ml_seed_t),
+            ed25519_seed_hex: hex::encode(ed_seed_t),
+        }
+        .save(&key_path)
+        .expect("save trust key");
+        let partial_port = free_port();
+        partial_endpoints.push(format!("http://127.0.0.1:{partial_port}/partial"));
+        let cfg_path = dir.join(format!("trust-{i}.toml"));
+        write_toml(
+            &cfg_path,
+            &zero_protocol::dirauth::dev_pg5_process::TrustAnchorConfig {
+                authority_id: format!("trust-anchor-0{i}"),
+                signer_key_paths: vec![key_path],
+                admin_roster: vec![admin_authority.clone()],
+                admin_k: 1,
+                trust_roster: trust_roster.clone(),
+                trust_k,
+                admin_vote_endpoints: vec![vote_url.clone()],
+                admin_measurement_endpoints: vec![],
+                partial_signing: true,
+                partial_signing_bind: format!("127.0.0.1:{partial_port}"),
+                partial_endpoints: vec![],
+                publication_bind: "127.0.0.1:0".to_string(),
+                state_dir: dir.join(format!("trust-{i}-state")),
+            },
+        );
+        partial_children.push(KillOnDrop(
+            Command::new(zero_bin())
+                .args(["trust-anchor", "partial-sign", "--config", cfg_path.to_str().unwrap()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn partial-sign process"),
+        ));
+    }
+    for url in &partial_endpoints {
+        assert!(wait_for_http_ok(url).await);
+    }
+
+    let merge_key_path = dir.join("trust-merge.key.toml");
+    std::fs::copy(dir.join("trust-1.key.toml"), &merge_key_path).unwrap();
+    let publication_port = free_port();
+    let merge_cfg_path = dir.join("trust-merge.toml");
+    let build_merge_cfg = || zero_protocol::dirauth::dev_pg5_process::TrustAnchorConfig {
+        authority_id: "trust-anchor-01".to_string(),
+        signer_key_paths: vec![merge_key_path.clone()],
+        admin_roster: vec![admin_authority.clone()],
+        admin_k: 1,
+        trust_roster: trust_roster.clone(),
+        trust_k,
+        admin_vote_endpoints: vec![],
+        admin_measurement_endpoints: vec![],
+        partial_signing: true,
+        partial_signing_bind: "127.0.0.1:0".to_string(),
+        partial_endpoints: partial_endpoints.clone(),
+        publication_bind: format!("127.0.0.1:{publication_port}"),
+        state_dir: dir.join("trust-merge-state"),
+    };
+    write_toml(&merge_cfg_path, &build_merge_cfg());
+
+    let mut merge_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args([
+                "trust-anchor",
+                "merge-start",
+                "--config",
+                merge_cfg_path.to_str().unwrap(),
+                "--interval-secs",
+                "1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn trust-anchor merge-start process"),
+    );
+
+    let consensus_url = format!("http://127.0.0.1:{publication_port}/api/v1/consensus");
+    assert!(wait_for_http_ok(&consensus_url).await, "continuous merger did not publish in time");
+    let body1 = reqwest::get(&consensus_url).await.unwrap().bytes().await.unwrap();
+    let doc1: zero_protocol::dirauth::ConsensusDocument = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(doc1.signatures.len(), 4); // 2 signers x 2 alg families
+
+    // It is a REAL long-running process: still alive and still serving
+    // after multiple re-merge intervals have elapsed.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let still_ok = reqwest::get(&consensus_url).await.map(|r| r.status().is_success()).unwrap_or(false);
+    assert!(still_ok, "continuous merger must keep serving across multiple real re-merge ticks");
+
+    // Restart: kill it, start a fresh process from the SAME config —
+    // must come back up and republish (task Part Q: merger restart).
+    merge_child.0.kill().ok();
+    merge_child.0.wait().ok();
+    let merge_publication_port2 = free_port();
+    let mut restarted_cfg = build_merge_cfg();
+    restarted_cfg.publication_bind = format!("127.0.0.1:{merge_publication_port2}");
+    write_toml(&merge_cfg_path, &restarted_cfg);
+    let restarted_merge_child = KillOnDrop(
+        Command::new(zero_bin())
+            .args(["trust-anchor", "merge-start", "--config", merge_cfg_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn restarted merge-start process"),
+    );
+    let consensus_url2 = format!("http://127.0.0.1:{merge_publication_port2}/api/v1/consensus");
+    assert!(wait_for_http_ok(&consensus_url2).await, "restarted continuous merger did not republish");
+
+    // A real DirectoryClient verifies the restarted merger's output.
+    let _home_guard = HOME_LOCK.lock().unwrap();
+    let tmp_home = std::env::temp_dir().join(format!("zero-pg5-merge-continuous-home-{}-{}", std::process::id(), now()));
+    let cfg_dir = tmp_home.join(".zero_protocol");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let roster = TrustedAuthoritySet { authorities: trust_roster, k: trust_k };
+    write_toml(&cfg_dir.join("dirauth_roots.toml"), &roster);
+    let prev_home = std::env::var("HOME").ok();
+    std::env::set_var("HOME", &tmp_home);
+    let base_url = format!("http://127.0.0.1:{merge_publication_port2}");
+    let client = zero_protocol::directory::DirectoryClient::new(&base_url);
+    match prev_home {
+        Some(h) => std::env::set_var("HOME", h),
+        None => std::env::remove_var("HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&tmp_home);
+    let nodes = client.fetch_nodes().await.expect("DirectoryClient must verify the restarted merger's consensus");
+    assert_eq!(nodes.guards.len(), 1);
+
+    reset_consensus_singletons();
+    drop(admin_child);
+    drop(partial_children);
+    drop(restarted_merge_child);
+    let _ = std::fs::remove_dir_all(&dir);
+}

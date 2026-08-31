@@ -187,6 +187,66 @@ async fn main() {
             }
         }
 
+        // Submit this relay's already-installed self-descriptor
+        // (`~/.zero_protocol/descriptor.json`, written by `node install` —
+        // see `relay_publish.rs`) to a PG-5 dev/test Admin DA's `POST
+        // /submit` endpoint. This is the "separate, out-of-repo
+        // operator/DirAuth tooling" `relay_publish.rs`'s own doc comment
+        // anticipated — no new wire format: same `RelayDescriptor` JSON,
+        // same `POST /submit` route the P0 PG-5 task already built and
+        // tested. DEV_TEST_ONLY: an Admin DA is a PG-5 dev/test concept,
+        // so this arm is gated behind the same `dev-fixtures` feature as
+        // `admin-da`/`trust-anchor`.
+        Some("node") if args.get(2).map(String::as_str) == Some("submit-descriptor") => {
+            #[cfg(feature = "dev-fixtures")]
+            {
+                let admin_da_url = args.windows(2).find(|w| w[0] == "--admin-da").map(|w| w[1].clone());
+                let Some(admin_da_url) = admin_da_url else {
+                    eprintln!("Usage: zero node submit-descriptor --admin-da <http://host:port/submit>");
+                    std::process::exit(1);
+                };
+                let Some(desc) = relay_publish::read_self_descriptor() else {
+                    eprintln!(
+                        "[submit-descriptor] no descriptor.json found — run `zero node install` first"
+                    );
+                    std::process::exit(1);
+                };
+                let addr: std::net::SocketAddr = match admin_da_url
+                    .trim_start_matches("http://")
+                    .trim_end_matches("/submit")
+                    .parse()
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("[submit-descriptor] invalid --admin-da URL '{admin_da_url}': {e}");
+                        std::process::exit(1);
+                    }
+                };
+                match dirauth::dev_pg5_service::submit_descriptor_over_http(addr, &desc).await {
+                    Ok(200) => println!(
+                        "[submit-descriptor] accepted by Admin DA at {admin_da_url} (fingerprint={})",
+                        desc.fingerprint
+                    ),
+                    Ok(status) => {
+                        eprintln!("[submit-descriptor] Admin DA rejected submission: HTTP {status}");
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("[submit-descriptor] request failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(feature = "dev-fixtures"))]
+            {
+                eprintln!(
+                    "node submit-descriptor requires a build with --features dev-fixtures \
+                     (development/testnet only — never available in a production build)"
+                );
+                std::process::exit(1);
+            }
+        }
+
         Some("node") => {
             let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9001");
             let level = parse_level(args.get(3).map(String::as_str).unwrap_or("2"));
@@ -475,8 +535,40 @@ async fn main() {
                             }
                         }
                     }
+                    Some("merge-start") => {
+                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let interval_secs: u64 = args
+                            .windows(2)
+                            .find(|w| w[0] == "--interval-secs")
+                            .and_then(|w| w[1].parse().ok())
+                            .unwrap_or(10);
+                        let Some(config_path) = config_path else {
+                            eprintln!("Usage: zero trust-anchor merge-start --config <path> [--interval-secs N]");
+                            std::process::exit(1);
+                        };
+                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[trust-anchor] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        tokio::select! {
+                            r = dirauth::dev_pg5_process::run_trust_anchor_merge_process(config, interval_secs) => {
+                                if let Err(e) = r {
+                                    eprintln!("[trust-anchor] {e}");
+                                    std::process::exit(1);
+                                }
+                            }
+                            _ = tokio::signal::ctrl_c() => {
+                                eprintln!("[trust-anchor] shutdown requested");
+                            }
+                        }
+                    }
                     _ => {
-                        eprintln!("Usage: zero trust-anchor <keygen|run-once|start|partial-sign|merge-once> ...");
+                        eprintln!(
+                            "Usage: zero trust-anchor <keygen|run-once|start|partial-sign|merge-once|merge-start> ..."
+                        );
                         std::process::exit(1);
                     }
                 }

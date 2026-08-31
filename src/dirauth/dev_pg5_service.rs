@@ -62,28 +62,72 @@ async fn respond(
     conn.write_all(body).await
 }
 
+/// Bound on total request size this endpoint will ever buffer (headers +
+/// body) — the same ceiling the single-read version used, kept as an
+/// explicit resource bound now that reads loop.
+const MAX_SUBMIT_REQUEST_BYTES: usize = 65536;
+
 /// Minimal, deliberately non-pipelined single-request read — matches the
 /// same minimal HTTP handling already used by `dev_consensus_service.rs`'s
 /// `handle_conn`. Not a general-purpose HTTP server.
+///
+/// Loops until the full declared `Content-Length` body has arrived,
+/// rather than trusting a single `read()` to return the whole request in
+/// one call — under real concurrent process load (many authority/relay
+/// processes competing for CPU, as in a real multi-process bring-up) a
+/// client's header and body writes can legitimately land in separate
+/// TCP segments, and a single non-looping read previously misread that
+/// as a malformed/truncated body (observed live: real
+/// `submit-descriptor` submissions from separate `zero node` processes
+/// intermittently rejected 400 under load). Bounded by
+/// [`MAX_SUBMIT_REQUEST_BYTES`] — never an unbounded allocation from
+/// network input.
 async fn handle_submit_conn(
     mut conn: tokio::net::TcpStream,
     state: Arc<Mutex<DevAdminDaState>>,
     state_dir: Option<PathBuf>,
 ) {
-    let mut buf = vec![0u8; 65536];
-    let n = match conn.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let body_start = match req.find("\r\n\r\n") {
-        Some(i) => i + 4,
-        None => {
-            let _ = respond(&mut conn, 400, b"bad request").await;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut body_start = None;
+    let mut content_length: Option<usize> = None;
+
+    loop {
+        // Headers complete (and, if present, the full declared body) —
+        // stop reading.
+        if let Some(start) = body_start {
+            let have_body = buf.len() - start;
+            if content_length.map(|want| have_body >= want).unwrap_or(true) {
+                break;
+            }
+        }
+        if buf.len() >= MAX_SUBMIT_REQUEST_BYTES {
+            let _ = respond(&mut conn, 400, b"request too large").await;
             return;
         }
+        let n = match conn.read(&mut chunk).await {
+            Ok(n) if n > 0 => n,
+            _ => break, // EOF or error — work with whatever arrived so far
+        };
+        buf.extend_from_slice(&chunk[..n]);
+
+        if body_start.is_none() {
+            let head = String::from_utf8_lossy(&buf);
+            if let Some(i) = head.find("\r\n\r\n") {
+                body_start = Some(i + 4);
+                content_length = head
+                    .lines()
+                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                    .and_then(|v| v.parse::<usize>().ok());
+            }
+        }
+    }
+
+    let Some(body_start) = body_start else {
+        let _ = respond(&mut conn, 400, b"bad request").await;
+        return;
     };
-    let body = &buf[body_start..n];
+    let body = &buf[body_start..];
     let desc: RelayDescriptor = match serde_json::from_slice(body) {
         Ok(d) => d,
         Err(_) => {

@@ -489,6 +489,88 @@ fn load_or_create_mlkem_keypair(port: u16) -> (Vec<u8>, Vec<u8>) {
     (kp.ek, kp.dk)
 }
 
+/// Full V3 identity loaded from `~/.zero_protocol/node.toml`, shaped to
+/// drop straight into the same `(pub_hex, sec_hex)` / `([u8;32], [u8;32])` /
+/// `(Vec<u8>, Vec<u8>)` contracts `load_or_create_keypair`,
+/// `load_or_create_x25519_keypair`, and `load_or_create_mlkem_keypair`
+/// already return, so the caller needs no second code path downstream.
+struct InstalledV3Identity {
+    signing_pub_hex: String,
+    signing_sec_hex: String,
+    x25519_pk: [u8; 32],
+    x25519_sk: [u8; 32],
+    mlkem_ek: Vec<u8>,
+    mlkem_dk: Vec<u8>,
+    /// Raw ML-DSA-65 verifying key bytes — the same key
+    /// `descriptor::fingerprint_from_ml_dsa65_pk` hashes into the
+    /// `fingerprint` this relay's descriptor publishes (and the consensus
+    /// carries as `RelayListing.fingerprint`). Kept alongside the other V3
+    /// key material so the caller can derive the *same* `relay_fingerprint`
+    /// the client reads back off the directory, instead of the
+    /// unpublishable `derive_relay_fingerprint(signing_pub, x25519_pk)`
+    /// value `run_node_typed_with_monitor` used unconditionally before.
+    ml_dsa65_pk: Vec<u8>,
+}
+
+/// Prefer the identity `zero node install` already generated (and that
+/// `zero node submit-descriptor` publishes) over inventing a brand-new one.
+/// Without this, `run_node_typed_with_monitor` unconditionally called
+/// `load_or_create_{keypair,x25519_keypair,mlkem_keypair}`, which — keyed
+/// only by port, under files distinct from `node.toml` — silently generate a
+/// fresh, unrelated identity on first run. The relay then authenticates its
+/// V3 handshake with a key the directory never published, so every client's
+/// `validate_server_key` fails with "server key mismatch at hop 1" against
+/// the descriptor's `onion_keys.x25519` (confirmed reproducible 3/3 via the
+/// real multi-process node-environment testnet). Returns `None` — never a
+/// partial identity — when `node.toml` is absent, unparseable, records a
+/// different `bind_addr`, predates ML-KEM (C3-2) fields, or any secret fails
+/// to decode (wrong/missing `ZERO_KEY_PASSPHRASE`); the caller then falls
+/// back to the pre-existing per-port generate/persist behavior unchanged, so
+/// demo-mode / test invocations that never ran `node install` keep working
+/// exactly as before.
+fn load_installed_v3_identity(bind: &str) -> Option<InstalledV3Identity> {
+    let path = crate::node_install::config_dir().join("node.toml");
+    let content = std::fs::read_to_string(path).ok()?;
+    let cfg: crate::node_install::NodeConfig = toml::from_str(&content).ok()?;
+    let id = cfg.identity;
+    if id.bind_addr != bind {
+        return None;
+    }
+    if id.x25519_pk.is_empty() || id.x25519_sk.is_empty() {
+        return None;
+    }
+    if id.ml_kem_768_pk.is_empty() || id.ml_kem_768_sk.is_empty() {
+        return None;
+    }
+    if id.ml_dsa65_pk.is_empty() {
+        return None;
+    }
+    let ml_dsa65_pk = hex::decode(&id.ml_dsa65_pk).ok()?;
+
+    let signing_seed = crate::node_install::decode_node_secret_key_hex(&id.signing_sk)?;
+    let signing_pub_hex = id.signing_pk.clone();
+    let signing_sec_hex = hex::encode(signing_seed);
+
+    let x25519_pk: [u8; 32] = hex::decode(&id.x25519_pk).ok()?.try_into().ok()?;
+    let x25519_sk: [u8; 32] = crate::node_install::decode_node_secret_key_hex(&id.x25519_sk)?;
+
+    let mlkem_ek = hex::decode(&id.ml_kem_768_pk).ok()?;
+    let mlkem_dk = crate::node_install::decode_node_secret_bytes_hex(&id.ml_kem_768_sk)?;
+    if mlkem_ek.len() != crate::crypto::MLKEM768_EK_SIZE || mlkem_dk.len() != 2400 {
+        return None;
+    }
+
+    Some(InstalledV3Identity {
+        signing_pub_hex,
+        signing_sec_hex,
+        x25519_pk,
+        x25519_sk,
+        mlkem_ek,
+        mlkem_dk,
+        ml_dsa65_pk,
+    })
+}
+
 fn load_cert_for_port(port: u16) -> Option<Vec<u8>> {
     let mut dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     dir.push(".zero_protocol");
@@ -713,12 +795,26 @@ pub async fn run_node_typed_with_monitor(
         .parse::<std::net::SocketAddr>()
         .map(|a| a.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    let (signing_pub, signing_sec) = load_or_create_keypair(bind_port);
+    let installed_identity = load_installed_v3_identity(bind);
+    let (signing_pub, signing_sec) = match &installed_identity {
+        Some(id) => {
+            println!(
+                "[{}] ✓ Using installed identity from node.toml: {}...",
+                bind,
+                &id.signing_pub_hex[..16.min(id.signing_pub_hex.len())]
+            );
+            (id.signing_pub_hex.clone(), id.signing_sec_hex.clone())
+        }
+        None => load_or_create_keypair(bind_port),
+    };
 
     // Load or create persistent X25519 keypair (used for Sphinx + handshakes).
     // Must be stable across restarts — clients build Sphinx using the public key
     // from the directory; a new key on every restart causes MAC failures.
-    let (node_pk, node_sk) = load_or_create_x25519_keypair(bind_port);
+    let (node_pk, node_sk) = match &installed_identity {
+        Some(id) => (id.x25519_pk, id.x25519_sk),
+        None => load_or_create_x25519_keypair(bind_port),
+    };
     let node_pk_hex = hex::encode(node_pk);
     println!("[{}] Ed25519 signing key: {}…", bind, &signing_pub[..16]);
 
@@ -739,13 +835,37 @@ pub async fn run_node_typed_with_monitor(
     }
 
     // Load or create persistent ML-KEM-768 keypair for V3 handshake
-    let (relay_static_mlkem_ek_vec, _relay_static_mlkem_dk_vec) =
-        load_or_create_mlkem_keypair(bind_port);
+    let (relay_static_mlkem_ek_vec, _relay_static_mlkem_dk_vec) = match &installed_identity {
+        Some(id) => (id.mlkem_ek.clone(), id.mlkem_dk.clone()),
+        None => load_or_create_mlkem_keypair(bind_port),
+    };
     let mut relay_static_mlkem_ek = [0u8; 1184];
     if relay_static_mlkem_ek_vec.len() == 1184 {
         relay_static_mlkem_ek.copy_from_slice(&relay_static_mlkem_ek_vec);
     }
-    let relay_fingerprint = crate::handshake_runtime::derive_relay_fingerprint(&signing_pub, &node_pk);
+    // The V3 handshake transcript must bind to the SAME relay_fingerprint
+    // value a client reads back from the consensus (`hop.fingerprint`,
+    // `directory::HopInfo::fingerprint` → `handshake_runtime::extract_hop_v3_keys`),
+    // which is `descriptor::fingerprint_from_ml_dsa65_pk(ml_dsa65_pk)` — the
+    // same formula `relay_publish::build_self_descriptor` used to compute
+    // what got published. `derive_relay_fingerprint(signing_pub, node_pk)`
+    // is a different, never-published value that no client can ever
+    // reproduce, so using it here made every real V3 handshake fail with
+    // AuthTagMismatch (confirmed via the real multi-process node-environment
+    // testnet — the two sides were binding to two different fingerprints).
+    let relay_fingerprint: [u8; 32] = match &installed_identity {
+        Some(id) => {
+            let fp_str = crate::descriptor::fingerprint_from_ml_dsa65_pk(&id.ml_dsa65_pk);
+            let hex_part = fp_str.strip_prefix("b2:").unwrap_or(&fp_str);
+            hex::decode(hex_part)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .unwrap_or_else(|| {
+                    crate::handshake_runtime::derive_relay_fingerprint(&signing_pub, &node_pk)
+                })
+        }
+        None => crate::handshake_runtime::derive_relay_fingerprint(&signing_pub, &node_pk),
+    };
 
     // ── Register with directory (non-fatal) ───────────────────────────────
     let dir = DirectoryClient::new(dir_url);
