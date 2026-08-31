@@ -356,6 +356,7 @@ impl GuardManager {
                     fingerprint: node.fingerprint.clone(),
                     family: node.family.clone(),
                     network_attribution: node.network_attribution.clone(),
+                    ml_kem_768: node.ml_kem_768.clone(),
                     chosen_at: now_ts,
                     last_seen: now_ts,
                     role,

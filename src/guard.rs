@@ -115,6 +115,20 @@ pub struct GuardSetMember {
     /// this axis (ADR 0010 §2) — never treated as matching another `None`.
     #[serde(default)]
     pub network_attribution: Option<crate::directory::NetworkAttribution>,
+    /// Carried through from the source `RemoteNode`'s `ml_kem_768` field
+    /// (§C3-2/F-032), so a pinned guard's V3 capability can actually be
+    /// verified instead of `to_hop()` always synthesizing an empty value.
+    /// Without this, `require_v3=false` circuits always downgraded hop 1
+    /// to the classical handshake even when later hops (freshly re-selected
+    /// from the live directory, not pinned) used real V3 — an inconsistent
+    /// mix that fails every V3 handshake (found via the real multi-process
+    /// node-environment testnet, `ZERO_REQUIRE_V3=1` was the interim
+    /// workaround). `#[serde(default)]` — same backward-compat pattern as
+    /// `family`/`network_attribution` above: an old `guard_set.json`
+    /// without this field deserializes to `String::new()`, the same
+    /// "capability unknown" convention already used everywhere else.
+    #[serde(default)]
+    pub ml_kem_768: String,
     pub chosen_at: i64,
     pub last_seen: i64,
     pub role: GuardSetRole,
@@ -141,10 +155,7 @@ impl GuardSetMember {
             ed25519_pk: String::new(),
             ml_dsa65_pk: String::new(),
             x25519_pk: String::new(),
-            // GuardSetMember has no ml_kem_768 field (F-032 didn't extend
-            // it — only RemoteNode/HopInfo); fingerprint is carried
-            // through since GuardSetMember already has it.
-            ml_kem_768: String::new(),
+            ml_kem_768: self.ml_kem_768.clone(),
             fingerprint: self.fingerprint.clone(),
         })
     }
@@ -348,6 +359,7 @@ pub fn construct_set(
             fingerprint: n.fingerprint.clone(),
             family: n.family.clone(),
             network_attribution: n.network_attribution.clone(),
+            ml_kem_768: n.ml_kem_768.clone(),
             chosen_at: now,
             last_seen: now,
             role: if i < GUARD_SET_PRIMARY_COUNT {
@@ -879,6 +891,7 @@ fn refill_warm_slot(
         fingerprint: picked.fingerprint.clone(),
         family: picked.family.clone(),
         network_attribution: picked.network_attribution.clone(),
+        ml_kem_768: picked.ml_kem_768.clone(),
         chosen_at: now,
         last_seen: now,
         role: GuardSetRole::Warm,
@@ -1347,6 +1360,7 @@ mod tests {
             fingerprint: fingerprint.to_string(),
             family: Vec::new(),
             network_attribution: None,
+            ml_kem_768: String::new(),
             chosen_at: last_seen,
             last_seen,
             role,
@@ -1666,6 +1680,7 @@ mod tests {
             fingerprint: fp.to_string(),
             family: Vec::new(),
             network_attribution: None,
+            ml_kem_768: String::new(),
             chosen_at,
             last_seen: now,
             role,
@@ -1728,6 +1743,7 @@ mod tests {
             fingerprint: fp.to_string(),
             family: Vec::new(),
             network_attribution: None,
+            ml_kem_768: String::new(),
             chosen_at,
             last_seen: now,
             role: GuardSetRole::Primary,
@@ -2209,6 +2225,7 @@ mod tests {
             fingerprint: fp.to_string(),
             family: Vec::new(),
             network_attribution: None,
+            ml_kem_768: String::new(),
             chosen_at: now - 1000,
             last_seen: now - 1000,
             role,
@@ -2302,6 +2319,7 @@ mod tests {
             fingerprint: fp.to_string(),
             family: Vec::new(),
             network_attribution: None,
+            ml_kem_768: String::new(),
             chosen_at,
             last_seen: now,
             role,
