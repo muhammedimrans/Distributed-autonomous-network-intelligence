@@ -30,8 +30,8 @@
 //! `N(i) = u8(0x01) ‖ u8(hop_index) ‖ u16(epoch) ‖ u64(sequence)` (12 B),
 //! identical encoding to §9.2's Adiantum tweak with `direction = BACKWARD`.
 
-use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
+use chacha20::ChaCha20;
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
     Key, XChaCha20Poly1305, XNonce,
@@ -40,8 +40,8 @@ use subtle::ConstantTimeEq;
 
 use crate::handshake_codec::CELL_PAYLOAD_LEN;
 use crate::onion_fwd::{
-    build_tweak, parse_header, serialize_header, DIRECTION_BACKWARD, REDUNDANCY_HEADER_LEN,
-    RedundancyHeader, TWEAK_LEN,
+    build_tweak, parse_header, serialize_header, RedundancyHeader, DIRECTION_BACKWARD,
+    REDUNDANCY_HEADER_LEN, TWEAK_LEN,
 };
 
 /// 192-bit CSPRNG nonce carried in the cell (§9.3).
@@ -57,8 +57,14 @@ pub const MAX_BWD_IP_LEN: usize = 1220;
 
 #[derive(Debug, PartialEq)]
 pub enum OnionBwdError {
-    InvalidPayloadLength { got: usize, expected: usize },
-    IpTooLong { got: usize, max: usize },
+    InvalidPayloadLength {
+        got: usize,
+        expected: usize,
+    },
+    IpTooLong {
+        got: usize,
+        max: usize,
+    },
     /// AEAD failure, bad length, non-zero pad, or out-of-bounds inner_len.
     /// Caller MUST silently discard — no error cell, no ICMP, no timing signal.
     OpenFailed,
@@ -192,11 +198,10 @@ pub fn exit_open(
     }
 
     // Trailing redundancy header — bounds checked via fixed AEAD_PT_LEN.
-    let hdr_bytes: [u8; REDUNDANCY_HEADER_LEN] =
-        match pt[IP_AREA_LEN..AEAD_PT_LEN].try_into() {
-            Ok(h) => h,
-            Err(_) => return Err(OnionBwdError::OpenFailed),
-        };
+    let hdr_bytes: [u8; REDUNDANCY_HEADER_LEN] = match pt[IP_AREA_LEN..AEAD_PT_LEN].try_into() {
+        Ok(h) => h,
+        Err(_) => return Err(OnionBwdError::OpenFailed),
+    };
     let hdr = parse_header(&hdr_bytes).map_err(|_| OnionBwdError::OpenFailed)?;
 
     let inner_len = hdr.inner_len as usize;
@@ -237,7 +242,13 @@ pub fn build_exit_return_cell_with_nonce(
     segment_id: u32,
 ) -> Result<crate::wire_cell::WireCell, OnionBwdError> {
     let mut payload = exit_seal(&exit_session.e2e, nonce192, ip_packet, flags, segment_id)?;
-    apply_layer(&exit_session.bwd, exit_hop_index, epoch, sequence, &mut payload)?;
+    apply_layer(
+        &exit_session.bwd,
+        exit_hop_index,
+        epoch,
+        sequence,
+        &mut payload,
+    )?;
 
     let routing = crate::wire_cell::RoutingHeader {
         cid,
@@ -252,7 +263,8 @@ pub fn build_exit_return_cell_with_nonce(
         reserved: 0,
         header_mac: [0u8; 8],
     };
-    transport.header_mac = crate::wire_cell::compute_header_mac(header_mac_key, &transport, &routing);
+    transport.header_mac =
+        crate::wire_cell::compute_header_mac(header_mac_key, &transport, &routing);
 
     Ok(crate::wire_cell::WireCell {
         transport,
@@ -374,7 +386,8 @@ pub fn build_extended_return_cell(
         reserved: 0,
         header_mac: [0u8; 8],
     };
-    transport.header_mac = crate::wire_cell::compute_header_mac(header_mac_key, &transport, &routing);
+    transport.header_mac =
+        crate::wire_cell::compute_header_mac(header_mac_key, &transport, &routing);
 
     crate::wire_cell::WireCell {
         transport,
@@ -658,7 +671,12 @@ mod tests {
         let mix1_keys = make_test_session(0x20);
         let mix2_keys = make_test_session(0x30);
         let exit_keys = make_test_session(0x40);
-        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+        let sessions = vec![
+            guard_keys.clone(),
+            mix1_keys.clone(),
+            mix2_keys.clone(),
+            exit_keys.clone(),
+        ];
 
         let cid = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
         let epoch = 5u16;
@@ -674,7 +692,8 @@ mod tests {
             epoch,
             seq,
             original_ip,
-        ).expect("Exit return cell build failed");
+        )
+        .expect("Exit return cell build failed");
 
         assert_eq!(cell.serialize().len(), crate::wire_cell::CELL_TOTAL_LEN);
 
@@ -703,10 +722,16 @@ mod tests {
         let mix1_keys = make_test_session(0x20);
         let mix2_keys = make_test_session(0x30);
         let exit_keys = make_test_session(0x40);
-        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+        let sessions = vec![
+            guard_keys.clone(),
+            mix1_keys.clone(),
+            mix2_keys.clone(),
+            exit_keys.clone(),
+        ];
 
         let cid = [1u8; 8];
-        let mut cell = build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
+        let mut cell =
+            build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
         apply_relay_backward_layer(&mix2_keys, 2, &mut cell).unwrap();
         apply_relay_backward_layer(&mix1_keys, 1, &mut cell).unwrap();
         apply_relay_backward_layer(&guard_keys, 0, &mut cell).unwrap();
@@ -726,10 +751,16 @@ mod tests {
         let mix1_keys = make_test_session(0x20);
         let mix2_keys = make_test_session(0x30);
         let exit_keys = make_test_session(0x40);
-        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+        let sessions = vec![
+            guard_keys.clone(),
+            mix1_keys.clone(),
+            mix2_keys.clone(),
+            exit_keys.clone(),
+        ];
 
         let cid = [1u8; 8];
-        let mut cell = build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
+        let mut cell =
+            build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
         apply_relay_backward_layer(&mix2_keys, 2, &mut cell).unwrap();
         apply_relay_backward_layer(&mix1_keys, 1, &mut cell).unwrap();
         apply_relay_backward_layer(&guard_keys, 0, &mut cell).unwrap();
@@ -749,10 +780,16 @@ mod tests {
         let mix1_keys = make_test_session(0x20);
         let mix2_keys = make_test_session(0x30);
         let exit_keys = make_test_session(0x40);
-        let sessions = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone(), exit_keys.clone()];
+        let sessions = vec![
+            guard_keys.clone(),
+            mix1_keys.clone(),
+            mix2_keys.clone(),
+            exit_keys.clone(),
+        ];
 
         let cid = [1u8; 8];
-        let mut cell = build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
+        let mut cell =
+            build_exit_return_cell(&exit_keys, &guard_keys.hdr, 3, cid, 1, 10, b"Secret").unwrap();
         apply_relay_backward_layer(&mix2_keys, 2, &mut cell).unwrap();
         apply_relay_backward_layer(&mix1_keys, 1, &mut cell).unwrap();
         apply_relay_backward_layer(&guard_keys, 0, &mut cell).unwrap();
@@ -785,9 +822,15 @@ mod tests {
         extend_payload[100] = 0xAB; // stand-in for real handshake bytes
 
         let layered = crate::onion_fwd::build_client_extend_payload(
-            &established, epoch, seq, &extend_payload,
+            &established,
+            epoch,
+            seq,
+            &extend_payload,
         );
-        assert_ne!(layered, extend_payload, "layering must change the ciphertext");
+        assert_ne!(
+            layered, extend_payload,
+            "layering must change the ciphertext"
+        );
 
         // Guard (hop 0) peels its layer, forwards downstream (unchanged from Data path).
         let mut cell = crate::wire_cell::WireCell {
@@ -810,7 +853,10 @@ mod tests {
         // Mix1 (hop 1) peels its layer.
         crate::onion_fwd::peel_forward_layer(&mix1_keys, 1, &mut cell).expect("mix1 peel");
         // Mix2 (hop 2, terminal — sess.downstream is None) sees plaintext directly, no peel.
-        assert_eq!(cell.payload, extend_payload, "terminal hop must recover the original EXTEND bytes");
+        assert_eq!(
+            cell.payload, extend_payload,
+            "terminal hop must recover the original EXTEND bytes"
+        );
 
         // Mix2 originates EXTENDED — plaintext at the origin (mix2_keys is not
         // yet known to the client, so no self-layer can or should be applied).
@@ -818,10 +864,12 @@ mod tests {
         extended_payload[0] = 0x82; // MSG_EXTENDED
         extended_payload[200] = 0xCD;
         let cid = [9u8; 8];
-        let mut ret_cell = build_extended_return_cell(
-            &guard_keys.hdr, cid, epoch, seq, &extended_payload,
+        let mut ret_cell =
+            build_extended_return_cell(&guard_keys.hdr, cid, epoch, seq, &extended_payload);
+        assert_eq!(
+            ret_cell.transport.packet_type,
+            crate::wire_cell::WirePacketType::Extended
         );
-        assert_eq!(ret_cell.transport.packet_type, crate::wire_cell::WirePacketType::Extended);
         let _ = &mix2_keys; // documents which hop conceptually originated this cell
 
         // Mix1 and Guard each apply their own bwd layer as it transits back.
@@ -829,9 +877,12 @@ mod tests {
         apply_relay_backward_layer(&guard_keys, 0, &mut ret_cell).expect("guard bwd layer");
 
         // Client peels Guard+Mix1's layers (NOT Mix2's — Mix2 originated it).
-        let recovered = client_peel_extended_cell(&established, &ret_cell)
-            .expect("client peel extended");
-        assert_eq!(recovered, extended_payload, "client must recover the exact EXTENDED bytes");
+        let recovered =
+            client_peel_extended_cell(&established, &ret_cell).expect("client peel extended");
+        assert_eq!(
+            recovered, extended_payload,
+            "client must recover the exact EXTENDED bytes"
+        );
     }
 
     #[test]

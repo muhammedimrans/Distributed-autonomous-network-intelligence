@@ -107,8 +107,9 @@ fn test_aggregation_arrival_order_invariance() {
 
     let state_orig = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None)
         .expect("orig aggregation");
-    let state_shuffled = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &shuffled, None)
-        .expect("shuffled aggregation");
+    let state_shuffled =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &shuffled, None)
+            .expect("shuffled aggregation");
 
     assert_eq!(state_orig, state_shuffled);
     assert_eq!(state_orig.merkle_root, state_shuffled.merkle_root);
@@ -138,11 +139,16 @@ fn test_all_dirauth_instances_reach_identical_consensus() {
     }
 
     // 5 independent simulated DirAuths computing consensus locally
-    let dirauth_1 = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
-    let dirauth_2 = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
-    let dirauth_3 = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
-    let dirauth_4 = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
-    let dirauth_5 = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
+    let dirauth_1 =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
+    let dirauth_2 =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
+    let dirauth_3 =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
+    let dirauth_4 =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
+    let dirauth_5 =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
 
     assert_eq!(dirauth_1, dirauth_2);
     assert_eq!(dirauth_2, dirauth_3);
@@ -237,7 +243,10 @@ fn test_adversarial_outlier_rejection_trimmed_mean() {
     // Resulting ranking has QUIC at 0.9000
     assert_eq!(state.transport_rankings.len(), 1);
     assert_eq!(state.transport_rankings[0].asn, 13335);
-    assert_eq!(state.transport_rankings[0].ranking[0], ZdilTransportId::Quic);
+    assert_eq!(
+        state.transport_rankings[0].ranking[0],
+        ZdilTransportId::Quic
+    );
 
     // Median delay: [25, 40, 40, 40, 40, 40, 40, 40, 40, 75] -> middle two are 40 and 40 -> median 40
     assert_eq!(state.poisson_parameters.recommended_lambda_inv_ms, 40);
@@ -294,7 +303,10 @@ fn test_unauthorized_and_replayed_delta_filtering_in_consensus() {
 
     // Only the 5 authorized, non-duplicate nodes were admitted
     assert_eq!(state.epoch, epoch);
-    assert_eq!(state.transport_rankings[0].ranking[0], ZdilTransportId::Tls13);
+    assert_eq!(
+        state.transport_rankings[0].ranking[0],
+        ZdilTransportId::Tls13
+    );
     assert_eq!(state.poisson_parameters.recommended_lambda_inv_ms, 45);
 }
 
@@ -307,7 +319,11 @@ fn test_insufficient_deltas_fallback_retention() {
         timestamp_bucket: 599 * 3600,
         transport_rankings: vec![AsnTransportRanking {
             asn: 13335,
-            ranking: vec![ZdilTransportId::Tls13, ZdilTransportId::Quic, ZdilTransportId::RawUdp],
+            ranking: vec![
+                ZdilTransportId::Tls13,
+                ZdilTransportId::Quic,
+                ZdilTransportId::RawUdp,
+            ],
         }],
         poisson_parameters: ConsensusPoissonParams {
             recommended_lambda_inv_ms: 38,
@@ -327,12 +343,9 @@ fn test_insufficient_deltas_fallback_retention() {
         deltas.push(d);
     }
 
-    let aggregated = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(
-        epoch,
-        &deltas,
-        Some(&prev_state),
-    )
-    .expect("fallback aggregation");
+    let aggregated =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, Some(&prev_state))
+            .expect("fallback aggregation");
 
     // Must preserve previous epoch's parameters while updating epoch number and timestamp
     assert_eq!(aggregated.epoch, epoch);
@@ -378,7 +391,8 @@ fn test_merkle_root_verification_and_tamper_detection() {
         deltas.push(d);
     }
 
-    let state = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
+    let state =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
     assert!(KnowledgeMerkleTree::verify_state_root(&state).is_ok());
 
     // 1. Tamper transport rankings
@@ -399,7 +413,8 @@ fn test_merkle_root_verification_and_tamper_detection() {
 
     // 3. Tamper merkle root string
     let mut tampered_3 = state.clone();
-    tampered_3.merkle_root = Some("0000000000000000000000000000000000000000000000000000000000000000".to_string());
+    tampered_3.merkle_root =
+        Some("0000000000000000000000000000000000000000000000000000000000000000".to_string());
     assert!(matches!(
         KnowledgeMerkleTree::verify_state_root(&tampered_3),
         Err(AggregationError::MerkleRootMismatch { .. })
@@ -425,7 +440,8 @@ fn test_consensus_state_persistence_in_tier2_memory() {
         deltas.push(d);
     }
 
-    let state = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
+    let state =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
 
     // Commit to Tier 2 memory
     DirAuthKnowledgeAggregator::commit_to_memory_store(&state, &memory_store)
@@ -456,7 +472,10 @@ fn test_independent_aggregation_and_merkle_vector() {
     // 2. Independently compute Leaf 0 hash using blake2 crate outside aggregator helper
     let leaf0_jcs = to_vec(&rankings).unwrap();
     let expected_leaf0_jcs = r#"[{"asn":13335,"ranking":["tls13","quic","raw_udp"]}]"#;
-    assert_eq!(String::from_utf8(leaf0_jcs.clone()).unwrap(), expected_leaf0_jcs);
+    assert_eq!(
+        String::from_utf8(leaf0_jcs.clone()).unwrap(),
+        expected_leaf0_jcs
+    );
 
     let mut h0 = Blake2bVar::new(32).unwrap();
     h0.update(b"zero-zdil-merkle-leaf-0:");
@@ -467,7 +486,10 @@ fn test_independent_aggregation_and_merkle_vector() {
     // 3. Independently compute Leaf 1 hash
     let leaf1_jcs = to_vec(&poisson).unwrap();
     let expected_leaf1_jcs = r#"{"recommended_lambda_inv_ms":42}"#;
-    assert_eq!(String::from_utf8(leaf1_jcs.clone()).unwrap(), expected_leaf1_jcs);
+    assert_eq!(
+        String::from_utf8(leaf1_jcs.clone()).unwrap(),
+        expected_leaf1_jcs
+    );
 
     let mut h1 = Blake2bVar::new(32).unwrap();
     h1.update(b"zero-zdil-merkle-leaf-1:");
@@ -491,7 +513,8 @@ fn test_independent_aggregation_and_merkle_vector() {
     let prod_leaf0 = KnowledgeMerkleTree::compute_leaf0_hash(&rankings).unwrap();
     let prod_leaf1 = KnowledgeMerkleTree::compute_leaf1_hash(&poisson).unwrap();
     let prod_root = KnowledgeMerkleTree::compute_root_hash(&prod_leaf0, &prod_leaf1);
-    let prod_root_hex = KnowledgeMerkleTree::compute_state_merkle_root(&rankings, &poisson).unwrap();
+    let prod_root_hex =
+        KnowledgeMerkleTree::compute_state_merkle_root(&rankings, &poisson).unwrap();
 
     assert_eq!(prod_leaf0, independent_leaf0);
     assert_eq!(prod_leaf1, independent_leaf1);

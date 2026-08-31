@@ -161,7 +161,10 @@ fn different_consensus_hash_produces_different_transcript_hash() {
     let th_b = fixed_inputs(&[0xBBu8; 32]);
     let th_zero = fixed_inputs(&[0u8; 32]);
 
-    assert_ne!(th_a, th_b, "different consensus_hash MUST produce different TH");
+    assert_ne!(
+        th_a, th_b,
+        "different consensus_hash MUST produce different TH"
+    );
     assert_ne!(
         th_a, th_zero,
         "a real consensus_hash MUST produce a different TH than the old zero placeholder"
@@ -372,7 +375,9 @@ fn node_loop_rs_relay_no_longer_substitutes_a_zero_consensus_hash() {
     // that this assertion must not false-positive on — narrowing to the
     // handler's own window is the correct scope, not a whole-file ban.
     let marker = "// ── Zero Protocol V3 CREATE Handshake";
-    let start = src.find(marker).expect("V3 CREATE handshake handler marker must exist");
+    let start = src
+        .find(marker)
+        .expect("V3 CREATE handshake handler marker must exist");
     let end = src[start..]
         .find("// ── Zero Protocol V3 Data Cell")
         .map(|i| start + i)

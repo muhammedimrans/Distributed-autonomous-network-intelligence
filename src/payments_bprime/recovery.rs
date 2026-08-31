@@ -254,7 +254,9 @@ pub fn redemption_intent_key(guard: &GuardId, epoch_id: u64) -> DurableKey {
 /// Recovers a Guard's P8 store. First boot (nothing durable yet) yields
 /// an empty store — the only sensible "recovered" state when there is
 /// nothing to recover, not a reset of anything that existed.
-pub fn recover_guard_pending_store(store: &impl DurableStore<GuardPendingSnapshot>) -> GuardPendingIncrementStore {
+pub fn recover_guard_pending_store(
+    store: &impl DurableStore<GuardPendingSnapshot>,
+) -> GuardPendingIncrementStore {
     match store.get(&DurableKey::new(GUARD_PENDING_STORE_KEY)) {
         Some((snap, _version)) => GuardPendingIncrementStore::restore(snap),
         None => GuardPendingIncrementStore::default(),
@@ -267,7 +269,9 @@ pub fn recover_guard_pending_store(store: &impl DurableStore<GuardPendingSnapsho
 /// `credential`/`privacy_level` to exist at all) — the caller must
 /// construct a fresh one via `ConcurrencyState::new` in that case, exactly
 /// as it would on this credential's very first use.
-pub fn recover_concurrency_state(store: &impl DurableStore<ConcurrencyStateSnapshot>) -> Option<ConcurrencyState> {
+pub fn recover_concurrency_state(
+    store: &impl DurableStore<ConcurrencyStateSnapshot>,
+) -> Option<ConcurrencyState> {
     store
         .get(&DurableKey::new(CONCURRENCY_STATE_KEY))
         .map(|(snap, _version)| ConcurrencyState::restore(snap))
@@ -275,7 +279,9 @@ pub fn recover_concurrency_state(store: &impl DurableStore<ConcurrencyStateSnaps
 
 /// Recovers Treasury-side accounting state. First boot yields
 /// `BPrimeAccountingState::default()` — genuinely empty, not a reset.
-pub fn recover_treasury_state(store: &impl DurableStore<RecoverySnapshot>) -> BPrimeAccountingState {
+pub fn recover_treasury_state(
+    store: &impl DurableStore<RecoverySnapshot>,
+) -> BPrimeAccountingState {
     match store.get(&DurableKey::new(TREASURY_STATE_KEY)) {
         Some((snap, _version)) => BPrimeAccountingState::restore(snap),
         None => BPrimeAccountingState::default(),
@@ -286,7 +292,9 @@ pub fn recover_treasury_state(store: &impl DurableStore<RecoverySnapshot>) -> BP
 /// boot — there is no sensible default initial version to invent here;
 /// the caller supplies one via `VersionPolicy::new` exactly as it would
 /// when the network activates its first version.
-pub fn recover_version_policy(store: &impl DurableStore<VersionPolicySnapshot>) -> Option<VersionPolicy> {
+pub fn recover_version_policy(
+    store: &impl DurableStore<VersionPolicySnapshot>,
+) -> Option<VersionPolicy> {
     store
         .get(&DurableKey::new(VERSION_POLICY_KEY))
         .map(|(snap, _version)| VersionPolicy::restore(snap))
@@ -319,8 +327,14 @@ pub fn durable_accept_increment(
     increment: GuardBoundIncrement,
 ) -> AcceptanceOutcome {
     let outcome = acceptance::accept_increment(concurrency, pending, policy, increment);
-    concurrency_store.put(&DurableKey::new(CONCURRENCY_STATE_KEY), concurrency.snapshot());
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    concurrency_store.put(
+        &DurableKey::new(CONCURRENCY_STATE_KEY),
+        concurrency.snapshot(),
+    );
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     outcome
 }
 
@@ -384,7 +398,10 @@ pub fn durable_redeem_batch(
     //    anything that happens afterward.
     treasury_store.put(&DurableKey::new(TREASURY_STATE_KEY), treasury.snapshot());
     // 4. Guard-side durable write — pure cleanup, no money content.
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     // 5. Intent resolved — nothing left to recover for this batch.
     intent_store.delete(&key);
 
@@ -436,8 +453,14 @@ pub fn recover_redemption_intent(
     let Some((intent, _version)) = intent_store.get(&key) else {
         return RedemptionRecoveryOutcome::NothingToRecover;
     };
-    debug_assert_eq!(intent.guard, *guard, "intent record key/value guard mismatch");
-    debug_assert_eq!(intent.epoch_id, epoch_id, "intent record key/value epoch mismatch");
+    debug_assert_eq!(
+        intent.guard, *guard,
+        "intent record key/value guard mismatch"
+    );
+    debug_assert_eq!(
+        intent.epoch_id, epoch_id,
+        "intent record key/value epoch mismatch"
+    );
 
     if treasury.payouts.is_recorded(guard, epoch_id) {
         // Committed durably — finish the interrupted Guard-side cleanup.
@@ -451,7 +474,10 @@ pub fn recover_redemption_intent(
         for n in &batched {
             pending.mark_redeemed(n);
         }
-        pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+        pending_store.put(
+            &DurableKey::new(GUARD_PENDING_STORE_KEY),
+            pending.snapshot(),
+        );
         intent_store.delete(&key);
         RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up }
     } else {
@@ -479,7 +505,14 @@ pub fn recover_guard_and_resolve_redemption_intent(
 ) -> (GuardPendingIncrementStore, RedemptionRecoveryOutcome) {
     let mut pending = recover_guard_pending_store(pending_store);
     let treasury = recover_treasury_state(treasury_store);
-    let outcome = recover_redemption_intent(&mut pending, pending_store, &treasury, intent_store, guard, epoch_id);
+    let outcome = recover_redemption_intent(
+        &mut pending,
+        pending_store,
+        &treasury,
+        intent_store,
+        guard,
+        epoch_id,
+    );
     (pending, outcome)
 }
 
@@ -491,7 +524,10 @@ pub fn durable_quarantine(
     at_epoch: u64,
 ) -> bool {
     let ok = pending.quarantine(n, at_epoch);
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     ok
 }
 
@@ -506,7 +542,10 @@ pub fn durable_sweep(
     n_grace: u64,
 ) -> Vec<Nullifier> {
     let deleted = pending.sweep(current_epoch, n_grace);
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     deleted
 }
 

@@ -18,11 +18,11 @@
 //!         ↓
 //! Tier-1 (Ephemeral RAM) / Tier-2 memory interface
 
+use rand::Rng;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use rand::Rng;
 use zeroize::Zeroize;
 
 use crate::zdil::memory::MultiTierMemoryStore;
@@ -558,8 +558,8 @@ impl TelemetryPrivacyPipeline {
                     failures,
                     ZDIL_DP_SCALE,
                 );
-                let sample_count_bucket =
-                    SampleCountBucket::from_count(count).unwrap_or(SampleCountBucket::Bucket50To200);
+                let sample_count_bucket = SampleCountBucket::from_count(count)
+                    .unwrap_or(SampleCountBucket::Bucket50To200);
 
                 transport_observations.push(TransportObservation {
                     asn,
@@ -618,7 +618,8 @@ impl TelemetryPrivacyPipeline {
         let p95 = sorted[p95_idx].max(p50);
 
         // Recommend lambda delay based on p50 latency, strictly clamped to [25, 75] ms
-        let recommended_lambda_inv_ms = p50.clamp(POISSON_LAMBDA_INV_MIN_MS, POISSON_LAMBDA_INV_MAX_MS);
+        let recommended_lambda_inv_ms =
+            p50.clamp(POISSON_LAMBDA_INV_MIN_MS, POISSON_LAMBDA_INV_MAX_MS);
 
         PoissonObservation {
             observed_p50_latency_ms: p50,
@@ -809,7 +810,10 @@ mod tests {
             .iter()
             .find(|o| o.asn == 200)
             .expect("ASN 200 observation must be present");
-        assert_eq!(obs_200.sample_count_bucket, SampleCountBucket::Bucket50To200);
+        assert_eq!(
+            obs_200.sample_count_bucket,
+            SampleCountBucket::Bucket50To200
+        );
         assert_eq!(obs_200.transport_id, ZdilTransportId::Quic);
     }
 

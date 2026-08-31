@@ -17,10 +17,8 @@ use zero_protocol::onion_fwd::{build_tweak, DIRECTION_BACKWARD, DIRECTION_FORWAR
 
 /// Known test key: sequential bytes 0x00..0x1f (32 bytes, clearly artificial).
 const KEY: [u8; 32] = [
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
 ];
 
 /// Known 1280-byte plaintext: byte i%256 at position i, deterministic.
@@ -34,24 +32,33 @@ fn plaintext() -> [u8; 1280] {
 
 struct Case {
     description: &'static str,
-    direction:   u8,
-    hop_index:   u8,
-    epoch:       u16,
-    sequence:    u64,
+    direction: u8,
+    hop_index: u8,
+    epoch: u16,
+    sequence: u64,
 }
 
 const CASES: &[Case] = &[
     Case {
         description: "forward guard (hop 0), epoch 1, sequence 1",
-        direction: DIRECTION_FORWARD, hop_index: 0, epoch: 0x0001, sequence: 1,
+        direction: DIRECTION_FORWARD,
+        hop_index: 0,
+        epoch: 0x0001,
+        sequence: 1,
     },
     Case {
         description: "forward exit (hop 2), epoch 1, sequence 1",
-        direction: DIRECTION_FORWARD, hop_index: 2, epoch: 0x0001, sequence: 1,
+        direction: DIRECTION_FORWARD,
+        hop_index: 2,
+        epoch: 0x0001,
+        sequence: 1,
     },
     Case {
         description: "backward guard (hop 0), epoch 1, sequence 1",
-        direction: DIRECTION_BACKWARD, hop_index: 0, epoch: 0x0001, sequence: 1,
+        direction: DIRECTION_BACKWARD,
+        hop_index: 0,
+        epoch: 0x0001,
+        sequence: 1,
     },
 ];
 

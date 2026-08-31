@@ -161,8 +161,8 @@ fn anchor_eds_003_t01_return_traffic_differs_per_link() {
 /// (ADR-013, ADR-021 Am.01).
 #[test]
 fn anchor_eds_006_t01_emission_rate_independent_of_traffic() {
-    let has_ladder = contains_in_any_src("rate_ladder").is_some()
-        || contains_in_any_src("RateLadder").is_some();
+    let has_ladder =
+        contains_in_any_src("rate_ladder").is_some() || contains_in_any_src("RateLadder").is_some();
     assert!(
         has_ladder,
         "ANCHOR EDS-006-T01 (INV-COVER-01, ZP-C-28): no rate ladder exists in the source. \
@@ -385,10 +385,7 @@ fn anchor_suite_is_currently_failing() {
             read_src("sphinx.rs").contains("Poly1305") || read_src("sphinx.rs").contains("aead"),
         ),
         ("EDS-002-T03", read_src("daemon.rs").contains("use_auth")),
-        (
-            "EDS-003-T01",
-            !read_src("node.rs").contains("reply_header"),
-        ),
+        ("EDS-003-T01", !read_src("node.rs").contains("reply_header")),
         ("EDS-006-T01", contains_in_any_src("rate_ladder").is_none()),
         (
             "EDS-006-T02",
@@ -407,7 +404,10 @@ fn anchor_suite_is_currently_failing() {
             "EDS-009-T01",
             contains_in_any_src("fn check_egress").is_none(),
         ),
-        ("EDS-009-T06", read_src("forwarder.rs").contains("next_port")),
+        (
+            "EDS-009-T06",
+            read_src("forwarder.rs").contains("next_port"),
+        ),
     ];
 
     let remaining: Vec<&str> = still_defective

@@ -24,7 +24,9 @@ use super::identity::{self, DualPublicKey};
 use crate::crypto::DualSignature;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct RelayId(pub DualPublicKey);
 
 /// Independent, challenger-issued probe outcome for one relay in one
@@ -118,10 +120,7 @@ pub fn conjunctive_score(evidence: &RelayEvidence, receipt_norm_scale: f64) -> O
 /// tests, why it is disqualified (compensatory: strong receipt volume can
 /// offset a completely absent probe). Never called outside `#[cfg(test)]`.
 #[cfg(test)]
-pub(crate) fn disqualified_weighted_average(
-    probe_component: f64,
-    receipt_component: f64,
-) -> f64 {
+pub(crate) fn disqualified_weighted_average(probe_component: f64, receipt_component: f64) -> f64 {
     0.5 * probe_component + 0.5 * receipt_component
 }
 
@@ -158,7 +157,9 @@ pub fn compute_epoch_weights(
 ) -> BTreeMap<RelayId, f64> {
     let raw: BTreeMap<RelayId, f64> = evidence
         .iter()
-        .filter_map(|(relay, ev)| conjunctive_score(ev, receipt_norm_scale).map(|s| (relay.clone(), s)))
+        .filter_map(|(relay, ev)| {
+            conjunctive_score(ev, receipt_norm_scale).map(|s| (relay.clone(), s))
+        })
         .filter(|(_, s)| *s > 0.0)
         .collect();
     normalized_weights(raw)

@@ -64,15 +64,15 @@ pub enum HandshakeError {
 /// the semantic field name is `loop`.
 #[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct V3SessionKeys {
-    pub fwd:       [u8; 32],
-    pub bwd:       [u8; 32],
-    pub hdr:       [u8; 32],
-    pub replay:    [u8; 32],
+    pub fwd: [u8; 32],
+    pub bwd: [u8; 32],
+    pub hdr: [u8; 32],
+    pub replay: [u8; 32],
     pub keepalive: [u8; 32],
-    pub e2e:       [u8; 32],
-    pub pad:       [u8; 32],
-    pub r#loop:    [u8; 32],
-    pub ratchet:   [u8; 32],
+    pub e2e: [u8; 32],
+    pub pad: [u8; 32],
+    pub r#loop: [u8; 32],
+    pub ratchet: [u8; 32],
 }
 
 // ---------------------------------------------------------------------------
@@ -94,15 +94,15 @@ pub struct V3SessionKeys {
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct ClientPendingHandshake {
     pub(crate) client_eph_x25519_sk: Zeroizing<[u8; 32]>,
-    pub(crate) client_x25519_pk:     [u8; 32],
-    pub(crate) client_mlkem_ek:      [u8; 1184],
-    pub(crate) client_mlkem_dk:      Zeroizing<[u8; 2400]>,
-    pub(crate) network_id:           u32,
-    pub(crate) protocol_version:     u16,
-    pub(crate) suite_id:             u16,
-    pub(crate) caps_requested:       u32,
-    pub(crate) hop_index:            u8,
-    pub(crate) epoch:                u16,
+    pub(crate) client_x25519_pk: [u8; 32],
+    pub(crate) client_mlkem_ek: [u8; 1184],
+    pub(crate) client_mlkem_dk: Zeroizing<[u8; 2400]>,
+    pub(crate) network_id: u32,
+    pub(crate) protocol_version: u16,
+    pub(crate) suite_id: u16,
+    pub(crate) caps_requested: u32,
+    pub(crate) hop_index: u8,
+    pub(crate) epoch: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -116,12 +116,12 @@ pub struct ClientPendingHandshake {
 /// the returned CreatePayload to the relay and holds ClientPendingHandshake
 /// until the CREATED response arrives, then passes it to client_complete.
 pub fn client_initiate(
-    network_id:       u32,
+    network_id: u32,
     protocol_version: u16,
-    suite_id:         u16,
-    caps_requested:   u32,
-    hop_index:        u8,
-    epoch:            u16,
+    suite_id: u16,
+    caps_requested: u32,
+    hop_index: u8,
+    epoch: u16,
 ) -> (CreatePayload, ClientPendingHandshake) {
     // Fresh ephemeral X25519 keypair.  generate_keypair() returns (pk, sk).
     let (client_x25519_pk, client_eph_x25519_sk_bytes) = generate_keypair();
@@ -132,7 +132,8 @@ pub fn client_initiate(
     // PqKeyPair does not implement ZeroizeOnDrop, so the source Vec must be
     // explicitly zeroized before drop to avoid leaving the dk in freed heap.
     let mut pq_kp = pq_generate_keypair();
-    let client_mlkem_ek: [u8; 1184] = pq_kp.ek
+    let client_mlkem_ek: [u8; 1184] = pq_kp
+        .ek
         .as_slice()
         .try_into()
         .expect("pq_generate_keypair always produces 1184-byte ek");
@@ -189,12 +190,12 @@ pub fn client_initiate(
 /// relay-side TH construction, auth tag verification will fail — which is the
 /// correct, self-enforcing security outcome.
 pub fn client_complete(
-    pending:                ClientPendingHandshake,
-    created:                &CreatedPayload,
-    relay_fingerprint:      &[u8; 32],
+    pending: ClientPendingHandshake,
+    created: &CreatedPayload,
+    relay_fingerprint: &[u8; 32],
     relay_static_x25519_pk: &[u8; 32],
-    relay_static_mlkem_ek:  &[u8; 1184],
-    consensus_hash:         &[u8; 32],
+    relay_static_mlkem_ek: &[u8; 1184],
+    consensus_hash: &[u8; 32],
 ) -> Result<V3SessionKeys, HandshakeError> {
     // spec §7 client validation steps 1-2: verify relay echoed our
     // protocol_version and suite_id.
@@ -220,8 +221,8 @@ pub fn client_complete(
     // X25519 DH term 1: client_eph_sk × relay_eph_pk  (spec §6, SS_ec first 32 bytes)
     // Symmetric with relay DH1: relay_eph_sk × client_eph_pk.
     let dh1 = {
-        let sk  = StaticSecret::from(*pending.client_eph_x25519_sk);
-        let pk  = X25519Pk::from(created.relay_x25519_pk);
+        let sk = StaticSecret::from(*pending.client_eph_x25519_sk);
+        let pk = X25519Pk::from(created.relay_x25519_pk);
         let out = sk.diffie_hellman(&pk);
         if out.as_bytes() == &[0u8; 32] {
             return Err(HandshakeError::LowOrderPoint);
@@ -234,8 +235,8 @@ pub fn client_complete(
     // Separate check — the same adversarial pk can yield all-zero against a
     // different private key.
     let dh2 = {
-        let sk  = StaticSecret::from(*pending.client_eph_x25519_sk);
-        let pk  = X25519Pk::from(*relay_static_x25519_pk);
+        let sk = StaticSecret::from(*pending.client_eph_x25519_sk);
+        let pk = X25519Pk::from(*relay_static_x25519_pk);
         let out = sk.diffie_hellman(&pk);
         if out.as_bytes() == &[0u8; 32] {
             return Err(HandshakeError::LowOrderPoint);
@@ -289,15 +290,15 @@ pub fn client_complete(
 
     // Auth tag verified — derive all 9 session keys (spec §6 label table).
     let session_keys = V3SessionKeys {
-        fwd:       *derive_key(&*ms, "fwd",       pending.hop_index, pending.epoch, &th),
-        bwd:       *derive_key(&*ms, "bwd",       pending.hop_index, pending.epoch, &th),
-        hdr:       *derive_key(&*ms, "hdr",       pending.hop_index, pending.epoch, &th),
-        replay:    *derive_key(&*ms, "replay",    pending.hop_index, pending.epoch, &th),
+        fwd: *derive_key(&*ms, "fwd", pending.hop_index, pending.epoch, &th),
+        bwd: *derive_key(&*ms, "bwd", pending.hop_index, pending.epoch, &th),
+        hdr: *derive_key(&*ms, "hdr", pending.hop_index, pending.epoch, &th),
+        replay: *derive_key(&*ms, "replay", pending.hop_index, pending.epoch, &th),
         keepalive: *derive_key(&*ms, "keepalive", pending.hop_index, pending.epoch, &th),
-        e2e:       *derive_key(&*ms, "e2e",       pending.hop_index, pending.epoch, &th),
-        pad:       *derive_key(&*ms, "pad",       pending.hop_index, pending.epoch, &th),
-        r#loop:    *derive_key(&*ms, "loop",      pending.hop_index, pending.epoch, &th),
-        ratchet:   *derive_key(&*ms, "ratchet",   pending.hop_index, pending.epoch, &th),
+        e2e: *derive_key(&*ms, "e2e", pending.hop_index, pending.epoch, &th),
+        pad: *derive_key(&*ms, "pad", pending.hop_index, pending.epoch, &th),
+        r#loop: *derive_key(&*ms, "loop", pending.hop_index, pending.epoch, &th),
+        ratchet: *derive_key(&*ms, "ratchet", pending.hop_index, pending.epoch, &th),
     };
 
     Ok(session_keys)
@@ -321,23 +322,23 @@ pub fn client_complete(
 /// On any error, the caller MUST tear down the circuit, zeroize all partial
 /// key material, and produce no distinguishable response (spec §9.7).
 pub fn relay_process_create(
-    create:                  &CreatePayload,
-    relay_static_x25519_sk:  &[u8; 32],
-    relay_static_x25519_pk:  &[u8; 32],
-    relay_static_mlkem_ek:   &[u8; 1184],
-    relay_fingerprint:        &[u8; 32],
-    network_id:               u32,
-    consensus_hash:           &[u8; 32],
-    hop_index:                u8,
-    epoch:                    u16,
+    create: &CreatePayload,
+    relay_static_x25519_sk: &[u8; 32],
+    relay_static_x25519_pk: &[u8; 32],
+    relay_static_mlkem_ek: &[u8; 1184],
+    relay_fingerprint: &[u8; 32],
+    network_id: u32,
+    consensus_hash: &[u8; 32],
+    hop_index: u8,
+    epoch: u16,
 ) -> Result<(CreatedPayload, V3SessionKeys), HandshakeError> {
     // Fresh relay ephemeral X25519 keypair — generate_keypair() returns (pk, sk).
     let (relay_eph_pk_bytes, relay_eph_sk_bytes) = generate_keypair();
 
     // Encapsulate against the client's ephemeral ML-KEM ek (spec §4, §6).
     // relay_static_mlkem_ek is bound into TH but is NOT the encapsulation target.
-    let (ct_vec, ss_pq_raw) = pq_encapsulate(&create.client_mlkem_ek)
-        .ok_or(HandshakeError::EncapsulationFailed)?;
+    let (ct_vec, ss_pq_raw) =
+        pq_encapsulate(&create.client_mlkem_ek).ok_or(HandshakeError::EncapsulationFailed)?;
     let relay_mlkem_ct: [u8; 1088] = ct_vec
         .try_into()
         .map_err(|_| HandshakeError::EncapsulationFailed)?;
@@ -373,19 +374,19 @@ pub fn relay_process_create(
 /// reproduce the full computation exactly.  Production code calls
 /// `relay_process_create`, which generates fresh ephemerals and invokes this.
 pub(crate) fn relay_process_create_inner(
-    create:                  &CreatePayload,
-    relay_static_x25519_sk:  &[u8; 32],
-    relay_static_x25519_pk:  &[u8; 32],
-    relay_static_mlkem_ek:   &[u8; 1184],
-    relay_fingerprint:        &[u8; 32],
-    network_id:               u32,
-    consensus_hash:           &[u8; 32],
-    hop_index:                u8,
-    epoch:                    u16,
-    relay_eph_sk_bytes:       &[u8; 32],
-    relay_eph_pk_bytes:       [u8; 32],
-    relay_mlkem_ct:           [u8; 1088],
-    ss_pq:                    &[u8; 32],
+    create: &CreatePayload,
+    relay_static_x25519_sk: &[u8; 32],
+    relay_static_x25519_pk: &[u8; 32],
+    relay_static_mlkem_ek: &[u8; 1184],
+    relay_fingerprint: &[u8; 32],
+    network_id: u32,
+    consensus_hash: &[u8; 32],
+    hop_index: u8,
+    epoch: u16,
+    relay_eph_sk_bytes: &[u8; 32],
+    relay_eph_pk_bytes: [u8; 32],
+    relay_mlkem_ct: [u8; 1088],
+    ss_pq: &[u8; 32],
 ) -> Result<(CreatedPayload, V3SessionKeys), HandshakeError> {
     // Capability negotiation: grant the intersection of requested and supported.
     // A zero-grant result is not an error (spec §3 opportunistic negotiation).
@@ -394,8 +395,8 @@ pub(crate) fn relay_process_create_inner(
     // X25519 DH term 1: relay_eph_sk × client_x25519_pk  (spec §6, SS_ec first 32 bytes)
     // All-zero output indicates a low-order-point pk — reject immediately.
     let dh1 = {
-        let sk  = StaticSecret::from(*relay_eph_sk_bytes);
-        let pk  = X25519Pk::from(create.client_x25519_pk);
+        let sk = StaticSecret::from(*relay_eph_sk_bytes);
+        let pk = X25519Pk::from(create.client_x25519_pk);
         let out = sk.diffie_hellman(&pk);
         if out.as_bytes() == &[0u8; 32] {
             return Err(HandshakeError::LowOrderPoint);
@@ -407,8 +408,8 @@ pub(crate) fn relay_process_create_inner(
     // Separate check — a different key can still yield all-zero against the same
     // adversarial pk.
     let dh2 = {
-        let sk  = StaticSecret::from(*relay_static_x25519_sk);
-        let pk  = X25519Pk::from(create.client_x25519_pk);
+        let sk = StaticSecret::from(*relay_static_x25519_sk);
+        let pk = X25519Pk::from(create.client_x25519_pk);
         let out = sk.diffie_hellman(&pk);
         if out.as_bytes() == &[0u8; 32] {
             return Err(HandshakeError::LowOrderPoint);
@@ -452,24 +453,24 @@ pub(crate) fn relay_process_create_inner(
 
     // Derive all 9 V3SessionKeys fields — spec §6 label table, minus auth.
     let session_keys = V3SessionKeys {
-        fwd:       *derive_key(&*ms, "fwd",       hop_index, epoch, &th),
-        bwd:       *derive_key(&*ms, "bwd",       hop_index, epoch, &th),
-        hdr:       *derive_key(&*ms, "hdr",       hop_index, epoch, &th),
-        replay:    *derive_key(&*ms, "replay",    hop_index, epoch, &th),
+        fwd: *derive_key(&*ms, "fwd", hop_index, epoch, &th),
+        bwd: *derive_key(&*ms, "bwd", hop_index, epoch, &th),
+        hdr: *derive_key(&*ms, "hdr", hop_index, epoch, &th),
+        replay: *derive_key(&*ms, "replay", hop_index, epoch, &th),
         keepalive: *derive_key(&*ms, "keepalive", hop_index, epoch, &th),
-        e2e:       *derive_key(&*ms, "e2e",       hop_index, epoch, &th),
-        pad:       *derive_key(&*ms, "pad",       hop_index, epoch, &th),
-        r#loop:    *derive_key(&*ms, "loop",      hop_index, epoch, &th),
-        ratchet:   *derive_key(&*ms, "ratchet",   hop_index, epoch, &th),
+        e2e: *derive_key(&*ms, "e2e", hop_index, epoch, &th),
+        pad: *derive_key(&*ms, "pad", hop_index, epoch, &th),
+        r#loop: *derive_key(&*ms, "loop", hop_index, epoch, &th),
+        ratchet: *derive_key(&*ms, "ratchet", hop_index, epoch, &th),
     };
 
     let created = CreatedPayload {
-        protocol_version:  create.protocol_version,
-        suite_id:          create.suite_id,
+        protocol_version: create.protocol_version,
+        suite_id: create.suite_id,
         capability_bitmap: caps_granted,
-        relay_x25519_pk:   relay_eph_pk_bytes,
+        relay_x25519_pk: relay_eph_pk_bytes,
         relay_mlkem_ct,
-        auth_tag:          *auth_tag,
+        auth_tag: *auth_tag,
     };
 
     Ok((created, session_keys))
@@ -489,9 +490,8 @@ mod tests {
     }
 
     fn to_array<const N: usize>(v: Vec<u8>) -> [u8; N] {
-        v.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!("expected {} bytes, got {}", N, v.len())
-        })
+        v.try_into()
+            .unwrap_or_else(|v: Vec<u8>| panic!("expected {} bytes, got {}", N, v.len()))
     }
 
     /// Reproduces the relay-side handshake computation from
@@ -522,36 +522,44 @@ mod tests {
 
         // Protocol parameters
         let network_id = hf["network_id"].as_u64().unwrap() as u32;
-        let hop_index  = hf["hop_index"].as_u64().unwrap() as u8;
-        let epoch      = hf["epoch"].as_u64().unwrap() as u16;
+        let hop_index = hf["hop_index"].as_u64().unwrap() as u8;
+        let epoch = hf["epoch"].as_u64().unwrap() as u16;
 
         // Relay identity material (consensus-sourced in production)
-        let relay_fingerprint:      [u8; 32]   = to_array(hex_decode(hf["relay_fingerprint"].as_str().unwrap()));
-        let relay_static_x25519_sk: [u8; 32]   = to_array(hex_decode(hf["relay_static_x25519_sk"].as_str().unwrap()));
-        let relay_static_x25519_pk: [u8; 32]   = to_array(hex_decode(hf["relay_static_x25519_pk"].as_str().unwrap()));
-        let relay_static_mlkem_ek:  [u8; 1184] = to_array(hex_decode(hf["relay_static_mlkem_ek"].as_str().unwrap()));
-        let consensus_hash:         [u8; 32]   = to_array(hex_decode(hf["consensus_hash"].as_str().unwrap()));
+        let relay_fingerprint: [u8; 32] =
+            to_array(hex_decode(hf["relay_fingerprint"].as_str().unwrap()));
+        let relay_static_x25519_sk: [u8; 32] =
+            to_array(hex_decode(hf["relay_static_x25519_sk"].as_str().unwrap()));
+        let relay_static_x25519_pk: [u8; 32] =
+            to_array(hex_decode(hf["relay_static_x25519_pk"].as_str().unwrap()));
+        let relay_static_mlkem_ek: [u8; 1184] =
+            to_array(hex_decode(hf["relay_static_mlkem_ek"].as_str().unwrap()));
+        let consensus_hash: [u8; 32] = to_array(hex_decode(hf["consensus_hash"].as_str().unwrap()));
 
         // CreatePayload from the vector's client ephemeral fields
         let create = CreatePayload {
-            protocol_version:  hf["protocol_version"].as_u64().unwrap() as u16,
-            suite_id:          hf["suite_id"].as_u64().unwrap() as u16,
+            protocol_version: hf["protocol_version"].as_u64().unwrap() as u16,
+            suite_id: hf["suite_id"].as_u64().unwrap() as u16,
             capability_bitmap: hf["caps_requested"].as_u64().unwrap() as u32,
-            client_x25519_pk:  to_array(hex_decode(hf["client_x25519_pk"].as_str().unwrap())),
-            client_mlkem_ek:   to_array(hex_decode(hf["client_mlkem_ek"].as_str().unwrap())),
-            retry_cookie:      [0u8; 16],
+            client_x25519_pk: to_array(hex_decode(hf["client_x25519_pk"].as_str().unwrap())),
+            client_mlkem_ek: to_array(hex_decode(hf["client_mlkem_ek"].as_str().unwrap())),
+            retry_cookie: [0u8; 16],
             next_hop_fingerprint: [0u8; 32],
         };
 
         // Relay ephemeral material from the vector (pre-generated, deterministic)
-        let relay_eph_sk_bytes: [u8; 32]   = to_array(hex_decode(hf["relay_eph_x25519_sk"].as_str().unwrap()));
-        let relay_eph_pk_bytes: [u8; 32]   = to_array(hex_decode(hf["relay_x25519_pk"].as_str().unwrap()));
-        let relay_mlkem_ct:     [u8; 1088] = to_array(hex_decode(hf["relay_mlkem_ct"].as_str().unwrap()));
-        let ss_pq:              [u8; 32]   = to_array(hex_decode(hf["ss_pq"].as_str().unwrap()));
+        let relay_eph_sk_bytes: [u8; 32] =
+            to_array(hex_decode(hf["relay_eph_x25519_sk"].as_str().unwrap()));
+        let relay_eph_pk_bytes: [u8; 32] =
+            to_array(hex_decode(hf["relay_x25519_pk"].as_str().unwrap()));
+        let relay_mlkem_ct: [u8; 1088] =
+            to_array(hex_decode(hf["relay_mlkem_ct"].as_str().unwrap()));
+        let ss_pq: [u8; 32] = to_array(hex_decode(hf["ss_pq"].as_str().unwrap()));
 
         // Expected outputs
-        let expected_auth_tag:       [u8; 32]   = to_array(hex_decode(hf["auth_tag"].as_str().unwrap()));
-        let expected_relay_mlkem_ct: [u8; 1088] = to_array(hex_decode(hf["relay_mlkem_ct"].as_str().unwrap()));
+        let expected_auth_tag: [u8; 32] = to_array(hex_decode(hf["auth_tag"].as_str().unwrap()));
+        let expected_relay_mlkem_ct: [u8; 1088] =
+            to_array(hex_decode(hf["relay_mlkem_ct"].as_str().unwrap()));
 
         let (created, keys) = relay_process_create_inner(
             &create,
@@ -585,7 +593,8 @@ mod tests {
             "caps_granted mismatch"
         );
         assert_eq!(
-            created.auth_tag, expected_auth_tag,
+            created.auth_tag,
+            expected_auth_tag,
             "auth_tag mismatch:\n  got:      {}\n  expected: {}",
             hex::encode(created.auth_tag),
             hex::encode(expected_auth_tag),
@@ -595,10 +604,10 @@ mod tests {
         let skeys = &sk["session_keys"];
         macro_rules! assert_key {
             ($field:ident, $label:expr) => {{
-                let expected: [u8; 32] =
-                    to_array(hex_decode(skeys[$label].as_str().unwrap()));
+                let expected: [u8; 32] = to_array(hex_decode(skeys[$label].as_str().unwrap()));
                 assert_eq!(
-                    keys.$field, expected,
+                    keys.$field,
+                    expected,
                     "session key '{}' mismatch:\n  got:      {}\n  expected: {}",
                     $label,
                     hex::encode(keys.$field),
@@ -607,15 +616,15 @@ mod tests {
             }};
         }
 
-        assert_key!(fwd,       "fwd");
-        assert_key!(bwd,       "bwd");
-        assert_key!(hdr,       "hdr");
-        assert_key!(replay,    "replay");
+        assert_key!(fwd, "fwd");
+        assert_key!(bwd, "bwd");
+        assert_key!(hdr, "hdr");
+        assert_key!(replay, "replay");
         assert_key!(keepalive, "keepalive");
-        assert_key!(e2e,       "e2e");
-        assert_key!(pad,       "pad");
-        assert_key!(r#loop,    "loop");
-        assert_key!(ratchet,   "ratchet");
+        assert_key!(e2e, "e2e");
+        assert_key!(pad, "pad");
+        assert_key!(r#loop, "loop");
+        assert_key!(ratchet, "ratchet");
     }
 
     /// Smoke test for the public relay_process_create entry point.
@@ -642,23 +651,24 @@ mod tests {
 
         // Valid client ML-KEM-768 encapsulation key for successful pq_encapsulate.
         let pq_kp = crate::crypto::pq_generate_keypair();
-        let client_mlkem_ek: [u8; 1184] = pq_kp.ek
+        let client_mlkem_ek: [u8; 1184] = pq_kp
+            .ek
             .try_into()
             .expect("ML-KEM-768 ek must be 1184 bytes");
 
         // relay_static_mlkem_ek is only a TH input, not an encapsulation target;
         // any 1184-byte value is sufficient for this smoke test.
         let relay_static_mlkem_ek = [0u8; 1184];
-        let relay_fingerprint      = [0u8; 32];
-        let consensus_hash         = [0u8; 32];
+        let relay_fingerprint = [0u8; 32];
+        let consensus_hash = [0u8; 32];
 
         let create = CreatePayload {
-            protocol_version:  0x0300,
-            suite_id:          0x0001,
+            protocol_version: 0x0300,
+            suite_id: 0x0001,
             capability_bitmap: 0x0003,
             client_x25519_pk,
             client_mlkem_ek,
-            retry_cookie:      [0u8; 16],
+            retry_cookie: [0u8; 16],
             next_hop_fingerprint: [0u8; 32],
         };
 
@@ -704,12 +714,12 @@ mod tests {
     fn test_relay_rejects_low_order_point() {
         let zero_mlkem = [0u8; 1184];
         let create = CreatePayload {
-            protocol_version:  0x0300,
-            suite_id:          0x0001,
+            protocol_version: 0x0300,
+            suite_id: 0x0001,
             capability_bitmap: 0x0003,
-            client_x25519_pk:  [0u8; 32], // all-zero → low-order point
-            client_mlkem_ek:   zero_mlkem,
-            retry_cookie:      [0u8; 16],
+            client_x25519_pk: [0u8; 32], // all-zero → low-order point
+            client_mlkem_ek: zero_mlkem,
+            retry_cookie: [0u8; 16],
             next_hop_fingerprint: [0u8; 32],
         };
 
@@ -717,18 +727,18 @@ mod tests {
         let ss_pq = [0u8; 32];
         let result = relay_process_create_inner(
             &create,
-            &[0u8; 32],          // relay_static_x25519_sk
-            &[0u8; 32],          // relay_static_x25519_pk
-            &zero_mlkem_param,   // relay_static_mlkem_ek
-            &[0u8; 32],          // relay_fingerprint
-            1,                   // network_id
-            &[0u8; 32],          // consensus_hash
-            0,                   // hop_index
-            0,                   // epoch
-            &[0u8; 32],          // relay_eph_sk_bytes
-            [0u8; 32],           // relay_eph_pk_bytes
-            [0u8; 1088],         // relay_mlkem_ct
-            &ss_pq,              // ss_pq
+            &[0u8; 32],        // relay_static_x25519_sk
+            &[0u8; 32],        // relay_static_x25519_pk
+            &zero_mlkem_param, // relay_static_mlkem_ek
+            &[0u8; 32],        // relay_fingerprint
+            1,                 // network_id
+            &[0u8; 32],        // consensus_hash
+            0,                 // hop_index
+            0,                 // epoch
+            &[0u8; 32],        // relay_eph_sk_bytes
+            [0u8; 32],         // relay_eph_pk_bytes
+            [0u8; 1088],       // relay_mlkem_ct
+            &ss_pq,            // ss_pq
         );
 
         assert!(
@@ -745,8 +755,7 @@ mod tests {
     /// handshake actually interoperate — nothing before this tested that.
     #[test]
     fn test_client_relay_round_trip() {
-        let (relay_static_x25519_pk, relay_static_x25519_sk) =
-            crate::crypto::generate_keypair();
+        let (relay_static_x25519_pk, relay_static_x25519_sk) = crate::crypto::generate_keypair();
         let relay_pq_kp = crate::crypto::pq_generate_keypair();
         let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp
             .ek
@@ -754,14 +763,13 @@ mod tests {
             .try_into()
             .expect("pq_generate_keypair always produces 1184-byte ek");
         let relay_fingerprint = [0x42u8; 32];
-        let consensus_hash    = [0u8; 32];
-        let network_id        = 1u32;
-        let hop_index         = 0u8;
-        let epoch             = 0u16;
+        let consensus_hash = [0u8; 32];
+        let network_id = 1u32;
+        let hop_index = 0u8;
+        let epoch = 0u16;
 
-        let (create, pending) = client_initiate(
-            network_id, 0x0300, 0x0001, 0x0007, hop_index, epoch,
-        );
+        let (create, pending) =
+            client_initiate(network_id, 0x0300, 0x0001, 0x0007, hop_index, epoch);
 
         let (created, relay_keys) = relay_process_create(
             &create,
@@ -786,23 +794,25 @@ mod tests {
         )
         .expect("client_complete must succeed on valid relay response");
 
-        assert_eq!(client_keys.fwd,       relay_keys.fwd,       "fwd mismatch");
-        assert_eq!(client_keys.bwd,       relay_keys.bwd,       "bwd mismatch");
-        assert_eq!(client_keys.hdr,       relay_keys.hdr,       "hdr mismatch");
-        assert_eq!(client_keys.replay,    relay_keys.replay,    "replay mismatch");
-        assert_eq!(client_keys.keepalive, relay_keys.keepalive, "keepalive mismatch");
-        assert_eq!(client_keys.e2e,       relay_keys.e2e,       "e2e mismatch");
-        assert_eq!(client_keys.pad,       relay_keys.pad,       "pad mismatch");
-        assert_eq!(client_keys.r#loop,    relay_keys.r#loop,    "loop mismatch");
-        assert_eq!(client_keys.ratchet,   relay_keys.ratchet,   "ratchet mismatch");
+        assert_eq!(client_keys.fwd, relay_keys.fwd, "fwd mismatch");
+        assert_eq!(client_keys.bwd, relay_keys.bwd, "bwd mismatch");
+        assert_eq!(client_keys.hdr, relay_keys.hdr, "hdr mismatch");
+        assert_eq!(client_keys.replay, relay_keys.replay, "replay mismatch");
+        assert_eq!(
+            client_keys.keepalive, relay_keys.keepalive,
+            "keepalive mismatch"
+        );
+        assert_eq!(client_keys.e2e, relay_keys.e2e, "e2e mismatch");
+        assert_eq!(client_keys.pad, relay_keys.pad, "pad mismatch");
+        assert_eq!(client_keys.r#loop, relay_keys.r#loop, "loop mismatch");
+        assert_eq!(client_keys.ratchet, relay_keys.ratchet, "ratchet mismatch");
     }
 
     /// Negative round-trip: corrupt one byte of auth_tag before client_complete.
     /// Must return Err(AuthTagMismatch) with no panic.
     #[test]
     fn test_client_rejects_bad_auth_tag() {
-        let (relay_static_x25519_pk, relay_static_x25519_sk) =
-            crate::crypto::generate_keypair();
+        let (relay_static_x25519_pk, relay_static_x25519_sk) = crate::crypto::generate_keypair();
         let relay_pq_kp = crate::crypto::pq_generate_keypair();
         let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp
             .ek
@@ -810,7 +820,7 @@ mod tests {
             .try_into()
             .expect("pq_generate_keypair always produces 1184-byte ek");
         let relay_fingerprint = [0x42u8; 32];
-        let consensus_hash    = [0u8; 32];
+        let consensus_hash = [0u8; 32];
 
         let (create, pending) = client_initiate(1, 0x0300, 0x0001, 0x0007, 0, 0);
 

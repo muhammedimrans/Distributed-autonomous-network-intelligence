@@ -205,7 +205,10 @@ impl MeasurementRecord {
             ml_dsa65_pk,
             ed25519_pk,
             &canonical,
-            &DualSignature { ml_dsa65: ml_sig, ed25519: ed_sig },
+            &DualSignature {
+                ml_dsa65: ml_sig,
+                ed25519: ed_sig,
+            },
         )
     }
 }
@@ -235,10 +238,19 @@ impl std::fmt::Display for MeasurementError {
                 write!(f, "measurement targets '{found}', expected '{expected}'")
             }
             Self::WrongPeriod { expected, found } => {
-                write!(f, "measurement period {found} does not match expected period {expected}")
+                write!(
+                    f,
+                    "measurement period {found} does not match expected period {expected}"
+                )
             }
-            Self::Stale { age_secs, max_age_secs } => {
-                write!(f, "measurement is {age_secs}s old, exceeds max age {max_age_secs}s")
+            Self::Stale {
+                age_secs,
+                max_age_secs,
+            } => {
+                write!(
+                    f,
+                    "measurement is {age_secs}s old, exceeds max age {max_age_secs}s"
+                )
             }
             Self::Malformed { detail } => write!(f, "malformed measurement: {detail}"),
             Self::InvalidSignature => write!(f, "measurement signature invalid"),
@@ -246,7 +258,10 @@ impl std::fmt::Display for MeasurementError {
                 write!(f, "measurer '{measurer}' is not an authorized admin DA")
             }
             Self::ImplausibleValue { measured_mbps } => {
-                write!(f, "measured_mbps={measured_mbps} outside DEV_TEST_ONLY plausible bounds")
+                write!(
+                    f,
+                    "measured_mbps={measured_mbps} outside DEV_TEST_ONLY plausible bounds"
+                )
             }
         }
     }
@@ -268,7 +283,10 @@ pub fn validate_measurement(
 ) -> Result<(), MeasurementError> {
     if record.doc_type != "zero-dev-measurement" || record.schema != 1 {
         return Err(MeasurementError::Malformed {
-            detail: format!("unexpected doc_type/schema: {}/{}", record.doc_type, record.schema),
+            detail: format!(
+                "unexpected doc_type/schema: {}/{}",
+                record.doc_type, record.schema
+            ),
         });
     }
     if record.target_fingerprint != expected_fingerprint {
@@ -290,7 +308,9 @@ pub fn validate_measurement(
     if record.measured_mbps < DEV_TEST_ONLY_MIN_PLAUSIBLE_MBPS
         || record.measured_mbps > DEV_TEST_ONLY_MAX_PLAUSIBLE_MBPS
     {
-        return Err(MeasurementError::ImplausibleValue { measured_mbps: record.measured_mbps });
+        return Err(MeasurementError::ImplausibleValue {
+            measured_mbps: record.measured_mbps,
+        });
     }
     if !record.verify_signature(measurer_ml_dsa65_pk, measurer_ed25519_pk) {
         return Err(MeasurementError::InvalidSignature);
@@ -323,7 +343,9 @@ impl std::fmt::Display for ProbeError {
             Self::Timeout => write!(f, "probe timed out"),
             Self::Unreachable { detail } => write!(f, "probe target unreachable: {detail}"),
             Self::ConnectionRefused => write!(f, "probe target refused connection"),
-            Self::InvalidResponse { detail } => write!(f, "probe target sent invalid response: {detail}"),
+            Self::InvalidResponse { detail } => {
+                write!(f, "probe target sent invalid response: {detail}")
+            }
         }
     }
 }
@@ -368,7 +390,9 @@ pub async fn probe_capacity_dev_test_only(
             if e.kind() == std::io::ErrorKind::ConnectionRefused {
                 ProbeError::ConnectionRefused
             } else {
-                ProbeError::Unreachable { detail: e.to_string() }
+                ProbeError::Unreachable {
+                    detail: e.to_string(),
+                }
             }
         })?;
 
@@ -377,7 +401,9 @@ pub async fn probe_capacity_dev_test_only(
         stream
             .write_all(&payload)
             .await
-            .map_err(|e| ProbeError::Unreachable { detail: e.to_string() })?;
+            .map_err(|e| ProbeError::Unreachable {
+                detail: e.to_string(),
+            })?;
 
         let mut received = 0usize;
         let mut buf = vec![0u8; 65536];
@@ -385,7 +411,9 @@ pub async fn probe_capacity_dev_test_only(
             let n = stream
                 .read(&mut buf)
                 .await
-                .map_err(|e| ProbeError::Unreachable { detail: e.to_string() })?;
+                .map_err(|e| ProbeError::Unreachable {
+                    detail: e.to_string(),
+                })?;
             if n == 0 {
                 return Err(ProbeError::InvalidResponse {
                     detail: format!("connection closed after {received}/{payload_bytes} bytes"),
@@ -453,7 +481,13 @@ mod tests {
             .as_secs()
     }
 
-    fn signed_record(fp: &str, period: u64, measurer_index: u8, measured_at: u64, mbps: u64) -> (MeasurementRecord, DevAdminDaIdentity) {
+    fn signed_record(
+        fp: &str,
+        period: u64,
+        measurer_index: u8,
+        measured_at: u64,
+        mbps: u64,
+    ) -> (MeasurementRecord, DevAdminDaIdentity) {
         let identity = DevAdminDaIdentity::dev_fixture(measurer_index);
         let (ml_seed, ed_seed) = dev_admin_da_seeds(measurer_index);
         let record = MeasurementRecord::new_signed(
@@ -484,7 +518,14 @@ mod tests {
     #[test]
     fn test_2_relay_identity_binding() {
         let (record, id) = signed_record("b2:aa", 500, 1, now(), 100);
-        let result = validate_measurement(&record, "b2:aa", 500, now(), &id.ml_dsa65_pk, &id.ed25519_pk);
+        let result = validate_measurement(
+            &record,
+            "b2:aa",
+            500,
+            now(),
+            &id.ml_dsa65_pk,
+            &id.ed25519_pk,
+        );
         assert!(result.is_ok());
     }
 
@@ -509,7 +550,14 @@ mod tests {
     #[test]
     fn test_5_wrong_relay_rejected() {
         let (record, id) = signed_record("b2:aa", 500, 1, now(), 100);
-        let result = validate_measurement(&record, "b2:bb", 500, now(), &id.ml_dsa65_pk, &id.ed25519_pk);
+        let result = validate_measurement(
+            &record,
+            "b2:bb",
+            500,
+            now(),
+            &id.ml_dsa65_pk,
+            &id.ed25519_pk,
+        );
         assert!(matches!(result, Err(MeasurementError::WrongRelay { .. })));
     }
 
@@ -518,8 +566,14 @@ mod tests {
     fn test_6_wrong_da_rejected() {
         let (record, _id) = signed_record("b2:aa", 500, 1, now(), 100);
         let wrong_id = DevAdminDaIdentity::dev_fixture(2);
-        let result =
-            validate_measurement(&record, "b2:aa", 500, now(), &wrong_id.ml_dsa65_pk, &wrong_id.ed25519_pk);
+        let result = validate_measurement(
+            &record,
+            "b2:aa",
+            500,
+            now(),
+            &wrong_id.ml_dsa65_pk,
+            &wrong_id.ed25519_pk,
+        );
         assert!(matches!(result, Err(MeasurementError::InvalidSignature)));
     }
 
@@ -527,7 +581,14 @@ mod tests {
     #[test]
     fn test_7_wrong_period_rejected() {
         let (record, id) = signed_record("b2:aa", 500, 1, now(), 100);
-        let result = validate_measurement(&record, "b2:aa", 501, now(), &id.ml_dsa65_pk, &id.ed25519_pk);
+        let result = validate_measurement(
+            &record,
+            "b2:aa",
+            501,
+            now(),
+            &id.ml_dsa65_pk,
+            &id.ed25519_pk,
+        );
         assert!(matches!(result, Err(MeasurementError::WrongPeriod { .. })));
     }
 
@@ -536,7 +597,14 @@ mod tests {
     fn test_8_stale_measurement_rejected() {
         let old_time = now().saturating_sub(DEV_TEST_ONLY_MEASUREMENT_MAX_AGE_SECS + 100);
         let (record, id) = signed_record("b2:aa", 500, 1, old_time, 100);
-        let result = validate_measurement(&record, "b2:aa", 500, now(), &id.ml_dsa65_pk, &id.ed25519_pk);
+        let result = validate_measurement(
+            &record,
+            "b2:aa",
+            500,
+            now(),
+            &id.ml_dsa65_pk,
+            &id.ed25519_pk,
+        );
         assert!(matches!(result, Err(MeasurementError::Stale { .. })));
     }
 
@@ -545,7 +613,14 @@ mod tests {
     fn test_12_malformed_measurement_rejected() {
         let (mut record, id) = signed_record("b2:aa", 500, 1, now(), 100);
         record.schema = 99; // malformed after the fact (signature now also invalid, but schema check fires first)
-        let result = validate_measurement(&record, "b2:aa", 500, now(), &id.ml_dsa65_pk, &id.ed25519_pk);
+        let result = validate_measurement(
+            &record,
+            "b2:aa",
+            500,
+            now(),
+            &id.ml_dsa65_pk,
+            &id.ed25519_pk,
+        );
         assert!(matches!(result, Err(MeasurementError::Malformed { .. })));
     }
 
@@ -556,7 +631,14 @@ mod tests {
     fn test_13_tampered_measurement_rejected() {
         let (mut record, id) = signed_record("b2:aa", 500, 1, now(), 100);
         record.measured_mbps = 999; // tamper, still "plausible"
-        let result = validate_measurement(&record, "b2:aa", 500, now(), &id.ml_dsa65_pk, &id.ed25519_pk);
+        let result = validate_measurement(
+            &record,
+            "b2:aa",
+            500,
+            now(),
+            &id.ml_dsa65_pk,
+            &id.ed25519_pk,
+        );
         // Tampering changes canonical bytes, so the signature check fails.
         assert!(matches!(result, Err(MeasurementError::InvalidSignature)));
     }
@@ -567,8 +649,18 @@ mod tests {
     fn test_20_implausible_value_rejected() {
         let (record, id) =
             signed_record("b2:aa", 500, 1, now(), DEV_TEST_ONLY_MAX_PLAUSIBLE_MBPS + 1);
-        let result = validate_measurement(&record, "b2:aa", 500, now(), &id.ml_dsa65_pk, &id.ed25519_pk);
-        assert!(matches!(result, Err(MeasurementError::ImplausibleValue { .. })));
+        let result = validate_measurement(
+            &record,
+            "b2:aa",
+            500,
+            now(),
+            &id.ml_dsa65_pk,
+            &id.ed25519_pk,
+        );
+        assert!(matches!(
+            result,
+            Err(MeasurementError::ImplausibleValue { .. })
+        ));
     }
 
     // -----------------------------------------------------------------
@@ -604,7 +696,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
-        let result = probe_capacity_dev_test_only(addr, 50_000_000, Duration::from_millis(300)).await;
+        let result =
+            probe_capacity_dev_test_only(addr, 50_000_000, Duration::from_millis(300)).await;
         assert!(matches!(result, Err(ProbeError::Timeout)));
     }
 

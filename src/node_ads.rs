@@ -643,39 +643,62 @@ pub async fn lookup_descriptor(
     // publish_descriptor stores the descriptor with domain="hs<spk_hex>.zero" so that
     // ZeroDnsRecord::verify() passes (domain must end with ".zero"). The storage key is
     // dht_key_for_domain("hs<spk_hex>.zero"). We must use the same key here.
-    let service_pubkey: [u8; 32] = if domain.len() == 64 && domain.chars().all(|c| c.is_ascii_hexdigit()) {
-        // Caller passed the 64-hex service pubkey directly.
-        let mut k = [0u8; 32];
-        hex::decode_to_slice(domain, &mut k).ok()?;
-        k
-    } else {
-        // Two-step: look up name record to get service pubkey.
-        let name_key = dht_key_for_domain(domain);
-        let records = dht.iterative_find_value(name_key).await;
-        eprintln!("[lookup_descriptor] step1 domain={} name_key={} records={}", domain, hex::encode(&name_key[..4]), records.len());
-        let hs = match records.into_iter().find(|r| r.record_type == ZeroDnsType::HiddenService) {
-            Some(r) => r,
-            None => { eprintln!("[lookup_descriptor] step1 FAILED: no HiddenService record found"); return None; }
+    let service_pubkey: [u8; 32] =
+        if domain.len() == 64 && domain.chars().all(|c| c.is_ascii_hexdigit()) {
+            // Caller passed the 64-hex service pubkey directly.
+            let mut k = [0u8; 32];
+            hex::decode_to_slice(domain, &mut k).ok()?;
+            k
+        } else {
+            // Two-step: look up name record to get service pubkey.
+            let name_key = dht_key_for_domain(domain);
+            let records = dht.iterative_find_value(name_key).await;
+            eprintln!(
+                "[lookup_descriptor] step1 domain={} name_key={} records={}",
+                domain,
+                hex::encode(&name_key[..4]),
+                records.len()
+            );
+            let hs = match records
+                .into_iter()
+                .find(|r| r.record_type == ZeroDnsType::HiddenService)
+            {
+                Some(r) => r,
+                None => {
+                    eprintln!("[lookup_descriptor] step1 FAILED: no HiddenService record found");
+                    return None;
+                }
+            };
+            let mut spk = [0u8; 32];
+            if hex::decode_to_slice(&hs.value, &mut spk).is_err() {
+                eprintln!("[lookup_descriptor] step1 FAILED: bad hex in name record value");
+                return None;
+            }
+            eprintln!(
+                "[lookup_descriptor] step1 OK: spk={}",
+                hex::encode(&spk[..4])
+            );
+            spk
         };
-        let mut spk = [0u8; 32];
-        if hex::decode_to_slice(&hs.value, &mut spk).is_err() {
-            eprintln!("[lookup_descriptor] step1 FAILED: bad hex in name record value");
-            return None;
-        }
-        eprintln!("[lookup_descriptor] step1 OK: spk={}", hex::encode(&spk[..4]));
-        spk
-    };
     let desc_domain = format!("hs{}.zero", hex::encode(&service_pubkey));
     let desc_lookup_key = dht_key_for_domain(&desc_domain);
-    eprintln!("[lookup_descriptor] step2 desc_domain={} key={}", &desc_domain[..12], hex::encode(&desc_lookup_key[..4]));
+    eprintln!(
+        "[lookup_descriptor] step2 desc_domain={} key={}",
+        &desc_domain[..12],
+        hex::encode(&desc_lookup_key[..4])
+    );
     let records = dht.iterative_find_value(desc_lookup_key).await;
     eprintln!("[lookup_descriptor] step2 records={}", records.len());
     let rec = match records
         .into_iter()
         .filter(|r| r.record_type == ZeroDnsType::HiddenService)
-        .max_by_key(|r| r.version) {
+        .max_by_key(|r| r.version)
+    {
         Some(r) => r,
-        None => { eprintln!("[lookup_descriptor] step2 FAILED: no descriptor record"); return None; }
+        None => {
+            eprintln!("[lookup_descriptor] step2 FAILED: no descriptor record");
+            return None;
+        }
     };
     let raw = hex::decode(&rec.value).ok()?;
     let desc = HiddenServiceDescriptor::from_bytes(&raw)?;

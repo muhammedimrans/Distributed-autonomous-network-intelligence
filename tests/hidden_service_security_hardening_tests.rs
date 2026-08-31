@@ -132,7 +132,15 @@ fn prometheus_output_after_hs_intro_register_carries_no_prohibited_label() {
         out.contains("zp_hs_intro_registrations_total"),
         "the new counter must be exposed on the metrics endpoint"
     );
-    for forbidden in ["peer", "circuit", "cid", "destination", "addr", "upstream", "pubkey"] {
+    for forbidden in [
+        "peer",
+        "circuit",
+        "cid",
+        "destination",
+        "addr",
+        "upstream",
+        "pubkey",
+    ] {
         assert!(
             !out.contains(forbidden),
             "prohibited label `{}` present in metrics output",
@@ -165,7 +173,10 @@ fn relay_cell_wire_format_carries_no_sequence_or_nonce_field() {
     // A struct-literal construction with only these two fields is exhaustive —
     // if a sequence/nonce field existed on RelayCell, this would fail to
     // compile without listing it.
-    let RelayCell { circuit_id: _, blob: _ } = cell;
+    let RelayCell {
+        circuit_id: _,
+        blob: _,
+    } = cell;
 }
 
 #[test]
@@ -179,7 +190,11 @@ fn circuit_ref_and_rendezvous_entry_carry_no_sequence_field() {
         circuit_id: 42,
         circuit_key: [7u8; 32],
     };
-    let CircuitRef { addr: _, circuit_id: _, circuit_key: _ } = cr;
+    let CircuitRef {
+        addr: _,
+        circuit_id: _,
+        circuit_key: _,
+    } = cr;
 }
 
 #[test]
@@ -207,9 +222,16 @@ fn rendezvous_establish_then_join_is_single_use_protected_and_unaffected_by_part
         circuit_key: [3u8; 32],
     };
 
-    table.establish(cookie, client.clone()).expect("first establish must succeed");
-    let joined_client = table.join(&cookie, service_first).expect("first join must succeed");
-    assert_eq!(joined_client, client, "join must return the original client circuit ref");
+    table
+        .establish(cookie, client.clone())
+        .expect("first establish must succeed");
+    let joined_client = table
+        .join(&cookie, service_first)
+        .expect("first join must succeed");
+    assert_eq!(
+        joined_client, client,
+        "join must return the original client circuit ref"
+    );
 
     let second = table.join(&cookie, service_replay);
     assert!(
@@ -230,9 +252,12 @@ fn splice_forward_logic_in_hs_relay_is_present_and_unaffected_by_the_intro_regis
     // coverage this block's behavior actually needs.
     let src = read_src("src/hs_relay.rs");
     let marker = "Spliced rendezvous circuit forwarding";
-    let start = src
-        .find(marker)
-        .unwrap_or_else(|| panic!("splice-forwarding comment `{}` must still be present", marker));
+    let start = src.find(marker).unwrap_or_else(|| {
+        panic!(
+            "splice-forwarding comment `{}` must still be present",
+            marker
+        )
+    });
     let tail = &src[start..];
     let end = tail
         .find("Exit node")

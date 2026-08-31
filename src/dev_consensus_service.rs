@@ -90,7 +90,11 @@ pub fn build_signed_document(
         let desc = match crate::descriptor::RelayDescriptor::from_json(&raw) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("[dev-consensus] skipping {}: parse error: {}", path.display(), e);
+                eprintln!(
+                    "[dev-consensus] skipping {}: parse error: {}",
+                    path.display(),
+                    e
+                );
                 continue;
             }
         };
@@ -185,9 +189,19 @@ async fn handle_conn(mut conn: tokio::net::TcpStream, body: std::sync::Arc<Vec<u
 /// forever on the accept loop.
 pub async fn start(
     config: DevConsensusServiceConfig,
-) -> Result<(std::net::SocketAddr, ConsensusDocument, tokio::task::JoinHandle<()>), DevConsensusServiceError>
-{
-    if std::env::var(crate::dirauth::DEV_DIRAUTH_ENV).ok().as_deref() != Some("1") {
+) -> Result<
+    (
+        std::net::SocketAddr,
+        ConsensusDocument,
+        tokio::task::JoinHandle<()>,
+    ),
+    DevConsensusServiceError,
+> {
+    if std::env::var(crate::dirauth::DEV_DIRAUTH_ENV)
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
         return Err(DevConsensusServiceError::DevDirauthNotEnabled);
     }
     eprintln!(

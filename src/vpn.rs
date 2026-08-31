@@ -461,8 +461,11 @@ mod f033_fetch_path_tests {
             }
         });
 
-        let result =
-            fetch_path(&format!("http://127.0.0.1:{port}"), PrivacyLevel::L2MultiHop).await;
+        let result = fetch_path(
+            &format!("http://127.0.0.1:{port}"),
+            PrivacyLevel::L2MultiHop,
+        )
+        .await;
 
         let Err(e) = result else {
             panic!(
@@ -507,11 +510,12 @@ mod f033_fetch_path_tests {
         // fresh-and-empty). This asserts the one honest thing testable
         // here: the classifier already treats Equivocation as
         // verification-class.
-        let e = directory::DirectoryFetchError::Equivocation(crate::dirauth::EquivocationDetected {
-            period: 1,
-            hashes: vec![[0u8; 32], [1u8; 32]],
-            sources: vec!["a".into(), "b".into()],
-        });
+        let e =
+            directory::DirectoryFetchError::Equivocation(crate::dirauth::EquivocationDetected {
+                period: 1,
+                hashes: vec![[0u8; 32], [1u8; 32]],
+                sources: vec!["a".into(), "b".into()],
+            });
         assert!(e.is_verification_failure());
     }
 }

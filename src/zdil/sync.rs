@@ -29,9 +29,7 @@ use crate::dirauth::trust::{TrustedAuthoritySet, MAX_PERIOD_JUMP};
 use crate::dirauth::verify::{verify_consensus_raw, ConsensusVerifyError};
 use crate::zdil::aggregation::{AggregationError, KnowledgeMerkleTree};
 use crate::zdil::memory::MultiTierMemoryStore;
-use crate::zdil::types::{
-    MerkleKnowledgeState, ValidationError, ZDIL_PROTOCOL_VERSION,
-};
+use crate::zdil::types::{MerkleKnowledgeState, ValidationError, ZDIL_PROTOCOL_VERSION};
 
 /// Maximum allowable size for raw JSON Merkle Knowledge State snapshot (512 KiB).
 pub const MAX_KNOWLEDGE_SNAPSHOT_BYTES: usize = 512 * 1024;
@@ -51,11 +49,21 @@ pub enum KnowledgeSyncError {
     /// Schema, parameter bounds, or range validation failure.
     Validation(ValidationError),
     /// Snapshot epoch does not match the consensus document period.
-    EpochConsensusMismatch { snapshot_epoch: u64, consensus_period: u64 },
+    EpochConsensusMismatch {
+        snapshot_epoch: u64,
+        consensus_period: u64,
+    },
     /// Stale snapshot epoch rejected (attempted period rollback).
-    EpochRollback { snapshot_epoch: u64, active_epoch: u64 },
+    EpochRollback {
+        snapshot_epoch: u64,
+        active_epoch: u64,
+    },
     /// Unexpected future epoch jump exceeding allowable maximum.
-    EpochJump { snapshot_epoch: u64, active_epoch: u64, max_jump: u64 },
+    EpochJump {
+        snapshot_epoch: u64,
+        active_epoch: u64,
+        max_jump: u64,
+    },
     /// Computed Merkle root does not match consensus `merkle_knowledge_root`.
     MerkleRootMismatch { expected: String, computed: String },
     /// Canonical RFC 8785 serialization failure during Merkle verification.
@@ -98,26 +106,42 @@ impl fmt::Display for KnowledgeSyncError {
         match self {
             Self::ConsensusVerification(e) => write!(f, "consensus verification failed: {e}"),
             Self::MissingMerkleRootInConsensus => {
-                write!(f, "verified consensus document does not contain a merkle_knowledge_root")
+                write!(
+                    f,
+                    "verified consensus document does not contain a merkle_knowledge_root"
+                )
             }
             Self::SnapshotTooLarge { size, limit } => {
-                write!(f, "snapshot payload too large: {size} bytes > {limit} byte limit")
+                write!(
+                    f,
+                    "snapshot payload too large: {size} bytes > {limit} byte limit"
+                )
             }
             Self::SnapshotParse(s) => write!(f, "failed to parse knowledge snapshot: {s}"),
             Self::Validation(e) => write!(f, "knowledge snapshot validation error: {e}"),
-            Self::EpochConsensusMismatch { snapshot_epoch, consensus_period } => {
+            Self::EpochConsensusMismatch {
+                snapshot_epoch,
+                consensus_period,
+            } => {
                 write!(
                     f,
                     "snapshot epoch {snapshot_epoch} does not match consensus period {consensus_period}"
                 )
             }
-            Self::EpochRollback { snapshot_epoch, active_epoch } => {
+            Self::EpochRollback {
+                snapshot_epoch,
+                active_epoch,
+            } => {
                 write!(
                     f,
                     "snapshot epoch {snapshot_epoch} is older than active epoch {active_epoch}"
                 )
             }
-            Self::EpochJump { snapshot_epoch, active_epoch, max_jump } => {
+            Self::EpochJump {
+                snapshot_epoch,
+                active_epoch,
+                max_jump,
+            } => {
                 write!(
                     f,
                     "snapshot epoch jump too large: from {active_epoch} to {snapshot_epoch} (max {max_jump})"
@@ -143,15 +167,9 @@ impl std::error::Error for KnowledgeSyncError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KnowledgeSyncOutcome {
     /// Newly validated knowledge state was atomically committed to Tier 2 memory.
-    Updated {
-        epoch: u64,
-        merkle_root: String,
-    },
+    Updated { epoch: u64, merkle_root: String },
     /// Snapshot is identical to the currently active verified epoch (idempotent no-op).
-    Unchanged {
-        epoch: u64,
-        merkle_root: String,
-    },
+    Unchanged { epoch: u64, merkle_root: String },
 }
 
 // ── Knowledge Snapshot Verifier (Pure Verification Engine) ──────────────────

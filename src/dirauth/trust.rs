@@ -146,10 +146,7 @@ impl TrustedAuthoritySet {
                 revoked: false,
             });
         }
-        Self {
-            authorities,
-            k: 3,
-        }
+        Self { authorities, k: 3 }
     }
 
     pub fn as_map(&self) -> BTreeMap<String, &TrustedAuthority> {

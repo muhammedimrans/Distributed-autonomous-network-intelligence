@@ -53,7 +53,8 @@ pub(crate) struct CircuitCore {
     stun_external: Option<std::net::SocketAddr>,
     /// Rolling window of recent exit-hop k_reply values for MSG_SPHINX_REPLY
     /// MAC verification. Capacity 256 — covers the maximum in-flight depth.
-    sphinx_reply_keys: Arc<std::sync::Mutex<std::collections::VecDeque<zeroize::Zeroizing<[u8; 32]>>>>,
+    sphinx_reply_keys:
+        Arc<std::sync::Mutex<std::collections::VecDeque<zeroize::Zeroizing<[u8; 32]>>>>,
     /// Per-hop cert-verification result: true if 0x31 succeeded, false for 0x30 fallback.
     cert_verified_hops: Vec<bool>,
     /// Runtime-5: client-side replay window for the V3 backward (exit→client)
@@ -300,7 +301,8 @@ struct DaemonState {
     /// `spawn_health_monitor`'s rebuild callback can reach it without
     /// threading a new parameter through every `VpnState` match arm.
     #[cfg(feature = "payments_bprime")]
-    pub(crate) bprime: std::sync::Arc<tokio::sync::Mutex<Option<crate::bprime_bridge::ClientBridge>>>,
+    pub(crate) bprime:
+        std::sync::Arc<tokio::sync::Mutex<Option<crate::bprime_bridge::ClientBridge>>>,
 }
 
 impl DaemonState {
@@ -606,10 +608,8 @@ fn spawn_health_monitor(
                     if circ.is_v3_ready() {
                         match circ.v3_sessions() {
                             Some(v3_sess) => {
-                                let icmp_pkt = crate::ip_pkt::build_icmp_echo_request(
-                                    idx as u16,
-                                    seq as u16,
-                                );
+                                let icmp_pkt =
+                                    crate::ip_pkt::build_icmp_echo_request(idx as u16, seq as u16);
                                 let v3_seq = circ
                                     .v3_sequence
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -758,7 +758,9 @@ fn spawn_health_monitor(
                             // above already uses.
                             match node_list {
                                 Some(nodes) => match crate::directory::select_path_require_v3(
-                                    &nodes, level, Some(&r),
+                                    &nodes,
+                                    level,
+                                    Some(&r),
                                 ) {
                                     Ok(p) => p,
                                     Err(e) => {
@@ -837,7 +839,9 @@ fn spawn_health_monitor(
                             // rebuild never double-counts `R`.
                             #[cfg(feature = "payments_bprime")]
                             if let Some(guard_hop) = new_core.path.hops.first() {
-                                if let Some(guard_id) = crate::bprime_bridge::guard_id_from_hop(guard_hop) {
+                                if let Some(guard_id) =
+                                    crate::bprime_bridge::guard_id_from_hop(guard_hop)
+                                {
                                     let s = state.lock().await;
                                     let bprime = s.bprime.clone();
                                     drop(s);
@@ -874,21 +878,37 @@ fn spawn_health_monitor(
                 let due = {
                     let mut g = bprime.lock().await;
                     g.as_mut()
-                        .map(|b| b.retry_due_closes(std::time::Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS)))
+                        .map(|b| {
+                            b.retry_due_closes(std::time::Duration::from_secs(
+                                HEALTH_CHECK_INTERVAL_SECS,
+                            ))
+                        })
                         .unwrap_or_default()
                 };
                 if !due.is_empty() {
                     let c = core.read().await;
                     for (retry_cid, cells) in due {
-                        if let Some(circ) = c.circuits.iter().find(|circ| circ.is_v3_ready() && circ.v3_cid == retry_cid) {
+                        if let Some(circ) = c
+                            .circuits
+                            .iter()
+                            .find(|circ| circ.is_v3_ready() && circ.v3_cid == retry_cid)
+                        {
                             if let Some(v3_sess) = circ.v3_sessions() {
                                 let first_addr = circ.path.hops[0].address;
                                 for raw in cells {
                                     if let Ok(mut cc) = crate::wire_cell::WireCell::parse(&raw) {
                                         cc.routing.cid = retry_cid;
-                                        cc.routing.sequence = circ.v3_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        cc.transport.header_mac = crate::wire_cell::compute_header_mac(&v3_sess[0].hdr, &cc.transport, &cc.routing);
-                                        let _ = circ.socket.send_to(&cc.serialize(), first_addr).await;
+                                        cc.routing.sequence = circ
+                                            .v3_sequence
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        cc.transport.header_mac =
+                                            crate::wire_cell::compute_header_mac(
+                                                &v3_sess[0].hdr,
+                                                &cc.transport,
+                                                &cc.routing,
+                                            );
+                                        let _ =
+                                            circ.socket.send_to(&cc.serialize(), first_addr).await;
                                     }
                                 }
                             }
@@ -917,10 +937,7 @@ fn spawn_health_monitor(
                         // distinguishable in the log from every other failure
                         // reason, it does not add recovery for either.
                         if is_verification_rejection_stopgap(&e) {
-                            eprintln!(
-                                "[health] Auto-reconnect refused — {} — not retrying",
-                                e
-                            );
+                            eprintln!("[health] Auto-reconnect refused — {} — not retrying", e);
                         } else {
                             eprintln!("[health] Auto-reconnect failed: {} — not retrying", e);
                         }
@@ -1232,19 +1249,29 @@ async fn handle_command(
             };
             {
                 let t = std::time::Instant::now();
-                eprintln!("[TIMING] +{}ms disconnect_vpn start (was_connected={})",
-                    t_connect_cmd.elapsed().as_millis(), was_connected);
+                eprintln!(
+                    "[TIMING] +{}ms disconnect_vpn start (was_connected={})",
+                    t_connect_cmd.elapsed().as_millis(),
+                    was_connected
+                );
                 disconnect_vpn(state, false).await;
-                eprintln!("[TIMING] +{}ms disconnect_vpn finish ({}ms)",
-                    t_connect_cmd.elapsed().as_millis(), t.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING] +{}ms disconnect_vpn finish ({}ms)",
+                    t_connect_cmd.elapsed().as_millis(),
+                    t.elapsed().as_millis()
+                );
             }
             // Only drain if a real connection was torn down; cold connects skip this.
             if was_connected {
-                eprintln!("[TIMING] +{}ms drain sleep 500ms start",
-                    t_connect_cmd.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING] +{}ms drain sleep 500ms start",
+                    t_connect_cmd.elapsed().as_millis()
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                eprintln!("[TIMING] +{}ms drain sleep finish",
-                    t_connect_cmd.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING] +{}ms drain sleep finish",
+                    t_connect_cmd.elapsed().as_millis()
+                );
             }
 
             {
@@ -1253,18 +1280,25 @@ async fn handle_command(
             }
             write_status(state).await;
 
-            eprintln!("[TIMING] +{}ms start_vpn begin",
-                t_connect_cmd.elapsed().as_millis());
+            eprintln!(
+                "[TIMING] +{}ms start_vpn begin",
+                t_connect_cmd.elapsed().as_millis()
+            );
             match start_vpn(level, state, dir_url).await {
                 Ok(()) => {
-                    eprintln!("[TIMING] +{}ms Connected total",
-                        t_connect_cmd.elapsed().as_millis());
+                    eprintln!(
+                        "[TIMING] +{}ms Connected total",
+                        t_connect_cmd.elapsed().as_millis()
+                    );
                     let s = state.lock().await;
                     DaemonResponse::ok(s.to_status())
                 }
                 Err(e) => {
-                    eprintln!("[TIMING] +{}ms start_vpn FAILED: {}",
-                        t_connect_cmd.elapsed().as_millis(), e);
+                    eprintln!(
+                        "[TIMING] +{}ms start_vpn FAILED: {}",
+                        t_connect_cmd.elapsed().as_millis(),
+                        e
+                    );
                     let mut s = state.lock().await;
                     s.vpn = VpnState::Error(e.clone());
                     DaemonResponse::err(&e)
@@ -1276,7 +1310,10 @@ async fn handle_command(
             let t_disc_cmd = std::time::Instant::now();
             eprintln!("[TIMING] +0ms Disconnect command received");
             disconnect_vpn(state, true).await;
-            eprintln!("[TIMING] +{}ms Disconnect complete", t_disc_cmd.elapsed().as_millis());
+            eprintln!(
+                "[TIMING] +{}ms Disconnect complete",
+                t_disc_cmd.elapsed().as_millis()
+            );
             let s = state.lock().await;
             DaemonResponse::ok(s.to_status())
         }
@@ -1438,8 +1475,7 @@ async fn handle_command(
             // R11: services no longer act as their own intro point.
             // Fall back to seed node config if DHT returns empty (e.g., DHT
             // socket responses blocked by VPS firewall on random UDP ports).
-            let ip_relay_nodes =
-                crate::node_ads::discover_nodes_with_fallback(&dht, "exit").await;
+            let ip_relay_nodes = crate::node_ads::discover_nodes_with_fallback(&dht, "exit").await;
             let ip_relay = ip_relay_nodes.first().ok_or(()).map_err(|_| {
                 // Also try guards as intro point relays (any node can host the IP role).
                 "[service] no relay nodes available for introduction point — cannot start HS"
@@ -1818,15 +1854,27 @@ async fn start_vpn(
     let mut acct = crate::accounting::AccountingStore::load("client");
 
     // Create TUN
-    eprintln!("[TIMING][vpn] +{}ms create_tun start", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms create_tun start",
+        t_vpn.elapsed().as_millis()
+    );
     let tun = tun::create_tun(CLIENT_TUN_IP, "zp0")
         .await
         .map_err(|e| format!("TUN failed: {}", e))?;
-    eprintln!("[TIMING][vpn] +{}ms create_tun finish", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms create_tun finish",
+        t_vpn.elapsed().as_millis()
+    );
 
-    eprintln!("[TIMING][vpn] +{}ms add_route start", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms add_route start",
+        t_vpn.elapsed().as_millis()
+    );
     tun::add_route(&tun.interface_name);
-    eprintln!("[TIMING][vpn] +{}ms add_route finish", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms add_route finish",
+        t_vpn.elapsed().as_millis()
+    );
     let interface = tun.interface_name.clone();
 
     // ── DHT peer discovery + NodeList (shared across all circuits) ─────────────
@@ -1854,21 +1902,32 @@ async fn start_vpn(
     // don't need peer discovery. Avoids 200ms initial sleep + bootstrap latency.
     let dir_metrics = std::sync::Arc::new(crate::bootstrap::DirectoryMetrics::new());
     let mut dht_found = 0usize;
-    eprintln!("[TIMING][vpn] +{}ms DHT bootstrap start (L{})", t_vpn.elapsed().as_millis(), level_u8);
+    eprintln!(
+        "[TIMING][vpn] +{}ms DHT bootstrap start (L{})",
+        t_vpn.elapsed().as_millis(),
+        level_u8
+    );
     if level_u8 >= 3 {
-        eprintln!("[TIMING][vpn] +{}ms DHT pre-sleep 200ms", t_vpn.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][vpn] +{}ms DHT pre-sleep 200ms",
+            t_vpn.elapsed().as_millis()
+        );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let t_boot = std::time::Instant::now();
         let br = crate::bootstrap::bootstrap_network(&dht_client, &zero_cfg, &dir_metrics).await;
         dht_found = br.peer_count;
         eprintln!(
             "[TIMING][vpn] +{}ms DHT bootstrap finish {}ms peers={} via {}",
-            t_vpn.elapsed().as_millis(), t_boot.elapsed().as_millis(), dht_found, br.source
+            t_vpn.elapsed().as_millis(),
+            t_boot.elapsed().as_millis(),
+            dht_found,
+            br.source
         );
     } else {
         eprintln!(
             "[TIMING][vpn] +{}ms DHT: skipping bootstrap for L{} (seed nodes used directly)",
-            t_vpn.elapsed().as_millis(), level_u8
+            t_vpn.elapsed().as_millis(),
+            level_u8
         );
     }
     // Store DHT reference in state for DNS IPC commands
@@ -1940,9 +1999,7 @@ async fn start_vpn(
                     // silently". Must not fall through to circuit_nodes =
                     // vec![], which cascades into a silent seed-node
                     // fallback a few lines below.
-                    return Err(format!(
-                        "network identity could not be verified: {e}"
-                    ));
+                    return Err(format!("network identity could not be verified: {e}"));
                 }
                 Err(_) => vec![],
             }
@@ -1999,11 +2056,18 @@ async fn start_vpn(
                     .unwrap_or(false)
             })
             .collect();
-        let min_for_level = if level_u8 >= 3 { 4 } else if level_u8 >= 2 { 3 } else { 1 };
+        let min_for_level = if level_u8 >= 3 {
+            4
+        } else if level_u8 >= 2 {
+            3
+        } else {
+            1
+        };
         if filtered.len() < min_for_level {
             eprintln!(
                 "[daemon] Only {} routable nodes after filter (need {}) — using hardcoded seeds",
-                filtered.len(), min_for_level
+                filtered.len(),
+                min_for_level
             );
             crate::config::ZeroConfig::seed_nodes()
         } else {
@@ -2092,11 +2156,9 @@ async fn start_vpn(
             .cloned()
             .collect();
         let excluded_guards = crate::guard::load_excluded();
-        let pinned_guard = crate::guard::load_or_construct_set(
-            &guard_candidates,
-            &excluded_guards.fingerprints,
-        )
-        .await;
+        let pinned_guard =
+            crate::guard::load_or_construct_set(&guard_candidates, &excluded_guards.fingerprints)
+                .await;
         if let Some(mut guard_hop) = pinned_guard {
             // Defensive: if the pinned guard has an empty public_key (e.g. stale
             // guard.json from an older format), patch it from the live directory
@@ -2154,7 +2216,11 @@ async fn start_vpn(
     let tls_in_rx = Arc::new(tokio::sync::Mutex::new(tls_in_rx));
 
     // Build all circuits in parallel for fast startup
-    eprintln!("[TIMING][vpn] +{}ms circuit build start n={}", t_vpn.elapsed().as_millis(), n_circuits);
+    eprintln!(
+        "[TIMING][vpn] +{}ms circuit build start n={}",
+        t_vpn.elapsed().as_millis(),
+        n_circuits
+    );
     {
         let mut all_paths = vec![path.clone()];
         if n_circuits > 1 {
@@ -2162,7 +2228,9 @@ async fn start_vpn(
                 // BETA-1: all multipath circuits use reputation weighting, not None.
                 let extra = if zero_cfg.require_v3 {
                     crate::directory::select_path_require_v3(&node_list, level_u8, Some(&rep))
-                        .map_err(|e| format!("require_v3: no eligible V3 path for a multipath circuit: {e}"))?
+                        .map_err(|e| {
+                            format!("require_v3: no eligible V3 path for a multipath circuit: {e}")
+                        })?
                 } else {
                     crate::directory::select_path(&node_list, level_u8, true, Some(&rep))
                         .unwrap_or_else(|| crate::vpn::localhost_fallback(level))
@@ -2290,7 +2358,10 @@ async fn start_vpn(
             n_circuits
         );
     }
-    eprintln!("[TIMING][vpn] +{}ms all circuits done", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms all circuits done",
+        t_vpn.elapsed().as_millis()
+    );
     rep.save();
     acct.update_uptime();
     acct.refresh_earnings();
@@ -2300,7 +2371,10 @@ async fn start_vpn(
     // Must happen before routes go in so no plaintext DNS can leak even during
     // the brief window between route install and VPN-adapter DNS being set.
     // Uses -ServerAddresses '127.0.0.1' so DHCP cannot restore originals.
-    eprintln!("[TIMING][vpn] +{}ms DNS snapshot+redirect start", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms DNS snapshot+redirect start",
+        t_vpn.elapsed().as_millis()
+    );
     #[cfg(target_os = "windows")]
     let dns_snapshot = crate::tun::snapshot_and_redirect_physical_dns().unwrap_or_else(|e| {
         eprintln!("[dns] WARNING: DNS snapshot/redirect failed: {}", e);
@@ -2308,15 +2382,24 @@ async fn start_vpn(
     });
     #[cfg(not(target_os = "windows"))]
     let dns_snapshot = std::collections::HashMap::<String, Vec<String>>::new();
-    eprintln!("[TIMING][vpn] +{}ms DNS snapshot+redirect finish", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms DNS snapshot+redirect finish",
+        t_vpn.elapsed().as_millis()
+    );
 
     // Point the VPN adapter DNS at the local DoH proxy now that the proxy
     // tasks are about to start (started later in this function) and before
     // routes go in.  Setting it before routes is safe because no traffic
     // traverses the TUN adapter until the /1 split routes are installed.
-    eprintln!("[TIMING][vpn] +{}ms set_adapter_dns start", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms set_adapter_dns start",
+        t_vpn.elapsed().as_millis()
+    );
     crate::tun::set_adapter_dns(&interface);
-    eprintln!("[TIMING][vpn] +{}ms set_adapter_dns finish", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms set_adapter_dns finish",
+        t_vpn.elapsed().as_millis()
+    );
 
     // ── Fix 1: Install split-default routes with interface pinning + verify ──
     // Bypass routes must cover ALL circuit hop IPs — not just the 4 hardcoded
@@ -2360,19 +2443,34 @@ async fn start_vpn(
             node_ips
         );
 
-        eprintln!("[TIMING][vpn] +{}ms add_full_tunnel_routes start", t_vpn.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][vpn] +{}ms add_full_tunnel_routes start",
+            t_vpn.elapsed().as_millis()
+        );
         #[cfg(target_os = "windows")]
         let _route_result = match tun::add_full_tunnel_routes(&tun.interface_name, &node_ips) {
             Ok(idx) => {
-                eprintln!("[TIMING][vpn] +{}ms add_full_tunnel_routes finish", t_vpn.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][vpn] +{}ms add_full_tunnel_routes finish",
+                    t_vpn.elapsed().as_millis()
+                );
                 println!("[daemon] Full tunnel routing enabled — all traffic through VPN");
-                eprintln!("[TIMING][vpn] +{}ms enable_kill_switch start", t_vpn.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][vpn] +{}ms enable_kill_switch start",
+                    t_vpn.elapsed().as_millis()
+                );
                 tun::enable_kill_switch(&tun.interface_name, &node_ips);
-                eprintln!("[TIMING][vpn] +{}ms enable_kill_switch finish", t_vpn.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][vpn] +{}ms enable_kill_switch finish",
+                    t_vpn.elapsed().as_millis()
+                );
                 idx
             }
             Err(e) => {
-                eprintln!("[TIMING][vpn] +{}ms add_full_tunnel_routes FAILED", t_vpn.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][vpn] +{}ms add_full_tunnel_routes FAILED",
+                    t_vpn.elapsed().as_millis()
+                );
                 eprintln!("[daemon] {}", e);
                 #[cfg(target_os = "windows")]
                 {
@@ -2385,7 +2483,10 @@ async fn start_vpn(
         };
         #[cfg(not(target_os = "windows"))]
         tun::add_full_tunnel_routes(&tun.interface_name, &node_ips);
-        eprintln!("[TIMING][vpn] +{}ms routes+killswitch done", t_vpn.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][vpn] +{}ms routes+killswitch done",
+            t_vpn.elapsed().as_millis()
+        );
         0u32
     };
 
@@ -2553,14 +2654,15 @@ async fn start_vpn(
             // ADR-0027 CLOSE stream a real cid before any wire traffic
             // — `establish`/`establish_in` run before that pairing would
             // otherwise be available.
-            let guard_cids: Vec<(crate::payments_bprime::guard_binding::GuardId, [u8; 8])> = circuit_cores
-                .iter()
-                .filter_map(|c| {
-                    let hop = c.path.hops.first()?;
-                    let guard_id = crate::bprime_bridge::guard_id_from_hop(hop)?;
-                    Some((guard_id, c.v3_cid))
-                })
-                .collect();
+            let guard_cids: Vec<(crate::payments_bprime::guard_binding::GuardId, [u8; 8])> =
+                circuit_cores
+                    .iter()
+                    .filter_map(|c| {
+                        let hop = c.path.hops.first()?;
+                        let guard_id = crate::bprime_bridge::guard_id_from_hop(hop)?;
+                        Some((guard_id, c.v3_cid))
+                    })
+                    .collect();
             let guards: Vec<crate::payments_bprime::guard_binding::GuardId> =
                 guard_cids.iter().map(|(g, _)| g.clone()).collect();
             // Prototype-only client credential — see `bprime_bridge.rs`'s
@@ -2573,7 +2675,12 @@ async fn start_vpn(
             let credential = crate::payments_bprime::guard_binding::ClientCredentialId(
                 crate::payments_bprime::identity::DualKeyPair::generate_dev_test_only().public,
             );
-            let mut bridge = crate::bprime_bridge::ClientBridge::establish(&bprime_config, credential, level, &guards);
+            let mut bridge = crate::bprime_bridge::ClientBridge::establish(
+                &bprime_config,
+                credential,
+                level,
+                &guards,
+            );
             if let Some(b) = bridge.as_mut() {
                 for (guard_id, cid) in &guard_cids {
                     b.set_stream_cid(guard_id, *cid);
@@ -2730,10 +2837,10 @@ async fn start_vpn(
         let ct = cancel.clone();
         let mut capture_rx = sphinx_pkt_rx;
         let outbound_level = level; // capture level for Sphinx decision
-        // B′ forward-cell observation (below) needs `state` inside this
-        // `'static` task; `state` itself is only `&Arc<...>` in this
-        // function, so an owned clone of the Arc is captured here, same as
-        // `core`/`bs`/`ct` just above.
+                                    // B′ forward-cell observation (below) needs `state` inside this
+                                    // `'static` task; `state` itself is only `&Arc<...>` in this
+                                    // function, so an owned clone of the Arc is captured here, same as
+                                    // `core`/`bs`/`ct` just above.
         #[cfg(feature = "payments_bprime")]
         let state = state.clone();
 
@@ -3011,10 +3118,9 @@ async fn start_vpn(
                         let tw_clone = tw.clone();
                         tokio::spawn(async move {
                             let mut w = tw_clone.lock().await;
-                            let _ = crate::tls_transport::send_cell_to_write_half(
-                                &mut *w, &data_clone,
-                            )
-                            .await;
+                            let _ =
+                                crate::tls_transport::send_cell_to_write_half(&mut *w, &data_clone)
+                                    .await;
                         });
                     } else {
                         let _ = circ.socket.send_to(&out, first_addr).await;
@@ -3197,9 +3303,7 @@ async fn start_vpn(
                 let raw: &[u8] = &unwrapped_buf;
 
                 // ADR 0006 Part A — §2.5 KEEPALIVE (period, consensus_hash) from a hop.
-                if let Some((period, hash)) =
-                    crate::wire_cell::try_parse_consensus_keepalive(raw)
-                {
+                if let Some((period, hash)) = crate::wire_cell::try_parse_consensus_keepalive(raw) {
                     match observations.lock() {
                         Ok(mut g) => {
                             if let Err(e) = g.observe(
@@ -3220,22 +3324,34 @@ async fn start_vpn(
                 }
 
                 // ── Zero Protocol V3 Return WireCell (Data Plane Phase 3) ───
-                if raw.len() == crate::wire_cell::CELL_TOTAL_LEN && (raw[0] == 0x03 || raw[0] == 0x30) {
+                if raw.len() == crate::wire_cell::CELL_TOTAL_LEN
+                    && (raw[0] == 0x03 || raw[0] == 0x30)
+                {
                     if let Ok(cell) = crate::wire_cell::WireCell::parse(raw) {
                         if cell.transport.packet_type == crate::wire_cell::WirePacketType::Data {
                             let c = core.read().await;
                             // Match circuit by CID or recv_cidx
-                            let matching_circ = c.circuits.iter().find(|circ| {
-                                circ.is_v3_ready() && circ.v3_cid == cell.routing.cid
-                            }).or_else(|| {
-                                let circ = c.get(recv_cidx);
-                                if circ.is_v3_ready() { Some(circ) } else { None }
-                            });
+                            let matching_circ = c
+                                .circuits
+                                .iter()
+                                .find(|circ| circ.is_v3_ready() && circ.v3_cid == cell.routing.cid)
+                                .or_else(|| {
+                                    let circ = c.get(recv_cidx);
+                                    if circ.is_v3_ready() {
+                                        Some(circ)
+                                    } else {
+                                        None
+                                    }
+                                });
 
                             if let Some(circ) = matching_circ {
                                 if let Some(v3_sess) = circ.v3_sessions() {
                                     let guard_hdr_key = &v3_sess[0].hdr;
-                                    if !crate::wire_cell::verify_header_mac(guard_hdr_key, &cell.transport, &cell.routing) {
+                                    if !crate::wire_cell::verify_header_mac(
+                                        guard_hdr_key,
+                                        &cell.transport,
+                                        &cell.routing,
+                                    ) {
                                         crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                                         continue;
                                     }
@@ -3254,11 +3370,15 @@ async fn start_vpn(
                                     // fresh, empty window on every circuit
                                     // build/rebuild/rotation.
                                     if !circ.check_v3_bwd_replay(cell.routing.sequence) {
-                                        crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                                        crate::obs::event_discard(
+                                            crate::obs::DiscardReason::Replay,
+                                        );
                                         continue;
                                     }
 
-                                    match crate::onion_bwd::client_peel_and_open_return_cell(v3_sess, &cell) {
+                                    match crate::onion_bwd::client_peel_and_open_return_cell(
+                                        v3_sess, &cell,
+                                    ) {
                                         Ok((hdr, chunk)) => {
                                             // Runtime-4: architecture §10.3 — a response too large
                                             // for one backward cell arrives as multiple segments
@@ -3290,11 +3410,19 @@ async fn start_vpn(
                                                     // See CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
                                                     let delivered_to_socks5 = socks5_v3_flows
                                                         .as_ref()
-                                                        .map(|f| f.try_deliver_backward_packet(&ip_pkt))
+                                                        .map(|f| {
+                                                            f.try_deliver_backward_packet(&ip_pkt)
+                                                        })
                                                         .unwrap_or(false);
                                                     if !delivered_to_socks5 {
-                                                        br.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
-                                                        crate::ip_pkt::log_ip_packet("[v3→tun]", &ip_pkt);
+                                                        br.fetch_add(
+                                                            ip_pkt.len() as u64,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                        crate::ip_pkt::log_ip_packet(
+                                                            "[v3→tun]",
+                                                            &ip_pkt,
+                                                        );
                                                         if inject_tx.send(ip_pkt).await.is_err() {
                                                             eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
                                                         }
@@ -3305,7 +3433,10 @@ async fn start_vpn(
                                             }
                                         }
                                         Err(e) => {
-                                            eprintln!("[daemon→v3] V3 return peel/open FAILED — {:?}", e);
+                                            eprintln!(
+                                                "[daemon→v3] V3 return peel/open FAILED — {:?}",
+                                                e
+                                            );
                                         }
                                     }
 
@@ -3315,7 +3446,8 @@ async fn start_vpn(
                                             std::time::SystemTime::now()
                                                 .duration_since(std::time::UNIX_EPOCH)
                                                 .unwrap_or_default()
-                                                .as_millis() as u64,
+                                                .as_millis()
+                                                as u64,
                                             std::sync::atomic::Ordering::Relaxed,
                                         );
                                         eprintln!("[health] circuit[{}] V3 return liveness timestamp updated", recv_cidx);
@@ -3334,8 +3466,13 @@ async fn start_vpn(
                         // from ACK alone" (that only ever happens
                         // Guard-side, in `node_loop.rs`).
                         #[cfg(feature = "payments_bprime")]
-                        if cell.transport.packet_type == crate::wire_cell::WirePacketType::BPrimeIncrementAck {
-                            let ack_info: Option<(crate::payments_bprime::guard_binding::GuardId, [u8; 16])> = {
+                        if cell.transport.packet_type
+                            == crate::wire_cell::WirePacketType::BPrimeIncrementAck
+                        {
+                            let ack_info: Option<(
+                                crate::payments_bprime::guard_binding::GuardId,
+                                [u8; 16],
+                            )> = {
                                 let c = core.read().await;
                                 let matching_circ = c.circuits.iter().find(|circ| {
                                     circ.is_v3_ready() && circ.v3_cid == cell.routing.cid
@@ -3343,16 +3480,24 @@ async fn start_vpn(
                                 matching_circ.and_then(|circ| {
                                     let v3_sess = circ.v3_sessions()?;
                                     let guard_hdr_key = &v3_sess[0].hdr;
-                                    if !crate::wire_cell::verify_header_mac(guard_hdr_key, &cell.transport, &cell.routing) {
+                                    if !crate::wire_cell::verify_header_mac(
+                                        guard_hdr_key,
+                                        &cell.transport,
+                                        &cell.routing,
+                                    ) {
                                         return None;
                                     }
                                     if !circ.check_v3_bwd_replay(cell.routing.sequence) {
                                         return None;
                                     }
                                     let (nonce, _epoch_id, _status) =
-                                        crate::wire_cell::decode_bprime_increment_ack_payload(&cell.payload).ok()?;
+                                        crate::wire_cell::decode_bprime_increment_ack_payload(
+                                            &cell.payload,
+                                        )
+                                        .ok()?;
                                     let guard_hop = circ.path.hops.first()?;
-                                    let guard_id = crate::bprime_bridge::guard_id_from_hop(guard_hop)?;
+                                    let guard_id =
+                                        crate::bprime_bridge::guard_id_from_hop(guard_hop)?;
                                     Some((guard_id, nonce))
                                 })
                             };
@@ -3391,7 +3536,8 @@ async fn start_vpn(
                         // send time, which may differ from recv_cidx here.
                         let ok = reply_key_windows.iter().any(|win_arc| {
                             let win = win_arc.lock().unwrap();
-                            win.iter().any(|k| crate::sphinx::verify_reply_mac(k, body, mac))
+                            win.iter()
+                                .any(|k| crate::sphinx::verify_reply_mac(k, body, mac))
                         });
                         if !ok {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
@@ -3593,7 +3739,9 @@ async fn start_vpn(
                                     }
                                 } else {
                                     crate::directory::select_path(&nodes, lu8, true, Some(&rot_rep))
-                                        .unwrap_or_else(|| crate::vpn::localhost_fallback(level_rot))
+                                        .unwrap_or_else(|| {
+                                            crate::vpn::localhost_fallback(level_rot)
+                                        })
                                 }
                             }
                             Err(e) if e.is_verification_failure() => {
@@ -3670,7 +3818,10 @@ async fn start_vpn(
                             let s = match crate::crypto::client_session(&pk, &sk, &spk) {
                                 Some(s) => s,
                                 None => {
-                                    eprintln!("[rotation] rejected low-order server pk at {}", rot_label);
+                                    eprintln!(
+                                        "[rotation] rejected low-order server pk at {}",
+                                        rot_label
+                                    );
                                     ok = false;
                                     break;
                                 }
@@ -3783,7 +3934,10 @@ async fn start_vpn(
                 let now = chrono::Utc::now().timestamp();
                 let events = crate::guard::probe_and_rotate(&candidates, &rot_rep, now).await;
                 if !events.is_empty() {
-                    eprintln!("[guard-rotate] {} rotation event(s) this cycle", events.len());
+                    eprintln!(
+                        "[guard-rotate] {} rotation event(s) this cycle",
+                        events.len()
+                    );
                 }
             }
         });
@@ -3809,7 +3963,10 @@ async fn start_vpn(
         );
     }
 
-    eprintln!("[TIMING][vpn] +{}ms setting VpnState::Connected", t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms setting VpnState::Connected",
+        t_vpn.elapsed().as_millis()
+    );
     {
         let mut s = state.lock().await;
         s.vpn = VpnState::Connected {
@@ -3824,8 +3981,10 @@ async fn start_vpn(
             dns_snapshot,
         };
     }
-    eprintln!("[TIMING][vpn] +{}ms Connected event emitted — start_vpn complete",
-        t_vpn.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][vpn] +{}ms Connected event emitted — start_vpn complete",
+        t_vpn.elapsed().as_millis()
+    );
     println!(
         "[daemon] VPN connected at L{} ({} circuits)",
         level_u8,
@@ -4142,12 +4301,16 @@ async fn build_one_circuit(
             .iter()
             .filter_map(|h| h.address.to_string().parse().ok())
             .collect();
-        eprintln!("[TIMING][boc] +{}ms STUN/punch_circuit start", t_boc.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][boc] +{}ms STUN/punch_circuit start",
+            t_boc.elapsed().as_millis()
+        );
         let ext_addr = crate::nat::punch_circuit(&socket, &hop_addrs).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         eprintln!(
             "[TIMING][boc] +{}ms STUN finish external={}",
-            t_boc.elapsed().as_millis(), ext_addr
+            t_boc.elapsed().as_millis(),
+            ext_addr
         );
         Some(ext_addr)
     } else {
@@ -4164,7 +4327,8 @@ async fn build_one_circuit(
         // ── Zero Protocol V3 Handshake Opt-In ──────────────────────────────
         let use_v3 = !hop.ml_kem_768.is_empty();
         if use_v3 {
-            let (static_x25519, static_mlkem, fp) = crate::handshake_runtime::extract_hop_v3_keys(hop);
+            let (static_x25519, static_mlkem, fp) =
+                crate::handshake_runtime::extract_hop_v3_keys(hop);
             let cid_bytes: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
             let epoch = 0u16;
             let network_id = 1u32;
@@ -4281,8 +4445,12 @@ async fn build_one_circuit(
             hs.extend_from_slice(&pq_kp.ek);
             hs.extend_from_slice(&nonce);
             hs.extend_from_slice(&expected_id);
-            eprintln!("[TIMING][boc] +{}ms hop{} 0x31 HS send -> {}",
-                t_boc.elapsed().as_millis(), i + 1, hop_addr);
+            eprintln!(
+                "[TIMING][boc] +{}ms hop{} 0x31 HS send -> {}",
+                t_boc.elapsed().as_millis(),
+                i + 1,
+                hop_addr
+            );
             socket
                 .send_to(&hs, hop_addr)
                 .await
@@ -4291,8 +4459,12 @@ async fn build_one_circuit(
             let mut hs = vec![crate::packet::MSG_HANDSHAKE_PQ];
             hs.extend_from_slice(pk.as_ref());
             hs.extend_from_slice(&pq_kp.ek);
-            eprintln!("[TIMING][boc] +{}ms hop{} 0x30 HS send -> {}",
-                t_boc.elapsed().as_millis(), i + 1, hop_addr);
+            eprintln!(
+                "[TIMING][boc] +{}ms hop{} 0x30 HS send -> {}",
+                t_boc.elapsed().as_millis(),
+                i + 1,
+                hop_addr
+            );
             socket
                 .send_to(&hs, hop_addr)
                 .await
@@ -4301,8 +4473,11 @@ async fn build_one_circuit(
 
         // Loop until we receive a handshake response — skip punch/gossip/cover packets
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        eprintln!("[TIMING][boc] +{}ms hop{} waiting for HS response (timeout=5s)",
-            t_boc.elapsed().as_millis(), i + 1);
+        eprintln!(
+            "[TIMING][boc] +{}ms hop{} waiting for HS response (timeout=5s)",
+            t_boc.elapsed().as_millis(),
+            i + 1
+        );
         let len = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -4320,8 +4495,12 @@ async fn build_one_circuit(
             }
             // Skip non-handshake packets (punch/gossip/cover)
         };
-        eprintln!("[TIMING][boc] +{}ms hop{} HS response received ({}ms round-trip)",
-            t_boc.elapsed().as_millis(), i + 1, t_hop.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][boc] +{}ms hop{} HS response received ({}ms round-trip)",
+            t_boc.elapsed().as_millis(),
+            i + 1,
+            t_hop.elapsed().as_millis()
+        );
 
         // SEC-DOWNGRADE-01: an authenticated 0x31 attempt MUST NOT accept a weaker
         // response. Reject (hard failure, no session) rather than warn-and-continue
@@ -4500,10 +4679,17 @@ async fn build_one_circuit(
         rep.record_handshake_ok(&hop_addr_str);
         sessions.push(sess);
         cert_verified_hops.push(hop_cert_verified);
-        eprintln!("[TIMING][boc] +{}ms hop{} complete ({}ms total for this hop)",
-            t_boc.elapsed().as_millis(), i + 1, t_hop.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][boc] +{}ms hop{} complete ({}ms total for this hop)",
+            t_boc.elapsed().as_millis(),
+            i + 1,
+            t_hop.elapsed().as_millis()
+        );
     }
-    eprintln!("[TIMING][boc] +{}ms all hops done — circuit built", t_boc.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][boc] +{}ms all hops done — circuit built",
+        t_boc.elapsed().as_millis()
+    );
 
     let is_v3 = !v3_sessions_vec.is_empty() && v3_sessions_vec.len() == path.hops.len();
     let v3_sessions_arc = if is_v3 {
@@ -4528,7 +4714,9 @@ async fn build_one_circuit(
         stun_external,
         sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         cert_verified_hops,
-        v3_bwd_replay: Arc::new(std::sync::Mutex::new(crate::replay::SlidingReplayWindow::new())),
+        v3_bwd_replay: Arc::new(std::sync::Mutex::new(
+            crate::replay::SlidingReplayWindow::new(),
+        )),
     })
 }
 
@@ -4595,7 +4783,8 @@ pub async fn build_one_circuit_v3(
     // the prior direct-dial-every-hop implementation violated. The Guard
     // leg itself is unchanged: a real CREATE, exactly as before.
     let guard_addr = path.hops[0].address;
-    let (guard_x25519, guard_mlkem, guard_fp) = crate::handshake_runtime::extract_hop_v3_keys(&path.hops[0]);
+    let (guard_x25519, guard_mlkem, guard_fp) =
+        crate::handshake_runtime::extract_hop_v3_keys(&path.hops[0]);
     let guard_cid: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
     let network_id = 1u32;
     let epoch = 0u16;
@@ -4664,7 +4853,10 @@ pub async fn build_one_circuit_v3(
         // which must see plaintext, not a layer under its own key.
         let layering_sessions = &v3_sessions_vec[..v3_sessions_vec.len() - 1];
         let layered = crate::onion_fwd::build_client_extend_payload(
-            layering_sessions, epoch, seq, &extend_bytes,
+            layering_sessions,
+            epoch,
+            seq,
+            &extend_bytes,
         );
 
         let mut extend_cell = crate::wire_cell::WireCell {
@@ -4692,7 +4884,11 @@ pub async fn build_one_circuit_v3(
             &extend_cell.routing,
         );
 
-        if socket.send_to(&extend_cell.serialize(), guard_addr).await.is_err() {
+        if socket
+            .send_to(&extend_cell.serialize(), guard_addr)
+            .await
+            .is_err()
+        {
             return Err(format!("V3 EXTEND send failed for hop {}", i + 1));
         }
 
@@ -4731,11 +4927,22 @@ pub async fn build_one_circuit_v3(
             .map_err(|e| format!("V3 EXTENDED peel failed for hop {}: {:?}", i + 1, e))?;
         let created_payload = match crate::handshake_codec::parse(&peeled) {
             Ok(crate::handshake_codec::HandshakeMessage::Extended(p)) => p,
-            other => return Err(format!("V3 EXTENDED parse failed for hop {}: {:?}", i + 1, other)),
+            other => {
+                return Err(format!(
+                    "V3 EXTENDED parse failed for hop {}: {:?}",
+                    i + 1,
+                    other
+                ))
+            }
         };
 
         match crate::handshake_engine::client_complete(
-            pending, &created_payload, &fp, &static_x25519, &static_mlkem, &consensus_hash,
+            pending,
+            &created_payload,
+            &fp,
+            &static_x25519,
+            &static_mlkem,
+            &consensus_hash,
         ) {
             Ok(v3_keys) => {
                 rep.record_handshake_ok(&hop_addr_str);
@@ -4753,7 +4960,11 @@ pub async fn build_one_circuit_v3(
                     &hop_addr_str,
                     crate::reputation::HandshakeFailureClass::Verified,
                 );
-                return Err(format!("V3 EXTENDED handshake failed for hop {}: {:?}", i + 1, e));
+                return Err(format!(
+                    "V3 EXTENDED handshake failed for hop {}: {:?}",
+                    i + 1,
+                    e
+                ));
             }
         }
     }
@@ -4774,7 +4985,9 @@ pub async fn build_one_circuit_v3(
         stun_external,
         sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         cert_verified_hops,
-        v3_bwd_replay: Arc::new(std::sync::Mutex::new(crate::replay::SlidingReplayWindow::new())),
+        v3_bwd_replay: Arc::new(std::sync::Mutex::new(
+            crate::replay::SlidingReplayWindow::new(),
+        )),
     })
 }
 
@@ -5297,7 +5510,9 @@ async fn build_one_circuit_tls(
         stun_external,
         sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         cert_verified_hops,
-        v3_bwd_replay: Arc::new(std::sync::Mutex::new(crate::replay::SlidingReplayWindow::new())),
+        v3_bwd_replay: Arc::new(std::sync::Mutex::new(
+            crate::replay::SlidingReplayWindow::new(),
+        )),
     })
 }
 
@@ -5360,52 +5575,100 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
                 "204.168.195.49",
             ];
             // Restore firewall + re-enable IPv6 on physical adapters
-            eprintln!("[TIMING][disc] +{}ms disable_kill_switch start", t_disc.elapsed().as_millis());
+            eprintln!(
+                "[TIMING][disc] +{}ms disable_kill_switch start",
+                t_disc.elapsed().as_millis()
+            );
             crate::tun::disable_kill_switch("zp0", &node_ips);
-            eprintln!("[TIMING][disc] +{}ms disable_kill_switch finish", t_disc.elapsed().as_millis());
+            eprintln!(
+                "[TIMING][disc] +{}ms disable_kill_switch finish",
+                t_disc.elapsed().as_millis()
+            );
             // Delete /1 split-default routes
-            eprintln!("[TIMING][disc] +{}ms remove_full_tunnel_routes start", t_disc.elapsed().as_millis());
+            eprintln!(
+                "[TIMING][disc] +{}ms remove_full_tunnel_routes start",
+                t_disc.elapsed().as_millis()
+            );
             crate::tun::remove_full_tunnel_routes(&node_ips);
-            eprintln!("[TIMING][disc] +{}ms remove_full_tunnel_routes finish", t_disc.elapsed().as_millis());
+            eprintln!(
+                "[TIMING][disc] +{}ms remove_full_tunnel_routes finish",
+                t_disc.elapsed().as_millis()
+            );
             // Clear VPN adapter DNS
             #[cfg(target_os = "windows")]
             {
-                eprintln!("[TIMING][disc] +{}ms clear_adapter_dns start", t_disc.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][disc] +{}ms clear_adapter_dns start",
+                    t_disc.elapsed().as_millis()
+                );
                 crate::tun::clear_adapter_dns("zp0");
-                eprintln!("[TIMING][disc] +{}ms clear_adapter_dns finish", t_disc.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][disc] +{}ms clear_adapter_dns finish",
+                    t_disc.elapsed().as_millis()
+                );
             }
             // Restore physical adapter DNS (Fix 2)
             #[cfg(target_os = "windows")]
             if let Some(ref snap) = dns_snap {
-                eprintln!("[TIMING][disc] +{}ms restore_physical_dns start", t_disc.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][disc] +{}ms restore_physical_dns start",
+                    t_disc.elapsed().as_millis()
+                );
                 let _ = crate::tun::restore_physical_dns(snap);
-                eprintln!("[TIMING][disc] +{}ms restore_physical_dns finish", t_disc.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][disc] +{}ms restore_physical_dns finish",
+                    t_disc.elapsed().as_millis()
+                );
             }
             // Flush stale cache entries (also done inside restore, but be explicit)
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
-                eprintln!("[TIMING][disc] +{}ms ipconfig /flushdns start", t_disc.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][disc] +{}ms ipconfig /flushdns start",
+                    t_disc.elapsed().as_millis()
+                );
                 let _ = std::process::Command::new("ipconfig")
                     .args(["/flushdns"])
                     .creation_flags(0x08000000)
                     .output();
-                eprintln!("[TIMING][disc] +{}ms ipconfig /flushdns finish", t_disc.elapsed().as_millis());
+                eprintln!(
+                    "[TIMING][disc] +{}ms ipconfig /flushdns finish",
+                    t_disc.elapsed().as_millis()
+                );
             }
         }
-        eprintln!("[TIMING][disc] +{}ms cancel tasks", t_disc.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][disc] +{}ms cancel tasks",
+            t_disc.elapsed().as_millis()
+        );
         t.cancel(); // stops outbound, inbound, and watchdog tasks
                     // Give async tasks time to drain their channels before the TUN disappears.
-        eprintln!("[TIMING][disc] +{}ms drain sleep 500ms start", t_disc.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][disc] +{}ms drain sleep 500ms start",
+            t_disc.elapsed().as_millis()
+        );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        eprintln!("[TIMING][disc] +{}ms drain sleep finish", t_disc.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][disc] +{}ms drain sleep finish",
+            t_disc.elapsed().as_millis()
+        );
         // Destroy TUN so the next connect can create a fresh one without EBUSY.
-        eprintln!("[TIMING][disc] +{}ms destroy_tun start", t_disc.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][disc] +{}ms destroy_tun start",
+            t_disc.elapsed().as_millis()
+        );
         crate::tun::destroy_tun(iface.as_deref().unwrap_or("zp0"));
-        eprintln!("[TIMING][disc] +{}ms destroy_tun finish", t_disc.elapsed().as_millis());
+        eprintln!(
+            "[TIMING][disc] +{}ms destroy_tun finish",
+            t_disc.elapsed().as_millis()
+        );
         println!("[daemon] VPN disconnected");
     }
-    eprintln!("[TIMING][disc] +{}ms disconnect_vpn complete", t_disc.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][disc] +{}ms disconnect_vpn complete",
+        t_disc.elapsed().as_millis()
+    );
     let _ = dns_snap; // consumed above; silence dead_code on non-Windows
 }
 

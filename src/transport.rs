@@ -33,11 +33,11 @@ pub enum TransportId {
     /// Raw UDP datagrams — zero framing overhead, maximum throughput.
     RawUdp = 0x01,
     /// Polymorphic uniform-noise obfuscation with dynamic jitter padding.
-    Obfs   = 0x02,
+    Obfs = 0x02,
     /// TLS 1.3 HTTPS carrier with constant 1320 B record framing.
-    Tls13  = 0x03,
+    Tls13 = 0x03,
     /// QUIC datagrams (RFC 9221) over UDP port 443.
-    Quic   = 0x04,
+    Quic = 0x04,
 }
 
 impl TransportId {
@@ -67,9 +67,9 @@ impl TransportId {
     pub fn wire_overhead(self) -> usize {
         match self {
             Self::RawUdp => 0,
-            Self::Obfs => 16,             // Base nonce + default padding overhead
-            Self::Tls13 => 2,             // 2-byte length prefix in stream framing (0x0528)
-            Self::Quic => 3,              // QUIC datagram frame type + header overhead
+            Self::Obfs => 16, // Base nonce + default padding overhead
+            Self::Tls13 => 2, // 2-byte length prefix in stream framing (0x0528)
+            Self::Quic => 3,  // QUIC datagram frame type + header overhead
         }
     }
 
@@ -198,7 +198,10 @@ pub trait ZeroTransport: Send + Sync {
     ) -> Result<Box<dyn TransportConn>, TransportError>;
 
     /// Bind a local listener.
-    async fn listen(&self, bind_addr: SocketAddr) -> Result<Box<dyn TransportListener>, TransportError>;
+    async fn listen(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<Box<dyn TransportListener>, TransportError>;
 }
 
 // ── RAW_UDP Implementation (TransportId: 0x01) ──────────────────────────────
@@ -242,7 +245,10 @@ impl ZeroTransport for RawUdpTransport {
         }))
     }
 
-    async fn listen(&self, bind_addr: SocketAddr) -> Result<Box<dyn TransportListener>, TransportError> {
+    async fn listen(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<Box<dyn TransportListener>, TransportError> {
         let socket = UdpSocket::bind(bind_addr).await?;
         Ok(Box::new(RawUdpListener {
             socket: Arc::new(socket),
@@ -315,7 +321,10 @@ impl TransportListener for RawUdpListener {
 // ── OBFS Implementation (TransportId: 0x02) ─────────────────────────────────
 
 /// Derive 32-byte XChaCha20 masking key from `(node_secret, session_nonce)` via HKDF-SHA-512.
-pub fn derive_obfs_mask_key(node_secret: &[u8; 32], session_nonce: &[u8; OBFS_NONCE_LEN]) -> [u8; 32] {
+pub fn derive_obfs_mask_key(
+    node_secret: &[u8; 32],
+    session_nonce: &[u8; OBFS_NONCE_LEN],
+) -> [u8; 32] {
     let prk = hkdf_extract_raw(session_nonce, node_secret);
     let okm = hkdf_expand(&prk, OBFS_KDF_INFO, 32);
     let mut key = [0u8; 32];
@@ -361,8 +370,8 @@ impl ObfsTransport {
             rand::thread_rng().fill_bytes(&mut out[OBFS_NONCE_LEN + CELL_TOTAL_LEN..]);
         }
 
-        let mut cipher = XChaCha20::new_from_slices(&mask_key, &iv)
-            .expect("valid key/iv length for XChaCha20");
+        let mut cipher =
+            XChaCha20::new_from_slices(&mask_key, &iv).expect("valid key/iv length for XChaCha20");
         cipher.apply_keystream(&mut out[OBFS_NONCE_LEN..]);
 
         out
@@ -391,8 +400,8 @@ impl ObfsTransport {
         iv[..OBFS_NONCE_LEN].copy_from_slice(&session_nonce);
 
         let mut scrambled = frame[OBFS_NONCE_LEN..].to_vec();
-        let mut cipher = XChaCha20::new_from_slices(&mask_key, &iv)
-            .expect("valid key/iv length for XChaCha20");
+        let mut cipher =
+            XChaCha20::new_from_slices(&mask_key, &iv).expect("valid key/iv length for XChaCha20");
         cipher.apply_keystream(&mut scrambled);
 
         let mut cell = [0u8; CELL_TOTAL_LEN];
@@ -446,7 +455,10 @@ impl ZeroTransport for ObfsTransport {
         }))
     }
 
-    async fn listen(&self, bind_addr: SocketAddr) -> Result<Box<dyn TransportListener>, TransportError> {
+    async fn listen(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<Box<dyn TransportListener>, TransportError> {
         let socket = UdpSocket::bind(bind_addr).await?;
         Ok(Box::new(ObfsListener {
             socket: Arc::new(socket),
@@ -827,8 +839,8 @@ mod tests {
         let frame = ObfsTransport::wrap_cell(&sample_cell, &node_secret, &session_nonce, 16);
         assert_eq!(frame.len(), OBFS_NONCE_LEN + CELL_TOTAL_LEN + 16);
 
-        let unwrapped = ObfsTransport::unwrap_frame(&frame, &node_secret)
-            .expect("OBFS v3 frame unwrap failed");
+        let unwrapped =
+            ObfsTransport::unwrap_frame(&frame, &node_secret).expect("OBFS v3 frame unwrap failed");
         assert_eq!(unwrapped, sample_cell);
     }
 
@@ -850,8 +862,9 @@ mod tests {
 
     #[test]
     fn test_obfs_v3_vector_derivation() {
-        let node_secret = hex::decode("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-            .unwrap();
+        let node_secret =
+            hex::decode("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .unwrap();
         let mut secret_arr = [0u8; 32];
         secret_arr.copy_from_slice(&node_secret);
 
@@ -860,11 +873,7 @@ mod tests {
         nonce_arr.copy_from_slice(&nonce);
 
         let mask_key = derive_obfs_mask_key(&secret_arr, &nonce_arr);
-        assert_eq!(
-            mask_key.len(),
-            32,
-            "mask key must be 32 bytes"
-        );
+        assert_eq!(mask_key.len(), 32, "mask key must be 32 bytes");
     }
 
     // ── Legacy Compatibility Tests ──────────────────────────────────────────

@@ -20,8 +20,8 @@
 //! the small result types it returns.
 
 use super::accounting::{
-    GuardBalanceLedger, InteriorEpochAllocation, InteriorPoolLedger, PayoutIdempotency, PayoutOutcome,
-    SpendOutcome, SpentIncrementRegistry,
+    GuardBalanceLedger, InteriorEpochAllocation, InteriorPoolLedger, PayoutIdempotency,
+    PayoutOutcome, SpendOutcome, SpentIncrementRegistry,
 };
 use super::denomination::Denomination;
 use super::guard_binding::GuardId;

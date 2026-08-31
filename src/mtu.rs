@@ -194,7 +194,12 @@ fn clamp_tcp_mss_ipv6(packet: &mut [u8], _direction: TrafficDirection) -> bool {
 }
 
 /// Incrementally update TCP 16-bit 1's complement checksum after modifying 16-bit word (RFC 1624 Eq. 3).
-fn update_tcp_checksum_incremental(packet: &mut [u8], tcp_offset: usize, old_val: u16, new_val: u16) {
+fn update_tcp_checksum_incremental(
+    packet: &mut [u8],
+    tcp_offset: usize,
+    old_val: u16,
+    new_val: u16,
+) {
     if packet.len() < tcp_offset + 18 {
         return;
     }
@@ -246,8 +251,18 @@ fn generate_icmpv4_frag_needed(orig_packet: &[u8], mtu: u16) -> Option<Vec<u8>> 
     }
 
     // Original source becomes destination of ICMP response
-    let orig_src = [orig_packet[12], orig_packet[13], orig_packet[14], orig_packet[15]];
-    let orig_dst = [orig_packet[16], orig_packet[17], orig_packet[18], orig_packet[19]];
+    let orig_src = [
+        orig_packet[12],
+        orig_packet[13],
+        orig_packet[14],
+        orig_packet[15],
+    ];
+    let orig_dst = [
+        orig_packet[16],
+        orig_packet[17],
+        orig_packet[18],
+        orig_packet[19],
+    ];
 
     // Quote original IP header + first 8 bytes of original payload
     let ihl = (orig_packet[0] & 0x0F) as usize * 4;
@@ -270,12 +285,26 @@ fn generate_icmpv4_frag_needed(orig_packet: &[u8], mtu: u16) -> Option<Vec<u8>> 
     // Wrap in IPv4 header
     let total_len = (20 + icmp_payload.len()) as u16;
     let mut ip_hdr = vec![
-        0x45, 0x00, (total_len >> 8) as u8, (total_len & 0xFF) as u8,
-        0x00, 0x00, 0x00, 0x00, // ID, Flags, Fragment offset
-        64, 1, // TTL=64, Protocol=1 (ICMP)
-        0x00, 0x00, // Header checksum placeholder
-        orig_dst[0], orig_dst[1], orig_dst[2], orig_dst[3], // Source IP = original dest
-        orig_src[0], orig_src[1], orig_src[2], orig_src[3], // Dest IP = original source
+        0x45,
+        0x00,
+        (total_len >> 8) as u8,
+        (total_len & 0xFF) as u8,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // ID, Flags, Fragment offset
+        64,
+        1, // TTL=64, Protocol=1 (ICMP)
+        0x00,
+        0x00, // Header checksum placeholder
+        orig_dst[0],
+        orig_dst[1],
+        orig_dst[2],
+        orig_dst[3], // Source IP = original dest
+        orig_src[0],
+        orig_src[1],
+        orig_src[2],
+        orig_src[3], // Dest IP = original source
     ];
 
     let ip_csum = compute_internet_checksum(&ip_hdr);
@@ -306,15 +335,20 @@ fn generate_icmpv6_packet_too_big(orig_packet: &[u8], mtu: u16) -> Option<Vec<u8
     icmp_payload.extend_from_slice(quoted_bytes);
 
     // Compute ICMPv6 checksum using IPv6 pseudo-header
-    let pseudo_csum = compute_ipv6_pseudo_checksum(orig_dst, orig_src, 58, icmp_payload.len() as u32);
+    let pseudo_csum =
+        compute_ipv6_pseudo_checksum(orig_dst, orig_src, 58, icmp_payload.len() as u32);
     let payload_csum = compute_internet_checksum_accumulate(&icmp_payload, pseudo_csum);
     icmp_payload[2] = (payload_csum >> 8) as u8;
     icmp_payload[3] = (payload_csum & 0xFF) as u8;
 
     let payload_len = icmp_payload.len() as u16;
     let mut ip_hdr = vec![
-        0x60, 0x00, 0x00, 0x00, // Version 6, Traffic Class 0, Flow Label 0
-        (payload_len >> 8) as u8, (payload_len & 0xFF) as u8,
+        0x60,
+        0x00,
+        0x00,
+        0x00, // Version 6, Traffic Class 0, Flow Label 0
+        (payload_len >> 8) as u8,
+        (payload_len & 0xFF) as u8,
         58, // Next Header: ICMPv6 (58)
         64, // Hop Limit: 64
     ];
@@ -401,7 +435,14 @@ impl InnerSegmentHeader {
         }
         let p_bytes = self.payload_id.to_be_bytes();
         let l_bytes = self.total_len.to_be_bytes();
-        [flags, self.segment_idx, p_bytes[0], p_bytes[1], l_bytes[0], l_bytes[1]]
+        [
+            flags,
+            self.segment_idx,
+            p_bytes[0],
+            p_bytes[1],
+            l_bytes[0],
+            l_bytes[1],
+        ]
     }
 
     pub fn decode(bytes: &[u8; 6]) -> Self {
@@ -427,7 +468,11 @@ pub struct InnerSegmenter;
 impl InnerSegmenter {
     /// Segment an IP frame into a list of inner payload chunks.
     /// If frame fits in `max_chunk_size`, returns single non-segmented chunk.
-    pub fn segment(payload_id: u16, frame: &[u8], max_chunk_size: usize) -> Result<Vec<Vec<u8>>, &'static str> {
+    pub fn segment(
+        payload_id: u16,
+        frame: &[u8],
+        max_chunk_size: usize,
+    ) -> Result<Vec<Vec<u8>>, &'static str> {
         if frame.is_empty() {
             return Err("Cannot segment empty frame");
         }
@@ -502,7 +547,11 @@ impl InnerReassembler {
     }
 
     /// Feed an incoming chunk. If the full payload is reassembled, returns `Some(Vec<u8>)`.
-    pub fn feed_chunk(&mut self, chunk: &[u8], now: Instant) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn feed_chunk(
+        &mut self,
+        chunk: &[u8],
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
         if chunk.len() < InnerSegmentHeader::HEADER_LEN {
             return Err("Chunk shorter than inner segment header");
         }
@@ -521,12 +570,15 @@ impl InnerReassembler {
         self.prune_expired(now);
 
         // 3. Insert into reassembly slot
-        let slot = self.slots.entry(header.payload_id).or_insert_with(|| ReassemblySlot {
-            total_len: header.total_len as usize,
-            received_bytes: 0,
-            segments: HashMap::new(),
-            created_at: now,
-        });
+        let slot = self
+            .slots
+            .entry(header.payload_id)
+            .or_insert_with(|| ReassemblySlot {
+                total_len: header.total_len as usize,
+                received_bytes: 0,
+                segments: HashMap::new(),
+                created_at: now,
+            });
 
         if !slot.segments.contains_key(&header.segment_idx) {
             slot.received_bytes += payload.len();
@@ -591,8 +643,8 @@ mod tests {
             0x45, 0x00, 0x00, 0x3C, // IPv4, IHL=5, Len=60
             0x12, 0x34, 0x40, 0x00, // ID, DF flag
             0x40, 0x06, 0x00, 0x00, // TTL=64, Proto=TCP (6), csum
-            192, 168, 1, 10,       // Src IP
-            93, 184, 216, 34,      // Dst IP
+            192, 168, 1, 10, // Src IP
+            93, 184, 216, 34, // Dst IP
             0x04, 0xD2, 0x00, 0x50, // Src port 1234, Dst port 80
             0x00, 0x00, 0x00, 0x01, // Seq 1
             0x00, 0x00, 0x00, 0x00, // Ack 0
@@ -616,8 +668,8 @@ mod tests {
             0x45, 0x00, 0x05, 0xDC, // IPv4, Len=1500
             0x12, 0x34, 0x40, 0x00, // DF set
             0x40, 0x11, 0x00, 0x00, // UDP
-            10, 0, 0, 2,           // Src IP
-            1, 1, 1, 1,            // Dst IP
+            10, 0, 0, 2, // Src IP
+            1, 1, 1, 1, // Dst IP
             0x04, 0xD2, 0x00, 0x35, // UDP ports
             0x05, 0xC8, 0x00, 0x00, // UDP len, csum
         ];
@@ -649,7 +701,8 @@ mod tests {
         let orig_payload = vec![0xABu8; 3000];
         let payload_id = 42u16;
 
-        let segments = InnerSegmenter::segment(payload_id, &orig_payload, 1264).expect("segmentation failed");
+        let segments =
+            InnerSegmenter::segment(payload_id, &orig_payload, 1264).expect("segmentation failed");
         assert_eq!(segments.len(), 3);
 
         // Feed segment 0 -> Not complete

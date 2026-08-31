@@ -141,7 +141,9 @@ pub struct InMemoryDurableStore<T: Clone> {
 
 impl<T: Clone> Default for InMemoryDurableStore<T> {
     fn default() -> Self {
-        Self { data: BTreeMap::new() }
+        Self {
+            data: BTreeMap::new(),
+        }
     }
 }
 
@@ -382,7 +384,12 @@ pub struct LoggingStore<'a, T: Clone, S: DurableStore<T>> {
 
 #[cfg(test)]
 impl<'a, T: Clone, S: DurableStore<T>> LoggingStore<'a, T, S> {
-    pub fn new(inner: &'a mut S, boundary: WriteBoundary, label_put: &'static str, label_delete: &'static str) -> Self {
+    pub fn new(
+        inner: &'a mut S,
+        boundary: WriteBoundary,
+        label_put: &'static str,
+        label_delete: &'static str,
+    ) -> Self {
         Self {
             inner,
             boundary,
@@ -511,7 +518,8 @@ impl StoreLockError {
     /// ("PID 1234, which is no longer running" vs. "PID 1234").
     #[cfg(target_os = "linux")]
     pub fn holder_appears_dead(&self) -> Option<bool> {
-        self.held_by_pid.map(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+        self.held_by_pid
+            .map(|pid| !Path::new(&format!("/proc/{pid}")).exists())
     }
     #[cfg(not(target_os = "linux"))]
     pub fn holder_appears_dead(&self) -> Option<bool> {
@@ -582,7 +590,9 @@ impl LockFile {
                 Ok(Self { path })
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let held_by_pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
+                let held_by_pid = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
                 Err(StoreLockError {
                     dir: dir.to_path_buf(),
                     held_by_pid,
@@ -594,7 +604,10 @@ impl LockFile {
                 // a genuine I/O failure, not a locking decision — surface
                 // it as such rather than folding it into `StoreLockError`,
                 // whose whole meaning is "someone else holds this."
-                panic!("B' durable store: failed to create lock file {}: {e}", path.display());
+                panic!(
+                    "B' durable store: failed to create lock file {}: {e}",
+                    path.display()
+                );
             }
         }
     }
@@ -740,8 +753,12 @@ impl<T> FileDurableStore<T> {
     /// accumulating it forever.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreLockError> {
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)
-            .unwrap_or_else(|e| panic!("B' durable store: failed to create directory {}: {e}", dir.display()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| {
+            panic!(
+                "B' durable store: failed to create directory {}: {e}",
+                dir.display()
+            )
+        });
         let lock = LockFile::acquire(&dir)?;
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -763,7 +780,9 @@ impl<T> FileDurableStore<T> {
     /// used internally to make an open/skip decision.
     pub fn inspect_lock(dir: impl AsRef<Path>) -> Option<u32> {
         let path = dir.as_ref().join(LOCK_FILE_NAME);
-        std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok())
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
     }
 
     fn path_for(&self, key: &DurableKey) -> PathBuf {
@@ -803,11 +822,17 @@ impl<T: Clone + Serialize + DeserializeOwned> FileDurableStore<T> {
     }
 
     fn write_record_atomic(&self, path: &Path, record: &FileRecord<T>) {
-        let json = serde_json::to_vec_pretty(record)
-            .unwrap_or_else(|e| panic!("B' durable store: failed to serialize record for {}: {e}", path.display()));
+        let json = serde_json::to_vec_pretty(record).unwrap_or_else(|e| {
+            panic!(
+                "B' durable store: failed to serialize record for {}: {e}",
+                path.display()
+            )
+        });
         let tmp_name = format!(
             ".tmp-{}-{}-{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("record"),
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("record"),
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -816,12 +841,24 @@ impl<T: Clone + Serialize + DeserializeOwned> FileDurableStore<T> {
         );
         let tmp_path = self.dir.join(tmp_name);
         {
-            let mut f = File::create(&tmp_path)
-                .unwrap_or_else(|e| panic!("B' durable store: failed to create temp file {}: {e}", tmp_path.display()));
-            f.write_all(&json)
-                .unwrap_or_else(|e| panic!("B' durable store: failed to write temp file {}: {e}", tmp_path.display()));
-            f.sync_all()
-                .unwrap_or_else(|e| panic!("B' durable store: failed to fsync temp file {}: {e}", tmp_path.display()));
+            let mut f = File::create(&tmp_path).unwrap_or_else(|e| {
+                panic!(
+                    "B' durable store: failed to create temp file {}: {e}",
+                    tmp_path.display()
+                )
+            });
+            f.write_all(&json).unwrap_or_else(|e| {
+                panic!(
+                    "B' durable store: failed to write temp file {}: {e}",
+                    tmp_path.display()
+                )
+            });
+            f.sync_all().unwrap_or_else(|e| {
+                panic!(
+                    "B' durable store: failed to fsync temp file {}: {e}",
+                    tmp_path.display()
+                )
+            });
         }
         std::fs::rename(&tmp_path, path).unwrap_or_else(|e| {
             panic!(
@@ -843,17 +880,29 @@ impl<T: Clone + Serialize + DeserializeOwned> DurableStore<T> for FileDurableSto
     }
 
     fn get(&self, key: &DurableKey) -> Option<(T, u64)> {
-        self.read_record(&self.path_for(key)).map(|r| (r.value, r.version))
+        self.read_record(&self.path_for(key))
+            .map(|r| (r.value, r.version))
     }
 
-    fn compare_and_swap(&mut self, key: &DurableKey, expected_version: Option<u64>, new: T) -> Result<u64, CasConflict> {
+    fn compare_and_swap(
+        &mut self,
+        key: &DurableKey,
+        expected_version: Option<u64>,
+        new: T,
+    ) -> Result<u64, CasConflict> {
         let path = self.path_for(key);
         let current_version = self.read_record(&path).map(|r| r.version);
         if current_version != expected_version {
             return Err(CasConflict);
         }
         let version = current_version.map(|v| v + 1).unwrap_or(1);
-        self.write_record_atomic(&path, &FileRecord { version, value: new });
+        self.write_record_atomic(
+            &path,
+            &FileRecord {
+                version,
+                value: new,
+            },
+        );
         Ok(version)
     }
 

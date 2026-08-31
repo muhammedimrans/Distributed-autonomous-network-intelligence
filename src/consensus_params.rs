@@ -91,7 +91,11 @@ mod tests {
     fn defaulted_empty_map_is_all_coded_defaults() {
         let out = defaulted(&BTreeMap::new());
         for (name, default) in crate::dirauth::PARAM_DEFAULTS {
-            assert_eq!(out.get(*name).copied(), Some(*default), "{name} should default");
+            assert_eq!(
+                out.get(*name).copied(),
+                Some(*default),
+                "{name} should default"
+            );
         }
     }
 

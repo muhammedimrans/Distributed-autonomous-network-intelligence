@@ -59,7 +59,12 @@ fn valid_confirmation_mac_verifies() {
         transcript,
     );
     assert!(
-        zero_protocol::crypto::verify_confirmation_mac(&shared_secret, "server-confirm", transcript, &mac),
+        zero_protocol::crypto::verify_confirmation_mac(
+            &shared_secret,
+            "server-confirm",
+            transcript,
+            &mac
+        ),
         "a correctly-derived confirmation MAC over the real transcript must verify"
     );
 }
@@ -81,7 +86,12 @@ fn tampered_confirmation_mac_is_rejected() {
     );
     mac[0] ^= 0x01; // flip one bit
     assert!(
-        !zero_protocol::crypto::verify_confirmation_mac(&shared_secret, "server-confirm", transcript, &mac),
+        !zero_protocol::crypto::verify_confirmation_mac(
+            &shared_secret,
+            "server-confirm",
+            transcript,
+            &mac
+        ),
         "a tampered confirmation MAC must be rejected, not accepted"
     );
 }
@@ -99,7 +109,12 @@ fn confirmation_mac_is_bound_to_the_transcript() {
         transcript_a,
     );
     assert!(
-        !zero_protocol::crypto::verify_confirmation_mac(&shared_secret, "server-confirm", transcript_b, &mac_over_a),
+        !zero_protocol::crypto::verify_confirmation_mac(
+            &shared_secret,
+            "server-confirm",
+            transcript_b,
+            &mac_over_a
+        ),
         "a MAC computed over one transcript must not verify against a different transcript"
     );
 }
@@ -111,7 +126,12 @@ fn wrong_length_confirmation_mac_is_rejected() {
     let transcript = b"test-transcript-bytes-for-handshake-confirmation-check";
     let short_mac = [0u8; 16]; // real MAC is 32 bytes
     assert!(
-        !zero_protocol::crypto::verify_confirmation_mac(&shared_secret, "server-confirm", transcript, &short_mac),
+        !zero_protocol::crypto::verify_confirmation_mac(
+            &shared_secret,
+            "server-confirm",
+            transcript,
+            &short_mac
+        ),
         "a wrong-length MAC must be rejected"
     );
 }
@@ -201,7 +221,8 @@ fn client_rejects_weaker_response_to_authenticated_attempt_at_all_call_sites() {
     );
     // The guard must reject on wrong type (covers both 0x30 and 0x01 responses, since it
     // excludes everything except MSG_HANDSHAKE_PQ_AUTH) and on wrong length.
-    let guard_rejects_wrong_type = s.matches("buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH")
+    let guard_rejects_wrong_type = s
+        .matches("buf[0] != crate::packet::MSG_HANDSHAKE_PQ_AUTH")
         .count();
     assert_eq!(
         guard_rejects_wrong_type, 3,

@@ -31,7 +31,9 @@ pub enum ConsensusVerifyError {
 impl std::fmt::Display for ConsensusVerifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge { len } => write!(f, "consensus too large: {len} > {MAX_CONSENSUS_BYTES}"),
+            Self::TooLarge { len } => {
+                write!(f, "consensus too large: {len} > {MAX_CONSENSUS_BYTES}")
+            }
             Self::Parse(s) => write!(f, "parse: {s}"),
             Self::Canonicalize(s) => write!(f, "canonicalize: {s}"),
             Self::InsufficientThreshold { valid, k } => {
@@ -41,7 +43,10 @@ impl std::fmt::Display for ConsensusVerifyError {
                 write!(f, "period rollback: doc={doc} current={current}")
             }
             Self::PeriodJump { doc, current } => {
-                write!(f, "period jump: doc={doc} current={current} max={MAX_PERIOD_JUMP}")
+                write!(
+                    f,
+                    "period jump: doc={doc} current={current} max={MAX_PERIOD_JUMP}"
+                )
             }
             Self::PrevHashMismatch => write!(f, "prev_hash mismatch"),
             Self::ValidityWindow => write!(f, "outside validity window (±{MAX_CLOCK_SKEW_SECS}s)"),
@@ -223,7 +228,11 @@ pub(crate) fn parse_rfc3339_z(s: &str) -> Result<u64, String> {
         .ok()
         .and_then(|x| x.parse().ok())
         .ok_or("sec")?;
-    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':'
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
     {
         return Err("separators".into());
     }
@@ -280,8 +289,7 @@ mod tests {
             return;
         }
 
-        let doc: ConsensusDocument =
-            serde_json::from_value(case["document"].clone()).expect("doc");
+        let doc: ConsensusDocument = serde_json::from_value(case["document"].clone()).expect("doc");
         let current = case["current_period"].as_u64().unwrap();
         let now = case["now_unix"].as_u64().unwrap();
         let prev = {
@@ -294,7 +302,10 @@ mod tests {
         match expect {
             "ok" => assert!(result.is_ok(), "{id}: expected ok, got {result:?}"),
             "InsufficientThreshold" => assert!(
-                matches!(result, Err(ConsensusVerifyError::InsufficientThreshold { .. })),
+                matches!(
+                    result,
+                    Err(ConsensusVerifyError::InsufficientThreshold { .. })
+                ),
                 "{id}: got {result:?}"
             ),
             "PeriodRollback" => assert!(
@@ -356,8 +367,7 @@ mod tests {
             "da-01 must exist in trust set — otherwise this only tests unknown-id skip"
         );
 
-        let doc: ConsensusDocument =
-            serde_json::from_value(case["document"].clone()).unwrap();
+        let doc: ConsensusDocument = serde_json::from_value(case["document"].clone()).unwrap();
         let msg = doc.canonical_bytes().unwrap();
 
         let ml_hex = doc

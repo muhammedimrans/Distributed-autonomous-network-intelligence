@@ -26,12 +26,14 @@ use blake2::{
 use serde::{Deserialize, Serialize};
 use serde_json_canonicalizer::to_vec;
 
-use crate::zdil::delta::{AdmittedNodeRegistry, DeltaError, DeltaReplayTracker, KnowledgeDeltaVerifier};
+use crate::zdil::delta::{
+    AdmittedNodeRegistry, DeltaError, DeltaReplayTracker, KnowledgeDeltaVerifier,
+};
 use crate::zdil::memory::MultiTierMemoryStore;
 use crate::zdil::types::{
     AsnTransportRanking, ConsensusPoissonParams, KnowledgeDelta, MerkleKnowledgeState,
-    ValidationError, ZdilTransportId, POISSON_LAMBDA_INV_DEFAULT_MS,
-    POISSON_LAMBDA_INV_MAX_MS, POISSON_LAMBDA_INV_MIN_MS, ZDIL_PROTOCOL_VERSION,
+    ValidationError, ZdilTransportId, POISSON_LAMBDA_INV_DEFAULT_MS, POISSON_LAMBDA_INV_MAX_MS,
+    POISSON_LAMBDA_INV_MIN_MS, ZDIL_PROTOCOL_VERSION,
 };
 
 /// Minimum number of valid, admitted deltas required to compute a new aggregate epoch (ADR-0023 §6).
@@ -85,14 +87,26 @@ impl fmt::Display for AggregationError {
             Self::Validation(e) => write!(f, "validation error in aggregation: {e}"),
             Self::DeltaAdmission(e) => write!(f, "delta admission error: {e}"),
             Self::InsufficientDeltas { received, required } => {
-                write!(f, "insufficient deltas: received {received}, required {required}")
+                write!(
+                    f,
+                    "insufficient deltas: received {received}, required {required}"
+                )
             }
-            Self::EpochMismatch { delta_epoch, target_epoch } => {
-                write!(f, "delta epoch {delta_epoch} does not match target epoch {target_epoch}")
+            Self::EpochMismatch {
+                delta_epoch,
+                target_epoch,
+            } => {
+                write!(
+                    f,
+                    "delta epoch {delta_epoch} does not match target epoch {target_epoch}"
+                )
             }
             Self::CanonicalizationFailed(e) => write!(f, "canonicalization failed: {e}"),
             Self::MerkleRootMismatch { expected, computed } => {
-                write!(f, "merkle root mismatch: expected '{expected}', computed '{computed}'")
+                write!(
+                    f,
+                    "merkle root mismatch: expected '{expected}', computed '{computed}'"
+                )
             }
             Self::MissingMerkleRoot => write!(f, "merkle root is missing from knowledge state"),
             Self::PersistenceFailed(e) => write!(f, "failed to persist knowledge snapshot: {e}"),
@@ -110,7 +124,8 @@ pub fn blake2b_256(domain: &[u8], data: &[u8]) -> [u8; 32] {
     h.update(domain);
     h.update(data);
     let mut out = [0u8; 32];
-    h.finalize_variable(&mut out).expect("output length matches");
+    h.finalize_variable(&mut out)
+        .expect("output length matches");
     out
 }
 
@@ -173,19 +188,25 @@ pub struct KnowledgeMerkleTree;
 
 impl KnowledgeMerkleTree {
     /// Computes the 32-byte hash for Leaf 0 (Transport Rankings).
-    pub fn compute_leaf0_hash(rankings: &[AsnTransportRanking]) -> Result<[u8; 32], AggregationError> {
+    pub fn compute_leaf0_hash(
+        rankings: &[AsnTransportRanking],
+    ) -> Result<[u8; 32], AggregationError> {
         // `to_vec::<S: Serialize>` requires `S: Sized`; `[AsnTransportRanking]`
         // is unsized, so serialize an owned `Vec` clone instead (identical
         // JSON array output, since `Vec<T>` and `[T]` serialize the same way).
-        let jcs_bytes = to_vec(&rankings.to_vec())
-            .map_err(|e| AggregationError::CanonicalizationFailed(format!("leaf0 JCS error: {e}")))?;
+        let jcs_bytes = to_vec(&rankings.to_vec()).map_err(|e| {
+            AggregationError::CanonicalizationFailed(format!("leaf0 JCS error: {e}"))
+        })?;
         Ok(blake2b_256(MERKLE_DOMAIN_LEAF0, &jcs_bytes))
     }
 
     /// Computes the 32-byte hash for Leaf 1 (Poisson Parameters).
-    pub fn compute_leaf1_hash(poisson: &ConsensusPoissonParams) -> Result<[u8; 32], AggregationError> {
-        let jcs_bytes = to_vec(poisson)
-            .map_err(|e| AggregationError::CanonicalizationFailed(format!("leaf1 JCS error: {e}")))?;
+    pub fn compute_leaf1_hash(
+        poisson: &ConsensusPoissonParams,
+    ) -> Result<[u8; 32], AggregationError> {
+        let jcs_bytes = to_vec(poisson).map_err(|e| {
+            AggregationError::CanonicalizationFailed(format!("leaf1 JCS error: {e}"))
+        })?;
         Ok(blake2b_256(MERKLE_DOMAIN_LEAF1, &jcs_bytes))
     }
 
@@ -215,7 +236,8 @@ impl KnowledgeMerkleTree {
             .as_ref()
             .ok_or(AggregationError::MissingMerkleRoot)?;
 
-        let computed = Self::compute_state_merkle_root(&state.transport_rankings, &state.poisson_parameters)?;
+        let computed =
+            Self::compute_state_merkle_root(&state.transport_rankings, &state.poisson_parameters)?;
 
         if expected != &computed {
             return Err(AggregationError::MerkleRootMismatch {
@@ -338,10 +360,8 @@ impl DirAuthKnowledgeAggregator {
 
         // 3. Compute Median Poisson delay and clamp to [25ms, 75ms]
         let median_delay = compute_median_delay(&poisson_delays);
-        let clamped_delay = median_delay.clamp(
-            POISSON_LAMBDA_INV_MIN_MS,
-            POISSON_LAMBDA_INV_MAX_MS,
-        );
+        let clamped_delay =
+            median_delay.clamp(POISSON_LAMBDA_INV_MIN_MS, POISSON_LAMBDA_INV_MAX_MS);
 
         let poisson_parameters = ConsensusPoissonParams {
             recommended_lambda_inv_ms: clamped_delay,

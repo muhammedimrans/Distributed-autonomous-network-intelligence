@@ -270,9 +270,7 @@ mod tests {
     #[test]
     fn period_zero_ignored() {
         let mut s = ObservedConsensusHashes::new();
-        assert!(s
-            .observe(0, [1u8; 32], ObservationSource::Test)
-            .is_ok());
+        assert!(s.observe(0, [1u8; 32], ObservationSource::Test).is_ok());
         assert!(s.is_empty());
     }
 }

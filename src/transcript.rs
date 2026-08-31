@@ -80,9 +80,8 @@ mod tests {
     }
 
     fn to_array<const N: usize>(v: Vec<u8>) -> [u8; N] {
-        v.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!("expected {} bytes, got {}", N, v.len())
-        })
+        v.try_into()
+            .unwrap_or_else(|v: Vec<u8>| panic!("expected {} bytes, got {}", N, v.len()))
     }
 
     /// Loads spec/vectors/transcript.json and asserts byte-for-byte equality
@@ -97,16 +96,17 @@ mod tests {
     /// key agreement or consensus lookup.
     #[test]
     fn test_compute_th_against_vectors() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/spec/vectors/transcript.json"
-        );
-        let raw = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/spec/vectors/transcript.json");
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
         let vectors: Vec<Value> =
             serde_json::from_str(&raw).expect("transcript.json is not valid JSON");
 
-        assert_eq!(vectors.len(), 2, "expected exactly 2 entries in transcript.json");
+        assert_eq!(
+            vectors.len(),
+            2,
+            "expected exactly 2 entries in transcript.json"
+        );
 
         let mut computed_ths: Vec<[u8; 32]> = Vec::new();
 
@@ -120,8 +120,9 @@ mod tests {
 
             let relay_fingerprint: [u8; 32] =
                 to_array(hex_decode(entry["relay_fingerprint"].as_str().unwrap()));
-            let relay_static_x25519_pk: [u8; 32] =
-                to_array(hex_decode(entry["relay_static_x25519_pk"].as_str().unwrap()));
+            let relay_static_x25519_pk: [u8; 32] = to_array(hex_decode(
+                entry["relay_static_x25519_pk"].as_str().unwrap(),
+            ));
             let relay_static_mlkem_ek: [u8; 1184] =
                 to_array(hex_decode(entry["relay_static_mlkem_ek"].as_str().unwrap()));
             let client_x25519_pk: [u8; 32] =
@@ -135,8 +136,7 @@ mod tests {
             let consensus_hash: [u8; 32] =
                 to_array(hex_decode(entry["consensus_hash"].as_str().unwrap()));
 
-            let expected_th: [u8; 32] =
-                to_array(hex_decode(entry["TH"].as_str().unwrap()));
+            let expected_th: [u8; 32] = to_array(hex_decode(entry["TH"].as_str().unwrap()));
 
             let th = compute_th(
                 network_id,
@@ -156,7 +156,8 @@ mod tests {
             );
 
             assert_eq!(
-                th, expected_th,
+                th,
+                expected_th,
                 "TH mismatch for network_id={}:\n  got:      {}\n  expected: {}",
                 network_id,
                 hex::encode(th),

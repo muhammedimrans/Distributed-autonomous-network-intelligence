@@ -97,7 +97,10 @@ impl ZeroTransport for QuicTransport {
         }))
     }
 
-    async fn listen(&self, bind_addr: SocketAddr) -> Result<Box<dyn TransportListener>, TransportError> {
+    async fn listen(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<Box<dyn TransportListener>, TransportError> {
         let socket = UdpSocket::bind(bind_addr).await?;
         Ok(Box::new(QuicListener {
             socket: Arc::new(socket),

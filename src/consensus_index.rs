@@ -52,7 +52,10 @@ impl ConsensusNodeIndex {
                 by_address.insert(addr, node.clone());
             }
         }
-        Self { by_fingerprint, by_address }
+        Self {
+            by_fingerprint,
+            by_address,
+        }
     }
 
     /// ADR 0028 §10/§12: resolve `next_hop_fingerprint` against this

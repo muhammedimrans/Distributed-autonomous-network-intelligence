@@ -415,7 +415,10 @@ pub fn print_install_summary(
     println!();
     println!("  Role       : {}", identity.role.as_str());
     println!("  Bind       : {}", identity.bind_addr);
-    println!("  Ed25519 PK : {}...", &identity.signing_pk[..16.min(identity.signing_pk.len())]);
+    println!(
+        "  Ed25519 PK : {}...",
+        &identity.signing_pk[..16.min(identity.signing_pk.len())]
+    );
     if identity.ml_dsa65_pk.len() >= 16 {
         println!(
             "  ML-DSA-65  : {}... ({} hex chars)",
@@ -423,7 +426,10 @@ pub fn print_install_summary(
             identity.ml_dsa65_pk.len()
         );
     }
-    println!("  X25519 PK  : {}...", &identity.x25519_pk[..16.min(identity.x25519_pk.len())]);
+    println!(
+        "  X25519 PK  : {}...",
+        &identity.x25519_pk[..16.min(identity.x25519_pk.len())]
+    );
     if identity.ml_kem_768_pk.len() >= 16 {
         println!(
             "  ML-KEM-768 : {}... ({} hex chars)",
@@ -747,7 +753,8 @@ mod bprime_identity_tests {
     fn load_identity_roundtrips_real_generated_identity() {
         let dir = temp_config_dir("roundtrip");
         write_test_node_config(&dir, NodeRole::Guard);
-        let loaded = load_node_identity_for_bprime_from(&dir).expect("real dual-sign identity must load");
+        let loaded =
+            load_node_identity_for_bprime_from(&dir).expect("real dual-sign identity must load");
         assert_eq!(loaded.ml_dsa65_pk.len(), crate::crypto::MLDSA65_PK_LEN);
     }
 
@@ -760,7 +767,11 @@ mod bprime_identity_tests {
 
         let msg = b"adr-0027-guard-signature-test-message";
         let sig = loaded.sign(msg);
-        assert!(crate::payments_bprime::identity::verify(&loaded.dual_public_key(), msg, &sig));
+        assert!(crate::payments_bprime::identity::verify(
+            &loaded.dual_public_key(),
+            msg,
+            &sig
+        ));
 
         // Wrong message must not verify — sanity that this isn't a
         // no-op/always-true stub.

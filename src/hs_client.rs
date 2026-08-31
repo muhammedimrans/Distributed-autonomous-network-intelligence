@@ -30,10 +30,7 @@ pub fn build_introduce2_payload(
 ) -> Option<(x25519_dalek::StaticSecret, [u8; 32], Vec<u8>)> {
     use blake2::{digest::VariableOutput, Blake2bVar};
     use blake2::{Blake2b, Digest};
-    use chacha20poly1305::{
-        aead::Aead,
-        Key, KeyInit, XChaCha20Poly1305, XNonce,
-    };
+    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
     use rand::RngCore;
     use std::io::Write;
     type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
@@ -138,10 +135,7 @@ pub fn verify_rendezvous2_and_derive_keys(
 /// Format: xchacha20poly1305(k_cs, per-message-nonce, data).
 pub fn encrypt_cs(k_cs: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
     use blake2::{digest::VariableOutput, Blake2bVar};
-    use chacha20poly1305::{
-        aead::Aead,
-        Key, KeyInit, XChaCha20Poly1305, XNonce,
-    };
+    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
     use std::io::Write;
     let mut nh = Blake2bVar::new(24).ok()?;
     nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();
@@ -156,10 +150,7 @@ pub fn encrypt_cs(k_cs: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8
 /// Decrypt application data from service to client using k_sc.
 pub fn decrypt_sc(k_sc: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
     use blake2::{digest::VariableOutput, Blake2bVar};
-    use chacha20poly1305::{
-        aead::Aead,
-        Key, KeyInit, XChaCha20Poly1305, XNonce,
-    };
+    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
     use std::io::Write;
     let mut nh = Blake2bVar::new(24).ok()?;
     nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();

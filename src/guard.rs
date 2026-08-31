@@ -297,7 +297,9 @@ pub fn load_excluded() -> ExcludedGuards {
 }
 
 pub fn save_excluded(excluded: &ExcludedGuards) {
-    let Some(path) = guard_excluded_path() else { return };
+    let Some(path) = guard_excluded_path() else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -468,7 +470,10 @@ pub async fn load_or_construct_set(
     let reachable = probe_reachable(candidates).await;
     let new_set = construct_set(&reachable, excluded)?;
     save_set(&new_set);
-    new_set.connection_order(now).into_iter().find_map(|m| m.to_hop())
+    new_set
+        .connection_order(now)
+        .into_iter()
+        .find_map(|m| m.to_hop())
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +818,11 @@ pub fn check_and_rotate(
                 eprintln!(
                     "[guard-set] removed {} (no warm replacement available) — triggers: {}",
                     old_addr,
-                    fired.iter().map(|t| t.label()).collect::<Vec<_>>().join(",")
+                    fired
+                        .iter()
+                        .map(|t| t.label())
+                        .collect::<Vec<_>>()
+                        .join(",")
                 );
                 events.push(RotationEvent {
                     old_address: old_addr,
@@ -839,7 +848,11 @@ pub fn check_and_rotate(
             "[guard-set] rotated {} -> {} — triggers: {}",
             old_addr,
             warm_addr,
-            fired.iter().map(|t| t.label()).collect::<Vec<_>>().join(",")
+            fired
+                .iter()
+                .map(|t| t.label())
+                .collect::<Vec<_>>()
+                .join(",")
         );
         events.push(RotationEvent {
             old_address: old_addr,
@@ -1014,8 +1027,8 @@ pub async fn probe_and_rotate(
         );
     }
 
-    let guard_lifetime_secs: i64 = (crate::consensus_params::guard_lifetime_days() as i64)
-        .saturating_mul(86_400);
+    let guard_lifetime_secs: i64 =
+        (crate::consensus_params::guard_lifetime_days() as i64).saturating_mul(86_400);
 
     let mut excluded = load_excluded();
     let events = check_and_rotate(
@@ -1311,8 +1324,9 @@ mod tests {
     fn construct_set_picks_diverse_members() {
         // 6 candidates, distinct fingerprints, distinct /16s each (see
         // set_candidate's address pattern) — enough to fill a 4-set.
-        let candidates: Vec<crate::directory::RemoteNode> =
-            (1..=6u8).map(|i| set_candidate(i, &format!("fp{i}"))).collect();
+        let candidates: Vec<crate::directory::RemoteNode> = (1..=6u8)
+            .map(|i| set_candidate(i, &format!("fp{i}")))
+            .collect();
         let set = construct_set(&candidates, &no_exclusions())
             .expect("6 mutually-diverse candidates must fill a 4-set");
         assert_eq!(set.members.len(), GUARD_SET_SIZE);
@@ -1322,12 +1336,19 @@ mod tests {
             .filter(|m| m.role == GuardSetRole::Primary)
             .count();
         assert_eq!(primaries, GUARD_SET_PRIMARY_COUNT);
-        assert_eq!(set.members.len() - primaries, GUARD_SET_SIZE - GUARD_SET_PRIMARY_COUNT);
+        assert_eq!(
+            set.members.len() - primaries,
+            GUARD_SET_SIZE - GUARD_SET_PRIMARY_COUNT
+        );
         // No two members share a fingerprint.
         let mut fps: Vec<&str> = set.members.iter().map(|m| m.fingerprint.as_str()).collect();
         fps.sort();
         fps.dedup();
-        assert_eq!(fps.len(), set.members.len(), "construct_set must not pick duplicate fingerprints");
+        assert_eq!(
+            fps.len(),
+            set.members.len(),
+            "construct_set must not pick duplicate fingerprints"
+        );
     }
 
     #[test]
@@ -1343,16 +1364,24 @@ mod tests {
 
     #[test]
     fn active_returns_a_primary_member() {
-        let candidates: Vec<crate::directory::RemoteNode> =
-            (1..=6u8).map(|i| set_candidate(i, &format!("fp{i}"))).collect();
+        let candidates: Vec<crate::directory::RemoteNode> = (1..=6u8)
+            .map(|i| set_candidate(i, &format!("fp{i}")))
+            .collect();
         let set = construct_set(&candidates, &no_exclusions()).unwrap();
-        let active = set.active().expect("a freshly constructed set must have an active primary");
+        let active = set
+            .active()
+            .expect("a freshly constructed set must have an active primary");
         assert_eq!(active.role, GuardSetRole::Primary);
     }
 
     // ── Rotation triggers (F-031 confirmed design, 2026-08-10) ──────────
 
-    fn set_member(idx: u8, fingerprint: &str, role: GuardSetRole, last_seen: i64) -> GuardSetMember {
+    fn set_member(
+        idx: u8,
+        fingerprint: &str,
+        role: GuardSetRole,
+        last_seen: i64,
+    ) -> GuardSetMember {
         GuardSetMember {
             address: format!("{idx}.0.0.{idx}:900{idx}"),
             public_key: format!("pk{idx}"),
@@ -1388,30 +1417,53 @@ mod tests {
         let now = 1_000_000i64;
         let fresh = set_member(1, "G1", GuardSetRole::Primary, now);
 
-        assert_eq!(triggers_for(&fresh, &clean_input(), now, TEST_GUARD_LIFETIME_SECS), vec![]);
+        assert_eq!(
+            triggers_for(&fresh, &clean_input(), now, TEST_GUARD_LIFETIME_SECS),
+            vec![]
+        );
 
-        let revoked = GuardCheckInput { revoked: true, ..clean_input() };
-        assert_eq!(triggers_for(&fresh, &revoked, now, TEST_GUARD_LIFETIME_SECS), vec![RotationTrigger::Revoked]);
+        let revoked = GuardCheckInput {
+            revoked: true,
+            ..clean_input()
+        };
+        assert_eq!(
+            triggers_for(&fresh, &revoked, now, TEST_GUARD_LIFETIME_SECS),
+            vec![RotationTrigger::Revoked]
+        );
 
-        let removed = GuardCheckInput { in_consensus: false, ..clean_input() };
+        let removed = GuardCheckInput {
+            in_consensus: false,
+            ..clean_input()
+        };
         assert_eq!(
             triggers_for(&fresh, &removed, now, TEST_GUARD_LIFETIME_SECS),
             vec![RotationTrigger::RemovedFromConsensus]
         );
 
-        let low_rep = GuardCheckInput { reputation_score: Some(24.9), ..clean_input() };
+        let low_rep = GuardCheckInput {
+            reputation_score: Some(24.9),
+            ..clean_input()
+        };
         assert_eq!(
             triggers_for(&fresh, &low_rep, now, TEST_GUARD_LIFETIME_SECS),
             vec![RotationTrigger::LowReputation]
         );
 
-        let requested = GuardCheckInput { user_requested: true, ..clean_input() };
+        let requested = GuardCheckInput {
+            user_requested: true,
+            ..clean_input()
+        };
         assert_eq!(
             triggers_for(&fresh, &requested, now, TEST_GUARD_LIFETIME_SECS),
             vec![RotationTrigger::UserRequested]
         );
 
-        let stale = set_member(1, "G1", GuardSetRole::Primary, now - GUARD_UNREACHABLE_SECS - 1);
+        let stale = set_member(
+            1,
+            "G1",
+            GuardSetRole::Primary,
+            now - GUARD_UNREACHABLE_SECS - 1,
+        );
         assert_eq!(
             triggers_for(&stale, &clean_input(), now, TEST_GUARD_LIFETIME_SECS),
             vec![RotationTrigger::Unreachable]
@@ -1443,7 +1495,10 @@ mod tests {
     fn no_reputation_signal_never_triggers() {
         let now = 1_000_000i64;
         let member = set_member(1, "G1", GuardSetRole::Primary, now);
-        let never_scored = GuardCheckInput { reputation_score: None, ..clean_input() };
+        let never_scored = GuardCheckInput {
+            reputation_score: None,
+            ..clean_input()
+        };
         assert!(
             triggers_for(&member, &never_scored, now, TEST_GUARD_LIFETIME_SECS).is_empty(),
             "a guard with no reputation signal yet must not be treated as a bad one"
@@ -1458,7 +1513,12 @@ mod tests {
             triggers_for(&exactly_3h, &clean_input(), now, TEST_GUARD_LIFETIME_SECS).is_empty(),
             "exactly 3h must not yet trigger — spec says '> 3h'"
         );
-        let over_3h = set_member(1, "G1", GuardSetRole::Primary, now - GUARD_UNREACHABLE_SECS - 1);
+        let over_3h = set_member(
+            1,
+            "G1",
+            GuardSetRole::Primary,
+            now - GUARD_UNREACHABLE_SECS - 1,
+        );
         assert_eq!(
             triggers_for(&over_3h, &clean_input(), now, TEST_GUARD_LIFETIME_SECS),
             vec![RotationTrigger::Unreachable]
@@ -1483,7 +1543,12 @@ mod tests {
     #[test]
     fn multiple_simultaneous_triggers_are_all_reported() {
         let now = 1_000_000i64;
-        let member = set_member(1, "G1", GuardSetRole::Primary, now - GUARD_UNREACHABLE_SECS - 1);
+        let member = set_member(
+            1,
+            "G1",
+            GuardSetRole::Primary,
+            now - GUARD_UNREACHABLE_SECS - 1,
+        );
         let input = GuardCheckInput {
             in_consensus: true,
             revoked: true,
@@ -1491,7 +1556,11 @@ mod tests {
             user_requested: false,
         };
         let fired = triggers_for(&member, &input, now, TEST_GUARD_LIFETIME_SECS);
-        assert_eq!(fired.len(), 3, "revoked + low reputation + unreachable must all be reported");
+        assert_eq!(
+            fired.len(),
+            3,
+            "revoked + low reputation + unreachable must all be reported"
+        );
         assert!(fired.contains(&RotationTrigger::Revoked));
         assert!(fired.contains(&RotationTrigger::LowReputation));
         assert!(fired.contains(&RotationTrigger::Unreachable));
@@ -1513,11 +1582,28 @@ mod tests {
         let now = 1_000_000i64;
         let mut set = two_primary_two_warm_set(now);
         let mut inputs = std::collections::HashMap::new();
-        inputs.insert("1.0.0.1:9001".to_string(), GuardCheckInput { revoked: true, ..clean_input() });
+        inputs.insert(
+            "1.0.0.1:9001".to_string(),
+            GuardCheckInput {
+                revoked: true,
+                ..clean_input()
+            },
+        );
 
-        let events = check_and_rotate(&mut set, &inputs, &[], &no_exclusions(), now, TEST_GUARD_LIFETIME_SECS);
+        let events = check_and_rotate(
+            &mut set,
+            &inputs,
+            &[],
+            &no_exclusions(),
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
 
-        assert_eq!(events.len(), 1, "exactly one rotation for one triggered primary");
+        assert_eq!(
+            events.len(),
+            1,
+            "exactly one rotation for one triggered primary"
+        );
         let ev = &events[0];
         assert_eq!(ev.old_address, "1.0.0.1:9001");
         // G3 (chosen_at now-100) is older than G4 (now-50) — promote G3.
@@ -1528,9 +1614,16 @@ mod tests {
             !set.members.iter().any(|m| m.address == "1.0.0.1:9001"),
             "revoked primary must be removed"
         );
-        let promoted = set.members.iter().find(|m| m.address == "3.0.0.3:9003").unwrap();
+        let promoted = set
+            .members
+            .iter()
+            .find(|m| m.address == "3.0.0.3:9003")
+            .unwrap();
         assert_eq!(promoted.role, GuardSetRole::Primary);
-        assert!(promoted.settle_until.is_some(), "promoted member must carry a settle window");
+        assert!(
+            promoted.settle_until.is_some(),
+            "promoted member must carry a settle window"
+        );
         let deadline = promoted.settle_until.unwrap();
         assert!(
             deadline > now + WARM_PROMOTION_SETTLE_MIN_SECS - 1
@@ -1553,10 +1646,21 @@ mod tests {
         let mut inputs = std::collections::HashMap::new();
         inputs.insert(
             "1.0.0.1:9001".to_string(),
-            GuardCheckInput { revoked: true, reputation_score: Some(5.0), ..clean_input() },
+            GuardCheckInput {
+                revoked: true,
+                reputation_score: Some(5.0),
+                ..clean_input()
+            },
         );
 
-        let events = check_and_rotate(&mut set, &inputs, &[], &no_exclusions(), now, TEST_GUARD_LIFETIME_SECS);
+        let events = check_and_rotate(
+            &mut set,
+            &inputs,
+            &[],
+            &no_exclusions(),
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].triggers.len(), 3);
     }
@@ -1581,17 +1685,33 @@ mod tests {
         let now = 1_000_000i64;
         let mut set = two_primary_two_warm_set(now);
         let mut inputs = std::collections::HashMap::new();
-        inputs.insert("1.0.0.1:9001".to_string(), GuardCheckInput { revoked: true, ..clean_input() });
+        inputs.insert(
+            "1.0.0.1:9001".to_string(),
+            GuardCheckInput {
+                revoked: true,
+                ..clean_input()
+            },
+        );
 
         // Same fingerprint AND address as the member about to be evicted —
         // still present in the fresh candidate list because revocation
         // doesn't remove a relay from consensus, it flags it.
         let candidates = vec![set_candidate(1, "G1")];
 
-        let events = check_and_rotate(&mut set, &inputs, &candidates, &no_exclusions(), now, TEST_GUARD_LIFETIME_SECS);
+        let events = check_and_rotate(
+            &mut set,
+            &inputs,
+            &candidates,
+            &no_exclusions(),
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
 
         assert_eq!(events.len(), 1);
-        assert!(events[0].warrants_permanent_exclusion(), "revoked must warrant exclusion");
+        assert!(
+            events[0].warrants_permanent_exclusion(),
+            "revoked must warrant exclusion"
+        );
         assert_eq!(events[0].old_fingerprint, "G1");
         assert!(
             !set.members.iter().any(|m| m.fingerprint == "G1"),
@@ -1615,9 +1735,22 @@ mod tests {
             ],
         };
         let mut inputs = std::collections::HashMap::new();
-        inputs.insert("1.0.0.1:9001".to_string(), GuardCheckInput { revoked: true, ..clean_input() });
+        inputs.insert(
+            "1.0.0.1:9001".to_string(),
+            GuardCheckInput {
+                revoked: true,
+                ..clean_input()
+            },
+        );
 
-        let events = check_and_rotate(&mut set, &inputs, &[], &no_exclusions(), now, TEST_GUARD_LIFETIME_SECS);
+        let events = check_and_rotate(
+            &mut set,
+            &inputs,
+            &[],
+            &no_exclusions(),
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
         assert_eq!(
             events.len(),
             1,
@@ -1630,7 +1763,10 @@ mod tests {
             events[0].new_address, None,
             "no promotion — there's nothing to promote into the vacated slot"
         );
-        assert!(events[0].warrants_permanent_exclusion(), "revoked must warrant exclusion");
+        assert!(
+            events[0].warrants_permanent_exclusion(),
+            "revoked must warrant exclusion"
+        );
         assert!(
             !set.members.iter().any(|m| m.address == "1.0.0.1:9001"),
             "revoked member must be removed even with no warm replacement — never kept active for headcount"
@@ -1650,17 +1786,31 @@ mod tests {
         let mut inputs = std::collections::HashMap::new();
         inputs.insert(
             "1.0.0.1:9001".to_string(),
-            GuardCheckInput { reputation_score: Some(5.0), ..clean_input() },
+            GuardCheckInput {
+                reputation_score: Some(5.0),
+                ..clean_input()
+            },
         );
 
-        let events = check_and_rotate(&mut set, &inputs, &[], &no_exclusions(), now, TEST_GUARD_LIFETIME_SECS);
+        let events = check_and_rotate(
+            &mut set,
+            &inputs,
+            &[],
+            &no_exclusions(),
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
         assert!(events.is_empty());
         assert!(
             set.members.iter().any(|m| m.address == "1.0.0.1:9001"),
             "a merely-degraded primary must stay in service rather than dropping below \
              GUARD_SET_PRIMARY_COUNT primaries when nothing is available to replace it"
         );
-        assert_eq!(set.members.len(), 2, "gated trigger must not shrink the set when unfilled");
+        assert_eq!(
+            set.members.len(),
+            2,
+            "gated trigger must not shrink the set when unfilled"
+        );
     }
 
     #[test]
@@ -1688,7 +1838,12 @@ mod tests {
         };
         let mut set = GuardSet {
             members: vec![
-                member(1, "G1", GuardSetRole::Primary, now - guard_lifetime_secs - 1),
+                member(
+                    1,
+                    "G1",
+                    GuardSetRole::Primary,
+                    now - guard_lifetime_secs - 1,
+                ),
                 member(2, "G2", GuardSetRole::Primary, now),
                 member(3, "G3", GuardSetRole::Warm, now - 100),
                 member(4, "G4", GuardSetRole::Warm, now - 50),
@@ -1706,7 +1861,11 @@ mod tests {
             guard_lifetime_secs,
         );
 
-        assert_eq!(events.len(), 1, "exactly one rotation for the tenure-expired primary");
+        assert_eq!(
+            events.len(),
+            1,
+            "exactly one rotation for the tenure-expired primary"
+        );
         let ev = &events[0];
         assert_eq!(ev.old_address, "1.0.0.1:9001");
         assert_eq!(ev.triggers, vec![RotationTrigger::TenureExpired]);
@@ -1777,7 +1936,11 @@ mod tests {
              replace it — this is the test that actually proves TenureExpired is gated, \
              not unconditional, not just that it's declared that way"
         );
-        assert_eq!(set.members.len(), 2, "gated trigger must not shrink the set when unfilled");
+        assert_eq!(
+            set.members.len(),
+            2,
+            "gated trigger must not shrink the set when unfilled"
+        );
     }
 
     #[test]
@@ -1791,7 +1954,13 @@ mod tests {
         let now = 1_000_000i64;
         let mut set = two_primary_two_warm_set(now);
         let mut inputs = std::collections::HashMap::new();
-        inputs.insert("1.0.0.1:9001".to_string(), GuardCheckInput { revoked: true, ..clean_input() });
+        inputs.insert(
+            "1.0.0.1:9001".to_string(),
+            GuardCheckInput {
+                revoked: true,
+                ..clean_input()
+            },
+        );
 
         let candidates = vec![
             {
@@ -1802,9 +1971,20 @@ mod tests {
             set_candidate(7, "FRESH"),
         ];
 
-        check_and_rotate(&mut set, &inputs, &candidates, &no_exclusions(), now, TEST_GUARD_LIFETIME_SECS);
+        check_and_rotate(
+            &mut set,
+            &inputs,
+            &candidates,
+            &no_exclusions(),
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
 
-        assert_eq!(set.members.len(), GUARD_SET_SIZE, "vacated warm slot must be refilled");
+        assert_eq!(
+            set.members.len(),
+            GUARD_SET_SIZE,
+            "vacated warm slot must be refilled"
+        );
         assert!(
             set.members.iter().any(|m| m.fingerprint == "FRESH"),
             "the genuinely diverse candidate must be the one refilled in"
@@ -1849,7 +2029,10 @@ mod tests {
             old_address: "1.0.0.1:9001".into(),
             old_fingerprint: "G1".into(),
             new_address: Some("2.0.0.2:9002".into()),
-            triggers: vec![RotationTrigger::Unreachable, RotationTrigger::RemovedFromConsensus],
+            triggers: vec![
+                RotationTrigger::Unreachable,
+                RotationTrigger::RemovedFromConsensus,
+            ],
         };
         assert!(event_mixed.warrants_permanent_exclusion());
 
@@ -1884,9 +2067,22 @@ mod tests {
         let now = 1_000_000i64;
         let mut set = two_primary_two_warm_set(now);
         let mut inputs = std::collections::HashMap::new();
-        inputs.insert("1.0.0.1:9001".to_string(), GuardCheckInput { revoked: true, ..clean_input() });
+        inputs.insert(
+            "1.0.0.1:9001".to_string(),
+            GuardCheckInput {
+                revoked: true,
+                ..clean_input()
+            },
+        );
 
-        let events = check_and_rotate(&mut set, &inputs, &[], &no_exclusions(), now, TEST_GUARD_LIFETIME_SECS);
+        let events = check_and_rotate(
+            &mut set,
+            &inputs,
+            &[],
+            &no_exclusions(),
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].old_fingerprint, "G1");
         assert_eq!(events[0].new_address, Some("3.0.0.3:9003".to_string()));
@@ -1899,8 +2095,9 @@ mod tests {
         // (online, diverse /16, unique fingerprint) but is in `excluded`.
         // A fresh construct_set() call must skip it exactly like an
         // offline node, filling the 4-set from the remaining 6.
-        let candidates: Vec<crate::directory::RemoteNode> =
-            (1..=7u8).map(|i| set_candidate(i, &format!("G{i}"))).collect();
+        let candidates: Vec<crate::directory::RemoteNode> = (1..=7u8)
+            .map(|i| set_candidate(i, &format!("G{i}")))
+            .collect();
         let mut excluded = std::collections::HashSet::new();
         excluded.insert("G4".to_string());
 
@@ -1923,15 +2120,32 @@ mod tests {
         let now = 1_000_000i64;
         let mut set = two_primary_two_warm_set(now);
         let mut inputs = std::collections::HashMap::new();
-        inputs.insert("1.0.0.1:9001".to_string(), GuardCheckInput { revoked: true, ..clean_input() });
+        inputs.insert(
+            "1.0.0.1:9001".to_string(),
+            GuardCheckInput {
+                revoked: true,
+                ..clean_input()
+            },
+        );
 
         let candidates = vec![set_candidate(9, "EXCLUDED"), set_candidate(8, "FRESH")];
         let mut excluded = std::collections::HashSet::new();
         excluded.insert("EXCLUDED".to_string());
 
-        check_and_rotate(&mut set, &inputs, &candidates, &excluded, now, TEST_GUARD_LIFETIME_SECS);
+        check_and_rotate(
+            &mut set,
+            &inputs,
+            &candidates,
+            &excluded,
+            now,
+            TEST_GUARD_LIFETIME_SECS,
+        );
 
-        assert_eq!(set.members.len(), GUARD_SET_SIZE, "vacated warm slot must be refilled");
+        assert_eq!(
+            set.members.len(),
+            GUARD_SET_SIZE,
+            "vacated warm slot must be refilled"
+        );
         assert!(
             set.members.iter().any(|m| m.fingerprint == "FRESH"),
             "the non-excluded candidate must be the one refilled in"
@@ -1960,8 +2174,9 @@ mod tests {
         // the empty-fingerprint one were wrongly excluded, only 3 would
         // remain and construct_set would fail closed (None); succeeding
         // proves it was available for selection.
-        let mut candidates: Vec<crate::directory::RemoteNode> =
-            (1..=4u8).map(|i| set_candidate(i, &format!("G{i}"))).collect();
+        let mut candidates: Vec<crate::directory::RemoteNode> = (1..=4u8)
+            .map(|i| set_candidate(i, &format!("G{i}")))
+            .collect();
         candidates[0].fingerprint = String::new(); // sourced outside consensus
         let mut excluded = std::collections::HashSet::new();
         excluded.insert(String::new()); // defensive: must never match, even if present
@@ -2109,7 +2324,10 @@ mod tests {
         let excluded = std::collections::HashSet::new();
 
         let first = load_or_construct_set(&candidates, &excluded).await;
-        assert!(first.is_some(), "4 reachable diverse candidates must build a set");
+        assert!(
+            first.is_some(),
+            "4 reachable diverse candidates must build a set"
+        );
         let saved_after_first = load_set().expect("must be persisted after first call");
         let first_chosen_at = saved_after_first.members[0].chosen_at;
 
@@ -2240,7 +2458,10 @@ mod tests {
             ],
         };
         save_set(&stale_set);
-        assert!(load_set().is_some(), "precondition: a stale set is persisted");
+        assert!(
+            load_set().is_some(),
+            "precondition: a stale set is persisted"
+        );
 
         // Fresh, reachable, diverse candidates for the rebuild path — a
         // different four /16s (127.4-127.7) so there's no address overlap
@@ -2276,11 +2497,17 @@ mod tests {
         );
         let rebuilt = load_set().expect("rebuild must persist a new set");
         assert!(
-            rebuilt.members.iter().any(|m| m.fingerprint.starts_with("FRESH")),
+            rebuilt
+                .members
+                .iter()
+                .any(|m| m.fingerprint.starts_with("FRESH")),
             "the rebuilt set must come from the fresh reachable candidates"
         );
         assert!(
-            !rebuilt.members.iter().any(|m| m.fingerprint.starts_with("STALE")),
+            !rebuilt
+                .members
+                .iter()
+                .any(|m| m.fingerprint.starts_with("STALE")),
             "the stale unreachable set must actually be replaced, not merely coexist"
         );
 
@@ -2299,8 +2526,8 @@ mod tests {
     /// fresh reads (`load_set`/`load_excluded`), not just that the
     /// in-memory `RotationEvent` looks right.
     #[tokio::test]
-    async fn probe_and_rotate_persists_both_guard_set_and_excluded_files_after_exclusion_worthy_rotation()
-    {
+    async fn probe_and_rotate_persists_both_guard_set_and_excluded_files_after_exclusion_worthy_rotation(
+    ) {
         let _guard = HOME_MUTEX.lock().unwrap();
         let tmpdir = tempfile::tempdir().unwrap();
         let prior_home = std::env::var("HOME").ok();
@@ -2334,12 +2561,18 @@ mod tests {
             ],
         };
         save_set(&initial_set);
-        assert!(load_excluded().fingerprints.is_empty(), "precondition: nothing excluded yet");
+        assert!(
+            load_excluded().fingerprints.is_empty(),
+            "precondition: nothing excluded yet"
+        );
 
         // G1's fresh candidate is revoked but still listed — same "flag,
         // not delisting" fact F-042's fix and test rely on.
         let candidates = vec![
-            crate::directory::RemoteNode { revoked: true, ..step_b_candidate(&a1, "G1") },
+            crate::directory::RemoteNode {
+                revoked: true,
+                ..step_b_candidate(&a1, "G1")
+            },
             step_b_candidate(&a2, "G2"),
             step_b_candidate(&a3, "G3"),
             step_b_candidate(&a4, "G4"),
@@ -2348,7 +2581,11 @@ mod tests {
         let rep = crate::reputation::ReputationStore::new_in_memory();
         let events = probe_and_rotate(&candidates, &rep, now).await;
 
-        assert_eq!(events.len(), 1, "exactly one rotation event for the revoked primary");
+        assert_eq!(
+            events.len(),
+            1,
+            "exactly one rotation event for the revoked primary"
+        );
         assert!(events[0].warrants_permanent_exclusion());
         assert_eq!(events[0].old_fingerprint, "G1");
 
@@ -2389,7 +2626,10 @@ mod tests {
 
         let order = set.connection_order(now);
         assert_eq!(order.len(), 2);
-        assert_eq!(order[0].address, "1.0.0.1:9001", "non-settling primary must be tried first");
+        assert_eq!(
+            order[0].address, "1.0.0.1:9001",
+            "non-settling primary must be tried first"
+        );
         assert_eq!(order[1].address, "2.0.0.2:9002");
     }
 
@@ -2416,7 +2656,11 @@ mod tests {
             }],
         };
         let order = set.connection_order(now);
-        assert_eq!(order.len(), 1, "the only primary is still returned even mid-settle");
+        assert_eq!(
+            order.len(),
+            1,
+            "the only primary is still returned even mid-settle"
+        );
         assert_eq!(order[0].address, "1.0.0.1:9001");
     }
 }

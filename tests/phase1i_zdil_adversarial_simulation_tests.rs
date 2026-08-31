@@ -142,14 +142,22 @@ fn test_a_poisoned_deltas_trimmed_mean_defense() {
     let mut deltas = Vec::new();
     for (node_id, _vk, seed) in &honest_nodes {
         let delta = make_delta(node_id, seed, epoch, target_asn, 0.95, 0.90, 0.85, 40);
-        deltas.push(verifier.verify_delta(&delta, epoch * 3600).expect("honest delta"));
+        deltas.push(
+            verifier
+                .verify_delta(&delta, epoch * 3600)
+                .expect("honest delta"),
+        );
     }
 
     // Malicious nodes inject extreme poisoned values:
     // Try to collapse QUIC (0.00), force UDP (1.00), push Poisson lambda to maximum allowed in schema (75ms)
     for (node_id, _vk, seed) in &malicious_nodes {
         let poisoned_delta = make_delta(node_id, seed, epoch, target_asn, 0.00, 0.10, 1.00, 75);
-        deltas.push(verifier.verify_delta(&poisoned_delta, epoch * 3600).expect("validly signed malicious delta"));
+        deltas.push(
+            verifier
+                .verify_delta(&poisoned_delta, epoch * 3600)
+                .expect("validly signed malicious delta"),
+        );
     }
 
     // Aggregate with 20% trimmed mean
@@ -178,7 +186,8 @@ fn test_a_poisoned_deltas_trimmed_mean_defense() {
     assert_eq!(state.poisson_parameters.recommended_lambda_inv_ms, 40);
 
     // Strict bounded parameter manager accepts the sanitized state within [25, 75]
-    let params = ActiveZdilParameters::from_knowledge_state_strict(&state, None).expect("strict params");
+    let params =
+        ActiveZdilParameters::from_knowledge_state_strict(&state, None).expect("strict params");
     assert_eq!(params.poisson_mean_delay_ms(), 40);
 }
 
@@ -258,7 +267,7 @@ fn test_c_threshold_attacks_exact_boundaries() {
         circuit_build_attempts: 1000,
         circuit_build_successes: 980, // 98.0%
         total_cells_received: 1000,
-        dropped_cells: 10,           // 1.0%
+        dropped_cells: 10, // 1.0%
         p95_handshake_latency_ms: 100.0,
         replay_surge_ratio: 1.0,
     };
@@ -328,22 +337,14 @@ fn test_d_false_censorship_ranking_sanitization() {
     let sanitized = sanitize_transport_ranking(&malicious_ranking);
     assert_eq!(
         sanitized,
-        vec![
-            TransportId::Tls13,
-            TransportId::RawUdp,
-            TransportId::Quic
-        ]
+        vec![TransportId::Tls13, TransportId::RawUdp, TransportId::Quic]
     );
 
     // Empty ranking falls back to default [RawUdp, Quic, Tls13]
     let empty_ranking = vec![];
     assert_eq!(
         sanitize_transport_ranking(&empty_ranking),
-        vec![
-            TransportId::RawUdp,
-            TransportId::Quic,
-            TransportId::Tls13
-        ]
+        vec![TransportId::RawUdp, TransportId::Quic, TransportId::Tls13]
     );
 }
 
@@ -359,7 +360,16 @@ fn test_e_knowledge_state_attacks() {
     let mut replay_tracker = DeltaReplayTracker::new(24);
 
     let epoch = 300;
-    let delta = make_delta(&legit_node.0, &legit_node.2, epoch, 13335, 0.9, 0.9, 0.9, 40);
+    let delta = make_delta(
+        &legit_node.0,
+        &legit_node.2,
+        epoch,
+        13335,
+        0.9,
+        0.9,
+        0.9,
+        40,
+    );
 
     // 1. Signature forgery attack: Tamper with content signature
     let mut forged_delta = delta.clone();
@@ -394,7 +404,8 @@ fn test_e_knowledge_state_attacks() {
 fn test_f_canary_rollout_attacks_and_anti_flapping() {
     let param_mgr = Arc::new(ZdilParameterManager::new());
     let memory_store = Arc::new(MultiTierMemoryStore::new_in_memory("node-canary-attack"));
-    let controller = CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
+    let controller =
+        CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
 
     // Construct valid candidate epoch 400
     let candidate = make_candidate_state(400, 13335, vec![ZdilTransportId::Tls13], 35);
@@ -408,7 +419,9 @@ fn test_f_canary_rollout_attacks_and_anti_flapping() {
         replay_surge_ratio: 1.0,
     };
 
-    controller.stage_candidate(&candidate, baseline, 10000).unwrap();
+    controller
+        .stage_candidate(&candidate, baseline, 10000)
+        .unwrap();
 
     // Adversary attacks canary with high cell loss (30 drops out of 500 = 6.0% > 2.5%)
     let attack_obs = HealthMetricsSnapshot {
@@ -502,7 +515,10 @@ fn test_g_long_horizon_24_epoch_simulation() {
             replay_surge_ratio: 1.0,
         };
 
-        if canary.stage_candidate(&state, baseline, current_time).is_ok() {
+        if canary
+            .stage_candidate(&state, baseline, current_time)
+            .is_ok()
+        {
             // Epoch 10 simulates a transport failure during canary -> triggers rollback
             if epoch == 10 {
                 canary.record_canary_observation(&HealthMetricsSnapshot {

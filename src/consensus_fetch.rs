@@ -149,10 +149,7 @@ mod tests {
             0,
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ConsensusFetchAcceptError::UnchangedWithoutHeldDocument
-        );
+        assert_eq!(err, ConsensusFetchAcceptError::UnchangedWithoutHeldDocument);
     }
 
     #[test]
@@ -228,18 +225,10 @@ mod tests {
             hash: tip_hash,
             document: doc,
         };
-        let cells = serve_consensus_req(
-            Some(&cache),
-            tip_period,
-            &held_hash,
-            frag_id,
-        )
-        .expect("RESP");
+        let cells =
+            serve_consensus_req(Some(&cache), tip_period, &held_hash, frag_id).expect("RESP");
         let body = reassemble_consensus_resp(
-            &cells
-                .iter()
-                .copied()
-                .collect::<Vec<[u8; CELL_TOTAL_LEN]>>(),
+            &cells.iter().copied().collect::<Vec<[u8; CELL_TOTAL_LEN]>>(),
         )
         .unwrap();
 

@@ -37,7 +37,9 @@ impl serde::Serialize for Nullifier {
 impl<'de> serde::Deserialize<'de> for Nullifier {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        hex_decode(&s).map(Nullifier).map_err(serde::de::Error::custom)
+        hex_decode(&s)
+            .map(Nullifier)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -280,7 +282,11 @@ impl InteriorPoolLedger {
     /// allocated above funded for that epoch — this is the enforced
     /// invariant `SUM(all interior payouts) <= ρ_interior × α ×
     /// redeemed_value`, not merely a documented one.
-    pub fn record_allocation(&mut self, epoch_id: u64, amount: u64) -> Result<(), PoolOverAllocation> {
+    pub fn record_allocation(
+        &mut self,
+        epoch_id: u64,
+        amount: u64,
+    ) -> Result<(), PoolOverAllocation> {
         let already = self.allocated_for_epoch(epoch_id);
         if already.saturating_add(amount) > self.funded_for_epoch(epoch_id) {
             return Err(PoolOverAllocation);
@@ -347,7 +353,9 @@ impl InteriorEpochAllocation {
     }
 
     pub fn restore(snapshot: BTreeMap<(u64, RelayId), u64>) -> Self {
-        Self { allocated: snapshot }
+        Self {
+            allocated: snapshot,
+        }
     }
 }
 

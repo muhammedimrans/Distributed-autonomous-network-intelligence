@@ -20,7 +20,10 @@ fn temp_dir(label: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("bprime_bridge_test_{label}_{}_{nanos}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "bprime_bridge_test_{label}_{}_{nanos}",
+        std::process::id()
+    ))
 }
 
 fn guard_id_of(kp: &DualKeyPair) -> GuardId {
@@ -68,8 +71,17 @@ fn test_1_2_disabled_config_yields_no_client_bridge() {
     let config = BPrimeConfig::dev_test_only(); // enabled: false
     let kp = DualKeyPair::generate_dev_test_only();
     let credential = client_credential_of(&kp);
-    let bridge = ClientBridge::establish_in(dir, &config, credential, crate::privacy::PrivacyLevel::L1Direct, &[]);
-    assert!(bridge.is_none(), "disabled B′ config must never produce a live bridge");
+    let bridge = ClientBridge::establish_in(
+        dir,
+        &config,
+        credential,
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[],
+    );
+    assert!(
+        bridge.is_none(),
+        "disabled B′ config must never produce a live bridge"
+    );
 }
 
 // --- 3: exactly one ConcurrencyState per credential ---
@@ -98,7 +110,9 @@ fn test_4_l1_l2_c_equals_1() {
     let dir = temp_dir("c1");
     let config = BPrimeConfig::dev_test_enabled();
     let client_kp = DualKeyPair::generate_dev_test_only();
-    let guards: Vec<GuardId> = (0..3).map(|_| guard_id_of(&DualKeyPair::generate_dev_test_only())).collect();
+    let guards: Vec<GuardId> = (0..3)
+        .map(|_| guard_id_of(&DualKeyPair::generate_dev_test_only()))
+        .collect();
     let bridge = ClientBridge::establish_in(
         dir,
         &config,
@@ -107,7 +121,11 @@ fn test_4_l1_l2_c_equals_1() {
         &guards,
     )
     .unwrap();
-    assert_eq!(bridge.active_stream_count(), 1, "L2 must cap at C=1 even with 3 guards offered");
+    assert_eq!(
+        bridge.active_stream_count(),
+        1,
+        "L2 must cap at C=1 even with 3 guards offered"
+    );
 }
 
 // --- 5: L3 -> C=3 ---
@@ -117,7 +135,9 @@ fn test_5_l3_c_equals_3() {
     let dir = temp_dir("c3");
     let config = BPrimeConfig::dev_test_enabled();
     let client_kp = DualKeyPair::generate_dev_test_only();
-    let guards: Vec<GuardId> = (0..3).map(|_| guard_id_of(&DualKeyPair::generate_dev_test_only())).collect();
+    let guards: Vec<GuardId> = (0..3)
+        .map(|_| guard_id_of(&DualKeyPair::generate_dev_test_only()))
+        .collect();
     let bridge = ClientBridge::establish_in(
         dir,
         &config,
@@ -126,7 +146,11 @@ fn test_5_l3_c_equals_3() {
         &guards,
     )
     .unwrap();
-    assert_eq!(bridge.active_stream_count(), 3, "L3 must open all 3 offered guard streams");
+    assert_eq!(
+        bridge.active_stream_count(),
+        3,
+        "L3 must open all 3 offered guard streams"
+    );
 }
 
 // --- 6: Guard identity derivation from verified-consensus HopInfo ---
@@ -150,7 +174,10 @@ fn test_6_guard_id_from_hop_requires_both_keys() {
 
     // Missing ml_dsa65_pk (hop sourced outside verified consensus) — must
     // return None, never fabricate identity material.
-    let incomplete_hop = HopInfo { ml_dsa65_pk: String::new(), ..complete_hop };
+    let incomplete_hop = HopInfo {
+        ml_dsa65_pk: String::new(),
+        ..complete_hop
+    };
     assert!(guard_id_from_hop(&incomplete_hop).is_none());
 }
 
@@ -165,7 +192,14 @@ fn test_7_8_observe_forward_cell_is_non_blocking_and_records_bytes() {
     let mut config = BPrimeConfig::dev_test_enabled();
     config.increment_thresholds.byte_cap = 10 * CELL_PAYLOAD_LEN as u64; // 10 cells to close
     config.increment_thresholds.time_cap = Duration::from_secs(3600); // never fires by time here
-    let mut bridge = GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, config, guard_id_of(&guard_kp)).unwrap();
+    let mut bridge = GuardBridge::boot_in(
+        &guard_dir,
+        &treasury_dir,
+        &intent_dir,
+        config,
+        guard_id_of(&guard_kp),
+    )
+    .unwrap();
 
     let client_kp = DualKeyPair::generate_dev_test_only();
     let credential = client_credential_of(&client_kp);
@@ -177,8 +211,14 @@ fn test_7_8_observe_forward_cell_is_non_blocking_and_records_bytes() {
             closed = Some(c);
         }
     }
-    assert!(t0.elapsed() < Duration::from_millis(200), "observation must never block/sleep");
-    assert!(closed.is_some(), "byte cap must have fired after 10 full-size cells");
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "observation must never block/sleep"
+    );
+    assert!(
+        closed.is_some(),
+        "byte cap must have fired after 10 full-size cells"
+    );
 }
 
 // --- 9/10: hybrid threshold — byte-triggered close (time-triggered close
@@ -194,16 +234,29 @@ fn test_9_10_byte_threshold_closes_exactly_once() {
     let mut config = BPrimeConfig::dev_test_enabled();
     config.increment_thresholds.byte_cap = 2 * CELL_PAYLOAD_LEN as u64; // 2 cells closes it
     config.increment_thresholds.time_cap = Duration::from_secs(3600);
-    let mut bridge = GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, config, guard_id_of(&guard_kp)).unwrap();
+    let mut bridge = GuardBridge::boot_in(
+        &guard_dir,
+        &treasury_dir,
+        &intent_dir,
+        config,
+        guard_id_of(&guard_kp),
+    )
+    .unwrap();
     let client_kp = DualKeyPair::generate_dev_test_only();
     let credential = client_credential_of(&client_kp);
 
     let first = bridge.observe_guard_forward_cell(credential.clone());
     assert!(first.is_none(), "1 of 2 required cells must not close yet");
     let second = bridge.observe_guard_forward_cell(credential.clone());
-    assert!(second.is_some(), "the 2nd cell must close the increment (byte_cap == 2 cells)");
+    assert!(
+        second.is_some(),
+        "the 2nd cell must close the increment (byte_cap == 2 cells)"
+    );
     let third = bridge.observe_guard_forward_cell(credential);
-    assert!(third.is_none(), "closure resets the counter — a single further cell must not immediately close again");
+    assert!(
+        third.is_none(),
+        "closure resets the counter — a single further cell must not immediately close again"
+    );
 }
 
 // --- 11/12: acceptance uses the authoritative composed path; K cannot be
@@ -218,7 +271,14 @@ fn test_11_12_acceptance_uses_authoritative_path_and_enforces_k() {
     let mut config = BPrimeConfig::dev_test_enabled();
     config.optimistic_window_k = 2;
     let guard_id = guard_id_of(&guard_kp);
-    let mut bridge = GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, config, guard_id.clone()).unwrap();
+    let mut bridge = GuardBridge::boot_in(
+        &guard_dir,
+        &treasury_dir,
+        &intent_dir,
+        config,
+        guard_id.clone(),
+    )
+    .unwrap();
 
     let client_kp = DualKeyPair::generate_dev_test_only();
     let credential = client_credential_of(&client_kp);
@@ -229,14 +289,24 @@ fn test_11_12_acceptance_uses_authoritative_path_and_enforces_k() {
     let inc2 = signed_increment(&guard_kp, &client_kp, denom, 1, [2u8; 16], version);
     let inc3 = signed_increment(&guard_kp, &client_kp, denom, 1, [3u8; 16], version); // exceeds K=2
 
-    assert_eq!(bridge.accept_closed_increment(credential.clone(), inc1), AcceptanceOutcome::Accepted);
-    assert_eq!(bridge.accept_closed_increment(credential.clone(), inc2), AcceptanceOutcome::Accepted);
+    assert_eq!(
+        bridge.accept_closed_increment(credential.clone(), inc1),
+        AcceptanceOutcome::Accepted
+    );
+    assert_eq!(
+        bridge.accept_closed_increment(credential.clone(), inc2),
+        AcceptanceOutcome::Accepted
+    );
     assert_eq!(
         bridge.accept_closed_increment(credential, inc3),
         AcceptanceOutcome::RejectedOptimisticWindowExhausted,
         "K must reject the 3rd increment on a K=2 window — no bypass path exists"
     );
-    assert_eq!(bridge.pending_count(), 2, "only the 2 K-accepted increments may be pending");
+    assert_eq!(
+        bridge.pending_count(),
+        2,
+        "only the 2 K-accepted increments may be pending"
+    );
 }
 
 // --- 13/14: rebuild consumes R exactly once; a non-rebuild call never
@@ -264,12 +334,20 @@ fn test_13_14_rebuild_consumes_r_once_not_on_plain_observation() {
 
     // Simulated rebuild-success arm: call it exactly once.
     bridge.on_circuit_rebuilt(guard2, [0xAAu8; 8]);
-    assert_eq!(bridge.rebuild_count(), 1, "one successful rebuild must consume exactly one unit of R");
+    assert_eq!(
+        bridge.rebuild_count(),
+        1,
+        "one successful rebuild must consume exactly one unit of R"
+    );
 
     // A second rebuild must be rejected by ConcurrencyState's own R cap
     // (rebuild_cap_r == 1) — rebuild_count must not exceed the cap.
     bridge.on_circuit_rebuilt(guard3, [0xBBu8; 8]);
-    assert_eq!(bridge.rebuild_count(), 1, "R is capped — a second rebuild beyond the cap must not increment it further");
+    assert_eq!(
+        bridge.rebuild_count(),
+        1,
+        "R is capped — a second rebuild beyond the cap must not increment it further"
+    );
 }
 
 #[test]
@@ -306,7 +384,11 @@ fn test_15_window_boundary_resets_state() {
     .unwrap();
     assert_eq!(bridge.active_stream_count(), 1);
     bridge.on_window_boundary(true, 0, 0);
-    assert_eq!(bridge.active_stream_count(), 0, "session end must clear active streams");
+    assert_eq!(
+        bridge.active_stream_count(),
+        0,
+        "session end must clear active streams"
+    );
 }
 
 // --- 16: restart preserves K/R (file-backed) ---
@@ -321,13 +403,31 @@ fn test_16_restart_preserves_rebuild_count() {
     let guard2 = guard_id_of(&DualKeyPair::generate_dev_test_only());
 
     {
-        let mut bridge = ClientBridge::establish_in(dir.clone(), &config, credential.clone(), crate::privacy::PrivacyLevel::L1Direct, &[guard1]).unwrap();
+        let mut bridge = ClientBridge::establish_in(
+            dir.clone(),
+            &config,
+            credential.clone(),
+            crate::privacy::PrivacyLevel::L1Direct,
+            &[guard1],
+        )
+        .unwrap();
         bridge.on_circuit_rebuilt(guard2, [0xCCu8; 8]);
         assert_eq!(bridge.rebuild_count(), 1);
     } // dropped — releases the FileDurableStore lock, simulating process exit
 
-    let restarted = ClientBridge::establish_in(dir, &config, credential, crate::privacy::PrivacyLevel::L1Direct, &[]).unwrap();
-    assert_eq!(restarted.rebuild_count(), 1, "a bare restart must never reset R — only an explicit window boundary may");
+    let restarted = ClientBridge::establish_in(
+        dir,
+        &config,
+        credential,
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        restarted.rebuild_count(),
+        1,
+        "a bare restart must never reset R — only an explicit window boundary may"
+    );
 }
 
 // --- 17: P9 version enforcement ---
@@ -339,11 +439,25 @@ fn test_17_stale_version_rejected() {
     let intent_dir = temp_dir("version_intent");
     let guard_kp = DualKeyPair::generate_dev_test_only();
     let config = BPrimeConfig::dev_test_enabled();
-    let mut bridge = GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, config, guard_id_of(&guard_kp)).unwrap();
+    let mut bridge = GuardBridge::boot_in(
+        &guard_dir,
+        &treasury_dir,
+        &intent_dir,
+        config,
+        guard_id_of(&guard_kp),
+    )
+    .unwrap();
 
     let client_kp = DualKeyPair::generate_dev_test_only();
     let stale_version = ProtocolVersion(999); // never activated
-    let inc = signed_increment(&guard_kp, &client_kp, Denomination::DEV_TEST_ONLY, 1, [7u8; 16], stale_version);
+    let inc = signed_increment(
+        &guard_kp,
+        &client_kp,
+        Denomination::DEV_TEST_ONLY,
+        1,
+        [7u8; 16],
+        stale_version,
+    );
     assert_eq!(
         bridge.accept_closed_increment(client_credential_of(&client_kp), inc),
         AcceptanceOutcome::RejectedVersionNotAccepted
@@ -360,11 +474,28 @@ fn test_18_sweep_reaches_pending_store() {
     let guard_kp = DualKeyPair::generate_dev_test_only();
     let mut config = BPrimeConfig::dev_test_enabled();
     config.n_grace_epochs = 1;
-    let mut bridge = GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, config, guard_id_of(&guard_kp)).unwrap();
+    let mut bridge = GuardBridge::boot_in(
+        &guard_dir,
+        &treasury_dir,
+        &intent_dir,
+        config,
+        guard_id_of(&guard_kp),
+    )
+    .unwrap();
 
     let client_kp = DualKeyPair::generate_dev_test_only();
-    let inc = signed_increment(&guard_kp, &client_kp, Denomination::DEV_TEST_ONLY, 0, [9u8; 16], ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(bridge.accept_closed_increment(client_credential_of(&client_kp), inc), AcceptanceOutcome::Accepted);
+    let inc = signed_increment(
+        &guard_kp,
+        &client_kp,
+        Denomination::DEV_TEST_ONLY,
+        0,
+        [9u8; 16],
+        ProtocolVersion::DEV_TEST_V1,
+    );
+    assert_eq!(
+        bridge.accept_closed_increment(client_credential_of(&client_kp), inc),
+        AcceptanceOutcome::Accepted
+    );
     assert_eq!(bridge.pending_count(), 1);
 
     // Two sweeps at strictly increasing epochs: the first (epoch 10, >=
@@ -376,7 +507,11 @@ fn test_18_sweep_reaches_pending_store() {
     // documented 2×n_grace worst-case bound.
     let _ = bridge.sweep(10);
     let _ = bridge.sweep(11);
-    assert_eq!(bridge.pending_count(), 0, "sweep must eventually reclaim an unredeemed record");
+    assert_eq!(
+        bridge.pending_count(),
+        0,
+        "sweep must eventually reclaim an unredeemed record"
+    );
 }
 
 // --- 19/20: redemption is post-hoc, no client-path treasury lookup ---
@@ -398,18 +533,42 @@ fn test_19_20_redemption_runs_independently_of_acceptance() {
     let intent_dir = temp_dir("redeem_intent");
     let guard_kp = DualKeyPair::generate_dev_test_only();
     let config = BPrimeConfig::dev_test_enabled();
-    let mut bridge = GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, config, guard_id_of(&guard_kp)).unwrap();
+    let mut bridge = GuardBridge::boot_in(
+        &guard_dir,
+        &treasury_dir,
+        &intent_dir,
+        config,
+        guard_id_of(&guard_kp),
+    )
+    .unwrap();
 
     let client_kp = DualKeyPair::generate_dev_test_only();
-    let inc = signed_increment(&guard_kp, &client_kp, Denomination::DEV_TEST_ONLY, 5, [3u8; 16], ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(bridge.accept_closed_increment(client_credential_of(&client_kp), inc), AcceptanceOutcome::Accepted);
+    let inc = signed_increment(
+        &guard_kp,
+        &client_kp,
+        Denomination::DEV_TEST_ONLY,
+        5,
+        [3u8; 16],
+        ProtocolVersion::DEV_TEST_V1,
+    );
+    assert_eq!(
+        bridge.accept_closed_increment(client_credential_of(&client_kp), inc),
+        AcceptanceOutcome::Accepted
+    );
 
     // No redemption has happened yet — acceptance alone never redeems.
     assert_eq!(bridge.pending_count(), 1);
 
     let outcome = bridge.run_epoch_tick(5, 0.5, RoleShares::DEV_TEST_ONLY);
-    assert!(outcome.is_some(), "explicit epoch tick must actually redeem the batch");
-    assert_eq!(bridge.pending_count(), 0, "redeemed material leaves the pending store");
+    assert!(
+        outcome.is_some(),
+        "explicit epoch tick must actually redeem the batch"
+    );
+    assert_eq!(
+        bridge.pending_count(),
+        0,
+        "redeemed material leaves the pending store"
+    );
 }
 
 // --- 21: no sensitive logging ---
@@ -448,7 +607,9 @@ fn bprime_dev_config_2_cell_close() -> BPrimeConfig {
     config
 }
 
-fn decode_close(cells: &[[u8; crate::wire_cell::CELL_TOTAL_LEN]]) -> crate::wire_cell::BPrimeIncrementCloseFields {
+fn decode_close(
+    cells: &[[u8; crate::wire_cell::CELL_TOTAL_LEN]],
+) -> crate::wire_cell::BPrimeIncrementCloseFields {
     crate::wire_cell::decode_bprime_increment_close_cells(cells).expect("CLOSE cells must decode")
 }
 
@@ -459,15 +620,27 @@ fn test_bprime_10_first_use_close_carries_credential() {
     let config = bprime_dev_config_2_cell_close();
     let guard_id = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[guard_id.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
 
-    assert!(bridge.observe_forward_cell(&guard_id).is_none(), "1 of 2 required cells must not close yet");
-    let cells = bridge.observe_forward_cell(&guard_id).expect("2nd cell closes");
+    assert!(
+        bridge.observe_forward_cell(&guard_id).is_none(),
+        "1 of 2 required cells must not close yet"
+    );
+    let cells = bridge
+        .observe_forward_cell(&guard_id)
+        .expect("2nd cell closes");
     let fields = decode_close(&cells);
-    assert!(fields.credential.is_some(), "the first-ever CLOSE on a Guard-stream must self-announce the credential");
+    assert!(
+        fields.credential.is_some(),
+        "the first-ever CLOSE on a Guard-stream must self-announce the credential"
+    );
 }
 
 // --- 11: subsequent CLOSE behavior ---
@@ -477,21 +650,34 @@ fn test_bprime_11_subsequent_close_omits_credential_after_ack() {
     let config = bprime_dev_config_2_cell_close();
     let guard_id = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[guard_id.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
 
     bridge.observe_forward_cell(&guard_id);
     let first_cells = bridge.observe_forward_cell(&guard_id).unwrap();
     let first_fields = decode_close(&first_cells);
-    assert!(bridge.on_ack_received(&guard_id, first_fields.nonce), "ACK must match the CLOSE's own nonce");
+    assert!(
+        bridge.on_ack_received(&guard_id, first_fields.nonce),
+        "ACK must match the CLOSE's own nonce"
+    );
 
     bridge.observe_forward_cell(&guard_id);
     let second_cells = bridge.observe_forward_cell(&guard_id).unwrap();
     let second_fields = decode_close(&second_cells);
-    assert!(second_fields.credential.is_none(), "a CLOSE after a confirmed credential must not re-announce it");
-    assert_ne!(second_fields.nonce, first_fields.nonce, "each increment must use its own fresh nonce");
+    assert!(
+        second_fields.credential.is_none(),
+        "a CLOSE after a confirmed credential must not re-announce it"
+    );
+    assert_ne!(
+        second_fields.nonce, first_fields.nonce,
+        "each increment must use its own fresh nonce"
+    );
 }
 
 // --- 12: duplicate CLOSE (retry resends byte-identical cells) ---
@@ -501,9 +687,13 @@ fn test_bprime_12_retry_resends_identical_cells_no_resign() {
     let config = bprime_dev_config_2_cell_close();
     let guard_id = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[guard_id.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
 
     bridge.observe_forward_cell(&guard_id);
@@ -512,7 +702,10 @@ fn test_bprime_12_retry_resends_identical_cells_no_resign() {
     let due = bridge.retry_due_closes(Duration::from_secs(0));
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].0, [0xAAu8; 8]);
-    assert_eq!(due[0].1, original, "a retry must resend the exact original cells — same nonce, same signature");
+    assert_eq!(
+        due[0].1, original,
+        "a retry must resend the exact original cells — same nonce, same signature"
+    );
 }
 
 // --- 13: ACK handling ---
@@ -522,20 +715,37 @@ fn test_bprime_13_ack_handling_matches_and_rejects_wrong_nonce() {
     let config = bprime_dev_config_2_cell_close();
     let guard_id = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[guard_id.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
 
     bridge.observe_forward_cell(&guard_id);
     let cells = bridge.observe_forward_cell(&guard_id).unwrap();
     let fields = decode_close(&cells);
 
-    assert!(!bridge.on_ack_received(&guard_id, [0xFFu8; 16]), "an ACK for a different nonce must not clear this CLOSE");
-    assert_eq!(bridge.retry_due_closes(Duration::from_secs(0)).len(), 1, "still pending after a mismatched ACK");
+    assert!(
+        !bridge.on_ack_received(&guard_id, [0xFFu8; 16]),
+        "an ACK for a different nonce must not clear this CLOSE"
+    );
+    assert_eq!(
+        bridge.retry_due_closes(Duration::from_secs(0)).len(),
+        1,
+        "still pending after a mismatched ACK"
+    );
 
-    assert!(bridge.on_ack_received(&guard_id, fields.nonce), "an ACK for the right nonce must be accepted");
-    assert!(bridge.retry_due_closes(Duration::from_secs(0)).is_empty(), "no retry once the matching ACK arrived");
+    assert!(
+        bridge.on_ack_received(&guard_id, fields.nonce),
+        "an ACK for the right nonce must be accepted"
+    );
+    assert!(
+        bridge.retry_due_closes(Duration::from_secs(0)).is_empty(),
+        "no retry once the matching ACK arrived"
+    );
 }
 
 // --- 14: signature verification ---
@@ -545,22 +755,39 @@ fn test_bprime_14_close_signature_verifies_against_binding_message() {
     let config = bprime_dev_config_2_cell_close();
     let guard_id = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[guard_id.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
 
     bridge.observe_forward_cell(&guard_id);
     let cells = bridge.observe_forward_cell(&guard_id).unwrap();
     let fields = decode_close(&cells);
-    let (ml_pk, ed_pk) = fields.credential.clone().expect("first-use CLOSE carries the credential");
-    let credential = ClientCredentialId(crate::payments_bprime::identity::DualPublicKey { ml_dsa65: ml_pk, ed25519: ed_pk });
+    let (ml_pk, ed_pk) = fields
+        .credential
+        .clone()
+        .expect("first-use CLOSE carries the credential");
+    let credential = ClientCredentialId(crate::payments_bprime::identity::DualPublicKey {
+        ml_dsa65: ml_pk,
+        ed25519: ed_pk,
+    });
 
     let msg = binding_message(
-        ProtocolVersion(fields.version), &guard_id, &credential,
-        Denomination::DEV_TEST_ONLY, fields.epoch_id, &fields.nonce,
+        ProtocolVersion(fields.version),
+        &guard_id,
+        &credential,
+        Denomination::DEV_TEST_ONLY,
+        fields.epoch_id,
+        &fields.nonce,
     );
-    let sig = crate::crypto::DualSignature { ml_dsa65: fields.client_sig.0, ed25519: fields.client_sig.1 };
+    let sig = crate::crypto::DualSignature {
+        ml_dsa65: fields.client_sig.0,
+        ed25519: fields.client_sig.1,
+    };
     assert!(
         crate::payments_bprime::identity::verify(&credential.0, &msg, &sig),
         "the client's CLOSE signature must verify against the exact binding_message it was signed over"
@@ -572,11 +799,21 @@ fn test_bprime_14_close_signature_verifies_against_binding_message() {
 fn test_bprime_17_signature_breaks_if_version_altered_after_signing() {
     let guard_kp = DualKeyPair::generate_dev_test_only();
     let client_kp = DualKeyPair::generate_dev_test_only();
-    let inc = signed_increment(&guard_kp, &client_kp, Denomination::DEV_TEST_ONLY, 1, [1u8; 16], ProtocolVersion(1));
+    let inc = signed_increment(
+        &guard_kp,
+        &client_kp,
+        Denomination::DEV_TEST_ONLY,
+        1,
+        [1u8; 16],
+        ProtocolVersion(1),
+    );
     assert!(inc.verify_bilateral());
     let mut tampered = inc.clone();
     tampered.version = ProtocolVersion(2);
-    assert!(!tampered.verify_bilateral(), "claiming a different version after signing must break both signatures");
+    assert!(
+        !tampered.verify_bilateral(),
+        "claiming a different version after signing must break both signatures"
+    );
 }
 
 // --- 18: cross-epoch rejection (signature binds epoch_id) ---
@@ -584,11 +821,21 @@ fn test_bprime_17_signature_breaks_if_version_altered_after_signing() {
 fn test_bprime_18_signature_breaks_if_epoch_altered_after_signing() {
     let guard_kp = DualKeyPair::generate_dev_test_only();
     let client_kp = DualKeyPair::generate_dev_test_only();
-    let inc = signed_increment(&guard_kp, &client_kp, Denomination::DEV_TEST_ONLY, 1, [1u8; 16], ProtocolVersion(1));
+    let inc = signed_increment(
+        &guard_kp,
+        &client_kp,
+        Denomination::DEV_TEST_ONLY,
+        1,
+        [1u8; 16],
+        ProtocolVersion(1),
+    );
     assert!(inc.verify_bilateral());
     let mut tampered = inc.clone();
     tampered.epoch_id = 999;
-    assert!(!tampered.verify_bilateral(), "claiming a different epoch_id after signing must break both signatures");
+    assert!(
+        !tampered.verify_bilateral(),
+        "claiming a different epoch_id after signing must break both signatures"
+    );
 }
 
 // --- 19: retry is idempotent across repeated timeouts ---
@@ -598,9 +845,13 @@ fn test_bprime_19_retry_is_idempotent_across_multiple_timeouts() {
     let config = bprime_dev_config_2_cell_close();
     let guard_id = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[guard_id.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
 
     bridge.observe_forward_cell(&guard_id);
@@ -611,7 +862,10 @@ fn test_bprime_19_retry_is_idempotent_across_multiple_timeouts() {
     let due3 = bridge.retry_due_closes(Duration::from_secs(0));
     assert_eq!(due1[0].1, cells);
     assert_eq!(due2[0].1, cells);
-    assert_eq!(due3[0].1, cells, "every retry attempt must resend byte-identical cells, no matter how many timeouts elapse");
+    assert_eq!(
+        due3[0].1, cells,
+        "every retry attempt must resend byte-identical cells, no matter how many timeouts elapse"
+    );
 }
 
 // --- 20: circuit rebuild re-announces credential ---
@@ -621,19 +875,29 @@ fn test_bprime_20_circuit_rebuild_re_announces_credential() {
     let config = bprime_dev_config_2_cell_close();
     let guard_id = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L1Direct,
+        &[guard_id.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
 
     bridge.observe_forward_cell(&guard_id);
     let cells = bridge.observe_forward_cell(&guard_id).unwrap();
     let fields = decode_close(&cells);
-    assert!(bridge.on_ack_received(&guard_id, fields.nonce), "confirm the credential before rebuilding");
+    assert!(
+        bridge.on_ack_received(&guard_id, fields.nonce),
+        "confirm the credential before rebuilding"
+    );
 
     bridge.observe_forward_cell(&guard_id);
     let confirmed_cells = bridge.observe_forward_cell(&guard_id).unwrap();
-    assert!(decode_close(&confirmed_cells).credential.is_none(), "sanity: credential is indeed omitted before rebuild");
+    assert!(
+        decode_close(&confirmed_cells).credential.is_none(),
+        "sanity: credential is indeed omitted before rebuild"
+    );
 
     // Simulated rebuild-success arm — same Guard, new cid.
     bridge.on_circuit_rebuilt(guard_id.clone(), [0xBBu8; 8]);
@@ -656,9 +920,13 @@ fn test_bprime_21_client_reconnect_gets_a_fresh_per_guard_credential() {
 
     let cred1 = {
         let mut bridge = ClientBridge::establish_in(
-            dir.clone(), &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-            crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-        ).unwrap();
+            dir.clone(),
+            &config,
+            client_credential_of(&DualKeyPair::generate_dev_test_only()),
+            crate::privacy::PrivacyLevel::L1Direct,
+            &[guard_id.clone()],
+        )
+        .unwrap();
         bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
         bridge.observe_forward_cell(&guard_id);
         let cells = bridge.observe_forward_cell(&guard_id).unwrap();
@@ -667,9 +935,13 @@ fn test_bprime_21_client_reconnect_gets_a_fresh_per_guard_credential() {
 
     let cred2 = {
         let mut bridge = ClientBridge::establish_in(
-            dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-            crate::privacy::PrivacyLevel::L1Direct, &[guard_id.clone()],
-        ).unwrap();
+            dir,
+            &config,
+            client_credential_of(&DualKeyPair::generate_dev_test_only()),
+            crate::privacy::PrivacyLevel::L1Direct,
+            &[guard_id.clone()],
+        )
+        .unwrap();
         bridge.set_stream_cid(&guard_id, [0xAAu8; 8]);
         bridge.observe_forward_cell(&guard_id);
         let cells = bridge.observe_forward_cell(&guard_id).unwrap();
@@ -683,7 +955,10 @@ fn test_bprime_21_client_reconnect_gets_a_fresh_per_guard_credential() {
     // resuming the previous one. The important property this test
     // verifies is that reconnecting is still safe — no crash, no stale
     // credential reuse, no panic — even though continuity isn't preserved.
-    assert_ne!(cred1, cred2, "a fresh daemon connect must not silently reuse the previous process's credential");
+    assert_ne!(
+        cred1, cred2,
+        "a fresh daemon connect must not silently reuse the previous process's credential"
+    );
 }
 
 // --- 22: L3 cross-Guard unlinkability ---
@@ -694,9 +969,13 @@ fn test_bprime_22_l3_cross_guard_unlinkability() {
     let guard_a = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let guard_b = guard_id_of(&DualKeyPair::generate_dev_test_only());
     let mut bridge = ClientBridge::establish_in(
-        dir, &config, client_credential_of(&DualKeyPair::generate_dev_test_only()),
-        crate::privacy::PrivacyLevel::L3SelectiveMix, &[guard_a.clone(), guard_b.clone()],
-    ).unwrap();
+        dir,
+        &config,
+        client_credential_of(&DualKeyPair::generate_dev_test_only()),
+        crate::privacy::PrivacyLevel::L3SelectiveMix,
+        &[guard_a.clone(), guard_b.clone()],
+    )
+    .unwrap();
     bridge.set_stream_cid(&guard_a, [0xAAu8; 8]);
     bridge.set_stream_cid(&guard_b, [0xBBu8; 8]);
 
@@ -707,13 +986,19 @@ fn test_bprime_22_l3_cross_guard_unlinkability() {
 
     let cred_a = decode_close(&cells_a).credential.unwrap();
     let cred_b = decode_close(&cells_b).credential.unwrap();
-    assert_ne!(cred_a, cred_b, "Guard A and Guard B must never be shown the same client credential");
+    assert_ne!(
+        cred_a, cred_b,
+        "Guard A and Guard B must never be shown the same client credential"
+    );
 
     // No cross-Guard correlation via nonce, epoch_id, or cid: each stream
     // carries its own independently-random nonce and its own cid.
     let fields_a = decode_close(&cells_a);
     let fields_b = decode_close(&cells_b);
-    assert_ne!(fields_a.nonce, fields_b.nonce, "nonces must not be shared/derivable across Guard streams");
+    assert_ne!(
+        fields_a.nonce, fields_b.nonce,
+        "nonces must not be shared/derivable across Guard streams"
+    );
 }
 
 // --- 23: no forwarding ---
@@ -724,7 +1009,12 @@ fn test_bprime_23_close_dispatch_never_forwards() {
         .find("async fn bprime_handle_increment_close")
         .expect("CLOSE dispatch function must exist in node_loop.rs");
     let body = extract_balanced_fn_body(&src[start..]);
-    for forbidden in ["peel_forward_layer", "reply::forward", "mix_queue", "event_forward_relay"] {
+    for forbidden in [
+        "peel_forward_layer",
+        "reply::forward",
+        "mix_queue",
+        "event_forward_relay",
+    ] {
         assert!(
             !body.contains(forbidden),
             "CLOSE dispatch must never forward a cell — found `{forbidden}` in its body"
@@ -752,7 +1042,9 @@ fn test_bprime_24_close_dispatch_never_logs() {
 /// fragile `"\n}\n"` string search), starting from a slice that begins at
 /// the function's `fn`/`async fn` keyword.
 fn extract_balanced_fn_body(from_fn_keyword: &str) -> &str {
-    let brace_start = from_fn_keyword.find('{').expect("function must have a body");
+    let brace_start = from_fn_keyword
+        .find('{')
+        .expect("function must have a body");
     let bytes = from_fn_keyword.as_bytes();
     let mut depth = 0i32;
     for (i, &b) in bytes.iter().enumerate().skip(brace_start) {

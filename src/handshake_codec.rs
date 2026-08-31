@@ -1,22 +1,22 @@
 pub const CELL_PAYLOAD_LEN: usize = 1280;
 
-pub const MSG_CREATE: u8   = 0x01;
-pub const MSG_EXTEND: u8   = 0x02;
-pub const MSG_RETRY: u8    = 0x08;
-pub const MSG_CREATED: u8  = 0x81;
+pub const MSG_CREATE: u8 = 0x01;
+pub const MSG_EXTEND: u8 = 0x02;
+pub const MSG_RETRY: u8 = 0x08;
+pub const MSG_CREATED: u8 = 0x81;
 pub const MSG_EXTENDED: u8 = 0x82;
 
 pub const PROTOCOL_VERSION_ZP3: u16 = 0x0300;
-pub const SUITE_ZP3_A: u16          = 0x0001;
+pub const SUITE_ZP3_A: u16 = 0x0001;
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct CreatePayload {
-    pub protocol_version:  u16,
-    pub suite_id:          u16,
+    pub protocol_version: u16,
+    pub suite_id: u16,
     pub capability_bitmap: u32,
-    pub client_x25519_pk:  [u8; 32],
-    pub client_mlkem_ek:   [u8; 1184],
-    pub retry_cookie:      [u8; 16],
+    pub client_x25519_pk: [u8; 32],
+    pub client_mlkem_ek: [u8; 1184],
+    pub retry_cookie: [u8; 16],
     /// ADR 0028 — raw 32-byte BLAKE2b-256 digest of the next hop's ML-DSA-65
     /// identity key (same value `descriptor::fingerprint_from_ml_dsa65_pk`
     /// represents, carried raw rather than as the "b2:"+hex display string).
@@ -30,12 +30,12 @@ pub struct CreatePayload {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct CreatedPayload {
-    pub protocol_version:  u16,
-    pub suite_id:          u16,
+    pub protocol_version: u16,
+    pub suite_id: u16,
     pub capability_bitmap: u32,
-    pub relay_x25519_pk:   [u8; 32],
-    pub relay_mlkem_ct:    [u8; 1088],
-    pub auth_tag:          [u8; 32],
+    pub relay_x25519_pk: [u8; 32],
+    pub relay_mlkem_ct: [u8; 1088],
+    pub auth_tag: [u8; 32],
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -80,9 +80,9 @@ pub enum ParseError {
 pub fn serialize(msg: &HandshakeMessage) -> [u8; CELL_PAYLOAD_LEN] {
     let mut buf = [0u8; CELL_PAYLOAD_LEN];
     match msg {
-        HandshakeMessage::Create(p)   => write_create_body(&mut buf, MSG_CREATE,   p),
-        HandshakeMessage::Extend(p)   => write_create_body(&mut buf, MSG_EXTEND,   p),
-        HandshakeMessage::Created(p)  => write_created_body(&mut buf, MSG_CREATED,  p),
+        HandshakeMessage::Create(p) => write_create_body(&mut buf, MSG_CREATE, p),
+        HandshakeMessage::Extend(p) => write_create_body(&mut buf, MSG_EXTEND, p),
+        HandshakeMessage::Created(p) => write_created_body(&mut buf, MSG_CREATED, p),
         HandshakeMessage::Extended(p) => write_created_body(&mut buf, MSG_EXTENDED, p),
         HandshakeMessage::Retry(p) => {
             buf[0] = MSG_RETRY;
@@ -103,9 +103,9 @@ pub fn parse(payload: &[u8]) -> Result<HandshakeMessage, ParseError> {
         return Err(ParseError::BadLength);
     }
     match payload[0] {
-        MSG_CREATE   => parse_create_body(payload, false),
-        MSG_EXTEND   => parse_create_body(payload, true),
-        MSG_CREATED  => parse_created_body(payload, false),
+        MSG_CREATE => parse_create_body(payload, false),
+        MSG_EXTEND => parse_create_body(payload, true),
+        MSG_CREATED => parse_created_body(payload, false),
         MSG_EXTENDED => parse_created_body(payload, true),
         MSG_RETRY => {
             let cookie: [u8; 16] = payload[1..17]
@@ -126,7 +126,7 @@ fn write_create_body(buf: &mut [u8; CELL_PAYLOAD_LEN], msg_type: u8, p: &CreateP
     buf[41..1225].copy_from_slice(&p.client_mlkem_ek);
     buf[1225..1241].copy_from_slice(&p.retry_cookie);
     buf[1241..1273].copy_from_slice(&p.next_hop_fingerprint); // ADR 0028
-    // buf[1273..] is zero (still-reserved 7 bytes, ADR 0028 §8)
+                                                              // buf[1273..] is zero (still-reserved 7 bytes, ADR 0028 §8)
 }
 
 fn write_created_body(buf: &mut [u8; CELL_PAYLOAD_LEN], msg_type: u8, p: &CreatedPayload) {
@@ -142,19 +142,25 @@ fn write_created_body(buf: &mut [u8; CELL_PAYLOAD_LEN], msg_type: u8, p: &Create
 
 fn parse_create_body(payload: &[u8], is_extend: bool) -> Result<HandshakeMessage, ParseError> {
     let protocol_version = u16::from_be_bytes(
-        payload[1..3].try_into().map_err(|_| ParseError::BadLength)?,
+        payload[1..3]
+            .try_into()
+            .map_err(|_| ParseError::BadLength)?,
     );
     if protocol_version != PROTOCOL_VERSION_ZP3 {
         return Err(ParseError::UnknownProtocolVersion(protocol_version));
     }
     let suite_id = u16::from_be_bytes(
-        payload[3..5].try_into().map_err(|_| ParseError::BadLength)?,
+        payload[3..5]
+            .try_into()
+            .map_err(|_| ParseError::BadLength)?,
     );
     if suite_id != SUITE_ZP3_A {
         return Err(ParseError::UnknownSuiteId(suite_id));
     }
     let capability_bitmap = u32::from_be_bytes(
-        payload[5..9].try_into().map_err(|_| ParseError::BadLength)?,
+        payload[5..9]
+            .try_into()
+            .map_err(|_| ParseError::BadLength)?,
     );
     let client_x25519_pk: [u8; 32] = payload[9..41]
         .try_into()
@@ -199,19 +205,25 @@ fn parse_create_body(payload: &[u8], is_extend: bool) -> Result<HandshakeMessage
 
 fn parse_created_body(payload: &[u8], is_extended: bool) -> Result<HandshakeMessage, ParseError> {
     let protocol_version = u16::from_be_bytes(
-        payload[1..3].try_into().map_err(|_| ParseError::BadLength)?,
+        payload[1..3]
+            .try_into()
+            .map_err(|_| ParseError::BadLength)?,
     );
     if protocol_version != PROTOCOL_VERSION_ZP3 {
         return Err(ParseError::UnknownProtocolVersion(protocol_version));
     }
     let suite_id = u16::from_be_bytes(
-        payload[3..5].try_into().map_err(|_| ParseError::BadLength)?,
+        payload[3..5]
+            .try_into()
+            .map_err(|_| ParseError::BadLength)?,
     );
     if suite_id != SUITE_ZP3_A {
         return Err(ParseError::UnknownSuiteId(suite_id));
     }
     let capability_bitmap = u32::from_be_bytes(
-        payload[5..9].try_into().map_err(|_| ParseError::BadLength)?,
+        payload[5..9]
+            .try_into()
+            .map_err(|_| ParseError::BadLength)?,
     );
     let relay_x25519_pk: [u8; 32] = payload[9..41]
         .try_into()
@@ -251,29 +263,26 @@ mod tests {
     }
 
     fn to_array<const N: usize>(v: Vec<u8>) -> [u8; N] {
-        v.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!("expected {} bytes, got {}", N, v.len())
-        })
+        v.try_into()
+            .unwrap_or_else(|v: Vec<u8>| panic!("expected {} bytes, got {}", N, v.len()))
     }
 
     fn parse_hex_u16(s: &str) -> u16 {
-        u16::from_str_radix(s.trim_start_matches("0x"), 16)
-            .expect("invalid hex u16 in vector file")
+        u16::from_str_radix(s.trim_start_matches("0x"), 16).expect("invalid hex u16 in vector file")
     }
 
     fn parse_hex_u32(s: &str) -> u32 {
-        u32::from_str_radix(s.trim_start_matches("0x"), 16)
-            .expect("invalid hex u32 in vector file")
+        u32::from_str_radix(s.trim_start_matches("0x"), 16).expect("invalid hex u32 in vector file")
     }
 
     fn sample_create() -> CreatePayload {
         CreatePayload {
-            protocol_version:  PROTOCOL_VERSION_ZP3,
-            suite_id:          SUITE_ZP3_A,
+            protocol_version: PROTOCOL_VERSION_ZP3,
+            suite_id: SUITE_ZP3_A,
             capability_bitmap: 0xdeadbeef,
-            client_x25519_pk:  [0xaa; 32],
-            client_mlkem_ek:   [0xbb; 1184],
-            retry_cookie:      [0xcc; 16],
+            client_x25519_pk: [0xaa; 32],
+            client_mlkem_ek: [0xbb; 1184],
+            retry_cookie: [0xcc; 16],
             next_hop_fingerprint: [0u8; 32], // CREATE: MUST be zero (ADR 0028)
         }
     }
@@ -287,12 +296,12 @@ mod tests {
 
     fn sample_created() -> CreatedPayload {
         CreatedPayload {
-            protocol_version:  PROTOCOL_VERSION_ZP3,
-            suite_id:          SUITE_ZP3_A,
+            protocol_version: PROTOCOL_VERSION_ZP3,
+            suite_id: SUITE_ZP3_A,
             capability_bitmap: 0x00000001,
-            relay_x25519_pk:   [0x11; 32],
-            relay_mlkem_ct:    [0x22; 1088],
-            auth_tag:          [0x33; 32],
+            relay_x25519_pk: [0x11; 32],
+            relay_mlkem_ct: [0x22; 1088],
+            auth_tag: [0x33; 32],
         }
     }
 
@@ -313,8 +322,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/spec/vectors/handshake_codec.json"
         );
-        let raw = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
         serde_json::from_str(&raw).expect("handshake_codec.json is not valid JSON")
     }
 
@@ -500,37 +509,49 @@ mod tests {
             HandshakeMessage::Create(p) => p,
             _ => panic!("expected Create, got {:?}", msg),
         };
-        assert_eq!(p.protocol_version,
-                   parse_hex_u16(f["protocol_version"].as_str().unwrap()));
-        assert_eq!(p.suite_id,
-                   parse_hex_u16(f["suite_id"].as_str().unwrap()));
-        assert_eq!(p.capability_bitmap,
-                   parse_hex_u32(f["capability_bitmap"].as_str().unwrap()));
-        assert_eq!(&p.client_x25519_pk[..],
-                   hex_decode(f["client_x25519_pk"].as_str().unwrap()).as_slice());
-        assert_eq!(&p.client_mlkem_ek[..],
-                   hex_decode(f["client_mlkem_ek"].as_str().unwrap()).as_slice());
-        assert_eq!(p.retry_cookie,
-                   to_array::<16>(hex_decode(f["retry_cookie"].as_str().unwrap())));
-        assert_eq!(p.next_hop_fingerprint,
-                   to_array::<32>(hex_decode(f["next_hop_fingerprint"].as_str().unwrap())));
+        assert_eq!(
+            p.protocol_version,
+            parse_hex_u16(f["protocol_version"].as_str().unwrap())
+        );
+        assert_eq!(p.suite_id, parse_hex_u16(f["suite_id"].as_str().unwrap()));
+        assert_eq!(
+            p.capability_bitmap,
+            parse_hex_u32(f["capability_bitmap"].as_str().unwrap())
+        );
+        assert_eq!(
+            &p.client_x25519_pk[..],
+            hex_decode(f["client_x25519_pk"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            &p.client_mlkem_ek[..],
+            hex_decode(f["client_mlkem_ek"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            p.retry_cookie,
+            to_array::<16>(hex_decode(f["retry_cookie"].as_str().unwrap()))
+        );
+        assert_eq!(
+            p.next_hop_fingerprint,
+            to_array::<32>(hex_decode(f["next_hop_fingerprint"].as_str().unwrap()))
+        );
 
         // Serialize direction: struct from field values → bytes must match vector.
         let constructed = HandshakeMessage::Create(CreatePayload {
-            protocol_version:  parse_hex_u16(f["protocol_version"].as_str().unwrap()),
-            suite_id:          parse_hex_u16(f["suite_id"].as_str().unwrap()),
+            protocol_version: parse_hex_u16(f["protocol_version"].as_str().unwrap()),
+            suite_id: parse_hex_u16(f["suite_id"].as_str().unwrap()),
             capability_bitmap: parse_hex_u32(f["capability_bitmap"].as_str().unwrap()),
-            client_x25519_pk:  to_array::<32>(
-                                   hex_decode(f["client_x25519_pk"].as_str().unwrap())),
-            client_mlkem_ek:   to_array::<1184>(
-                                   hex_decode(f["client_mlkem_ek"].as_str().unwrap())),
-            retry_cookie:      to_array::<16>(
-                                   hex_decode(f["retry_cookie"].as_str().unwrap())),
-            next_hop_fingerprint: to_array::<32>(
-                                   hex_decode(f["next_hop_fingerprint"].as_str().unwrap())),
+            client_x25519_pk: to_array::<32>(hex_decode(f["client_x25519_pk"].as_str().unwrap())),
+            client_mlkem_ek: to_array::<1184>(hex_decode(f["client_mlkem_ek"].as_str().unwrap())),
+            retry_cookie: to_array::<16>(hex_decode(f["retry_cookie"].as_str().unwrap())),
+            next_hop_fingerprint: to_array::<32>(hex_decode(
+                f["next_hop_fingerprint"].as_str().unwrap(),
+            )),
         });
-        assert_eq!(&serialize(&constructed)[..], expected_bytes.as_slice(),
-            "serialize direction: output does not match vector bytes");
+        assert_eq!(
+            &serialize(&constructed)[..],
+            expected_bytes.as_slice(),
+            "serialize direction: output does not match vector bytes"
+        );
     }
 
     #[test]
@@ -545,36 +566,48 @@ mod tests {
             HandshakeMessage::Extend(p) => p,
             _ => panic!("expected Extend, got {:?}", msg),
         };
-        assert_eq!(p.protocol_version,
-                   parse_hex_u16(f["protocol_version"].as_str().unwrap()));
-        assert_eq!(p.suite_id,
-                   parse_hex_u16(f["suite_id"].as_str().unwrap()));
-        assert_eq!(p.capability_bitmap,
-                   parse_hex_u32(f["capability_bitmap"].as_str().unwrap()));
-        assert_eq!(&p.client_x25519_pk[..],
-                   hex_decode(f["client_x25519_pk"].as_str().unwrap()).as_slice());
-        assert_eq!(&p.client_mlkem_ek[..],
-                   hex_decode(f["client_mlkem_ek"].as_str().unwrap()).as_slice());
-        assert_eq!(p.retry_cookie,
-                   to_array::<16>(hex_decode(f["retry_cookie"].as_str().unwrap())));
-        assert_eq!(p.next_hop_fingerprint,
-                   to_array::<32>(hex_decode(f["next_hop_fingerprint"].as_str().unwrap())));
+        assert_eq!(
+            p.protocol_version,
+            parse_hex_u16(f["protocol_version"].as_str().unwrap())
+        );
+        assert_eq!(p.suite_id, parse_hex_u16(f["suite_id"].as_str().unwrap()));
+        assert_eq!(
+            p.capability_bitmap,
+            parse_hex_u32(f["capability_bitmap"].as_str().unwrap())
+        );
+        assert_eq!(
+            &p.client_x25519_pk[..],
+            hex_decode(f["client_x25519_pk"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            &p.client_mlkem_ek[..],
+            hex_decode(f["client_mlkem_ek"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            p.retry_cookie,
+            to_array::<16>(hex_decode(f["retry_cookie"].as_str().unwrap()))
+        );
+        assert_eq!(
+            p.next_hop_fingerprint,
+            to_array::<32>(hex_decode(f["next_hop_fingerprint"].as_str().unwrap()))
+        );
 
         let constructed = HandshakeMessage::Extend(CreatePayload {
-            protocol_version:  parse_hex_u16(f["protocol_version"].as_str().unwrap()),
-            suite_id:          parse_hex_u16(f["suite_id"].as_str().unwrap()),
+            protocol_version: parse_hex_u16(f["protocol_version"].as_str().unwrap()),
+            suite_id: parse_hex_u16(f["suite_id"].as_str().unwrap()),
             capability_bitmap: parse_hex_u32(f["capability_bitmap"].as_str().unwrap()),
-            client_x25519_pk:  to_array::<32>(
-                                   hex_decode(f["client_x25519_pk"].as_str().unwrap())),
-            client_mlkem_ek:   to_array::<1184>(
-                                   hex_decode(f["client_mlkem_ek"].as_str().unwrap())),
-            retry_cookie:      to_array::<16>(
-                                   hex_decode(f["retry_cookie"].as_str().unwrap())),
-            next_hop_fingerprint: to_array::<32>(
-                                   hex_decode(f["next_hop_fingerprint"].as_str().unwrap())),
+            client_x25519_pk: to_array::<32>(hex_decode(f["client_x25519_pk"].as_str().unwrap())),
+            client_mlkem_ek: to_array::<1184>(hex_decode(f["client_mlkem_ek"].as_str().unwrap())),
+            retry_cookie: to_array::<16>(hex_decode(f["retry_cookie"].as_str().unwrap())),
+            next_hop_fingerprint: to_array::<32>(hex_decode(
+                f["next_hop_fingerprint"].as_str().unwrap(),
+            )),
         });
-        assert_eq!(&serialize(&constructed)[..], expected_bytes.as_slice(),
-            "serialize direction: output does not match extend vector bytes");
+        assert_eq!(
+            &serialize(&constructed)[..],
+            expected_bytes.as_slice(),
+            "serialize direction: output does not match extend vector bytes"
+        );
     }
 
     #[test]
@@ -590,33 +623,42 @@ mod tests {
             HandshakeMessage::Created(p) => p,
             _ => panic!("expected Created, got {:?}", msg),
         };
-        assert_eq!(p.protocol_version,
-                   parse_hex_u16(f["protocol_version"].as_str().unwrap()));
-        assert_eq!(p.suite_id,
-                   parse_hex_u16(f["suite_id"].as_str().unwrap()));
-        assert_eq!(p.capability_bitmap,
-                   parse_hex_u32(f["capability_bitmap"].as_str().unwrap()));
-        assert_eq!(&p.relay_x25519_pk[..],
-                   hex_decode(f["relay_x25519_pk"].as_str().unwrap()).as_slice());
-        assert_eq!(&p.relay_mlkem_ct[..],
-                   hex_decode(f["relay_mlkem_ct"].as_str().unwrap()).as_slice());
-        assert_eq!(p.auth_tag,
-                   to_array::<32>(hex_decode(f["auth_tag"].as_str().unwrap())));
+        assert_eq!(
+            p.protocol_version,
+            parse_hex_u16(f["protocol_version"].as_str().unwrap())
+        );
+        assert_eq!(p.suite_id, parse_hex_u16(f["suite_id"].as_str().unwrap()));
+        assert_eq!(
+            p.capability_bitmap,
+            parse_hex_u32(f["capability_bitmap"].as_str().unwrap())
+        );
+        assert_eq!(
+            &p.relay_x25519_pk[..],
+            hex_decode(f["relay_x25519_pk"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            &p.relay_mlkem_ct[..],
+            hex_decode(f["relay_mlkem_ct"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            p.auth_tag,
+            to_array::<32>(hex_decode(f["auth_tag"].as_str().unwrap()))
+        );
 
         // Serialize direction.
         let constructed = HandshakeMessage::Created(CreatedPayload {
-            protocol_version:  parse_hex_u16(f["protocol_version"].as_str().unwrap()),
-            suite_id:          parse_hex_u16(f["suite_id"].as_str().unwrap()),
+            protocol_version: parse_hex_u16(f["protocol_version"].as_str().unwrap()),
+            suite_id: parse_hex_u16(f["suite_id"].as_str().unwrap()),
             capability_bitmap: parse_hex_u32(f["capability_bitmap"].as_str().unwrap()),
-            relay_x25519_pk:   to_array::<32>(
-                                   hex_decode(f["relay_x25519_pk"].as_str().unwrap())),
-            relay_mlkem_ct:    to_array::<1088>(
-                                   hex_decode(f["relay_mlkem_ct"].as_str().unwrap())),
-            auth_tag:          to_array::<32>(
-                                   hex_decode(f["auth_tag"].as_str().unwrap())),
+            relay_x25519_pk: to_array::<32>(hex_decode(f["relay_x25519_pk"].as_str().unwrap())),
+            relay_mlkem_ct: to_array::<1088>(hex_decode(f["relay_mlkem_ct"].as_str().unwrap())),
+            auth_tag: to_array::<32>(hex_decode(f["auth_tag"].as_str().unwrap())),
         });
-        assert_eq!(&serialize(&constructed)[..], expected_bytes.as_slice(),
-            "serialize direction: output does not match vector bytes");
+        assert_eq!(
+            &serialize(&constructed)[..],
+            expected_bytes.as_slice(),
+            "serialize direction: output does not match vector bytes"
+        );
     }
 
     #[test]
@@ -631,32 +673,41 @@ mod tests {
             HandshakeMessage::Extended(p) => p,
             _ => panic!("expected Extended, got {:?}", msg),
         };
-        assert_eq!(p.protocol_version,
-                   parse_hex_u16(f["protocol_version"].as_str().unwrap()));
-        assert_eq!(p.suite_id,
-                   parse_hex_u16(f["suite_id"].as_str().unwrap()));
-        assert_eq!(p.capability_bitmap,
-                   parse_hex_u32(f["capability_bitmap"].as_str().unwrap()));
-        assert_eq!(&p.relay_x25519_pk[..],
-                   hex_decode(f["relay_x25519_pk"].as_str().unwrap()).as_slice());
-        assert_eq!(&p.relay_mlkem_ct[..],
-                   hex_decode(f["relay_mlkem_ct"].as_str().unwrap()).as_slice());
-        assert_eq!(p.auth_tag,
-                   to_array::<32>(hex_decode(f["auth_tag"].as_str().unwrap())));
+        assert_eq!(
+            p.protocol_version,
+            parse_hex_u16(f["protocol_version"].as_str().unwrap())
+        );
+        assert_eq!(p.suite_id, parse_hex_u16(f["suite_id"].as_str().unwrap()));
+        assert_eq!(
+            p.capability_bitmap,
+            parse_hex_u32(f["capability_bitmap"].as_str().unwrap())
+        );
+        assert_eq!(
+            &p.relay_x25519_pk[..],
+            hex_decode(f["relay_x25519_pk"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            &p.relay_mlkem_ct[..],
+            hex_decode(f["relay_mlkem_ct"].as_str().unwrap()).as_slice()
+        );
+        assert_eq!(
+            p.auth_tag,
+            to_array::<32>(hex_decode(f["auth_tag"].as_str().unwrap()))
+        );
 
         let constructed = HandshakeMessage::Extended(CreatedPayload {
-            protocol_version:  parse_hex_u16(f["protocol_version"].as_str().unwrap()),
-            suite_id:          parse_hex_u16(f["suite_id"].as_str().unwrap()),
+            protocol_version: parse_hex_u16(f["protocol_version"].as_str().unwrap()),
+            suite_id: parse_hex_u16(f["suite_id"].as_str().unwrap()),
             capability_bitmap: parse_hex_u32(f["capability_bitmap"].as_str().unwrap()),
-            relay_x25519_pk:   to_array::<32>(
-                                   hex_decode(f["relay_x25519_pk"].as_str().unwrap())),
-            relay_mlkem_ct:    to_array::<1088>(
-                                   hex_decode(f["relay_mlkem_ct"].as_str().unwrap())),
-            auth_tag:          to_array::<32>(
-                                   hex_decode(f["auth_tag"].as_str().unwrap())),
+            relay_x25519_pk: to_array::<32>(hex_decode(f["relay_x25519_pk"].as_str().unwrap())),
+            relay_mlkem_ct: to_array::<1088>(hex_decode(f["relay_mlkem_ct"].as_str().unwrap())),
+            auth_tag: to_array::<32>(hex_decode(f["auth_tag"].as_str().unwrap())),
         });
-        assert_eq!(&serialize(&constructed)[..], expected_bytes.as_slice(),
-            "serialize direction: output does not match extended vector bytes");
+        assert_eq!(
+            &serialize(&constructed)[..],
+            expected_bytes.as_slice(),
+            "serialize direction: output does not match extended vector bytes"
+        );
     }
 
     #[test]
@@ -672,14 +723,19 @@ mod tests {
             HandshakeMessage::Retry(p) => p,
             _ => panic!("expected Retry, got {:?}", msg),
         };
-        assert_eq!(p.cookie,
-                   to_array::<16>(hex_decode(f["cookie"].as_str().unwrap())));
+        assert_eq!(
+            p.cookie,
+            to_array::<16>(hex_decode(f["cookie"].as_str().unwrap()))
+        );
 
         // Serialize direction.
         let constructed = HandshakeMessage::Retry(RetryPayload {
             cookie: to_array::<16>(hex_decode(f["cookie"].as_str().unwrap())),
         });
-        assert_eq!(&serialize(&constructed)[..], expected_bytes.as_slice(),
-            "serialize direction: output does not match vector bytes");
+        assert_eq!(
+            &serialize(&constructed)[..],
+            expected_bytes.as_slice(),
+            "serialize direction: output does not match vector bytes"
+        );
     }
 }

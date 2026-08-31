@@ -29,13 +29,16 @@ use crate::handshake_engine::{
     SUPPORTED_CAPS,
 };
 use crate::wire_cell::{
-    RoutingHeader, TransportHeader, WireCell, CELL_TOTAL_LEN, PROTOCOL_VERSION, WirePacketType,
+    RoutingHeader, TransportHeader, WireCell, WirePacketType, CELL_TOTAL_LEN, PROTOCOL_VERSION,
 };
 
 /// Derive a deterministic 32-byte relay fingerprint from the node's signing public key
 /// and X25519 public key if not explicitly configured from descriptor.
 pub fn derive_relay_fingerprint(signing_pub_hex: &str, node_pk: &[u8; 32]) -> [u8; 32] {
-    use blake2::{digest::{Update, VariableOutput}, Blake2bVar};
+    use blake2::{
+        digest::{Update, VariableOutput},
+        Blake2bVar,
+    };
     if let Ok(spk) = hex::decode(signing_pub_hex) {
         let mut h = Blake2bVar::new(32).expect("32 is valid output size for blake2b");
         h.update(&spk);
@@ -259,15 +262,27 @@ pub async fn client_handshake_v3(
     let len = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(transient_err(format!("V3 handshake timeout with {}", hop_addr)));
+            return Err(transient_err(format!(
+                "V3 handshake timeout with {}",
+                hop_addr
+            )));
         }
-        let (n, from_addr) = match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
-            Ok(Ok((n, addr))) => (n, addr),
-            Ok(Err(e)) => {
-                return Err(transient_err(format!("V3 handshake recv from {}: {}", hop_addr, e)))
-            }
-            Err(_) => return Err(transient_err(format!("V3 handshake timeout with {}", hop_addr))),
-        };
+        let (n, from_addr) =
+            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
+                Ok(Ok((n, addr))) => (n, addr),
+                Ok(Err(e)) => {
+                    return Err(transient_err(format!(
+                        "V3 handshake recv from {}: {}",
+                        hop_addr, e
+                    )))
+                }
+                Err(_) => {
+                    return Err(transient_err(format!(
+                        "V3 handshake timeout with {}",
+                        hop_addr
+                    )))
+                }
+            };
 
         // Filter packets: must be 1320 bytes from the expected hop with version 0x30 and packet_type 0x81 (Created)
         if n == CELL_TOTAL_LEN
@@ -279,8 +294,12 @@ pub async fn client_handshake_v3(
     };
 
     // 5. Parse WireCell
-    let resp_cell = WireCell::parse(&recv_buf[..len])
-        .map_err(|e| transient_err(format!("V3 WireCell parse error from {}: {:?}", hop_addr, e)))?;
+    let resp_cell = WireCell::parse(&recv_buf[..len]).map_err(|e| {
+        transient_err(format!(
+            "V3 WireCell parse error from {}: {:?}",
+            hop_addr, e
+        ))
+    })?;
 
     if resp_cell.transport.packet_type != WirePacketType::Created {
         return Err(transient_err(format!(
@@ -300,7 +319,10 @@ pub async fn client_handshake_v3(
             )));
         }
         Err(e) => {
-            return Err(transient_err(format!("V3 HandshakeCodec parse error: {:?}", e)));
+            return Err(transient_err(format!(
+                "V3 HandshakeCodec parse error: {:?}",
+                e
+            )));
         }
     };
 
@@ -313,7 +335,12 @@ pub async fn client_handshake_v3(
         relay_static_mlkem_ek,
         consensus_hash,
     )
-    .map_err(|e| verified_err(format!("V3 handshake client_complete failed with {}: {:?}", hop_addr, e)))?;
+    .map_err(|e| {
+        verified_err(format!(
+            "V3 handshake client_complete failed with {}: {:?}",
+            hop_addr, e
+        ))
+    })?;
 
     Ok(session_keys)
 }
@@ -391,7 +418,10 @@ mod tests {
 
         let from_a = derive_link_hdr_key(&a_sk, &b_pk, &fp_a, &fp_b).expect("a side");
         let from_b = derive_link_hdr_key(&b_sk, &a_pk, &fp_b, &fp_a).expect("b side");
-        assert_eq!(from_a, from_b, "both adjacent relays must derive the identical link key");
+        assert_eq!(
+            from_a, from_b,
+            "both adjacent relays must derive the identical link key"
+        );
     }
 
     #[test]
@@ -405,7 +435,10 @@ mod tests {
 
         let key_ab = derive_link_hdr_key(&a_sk, &b_pk, &fp_a, &fp_b).unwrap();
         let key_ac = derive_link_hdr_key(&a_sk, &c_pk, &fp_a, &fp_c).unwrap();
-        assert_ne!(key_ab, key_ac, "different peers must yield different link keys");
+        assert_ne!(
+            key_ab, key_ac,
+            "different peers must yield different link keys"
+        );
     }
 
     #[test]
@@ -646,10 +679,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_v3_network_handshake_roundtrip() {
-        let relay_sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_sock =
+            std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let relay_addr = relay_sock.local_addr().unwrap();
 
-        let client_sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_sock =
+            std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
 
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_kp = crate::crypto::pq_generate_keypair();

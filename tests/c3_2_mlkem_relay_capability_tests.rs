@@ -45,7 +45,11 @@ fn ml_kem_key_generation_produces_correct_length_real_keys() {
     let identity = generate_identity(NodeRole::Guard, "203.0.113.30:9001".to_string());
     let ek = hex::decode(&identity.ml_kem_768_pk).expect("ek must be valid hex");
     assert_eq!(ek.len(), MLKEM768_EK_SIZE);
-    assert_ne!(ek, vec![0u8; MLKEM768_EK_SIZE], "must not be a zero-filled placeholder");
+    assert_ne!(
+        ek,
+        vec![0u8; MLKEM768_EK_SIZE],
+        "must not be a zero-filled placeholder"
+    );
 
     let dk = decode_node_secret_bytes_hex(&identity.ml_kem_768_sk).expect("dk must decode");
     assert_eq!(dk.len(), MLKEM768_DK_SIZE);
@@ -141,7 +145,10 @@ bind_addr = "203.0.113.34:9005"
 created_at = 1755000000
 "#;
     let cfg: NodeConfig = toml::from_str(legacy_toml).expect("legacy node.toml must still parse");
-    assert_eq!(cfg.identity.ml_kem_768_pk, "", "missing field must default to empty, not fail");
+    assert_eq!(
+        cfg.identity.ml_kem_768_pk, "",
+        "missing field must default to empty, not fail"
+    );
     assert_eq!(cfg.identity.ml_kem_768_sk, "");
 }
 
@@ -153,7 +160,10 @@ created_at = 1755000000
 fn corrupted_toml_node_config_is_rejected_not_panicked() {
     let bad = "this is not valid toml {{{";
     let result: Result<NodeConfig, _> = toml::from_str(bad);
-    assert!(result.is_err(), "corrupt node.toml must fail to parse, not panic");
+    assert!(
+        result.is_err(),
+        "corrupt node.toml must fail to parse, not panic"
+    );
 }
 
 #[test]
@@ -365,17 +375,21 @@ fn independent_verification_full_lifecycle_byte_exact() {
         },
         endpoints: desc.endpoints.clone(),
         capabilities: desc.capabilities.clone(),
-        exit_policy: ExitPolicy { allow: vec![], deny: vec![] },
-        bandwidth: Bandwidth { advertised_mbps: 0, measured_mbps: 0 },
+        exit_policy: ExitPolicy {
+            allow: vec![],
+            deny: vec![],
+        },
+        bandwidth: Bandwidth {
+            advertised_mbps: 0,
+            measured_mbps: 0,
+        },
         family: vec![],
         contact: String::new(),
         stake: Stake::default(),
         version: "3.0.0".to_string(),
         published: desc.published.clone(),
     };
-    let independently_built_canon = expected_content
-        .canonical_bytes()
-        .expect("independent jcs");
+    let independently_built_canon = expected_content.canonical_bytes().expect("independent jcs");
     let desc_canon = desc.canonical_bytes().expect("desc jcs");
     assert_eq!(
         independently_built_canon, desc_canon,
@@ -386,7 +400,10 @@ fn independent_verification_full_lifecycle_byte_exact() {
     // 3. Verify signature coverage using the raw dual_verify primitive
     //    directly, not RelayDescriptor::verify()'s wrapper.
     let ml_pk = hex::decode(&identity.ml_dsa65_pk).unwrap();
-    let ed_pk: [u8; 32] = hex::decode(&identity.signing_pk).unwrap().try_into().unwrap();
+    let ed_pk: [u8; 32] = hex::decode(&identity.signing_pk)
+        .unwrap()
+        .try_into()
+        .unwrap();
     let ml_sig = hex::decode(
         &desc
             .signatures
@@ -407,7 +424,10 @@ fn independent_verification_full_lifecycle_byte_exact() {
     .unwrap()
     .try_into()
     .unwrap();
-    let dual = DualSignature { ml_dsa65: ml_sig, ed25519: ed_sig };
+    let dual = DualSignature {
+        ml_dsa65: ml_sig,
+        ed25519: ed_sig,
+    };
     assert!(
         dual_verify(&ml_pk, &ed_pk, &desc_canon, &dual),
         "raw dual_verify primitive must independently confirm signature coverage"

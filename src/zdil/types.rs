@@ -3,9 +3,9 @@
 //! Canonical schemas, RFC 8785 JCS serialization, validation rules,
 //! and test vectors for ZDIL Phase 1 (ADR 0019 – ADR 0026).
 
-use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json_canonicalizer::to_vec;
+use std::fmt;
 
 // ── Constants & Limits (ADR-0022 & ADR-0024) ────────────────────────────────
 
@@ -76,7 +76,9 @@ impl std::error::Error for ValidationError {}
 // ── Enums ───────────────────────────────────────────────────────────────────
 
 /// Supported transport identifiers in ZDIL telemetry and parameter ranking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ZdilTransportId {
     #[default]
@@ -155,7 +157,9 @@ impl TransportObservation {
             return Err(ValidationError::InvalidAsn);
         }
         if self.success_rate_dp.is_nan() || self.success_rate_dp.is_infinite() {
-            return Err(ValidationError::InvalidSuccessRate("value is NaN or Infinite".to_string()));
+            return Err(ValidationError::InvalidSuccessRate(
+                "value is NaN or Infinite".to_string(),
+            ));
         }
         if !(0.0..=1.0).contains(&self.success_rate_dp) {
             return Err(ValidationError::InvalidSuccessRate(format!(
@@ -190,8 +194,12 @@ impl PoissonObservation {
                 p95: self.observed_p95_latency_ms,
             });
         }
-        if !(POISSON_LAMBDA_INV_MIN_MS..=POISSON_LAMBDA_INV_MAX_MS).contains(&self.recommended_lambda_inv_ms) {
-            return Err(ValidationError::InvalidLambda(self.recommended_lambda_inv_ms));
+        if !(POISSON_LAMBDA_INV_MIN_MS..=POISSON_LAMBDA_INV_MAX_MS)
+            .contains(&self.recommended_lambda_inv_ms)
+        {
+            return Err(ValidationError::InvalidLambda(
+                self.recommended_lambda_inv_ms,
+            ));
         }
         Ok(())
     }
@@ -223,7 +231,9 @@ pub struct KnowledgeDeltaContent {
 impl KnowledgeDeltaContent {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.protocol_version != ZDIL_PROTOCOL_VERSION {
-            return Err(ValidationError::InvalidProtocolVersion(self.protocol_version.clone()));
+            return Err(ValidationError::InvalidProtocolVersion(
+                self.protocol_version.clone(),
+            ));
         }
         if self.node_id.trim().is_empty() {
             return Err(ValidationError::EmptyNodeId);
@@ -329,8 +339,12 @@ pub struct ConsensusPoissonParams {
 
 impl ConsensusPoissonParams {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if !(POISSON_LAMBDA_INV_MIN_MS..=POISSON_LAMBDA_INV_MAX_MS).contains(&self.recommended_lambda_inv_ms) {
-            return Err(ValidationError::InvalidLambda(self.recommended_lambda_inv_ms));
+        if !(POISSON_LAMBDA_INV_MIN_MS..=POISSON_LAMBDA_INV_MAX_MS)
+            .contains(&self.recommended_lambda_inv_ms)
+        {
+            return Err(ValidationError::InvalidLambda(
+                self.recommended_lambda_inv_ms,
+            ));
         }
         Ok(())
     }
@@ -359,7 +373,9 @@ pub struct MerkleKnowledgeState {
 impl MerkleKnowledgeState {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.protocol_version != ZDIL_PROTOCOL_VERSION {
-            return Err(ValidationError::InvalidProtocolVersion(self.protocol_version.clone()));
+            return Err(ValidationError::InvalidProtocolVersion(
+                self.protocol_version.clone(),
+            ));
         }
         if self.epoch == 0 {
             return Err(ValidationError::InvalidEpoch);
@@ -415,14 +431,23 @@ impl CanaryState {
         if self.epoch == 0 {
             return Err(ValidationError::InvalidEpoch);
         }
-        if self.circuit_build_success_rate.is_nan() || self.circuit_build_success_rate.is_infinite() {
-            return Err(ValidationError::InvalidSuccessRate("circuit_build_success_rate is NaN or Infinite".to_string()));
+        if self.circuit_build_success_rate.is_nan() || self.circuit_build_success_rate.is_infinite()
+        {
+            return Err(ValidationError::InvalidSuccessRate(
+                "circuit_build_success_rate is NaN or Infinite".to_string(),
+            ));
         }
         if self.cell_drop_ratio.is_nan() || self.cell_drop_ratio.is_infinite() {
-            return Err(ValidationError::InvalidSuccessRate("cell_drop_ratio is NaN or Infinite".to_string()));
+            return Err(ValidationError::InvalidSuccessRate(
+                "cell_drop_ratio is NaN or Infinite".to_string(),
+            ));
         }
-        if self.handshake_latency_regression.is_nan() || self.handshake_latency_regression.is_infinite() {
-            return Err(ValidationError::InvalidSuccessRate("handshake_latency_regression is NaN or Infinite".to_string()));
+        if self.handshake_latency_regression.is_nan()
+            || self.handshake_latency_regression.is_infinite()
+        {
+            return Err(ValidationError::InvalidSuccessRate(
+                "handshake_latency_regression is NaN or Infinite".to_string(),
+            ));
         }
         Ok(())
     }
@@ -501,7 +526,8 @@ mod tests {
         assert_eq!(jcs_json, VECTOR_KNOWLEDGE_DELTA_JSON);
 
         // Round-trip deserialization test
-        let deserialized: KnowledgeDelta = serde_json::from_str(&jcs_json).expect("deserialization failed");
+        let deserialized: KnowledgeDelta =
+            serde_json::from_str(&jcs_json).expect("deserialization failed");
         assert_eq!(deserialized, delta);
     }
 
@@ -531,7 +557,8 @@ mod tests {
         assert_eq!(jcs_json, VECTOR_MERKLE_STATE_JSON);
 
         // Round-trip
-        let deserialized: MerkleKnowledgeState = serde_json::from_str(&jcs_json).expect("deserialization failed");
+        let deserialized: MerkleKnowledgeState =
+            serde_json::from_str(&jcs_json).expect("deserialization failed");
         assert_eq!(deserialized, state);
     }
 
@@ -550,7 +577,8 @@ mod tests {
         assert_eq!(jcs_json, VECTOR_CANARY_STATE_JSON);
 
         // Round-trip
-        let deserialized: CanaryState = serde_json::from_str(&jcs_json).expect("deserialization failed");
+        let deserialized: CanaryState =
+            serde_json::from_str(&jcs_json).expect("deserialization failed");
         assert_eq!(deserialized, canary);
     }
 

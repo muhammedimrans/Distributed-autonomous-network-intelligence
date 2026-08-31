@@ -57,13 +57,20 @@ pub(super) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| format!("invalid hex byte at offset {i}: {e}")))
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16)
+                .map_err(|e| format!("invalid hex byte at offset {i}: {e}"))
+        })
         .collect()
 }
 
 impl serde::Serialize for DualPublicKey {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let s = format!("{}.{}", hex_encode(&self.ml_dsa65), hex_encode(&self.ed25519));
+        let s = format!(
+            "{}.{}",
+            hex_encode(&self.ml_dsa65),
+            hex_encode(&self.ed25519)
+        );
         serializer.serialize_str(&s)
     }
 }
@@ -76,9 +83,9 @@ impl<'de> serde::Deserialize<'de> for DualPublicKey {
             .ok_or_else(|| serde::de::Error::custom("DualPublicKey: expected \"<hex>.<hex>\""))?;
         let ml_dsa65 = hex_decode(ml_hex).map_err(serde::de::Error::custom)?;
         let ed25519_vec = hex_decode(ed_hex).map_err(serde::de::Error::custom)?;
-        let ed25519: [u8; 32] = ed25519_vec
-            .try_into()
-            .map_err(|v: Vec<u8>| serde::de::Error::custom(format!("ed25519: expected 32 bytes, got {}", v.len())))?;
+        let ed25519: [u8; 32] = ed25519_vec.try_into().map_err(|v: Vec<u8>| {
+            serde::de::Error::custom(format!("ed25519: expected 32 bytes, got {}", v.len()))
+        })?;
         Ok(DualPublicKey { ml_dsa65, ed25519 })
     }
 }
@@ -139,14 +146,11 @@ impl DualKeyPair {
     pub fn derive_guard_scoped(root_secret: &[u8; 32], guard_fingerprint: &[u8]) -> Self {
         let mut ml_info = b"zero-bprime-cred-mldsa65-v1".to_vec();
         ml_info.extend_from_slice(guard_fingerprint);
-        let ml_dsa65_seed: [u8; crate::crypto::MLDSA65_SEED_LEN] = crate::kdf::hkdf_expand_raw(
-            root_secret,
-            &ml_info,
-            crate::crypto::MLDSA65_SEED_LEN,
-        )
-        .as_slice()
-        .try_into()
-        .expect("hkdf_expand_raw returns exactly `length` bytes");
+        let ml_dsa65_seed: [u8; crate::crypto::MLDSA65_SEED_LEN] =
+            crate::kdf::hkdf_expand_raw(root_secret, &ml_info, crate::crypto::MLDSA65_SEED_LEN)
+                .as_slice()
+                .try_into()
+                .expect("hkdf_expand_raw returns exactly `length` bytes");
 
         let mut ed_info = b"zero-bprime-cred-ed25519-v1".to_vec();
         ed_info.extend_from_slice(guard_fingerprint);
@@ -159,7 +163,10 @@ impl DualKeyPair {
         let ed25519_pk = crypto::ed25519_pk_from_seed(&ed25519_seed);
 
         Self {
-            public: DualPublicKey { ml_dsa65: ml_dsa65_pk, ed25519: ed25519_pk },
+            public: DualPublicKey {
+                ml_dsa65: ml_dsa65_pk,
+                ed25519: ed25519_pk,
+            },
             ml_dsa65_seed,
             ed25519_seed,
         }

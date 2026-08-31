@@ -23,7 +23,11 @@ use crate::{
     replay::ReplayWindow,
 };
 
+use crate::circuit::{CircuitState, ReplyRoute};
+use crate::hs_relay::{handle_relay_payload, HsNodeState};
+use crate::mix_local::{flush_mix_queue, QueueEntry};
 use crate::obs;
+use crate::reply::{forward, send_reply};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -31,10 +35,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
-use crate::circuit::{CircuitState, ReplyRoute};
-use crate::hs_relay::{handle_relay_payload, HsNodeState};
-use crate::mix_local::{flush_mix_queue, QueueEntry};
-use crate::reply::{forward, send_reply};
 
 /// Runtime-5: upper bound on the shared mix queue's depth attributable to
 /// V3 relay-hop forwarding, preventing unbounded memory growth under high
@@ -97,7 +97,10 @@ async fn bprime_handle_increment_close(
     raw: &[u8],
     v3_relay_sessions: &mut HashMap<[u8; 8], crate::circuit::V3RelaySession>,
     reassembly: &mut HashMap<[u8; 8], BPrimeCloseReassembly>,
-    credential_by_cid: &mut HashMap<[u8; 8], crate::payments_bprime::guard_binding::ClientCredentialId>,
+    credential_by_cid: &mut HashMap<
+        [u8; 8],
+        crate::payments_bprime::guard_binding::ClientCredentialId,
+    >,
     guard_bprime: &mut Option<(
         crate::bprime_bridge::GuardBridge,
         crate::node_install::LoadedNodeIdentity,
@@ -147,11 +150,13 @@ async fn bprime_handle_increment_close(
         None
     };
 
-    let entry = reassembly.entry(cid).or_insert_with(|| BPrimeCloseReassembly {
-        frag_id: this_frag_id.unwrap_or(0),
-        cells: Vec::new(),
-        started_at: Instant::now(),
-    });
+    let entry = reassembly
+        .entry(cid)
+        .or_insert_with(|| BPrimeCloseReassembly {
+            frag_id: this_frag_id.unwrap_or(0),
+            cells: Vec::new(),
+            started_at: Instant::now(),
+        });
     let stale = entry.started_at.elapsed() > REASSEMBLY_TTL;
     let mismatched = this_frag_id
         .map(|id| id != entry.frag_id)
@@ -233,18 +238,19 @@ async fn bprime_handle_increment_close(
         }
     };
 
-    let mut ack_cell = match crate::wire_cell::WireCell::parse(&crate::wire_cell::encode_bprime_increment_ack_cell(
-        &fields.nonce,
-        fields.epoch_id,
-        status,
-    )) {
+    let mut ack_cell = match crate::wire_cell::WireCell::parse(
+        &crate::wire_cell::encode_bprime_increment_ack_cell(&fields.nonce, fields.epoch_id, status),
+    ) {
         Ok(c) => c,
         Err(_) => return,
     };
     ack_cell.routing.cid = cid;
     ack_cell.routing.sequence = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
-    ack_cell.transport.header_mac =
-        crate::wire_cell::compute_header_mac(&sess.keys.hdr, &ack_cell.transport, &ack_cell.routing);
+    ack_cell.transport.header_mac = crate::wire_cell::compute_header_mac(
+        &sess.keys.hdr,
+        &ack_cell.transport,
+        &ack_cell.routing,
+    );
     let _ = socket.send_to(&ack_cell.serialize(), sess.upstream).await;
 }
 
@@ -725,7 +731,10 @@ fn resolve_relay_session_cid(
     if v3_relay_sessions.contains_key(wire_cid) {
         *wire_cid
     } else {
-        downstream_cid_index.get(wire_cid).copied().unwrap_or(*wire_cid)
+        downstream_cid_index
+            .get(wire_cid)
+            .copied()
+            .unwrap_or(*wire_cid)
     }
 }
 
@@ -943,12 +952,10 @@ pub async fn run_node_typed_with_monitor(
     // relay keys come from the verified consensus, never from a handshake
     // message). Refreshed periodically below, same cadence class as the
     // existing heartbeat task.
-    let consensus_index = Arc::new(RwLock::new(
-        match dir.fetch_nodes().await {
-            Ok(list) => crate::consensus_index::ConsensusNodeIndex::build(&list),
-            Err(_) => crate::consensus_index::ConsensusNodeIndex::default(),
-        },
-    ));
+    let consensus_index = Arc::new(RwLock::new(match dir.fetch_nodes().await {
+        Ok(list) => crate::consensus_index::ConsensusNodeIndex::build(&list),
+        Err(_) => crate::consensus_index::ConsensusNodeIndex::default(),
+    }));
     {
         let dir_url = dir_url.to_string();
         let idx = consensus_index.clone();
@@ -1139,7 +1146,10 @@ pub async fn run_node_typed_with_monitor(
                             ]
                         }
                     };
-                    eprintln!("[dht] routing table small ({}); re-bootstrapping", ann_dht.routing.read().await.len());
+                    eprintln!(
+                        "[dht] routing table small ({}); re-bootstrapping",
+                        ann_dht.routing.read().await.len()
+                    );
                     ann_dht.bootstrap(&seeds).await;
                 }
                 // Refresh the DHT node's own descriptor so Pong responses stay within
@@ -1368,8 +1378,7 @@ pub async fn run_node_typed_with_monitor(
     // ── Real TLS 1.3 guard listener (L3 enforced; L1/L2 opt-in) ─────────────
     // Automatically active for L3SelectiveMix; can also be enabled for lower
     // levels via use_real_tls = true in config.
-    let use_real_tls_effective =
-        zero_cfg.use_real_tls || level == PrivacyLevel::L3SelectiveMix;
+    let use_real_tls_effective = zero_cfg.use_real_tls || level == PrivacyLevel::L3SelectiveMix;
     if use_real_tls_effective {
         let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(bind_port);
         let fp = crate::tls_transport::cert_fingerprint(&cert_der);
@@ -1404,12 +1413,15 @@ pub async fn run_node_typed_with_monitor(
     let mut buf = [0u8; 65536];
     let mut circuits: HashMap<u32, CircuitState> = HashMap::new();
     let mut pending: HashMap<SocketAddr, SessionKeys> = HashMap::new();
-    let mut v3_sessions: HashMap<SocketAddr, std::sync::Arc<crate::handshake_engine::V3SessionKeys>> =
-        HashMap::new();
-    let mut v3_sessions_cid: HashMap<[u8; 8], std::sync::Arc<crate::handshake_engine::V3SessionKeys>> =
-        HashMap::new();
-    let mut v3_relay_sessions: HashMap<[u8; 8], crate::circuit::V3RelaySession> =
-        HashMap::new();
+    let mut v3_sessions: HashMap<
+        SocketAddr,
+        std::sync::Arc<crate::handshake_engine::V3SessionKeys>,
+    > = HashMap::new();
+    let mut v3_sessions_cid: HashMap<
+        [u8; 8],
+        std::sync::Arc<crate::handshake_engine::V3SessionKeys>,
+    > = HashMap::new();
+    let mut v3_relay_sessions: HashMap<[u8; 8], crate::circuit::V3RelaySession> = HashMap::new();
     // ADR 0028: reverse index (downstream_cid -> own cid) for cells arriving
     // on a telescoped circuit's downstream leg — see resolve_relay_session_cid.
     let mut downstream_cid_index: HashMap<[u8; 8], [u8; 8]> = HashMap::new();
@@ -1540,7 +1552,10 @@ pub async fn run_node_typed_with_monitor(
             bind, exit_policy.block_bittorrent
         );
         println!("[{}]   block_smtp       : {}", bind, exit_policy.block_smtp);
-        println!("[{}]   block_low_ports  : {}", bind, exit_policy.block_low_ports);
+        println!(
+            "[{}]   block_low_ports  : {}",
+            bind, exit_policy.block_low_ports
+        );
         println!(
             "[{}]   block_private_ip : {}",
             bind, exit_policy.block_private_ip
@@ -1789,7 +1804,8 @@ pub async fn run_node_typed_with_monitor(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let Some(consensus_hash) = crate::dirauth::fresh_consensus_hash(now_unix) else {
+                    let Some(consensus_hash) = crate::dirauth::fresh_consensus_hash(now_unix)
+                    else {
                         crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
                         continue;
                     };
@@ -1809,7 +1825,8 @@ pub async fn run_node_typed_with_monitor(
                             let _ = socket.send_to(&resp_bytes, from).await;
 
                             v3_sessions.insert(from, std::sync::Arc::new(v3_keys.clone()));
-                            v3_sessions_cid.insert(cell.routing.cid, std::sync::Arc::new(v3_keys.clone()));
+                            v3_sessions_cid
+                                .insert(cell.routing.cid, std::sync::Arc::new(v3_keys.clone()));
 
                             let hop_idx = (cell.routing.sequence & 0xFF) as u8;
                             let v3_relay_sess = crate::circuit::V3RelaySession {
@@ -1851,7 +1868,9 @@ pub async fn run_node_typed_with_monitor(
                                 // primitive change — SlidingReplayWindow's
                                 // first-insert case accepts any u64 starting
                                 // value (see replay.rs).
-                                bwd_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(rand::random::<u64>())),
+                                bwd_sequence: std::sync::Arc::new(
+                                    std::sync::atomic::AtomicU64::new(rand::random::<u64>()),
+                                ),
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
                             evict_stale_v3_relay_sessions(
@@ -1911,12 +1930,22 @@ pub async fn run_node_typed_with_monitor(
                     let mut cell = cell.clone();
                     if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
                         let Some(verify_key) = resolve_hop_hdr_key(
-                            &consensus_index, &node_sk, &relay_fingerprint, from, &sess.keys.hdr,
-                        ).await else {
+                            &consensus_index,
+                            &node_sk,
+                            &relay_fingerprint,
+                            from,
+                            &sess.keys.hdr,
+                        )
+                        .await
+                        else {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         };
-                        if !crate::wire_cell::verify_header_mac(&verify_key, &cell.transport, &cell.routing) {
+                        if !crate::wire_cell::verify_header_mac(
+                            &verify_key,
+                            &cell.transport,
+                            &cell.routing,
+                        ) {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         }
@@ -1928,12 +1957,22 @@ pub async fn run_node_typed_with_monitor(
 
                         if sess.downstream.is_some() {
                             // TRANSIT.
-                            if let Err(e) = crate::onion_fwd::peel_forward_layer(&sess.keys, sess.hop_index, &mut cell) {
-                                eprintln!("[{}] ⚠ V3 EXTEND peel_forward_layer failed: {:?}", bind, e);
+                            if let Err(e) = crate::onion_fwd::peel_forward_layer(
+                                &sess.keys,
+                                sess.hop_index,
+                                &mut cell,
+                            ) {
+                                eprintln!(
+                                    "[{}] ⚠ V3 EXTEND peel_forward_layer failed: {:?}",
+                                    bind, e
+                                );
                                 continue;
                             }
-                            if let (Some(downstream_addr), Some(downstream_cid), Some(downstream_k_hdr)) =
-                                (sess.downstream, sess.downstream_cid, sess.downstream_k_hdr)
+                            if let (
+                                Some(downstream_addr),
+                                Some(downstream_cid),
+                                Some(downstream_k_hdr),
+                            ) = (sess.downstream, sess.downstream_cid, sess.downstream_k_hdr)
                             {
                                 cell.routing.cid = downstream_cid;
                                 cell.transport.header_mac = crate::wire_cell::compute_header_mac(
@@ -1943,7 +1982,9 @@ pub async fn run_node_typed_with_monitor(
                                 );
                                 let cell_bytes = cell.serialize();
                                 let _ = socket.send_to(&cell_bytes, downstream_addr).await;
-                                node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                                node_metrics
+                                    .relay_cells_forwarded
+                                    .fetch_add(1, Ordering::Relaxed);
                                 crate::obs::event_forward_relay();
                             }
                             continue;
@@ -1976,7 +2017,8 @@ pub async fn run_node_typed_with_monitor(
                         // consensus. Unknown/revoked/malformed → fail closed.
                         let next_hop = {
                             let idx = consensus_index.read().await;
-                            idx.resolve_fingerprint(&extend_msg.next_hop_fingerprint).cloned()
+                            idx.resolve_fingerprint(&extend_msg.next_hop_fingerprint)
+                                .cloned()
                         };
                         let Some(next_hop) = next_hop else {
                             crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
@@ -1990,7 +2032,8 @@ pub async fn run_node_typed_with_monitor(
                             crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
                             continue;
                         };
-                        let Some(next_hop_x25519) = hex::decode(&next_hop.x25519_pk).ok()
+                        let Some(next_hop_x25519) = hex::decode(&next_hop.x25519_pk)
+                            .ok()
                             .and_then(|b| <[u8; 32]>::try_from(b).ok())
                         else {
                             crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
@@ -2047,7 +2090,11 @@ pub async fn run_node_typed_with_monitor(
                         // for this task's dev/test topology, not a
                         // production concurrency model. See the completion
                         // report.
-                        if socket.send_to(&create_cell.serialize(), next_hop_addr).await.is_err() {
+                        if socket
+                            .send_to(&create_cell.serialize(), next_hop_addr)
+                            .await
+                            .is_err()
+                        {
                             crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
                             continue;
                         }
@@ -2055,16 +2102,21 @@ pub async fn run_node_typed_with_monitor(
                         let mut recv_buf = [0u8; 65536];
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                         let created_cell = loop {
-                            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            let remaining =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
                             if remaining.is_zero() {
                                 break None;
                             }
-                            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
+                            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf))
+                                .await
+                            {
                                 Ok(Ok((n, resp_from)))
                                     if resp_from == next_hop_addr
                                         && n == crate::wire_cell::CELL_TOTAL_LEN
                                         && recv_buf[0] == crate::wire_cell::PROTOCOL_VERSION
-                                        && recv_buf[1] == crate::wire_cell::WirePacketType::Created.as_u8() =>
+                                        && recv_buf[1]
+                                            == crate::wire_cell::WirePacketType::Created
+                                                .as_u8() =>
                                 {
                                     match crate::wire_cell::WireCell::parse(&recv_buf[..n]) {
                                         Ok(c) if c.routing.cid == downstream_cid => break Some(c),
@@ -2088,13 +2140,16 @@ pub async fn run_node_typed_with_monitor(
                         // fields (relay_x25519_pk/relay_mlkem_ct/auth_tag),
                         // never the msg_type byte, so this changes no crypto,
                         // only the wire framing the client's parse() expects.
-                        let created_payload = match crate::handshake_codec::parse(&created_cell.payload) {
-                            Ok(crate::handshake_codec::HandshakeMessage::Created(p)) => p,
-                            _ => {
-                                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
-                                continue;
-                            }
-                        };
+                        let created_payload =
+                            match crate::handshake_codec::parse(&created_cell.payload) {
+                                Ok(crate::handshake_codec::HandshakeMessage::Created(p)) => p,
+                                _ => {
+                                    crate::obs::event_handshake_failed(
+                                        crate::obs::HandshakeKind::V3,
+                                    );
+                                    continue;
+                                }
+                            };
                         let extended_payload = crate::handshake_codec::serialize(
                             &crate::handshake_codec::HandshakeMessage::Extended(created_payload),
                         );
@@ -2104,7 +2159,10 @@ pub async fn run_node_typed_with_monitor(
                         // session secrets (ADR 0028: "Guard never learns
                         // Mix1 session secrets").
                         let Some(downstream_k_hdr) = crate::handshake_runtime::derive_link_hdr_key(
-                            &node_sk, &next_hop_x25519, &relay_fingerprint, &extend_msg.next_hop_fingerprint,
+                            &node_sk,
+                            &next_hop_x25519,
+                            &relay_fingerprint,
+                            &extend_msg.next_hop_fingerprint,
                         ) else {
                             crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
                             continue;
@@ -2122,15 +2180,29 @@ pub async fn run_node_typed_with_monitor(
                         downstream_cid_index.insert(downstream_cid, sess_cid);
 
                         let Some(upstream_link_key) = resolve_hop_hdr_key(
-                            &consensus_index, &node_sk, &relay_fingerprint, sess_upstream,
-                            &v3_relay_sessions.get(&cell.routing.cid).map(|s| s.keys.hdr).unwrap_or([0u8; 32]),
-                        ).await else {
+                            &consensus_index,
+                            &node_sk,
+                            &relay_fingerprint,
+                            sess_upstream,
+                            &v3_relay_sessions
+                                .get(&cell.routing.cid)
+                                .map(|s| s.keys.hdr)
+                                .unwrap_or([0u8; 32]),
+                        )
+                        .await
+                        else {
                             continue;
                         };
                         let extended_cell = crate::onion_bwd::build_extended_return_cell(
-                            &upstream_link_key, sess_cid, epoch, bwd_seq, &extended_payload,
+                            &upstream_link_key,
+                            sess_cid,
+                            epoch,
+                            bwd_seq,
+                            &extended_payload,
                         );
-                        let _ = socket.send_to(&extended_cell.serialize(), sess_upstream).await;
+                        let _ = socket
+                            .send_to(&extended_cell.serialize(), sess_upstream)
+                            .await;
                         let _ = sess_hop_index; // documents which hop this EXTEND was processed at
                         crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
                     }
@@ -2151,7 +2223,11 @@ pub async fn run_node_typed_with_monitor(
                 // forward.
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Extended {
                     let mut cell = cell.clone();
-                    let lookup_cid = resolve_relay_session_cid(&cell.routing.cid, &v3_relay_sessions, &downstream_cid_index);
+                    let lookup_cid = resolve_relay_session_cid(
+                        &cell.routing.cid,
+                        &v3_relay_sessions,
+                        &downstream_cid_index,
+                    );
                     if let Some(sess) = v3_relay_sessions.get_mut(&lookup_cid) {
                         // Only this session's own downstream peer may hand back
                         // an EXTENDED cell — any other source is spoofed.
@@ -2160,12 +2236,22 @@ pub async fn run_node_typed_with_monitor(
                             continue;
                         }
                         let Some(verify_key) = resolve_hop_hdr_key(
-                            &consensus_index, &node_sk, &relay_fingerprint, from, &sess.keys.hdr,
-                        ).await else {
+                            &consensus_index,
+                            &node_sk,
+                            &relay_fingerprint,
+                            from,
+                            &sess.keys.hdr,
+                        )
+                        .await
+                        else {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         };
-                        if !crate::wire_cell::verify_header_mac(&verify_key, &cell.transport, &cell.routing) {
+                        if !crate::wire_cell::verify_header_mac(
+                            &verify_key,
+                            &cell.transport,
+                            &cell.routing,
+                        ) {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         }
@@ -2174,19 +2260,35 @@ pub async fn run_node_typed_with_monitor(
                         // window dedicated to EXTENDED traffic and kept
                         // separate from bwd_replay's Data-cell space (see
                         // V3RelaySession::extended_bwd_replay doc).
-                        if !sess.extended_bwd_replay.check_and_insert(cell.routing.sequence) {
+                        if !sess
+                            .extended_bwd_replay
+                            .check_and_insert(cell.routing.sequence)
+                        {
                             crate::obs::event_discard(crate::obs::DiscardReason::Replay);
                             continue;
                         }
                         sess.last_active = Instant::now();
 
-                        if let Err(e) = crate::onion_bwd::apply_relay_backward_layer(&sess.keys, sess.hop_index, &mut cell) {
-                            eprintln!("[{}] ⚠ V3 EXTENDED apply_relay_backward_layer failed: {:?}", bind, e);
+                        if let Err(e) = crate::onion_bwd::apply_relay_backward_layer(
+                            &sess.keys,
+                            sess.hop_index,
+                            &mut cell,
+                        ) {
+                            eprintln!(
+                                "[{}] ⚠ V3 EXTENDED apply_relay_backward_layer failed: {:?}",
+                                bind, e
+                            );
                             continue;
                         }
                         let Some(send_key) = resolve_hop_hdr_key(
-                            &consensus_index, &node_sk, &relay_fingerprint, sess.upstream, &sess.keys.hdr,
-                        ).await else {
+                            &consensus_index,
+                            &node_sk,
+                            &relay_fingerprint,
+                            sess.upstream,
+                            &sess.keys.hdr,
+                        )
+                        .await
+                        else {
                             continue;
                         };
                         cell.routing.cid = sess.cid;
@@ -2197,7 +2299,9 @@ pub async fn run_node_typed_with_monitor(
                         );
                         let cell_bytes = cell.serialize();
                         let _ = socket.send_to(&cell_bytes, sess.upstream).await;
-                        node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                        node_metrics
+                            .relay_cells_forwarded
+                            .fetch_add(1, Ordering::Relaxed);
                         crate::obs::event_backward_relay_reply();
                     }
                     continue;
@@ -2216,7 +2320,11 @@ pub async fn run_node_typed_with_monitor(
                     // chose, not its own upstream-facing cid — remap before
                     // lookup so backward-transiting traffic finds the same
                     // session forward traffic uses. See resolve_relay_session_cid.
-                    let lookup_cid = resolve_relay_session_cid(&cell.routing.cid, &v3_relay_sessions, &downstream_cid_index);
+                    let lookup_cid = resolve_relay_session_cid(
+                        &cell.routing.cid,
+                        &v3_relay_sessions,
+                        &downstream_cid_index,
+                    );
                     if let Some(sess) = v3_relay_sessions.get_mut(&lookup_cid) {
                         // 1. Verify header MAC (spec §9.2 / §9.4). ADR 0028: on
                         // hop 1+, `from` is a relay peer authenticated via the
@@ -2228,12 +2336,22 @@ pub async fn run_node_typed_with_monitor(
                         // over the cell exactly as received (original wire
                         // cid), matching what the sender computed.
                         let Some(verify_key) = resolve_hop_hdr_key(
-                            &consensus_index, &node_sk, &relay_fingerprint, from, &sess.keys.hdr,
-                        ).await else {
+                            &consensus_index,
+                            &node_sk,
+                            &relay_fingerprint,
+                            from,
+                            &sess.keys.hdr,
+                        )
+                        .await
+                        else {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         };
-                        if !crate::wire_cell::verify_header_mac(&verify_key, &cell.transport, &cell.routing) {
+                        if !crate::wire_cell::verify_header_mac(
+                            &verify_key,
+                            &cell.transport,
+                            &cell.routing,
+                        ) {
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         }
@@ -2259,13 +2377,26 @@ pub async fn run_node_typed_with_monitor(
 
                         if is_backward {
                             // BACKWARD RETURN PATH: (Exit -> Mix2 -> Mix1 -> Guard -> Client)
-                            if let Err(e) = crate::onion_bwd::apply_relay_backward_layer(&sess.keys, sess.hop_index, &mut cell) {
-                                eprintln!("[{}] ⚠ V3 apply_relay_backward_layer failed: {:?}", bind, e);
+                            if let Err(e) = crate::onion_bwd::apply_relay_backward_layer(
+                                &sess.keys,
+                                sess.hop_index,
+                                &mut cell,
+                            ) {
+                                eprintln!(
+                                    "[{}] ⚠ V3 apply_relay_backward_layer failed: {:?}",
+                                    bind, e
+                                );
                                 continue;
                             }
                             let Some(send_key) = resolve_hop_hdr_key(
-                                &consensus_index, &node_sk, &relay_fingerprint, sess.upstream, &sess.keys.hdr,
-                            ).await else {
+                                &consensus_index,
+                                &node_sk,
+                                &relay_fingerprint,
+                                sess.upstream,
+                                &sess.keys.hdr,
+                            )
+                            .await
+                            else {
                                 continue;
                             };
                             // Rewrite to this relay's own upstream-facing cid
@@ -2280,25 +2411,39 @@ pub async fn run_node_typed_with_monitor(
                             );
                             let cell_bytes = cell.serialize();
                             let _ = socket.send_to(&cell_bytes, sess.upstream).await;
-                            node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                            node_metrics
+                                .relay_cells_forwarded
+                                .fetch_add(1, Ordering::Relaxed);
                             crate::obs::event_backward_relay_reply();
                             continue;
                         }
 
                         // FORWARD DATA PATH: (Client -> Guard -> Mix1 -> Mix2 -> Exit)
                         // 3. Peel one forward layer
-                        if let Err(e) = crate::onion_fwd::peel_forward_layer(&sess.keys, sess.hop_index, &mut cell) {
+                        if let Err(e) = crate::onion_fwd::peel_forward_layer(
+                            &sess.keys,
+                            sess.hop_index,
+                            &mut cell,
+                        ) {
                             eprintln!("[{}] ⚠ V3 peel_forward_layer failed: {:?}", bind, e);
                             continue;
                         }
 
                         // 4. Try exit payload recovery
-                        match crate::onion_fwd::recover_exit_payload(&sess.keys, sess.hop_index, &cell) {
+                        match crate::onion_fwd::recover_exit_payload(
+                            &sess.keys,
+                            sess.hop_index,
+                            &cell,
+                        ) {
                             Ok((_hdr, ip_pkt)) => {
-                                node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                                node_metrics
+                                    .relay_cells_forwarded
+                                    .fetch_add(1, Ordering::Relaxed);
                                 let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(&ip_pkt);
                                 if is_icmp_echo {
-                                    if let Some(reply) = crate::ip_pkt::build_icmp_echo_reply(&ip_pkt) {
+                                    if let Some(reply) =
+                                        crate::ip_pkt::build_icmp_echo_reply(&ip_pkt)
+                                    {
                                         if reply.len() <= crate::onion_bwd::MAX_BWD_IP_LEN {
                                             // ADR 0028: header_mac on this leg must use the
                                             // upstream-peer-appropriate key (link key for a
@@ -2306,9 +2451,14 @@ pub async fn run_node_typed_with_monitor(
                                             // hop 0) — same resolution as the Data/Extend
                                             // backward paths, not always sess.keys.hdr.
                                             let icmp_key = resolve_hop_hdr_key(
-                                                &consensus_index, &node_sk, &relay_fingerprint,
-                                                sess.upstream, &sess.keys.hdr,
-                                            ).await.unwrap_or(sess.keys.hdr);
+                                                &consensus_index,
+                                                &node_sk,
+                                                &relay_fingerprint,
+                                                sess.upstream,
+                                                &sess.keys.hdr,
+                                            )
+                                            .await
+                                            .unwrap_or(sess.keys.hdr);
                                             // ADR 0028: draw from this session's own
                                             // monotonic bwd_sequence, exactly like the
                                             // TCP/UDP path (V3ReplyCtx::bwd_sequence)
@@ -2322,7 +2472,8 @@ pub async fn run_node_typed_with_monitor(
                                             // first seen) doesn't fall permanently out
                                             // of range for a later reply that instead
                                             // echoed back a small forward-side number.
-                                            let icmp_seq = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
+                                            let icmp_seq =
+                                                sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
                                             match crate::onion_bwd::build_exit_return_cell(
                                                 &sess.keys,
                                                 &icmp_key,
@@ -2334,15 +2485,23 @@ pub async fn run_node_typed_with_monitor(
                                             ) {
                                                 Ok(ret_cell) => {
                                                     let ret_bytes = ret_cell.serialize();
-                                                    let _ = socket.send_to(&ret_bytes, sess.upstream).await;
-                                                    crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Icmp);
+                                                    let _ = socket
+                                                        .send_to(&ret_bytes, sess.upstream)
+                                                        .await;
+                                                    crate::obs::event_exit_forward(
+                                                        crate::obs::ExitTrafficKind::Icmp,
+                                                    );
                                                 }
                                                 Err(_e) => {
-                                                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                                    crate::obs::event_discard(
+                                                        crate::obs::DiscardReason::Malformed,
+                                                    );
                                                 }
                                             }
                                         } else {
-                                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                            crate::obs::event_discard(
+                                                crate::obs::DiscardReason::Malformed,
+                                            );
                                         }
                                     }
                                 } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
@@ -2366,9 +2525,14 @@ pub async fn run_node_typed_with_monitor(
                                         // header_mac verification at the next
                                         // hop upstream.
                                         let tcp_udp_hdr_key = resolve_hop_hdr_key(
-                                            &consensus_index, &node_sk, &relay_fingerprint,
-                                            sess.upstream, &sess.keys.hdr,
-                                        ).await.unwrap_or(sess.keys.hdr);
+                                            &consensus_index,
+                                            &node_sk,
+                                            &relay_fingerprint,
+                                            sess.upstream,
+                                            &sess.keys.hdr,
+                                        )
+                                        .await
+                                        .unwrap_or(sess.keys.hdr);
                                         let v3_ctx = crate::forwarder::V3ReplyCtx {
                                             keys: sess.keys.clone(),
                                             hdr_key: tcp_udp_hdr_key,
@@ -2382,28 +2546,31 @@ pub async fn run_node_typed_with_monitor(
                                         let _ = forwarder
                                             .forward_packet_v3(&ip_pkt, &exit_policy, v3_ctx)
                                             .await;
-                                        crate::obs::event_exit_forward(
-                                            if proto == 6 {
-                                                crate::obs::ExitTrafficKind::Tcp
-                                            } else {
-                                                crate::obs::ExitTrafficKind::Udp
-                                            },
-                                        );
+                                        crate::obs::event_exit_forward(if proto == 6 {
+                                            crate::obs::ExitTrafficKind::Tcp
+                                        } else {
+                                            crate::obs::ExitTrafficKind::Udp
+                                        });
                                     } else {
-                                        crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Other);
+                                        crate::obs::event_exit_forward(
+                                            crate::obs::ExitTrafficKind::Other,
+                                        );
                                     }
                                 }
                             }
                             Err(_) => {
                                 // Intermediate hop — forward downstream if downstream route exists
                                 if let Some(downstream_addr) = sess.downstream {
-                                    if let (Some(downstream_cid), Some(downstream_k_hdr)) = (sess.downstream_cid, sess.downstream_k_hdr) {
+                                    if let (Some(downstream_cid), Some(downstream_k_hdr)) =
+                                        (sess.downstream_cid, sess.downstream_k_hdr)
+                                    {
                                         cell.routing.cid = downstream_cid;
-                                        cell.transport.header_mac = crate::wire_cell::compute_header_mac(
-                                            &downstream_k_hdr,
-                                            &cell.transport,
-                                            &cell.routing,
-                                        );
+                                        cell.transport.header_mac =
+                                            crate::wire_cell::compute_header_mac(
+                                                &downstream_k_hdr,
+                                                &cell.transport,
+                                                &cell.routing,
+                                            );
                                     }
                                     let cell_bytes = cell.serialize().to_vec();
                                     // Runtime-5: V3 forward relay-hop traffic now goes
@@ -2434,9 +2601,12 @@ pub async fn run_node_typed_with_monitor(
                                     // this codebase (e.g. Runtime-4's `MAX_SEGMENTS`,
                                     // the 256-entry `sphinx_reply_keys` window).
                                     if mix_queue.len() >= V3_MIX_QUEUE_MAX {
-                                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                        crate::obs::event_discard(
+                                            crate::obs::DiscardReason::Malformed,
+                                        );
                                     } else {
-                                        let morph = morph_enabled && morphed_peers.contains(&downstream_addr);
+                                        let morph = morph_enabled
+                                            && morphed_peers.contains(&downstream_addr);
                                         crate::reply::forward(
                                             &socket,
                                             &mut mix_queue,
@@ -2447,7 +2617,9 @@ pub async fn run_node_typed_with_monitor(
                                             morph,
                                         )
                                         .await;
-                                        node_metrics.relay_cells_forwarded.fetch_add(1, Ordering::Relaxed);
+                                        node_metrics
+                                            .relay_cells_forwarded
+                                            .fetch_add(1, Ordering::Relaxed);
                                         crate::obs::event_forward_relay();
                                     }
                                 }
@@ -2469,7 +2641,9 @@ pub async fn run_node_typed_with_monitor(
                 // receiving this type silently discards it — no observable
                 // response, matching CLAUDE.md's cryptographic invariant 7.
                 #[cfg(feature = "payments_bprime")]
-                if cell.transport.packet_type == crate::wire_cell::WirePacketType::BPrimeIncrementClose {
+                if cell.transport.packet_type
+                    == crate::wire_cell::WirePacketType::BPrimeIncrementClose
+                {
                     bprime_handle_increment_close(
                         &cell,
                         &buf[..len],
@@ -2707,14 +2881,17 @@ pub async fn run_node_typed_with_monitor(
                             continue;
                         }
                     };
-                    let classical =
-                        match crate::crypto::server_session(&node_pk, &node_sk, &client_eph_pk_bytes) {
-                            Some(s) => s,
-                            None => {
-                                eprintln!("[{}] Rejected low-order client pk (0x31 fallback)", bind);
-                                continue;
-                            }
-                        };
+                    let classical = match crate::crypto::server_session(
+                        &node_pk,
+                        &node_sk,
+                        &client_eph_pk_bytes,
+                    ) {
+                        Some(s) => s,
+                        None => {
+                            eprintln!("[{}] Rejected low-order client pk (0x31 fallback)", bind);
+                            continue;
+                        }
+                    };
                     let session = crate::crypto::hybrid_derive_keys(
                         classical.transport_send,
                         classical.transport_recv,
@@ -3147,8 +3324,7 @@ pub async fn run_node_typed_with_monitor(
                             Some(s) => s,
                             None => continue, // already resolved/evicted; stale order entry
                         };
-                        if let Some(rb) =
-                            crypto::onion_decrypt(&sess.circuit_key, &relay_cell.blob)
+                        if let Some(rb) = crypto::onion_decrypt(&sess.circuit_key, &relay_cell.blob)
                         {
                             result = Some((*addr, rb));
                             break;

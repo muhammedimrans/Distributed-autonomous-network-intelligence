@@ -7,20 +7,22 @@
 use adiantum::cipher::{array::Array, KeyInit as AdiantumKeyInit};
 use adiantum::Cipher;
 use aes::Aes256;
-use blake2::{Blake2bMac, digest::{consts::U8, Mac}};
+use blake2::{
+    digest::{consts::U8, Mac},
+    Blake2bMac,
+};
 use chacha20::XChaCha12;
 use subtle::ConstantTimeEq;
 
 use crate::handshake_codec::CELL_PAYLOAD_LEN;
 use crate::handshake_engine::V3SessionKeys;
 use crate::wire_cell::{
-    compute_header_mac, RoutingHeader, TransportHeader, WireCell, PROTOCOL_VERSION,
-    WirePacketType,
+    compute_header_mac, RoutingHeader, TransportHeader, WireCell, WirePacketType, PROTOCOL_VERSION,
 };
 
 // --- §9.2 tweak constants (frozen) ---
 pub const TWEAK_LEN: usize = 12;
-pub const DIRECTION_FORWARD:  u8 = 0x00;
+pub const DIRECTION_FORWARD: u8 = 0x00;
 pub const DIRECTION_BACKWARD: u8 = 0x01;
 
 // --- §9.4 redundancy header constants ---
@@ -29,9 +31,9 @@ pub const REDUNDANCY_HEADER_LEN: usize = 16;
 pub const MAX_IP_PACKET_LEN: usize = CELL_PAYLOAD_LEN - REDUNDANCY_HEADER_LEN; // 1264
 
 /// §9.4 flag bit: cover traffic (IP packet is synthetic padding).
-pub const FLAG_COVER:             u16 = 1 << 0;
+pub const FLAG_COVER: u16 = 1 << 0;
 /// §9.4 flag bit: relay-generated loopback probe.
-pub const FLAG_LOOP:              u16 = 1 << 1;
+pub const FLAG_LOOP: u16 = 1 << 1;
 /// §9.4 flag bit: segment continues in the next cell.
 pub const FLAG_SEGMENT_CONTINUES: u16 = 1 << 2;
 
@@ -84,13 +86,13 @@ impl core::fmt::Display for RedundancyError {
 #[derive(Debug, PartialEq, Clone)]
 pub struct RedundancyHeader {
     /// Byte length of the IP packet following the header.
-    pub inner_len:  u16,
+    pub inner_len: u16,
     /// Flag bits (see FLAG_* constants).
-    pub flags:      u16,
+    pub flags: u16,
     /// Segment identifier used for reassembly.
     pub segment_id: u32,
     /// Blake2bMac-8 authentication tag (keyed, §9.4).
-    pub check:      [u8; 8],
+    pub check: [u8; 8],
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +117,10 @@ pub fn build_tweak(direction: u8, hop_index: u8, epoch: u16, sequence: u64) -> [
 /// Construct `tweak` via `build_tweak`.
 pub fn encrypt(key: &[u8; 32], tweak: &[u8; TWEAK_LEN], buf: &mut [u8]) -> Result<(), OnionError> {
     if buf.len() != CELL_PAYLOAD_LEN {
-        return Err(OnionError::InvalidPayloadLength { got: buf.len(), expected: CELL_PAYLOAD_LEN });
+        return Err(OnionError::InvalidPayloadLength {
+            got: buf.len(),
+            expected: CELL_PAYLOAD_LEN,
+        });
     }
     let key_arr: &Array<u8, _> = Array::slice_as_array(key).expect("key is 32 B");
     Cipher::<XChaCha12, Aes256>::new(key_arr).encrypt(buf, tweak);
@@ -127,7 +132,10 @@ pub fn encrypt(key: &[u8; 32], tweak: &[u8; TWEAK_LEN], buf: &mut [u8]) -> Resul
 /// Returns `Err(InvalidPayloadLength)` if `buf.len() != CELL_PAYLOAD_LEN`.
 pub fn decrypt(key: &[u8; 32], tweak: &[u8; TWEAK_LEN], buf: &mut [u8]) -> Result<(), OnionError> {
     if buf.len() != CELL_PAYLOAD_LEN {
-        return Err(OnionError::InvalidPayloadLength { got: buf.len(), expected: CELL_PAYLOAD_LEN });
+        return Err(OnionError::InvalidPayloadLength {
+            got: buf.len(),
+            expected: CELL_PAYLOAD_LEN,
+        });
     }
     let key_arr: &Array<u8, _> = Array::slice_as_array(key).expect("key is 32 B");
     Cipher::<XChaCha12, Aes256>::new(key_arr).decrypt(buf, tweak);
@@ -156,13 +164,21 @@ pub fn serialize_header(hdr: &RedundancyHeader) -> [u8; REDUNDANCY_HEADER_LEN] {
 /// The input is already `&[u8; 16]` so failures are impossible today, but the
 /// `map_err()?` pattern matches the convention in `handshake_codec::parse` so
 /// the invariant does not silently depend on no-one refactoring the caller.
-pub fn parse_header(buf: &[u8; REDUNDANCY_HEADER_LEN]) -> Result<RedundancyHeader, RedundancyError> {
-    let inner_len  = u16::from_be_bytes(buf[0..2].try_into().map_err(|_| RedundancyError::Invalid)?);
-    let flags      = u16::from_be_bytes(buf[2..4].try_into().map_err(|_| RedundancyError::Invalid)?);
-    let segment_id = u32::from_be_bytes(buf[4..8].try_into().map_err(|_| RedundancyError::Invalid)?);
-    let mut check  = [0u8; 8];
+pub fn parse_header(
+    buf: &[u8; REDUNDANCY_HEADER_LEN],
+) -> Result<RedundancyHeader, RedundancyError> {
+    let inner_len = u16::from_be_bytes(buf[0..2].try_into().map_err(|_| RedundancyError::Invalid)?);
+    let flags = u16::from_be_bytes(buf[2..4].try_into().map_err(|_| RedundancyError::Invalid)?);
+    let segment_id =
+        u32::from_be_bytes(buf[4..8].try_into().map_err(|_| RedundancyError::Invalid)?);
+    let mut check = [0u8; 8];
     check.copy_from_slice(&buf[8..16]);
-    Ok(RedundancyHeader { inner_len, flags, segment_id, check })
+    Ok(RedundancyHeader {
+        inner_len,
+        flags,
+        segment_id,
+        check,
+    })
 }
 
 /// Compute the 8-byte check tag (§9.4).
@@ -179,8 +195,8 @@ pub fn parse_header(buf: &[u8; REDUNDANCY_HEADER_LEN]) -> Result<RedundancyHeade
 /// as an actual secret to reproduce.  Keyed MAC is required for `check` to
 /// mean anything as tamper detection.
 pub fn compute_check(
-    key:       &[u8; 32],
-    tweak:     &[u8; TWEAK_LEN],
+    key: &[u8; 32],
+    tweak: &[u8; TWEAK_LEN],
     inner_len: u16,
     ip_packet: &[u8],
 ) -> [u8; 8] {
@@ -203,8 +219,8 @@ pub fn compute_check(
 ///
 /// Any failure → Err(RedundancyError::Invalid). Caller MUST silently discard.
 pub fn verify_payload(
-    key:     &[u8; 32],
-    tweak:   &[u8; TWEAK_LEN],
+    key: &[u8; 32],
+    tweak: &[u8; TWEAK_LEN],
     payload: &[u8],
 ) -> Result<RedundancyHeader, RedundancyError> {
     if payload.len() != CELL_PAYLOAD_LEN {
@@ -222,7 +238,7 @@ pub fn verify_payload(
         return Err(RedundancyError::Invalid);
     }
 
-    let ip_end    = REDUNDANCY_HEADER_LEN + hdr.inner_len as usize;
+    let ip_end = REDUNDANCY_HEADER_LEN + hdr.inner_len as usize;
     let ip_packet = &payload[REDUNDANCY_HEADER_LEN..ip_end];
 
     // 2. check tag — constant-time via Blake2bMac::verify_slice
@@ -231,10 +247,11 @@ pub fn verify_payload(
     mac.update(tweak);
     mac.update(&hdr.inner_len.to_be_bytes());
     mac.update(ip_packet);
-    mac.verify_slice(&hdr.check).map_err(|_| RedundancyError::Invalid)?;
+    mac.verify_slice(&hdr.check)
+        .map_err(|_| RedundancyError::Invalid)?;
 
     // 3. padding all zero — constant-time via subtle
-    let padding  = &payload[ip_end..];
+    let padding = &payload[ip_end..];
     let zero_pad = vec![0u8; padding.len()];
     if padding.ct_eq(&zero_pad).unwrap_u8() != 1 {
         return Err(RedundancyError::Invalid);
@@ -282,8 +299,7 @@ pub fn build_client_forward_payload(
     // Layered encryption: Exit (hop N-1) -> Mix2 -> Mix1 -> Guard (hop 0)
     for i in (0..v3_sessions.len()).rev() {
         let tweak = build_tweak(DIRECTION_FORWARD, i as u8, epoch, sequence);
-        encrypt(&v3_sessions[i].fwd, &tweak, &mut payload)
-            .map_err(|_| RedundancyError::Invalid)?;
+        encrypt(&v3_sessions[i].fwd, &tweak, &mut payload).map_err(|_| RedundancyError::Invalid)?;
     }
 
     Ok(payload)
@@ -328,7 +344,13 @@ pub fn build_client_forward_cell(
     ip_packet: &[u8],
 ) -> Result<WireCell, RedundancyError> {
     let payload = build_client_forward_payload(v3_sessions, epoch, sequence, ip_packet)?;
-    Ok(build_forward_data_cell(&v3_sessions[0], guard_cid, epoch, sequence, payload))
+    Ok(build_forward_data_cell(
+        &v3_sessions[0],
+        guard_cid,
+        epoch,
+        sequence,
+        payload,
+    ))
 }
 
 /// ADR 0028: layer a serialized `HandshakeMessage::Extend` payload under the
@@ -362,7 +384,12 @@ pub fn peel_forward_layer(
     hop_index: u8,
     cell: &mut WireCell,
 ) -> Result<(), OnionError> {
-    let tweak = build_tweak(DIRECTION_FORWARD, hop_index, cell.routing.epoch, cell.routing.sequence);
+    let tweak = build_tweak(
+        DIRECTION_FORWARD,
+        hop_index,
+        cell.routing.epoch,
+        cell.routing.sequence,
+    );
     decrypt(&relay_session.fwd, &tweak, &mut cell.payload)
 }
 
@@ -372,9 +399,16 @@ pub fn recover_exit_payload(
     exit_hop_index: u8,
     cell: &WireCell,
 ) -> Result<(RedundancyHeader, Vec<u8>), RedundancyError> {
-    let tweak = build_tweak(DIRECTION_FORWARD, exit_hop_index, cell.routing.epoch, cell.routing.sequence);
+    let tweak = build_tweak(
+        DIRECTION_FORWARD,
+        exit_hop_index,
+        cell.routing.epoch,
+        cell.routing.sequence,
+    );
     let hdr = verify_payload(&exit_session.fwd, &tweak, &cell.payload)?;
-    let ip_packet = cell.payload[REDUNDANCY_HEADER_LEN..REDUNDANCY_HEADER_LEN + hdr.inner_len as usize].to_vec();
+    let ip_packet = cell.payload
+        [REDUNDANCY_HEADER_LEN..REDUNDANCY_HEADER_LEN + hdr.inner_len as usize]
+        .to_vec();
     Ok((hdr, ip_packet))
 }
 
@@ -383,18 +417,16 @@ mod tests {
     use super::*;
 
     const TEST_KEY: [u8; 32] = [
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f,
     ];
 
     // Distinct key for the redundancy MAC — never reuse TEST_KEY across labels.
     const REDUNDANCY_KEY: [u8; 32] = [
-        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
-        0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
-        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
-        0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e,
+        0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d,
+        0x3e, 0x3f,
     ];
 
     fn test_plaintext() -> Vec<u8> {
@@ -407,9 +439,9 @@ mod tests {
     fn tweak_layout_matches_spec() {
         // §9.2: u8(direction) ‖ u8(hop_index) ‖ u16(epoch) ‖ u64(sequence), big-endian.
         let t = build_tweak(0x00, 0x02, 0x0003, 0x0000_0000_0000_0004);
-        assert_eq!(t[0],      0x00);                                               // direction
-        assert_eq!(t[1],      0x02);                                               // hop_index
-        assert_eq!(&t[2..4],  &[0x00, 0x03]);                                     // epoch BE
+        assert_eq!(t[0], 0x00); // direction
+        assert_eq!(t[1], 0x02); // hop_index
+        assert_eq!(&t[2..4], &[0x00, 0x03]); // epoch BE
         assert_eq!(&t[4..12], &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04]); // sequence BE
         assert_eq!(t.len(), TWEAK_LEN);
     }
@@ -420,11 +452,17 @@ mod tests {
         let mut short = vec![0u8; 64];
         assert_eq!(
             encrypt(&TEST_KEY, &tweak, &mut short),
-            Err(OnionError::InvalidPayloadLength { got: 64, expected: CELL_PAYLOAD_LEN }),
+            Err(OnionError::InvalidPayloadLength {
+                got: 64,
+                expected: CELL_PAYLOAD_LEN
+            }),
         );
         assert_eq!(
             decrypt(&TEST_KEY, &tweak, &mut short),
-            Err(OnionError::InvalidPayloadLength { got: 64, expected: CELL_PAYLOAD_LEN }),
+            Err(OnionError::InvalidPayloadLength {
+                got: 64,
+                expected: CELL_PAYLOAD_LEN
+            }),
         );
     }
 
@@ -450,11 +488,11 @@ mod tests {
             encrypt(&TEST_KEY, &tweak, &mut buf).unwrap();
             buf
         };
-        let base     = enc(DIRECTION_FORWARD, 0, 1, 1);
+        let base = enc(DIRECTION_FORWARD, 0, 1, 1);
         let diff_dir = enc(DIRECTION_BACKWARD, 0, 1, 1);
-        let diff_hop = enc(DIRECTION_FORWARD,  1, 1, 1);
-        let diff_seq = enc(DIRECTION_FORWARD,  0, 1, 2);
-        let diff_epo = enc(DIRECTION_FORWARD,  0, 2, 1);
+        let diff_hop = enc(DIRECTION_FORWARD, 1, 1, 1);
+        let diff_seq = enc(DIRECTION_FORWARD, 0, 1, 2);
+        let diff_epo = enc(DIRECTION_FORWARD, 0, 2, 1);
         assert_ne!(base, diff_dir, "direction change must alter ciphertext");
         assert_ne!(base, diff_hop, "hop_index change must alter ciphertext");
         assert_ne!(base, diff_seq, "sequence change must alter ciphertext");
@@ -468,10 +506,10 @@ mod tests {
         // NOT an independent cross-check — regression fixture only.
         // Cipher correctness: adiantum_reference.json (Google reference impl).
         struct Case {
-            direction:      u8,
-            hop_index:      u8,
-            epoch:          u16,
-            sequence:       u64,
+            direction: u8,
+            hop_index: u8,
+            epoch: u16,
+            sequence: u64,
             ciphertext_hex: &'static str,
         }
         let pt = test_plaintext();
@@ -484,14 +522,18 @@ mod tests {
                    ciphertext_hex: "82b5991be9e5485adf3d398e729955629b1eba601cbd6f4c1619e74a2bee2b2d2c2a0b2bae6ec6332c85ba25b608c6438047a7eb9cf76f54d4d044a8caed0b691b06a63f714d54d7f407b080cb4824fc4dd70b1327d3be8548fda15cdd59b6312ac078641edc64e3c0a2feedf9f07ab97b353819ae0415909c3d13ba67ee96333cf4256774810e6a62b82659daae9e144103e92120a57a5571f364d5f712a55ddb43c423ef5d203636f8934376900c2f6d7b45bbaebcfda0ecbefc22026833be80a54927286590a52ab3737818a49af5531cef1eb02b21e728dc60fe6331b5bf8854354e27079a9837132511f8a7e0c1466048f28b23b04685a9fc6858b8bb70f606ad53f008fbeca0bc387fa1eeb46f41f77671d239e7babe55a59782d57dacc0b568b11c57de7afbca8a9f30a852ac9809d76598212655ae3f9ac8777e9557af282fb99c58f1b7eef4dbb697aabdcedcff25c5312ddb684d63cd2b38febb217d90865a15f65c2386c102bf0d4e38a7c474d7051afd46f5a3ad2ee4b3bf2bd31dee3afa9bc9bd0398b8efd044ea228c5a05682093ff5a246191d9fde76afe99b5d88c3c3500ab090c85f70e1559399e5f0d60d247a00cd5b6117bfc66ab6fd9aa6fa7bd0447c3ce359747ba4e49aae271bb2bd6c81cae0ef65e93b62c84206c4699d0a1ac5314fcaca38bfef0a8b4361888a0446a2618eb80c905df4afde3b9ca4cff1f6e4e4a136ca9649ba869900d83d3e35ab2a61b490641db13fe9e4235ff7e96cc3102a787ac76cac32a12ae45f9c0118630e5022fc33c26a23017b0deb099657fe34886b389ec2f4c0d75e48d1f7104ce84f0750c16c66de7699c719bc1664ac31169d77666650e6e431ba601139b83f13bba1477ba320a0e6a44c28610dce22ca223ef039ed16431eb9987a7e3f9f676e3a46a788a59b5b9fa38595ba7bf679f012d688499df77c72bfac889d8596742b0cec3cfd15970fe3ef23ca4954de0777a67429e285caf085532fb1812e2aa6c8660a9c11ad6437c376bd5a24f84096b204308f90e0274bf07e1ef5692b9a20a2fcec1cf4ea2d47e5f3ba8dd59aef121e3b6efe39427fd80d12412acba5a65f3bf71717fe46055c91053dc5c808ebc22e57796e5cbedadaf762862e68eb2588a428181a1d91ac940609a3cbcf479581157b866d81554019d6358d44f2f5c303759bd477c0ac383a25f990cce8c12e9576a4e89f7d52ff497e8d8d0d22fbd321179706767f2d1c6f02679cef008bb2099eb2a656e08be816f7b17a3985b38bddee1c7a3733bf1ff9f6a1c84ccb55ba258d0d6a40b16d9834624ce2dc125103a7045f1a7dfa7ecec4e1151a971d5d6da301e62d5145ce8f90e0486fcccc9d81840dcd7f5f1229d30a786e180a0bdb2fee6e7a1e9d181f5bf1a87ec944c235542eeb59440f544b44db382734d79b59546d0b334f6cbf3fa88cc759268f411ddb6a36cb8b0a4b7389a45f7f3ef1e802b8105753ac3e18afa28cb941babdbb04fda2cb998b931e85afa1f704f6d3757ac5f23e86d7b8c25dee7a0a6ef0f7c623ca61534087a8dea680c9a355da47d8daff63bd02478efa1d916e81997bdfce4a038b6285f532e20ceb1a7bddd941fe34fdc664df4e92cbe27ca922e2d397e61babbab3582093dfd08a6137fe2720dd252324ff3023f555bceba79a6f534cf5eb0f5ea17724dfeffdfd9b905b0d739e229764d5ac39dd065f3bd511bc34b76fb8b52788b0ea319691b8f5cb8b7d506aacde0c7173bef4070f95e066eafca035b15b7a99cd460fcbbcb4ea5a7df9d1a" },
         ];
         for c in &cases {
-            if c.ciphertext_hex.starts_with("FILL_") { continue; }
-            let tweak    = build_tweak(c.direction, c.hop_index, c.epoch, c.sequence);
+            if c.ciphertext_hex.starts_with("FILL_") {
+                continue;
+            }
+            let tweak = build_tweak(c.direction, c.hop_index, c.epoch, c.sequence);
             let expected = hex::decode(c.ciphertext_hex).expect("valid hex");
-            let mut buf  = pt.clone();
+            let mut buf = pt.clone();
             encrypt(&TEST_KEY, &tweak, &mut buf).unwrap();
-            assert_eq!(buf, expected,
+            assert_eq!(
+                buf, expected,
                 "vector mismatch dir={:#04x} hop={} epoch={:#06x} seq={}",
-                c.direction, c.hop_index, c.epoch, c.sequence);
+                c.direction, c.hop_index, c.epoch, c.sequence
+            );
         }
     }
 
@@ -501,30 +543,36 @@ mod tests {
     fn redundancy_header_layout() {
         // Verify exact byte offsets match §9.4 field table.
         let hdr = RedundancyHeader {
-            inner_len:  0x1234,
-            flags:      0x0005,           // FLAG_COVER | FLAG_SEGMENT_CONTINUES
+            inner_len: 0x1234,
+            flags: 0x0005, // FLAG_COVER | FLAG_SEGMENT_CONTINUES
             segment_id: 0xDEAD_BEEF,
-            check:      [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+            check: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
         };
         let buf = serialize_header(&hdr);
-        assert_eq!(&buf[0..2],  &[0x12, 0x34]);                                      // inner_len BE
-        assert_eq!(&buf[2..4],  &[0x00, 0x05]);                                      // flags BE
-        assert_eq!(&buf[4..8],  &[0xDE, 0xAD, 0xBE, 0xEF]);                         // segment_id BE
-        assert_eq!(&buf[8..16], &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]); // check
+        assert_eq!(&buf[0..2], &[0x12, 0x34]); // inner_len BE
+        assert_eq!(&buf[2..4], &[0x00, 0x05]); // flags BE
+        assert_eq!(&buf[4..8], &[0xDE, 0xAD, 0xBE, 0xEF]); // segment_id BE
+        assert_eq!(
+            &buf[8..16],
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        ); // check
         assert_eq!(buf.len(), REDUNDANCY_HEADER_LEN);
         assert_eq!(parse_header(&buf).unwrap(), hdr);
     }
 
     #[test]
     fn verify_payload_valid() {
-        let tweak     = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
+        let tweak = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
         let ip_packet = vec![0xAA_u8; 100];
         let inner_len = ip_packet.len() as u16;
-        let check     = compute_check(&REDUNDANCY_KEY, &tweak, inner_len, &ip_packet);
+        let check = compute_check(&REDUNDANCY_KEY, &tweak, inner_len, &ip_packet);
 
         let mut payload = vec![0u8; CELL_PAYLOAD_LEN];
         let hdr_bytes = serialize_header(&RedundancyHeader {
-            inner_len, flags: 0, segment_id: 42, check,
+            inner_len,
+            flags: 0,
+            segment_id: 42,
+            check,
         });
         payload[..REDUNDANCY_HEADER_LEN].copy_from_slice(&hdr_bytes);
         payload[REDUNDANCY_HEADER_LEN..REDUNDANCY_HEADER_LEN + ip_packet.len()]
@@ -533,17 +581,17 @@ mod tests {
         let result = verify_payload(&REDUNDANCY_KEY, &tweak, &payload);
         assert!(result.is_ok(), "valid payload must succeed: {:?}", result);
         let parsed = result.unwrap();
-        assert_eq!(parsed.inner_len,  inner_len);
-        assert_eq!(parsed.flags,      0);
+        assert_eq!(parsed.inner_len, inner_len);
+        assert_eq!(parsed.flags, 0);
         assert_eq!(parsed.segment_id, 42);
-        assert_eq!(parsed.check,      check);
+        assert_eq!(parsed.check, check);
     }
 
     #[test]
     fn verify_payload_inner_len_out_of_bounds() {
-        let tweak       = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
+        let tweak = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
         let mut payload = vec![0u8; CELL_PAYLOAD_LEN];
-        let bad_len     = (MAX_IP_PACKET_LEN + 1) as u16;
+        let bad_len = (MAX_IP_PACKET_LEN + 1) as u16;
         payload[0..2].copy_from_slice(&bad_len.to_be_bytes());
         assert_eq!(
             verify_payload(&REDUNDANCY_KEY, &tweak, &payload),
@@ -553,7 +601,7 @@ mod tests {
 
     #[test]
     fn verify_payload_wrong_check() {
-        let tweak     = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
+        let tweak = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
         let ip_packet = vec![0xBB_u8; 50];
         let inner_len = ip_packet.len() as u16;
         let mut check = compute_check(&REDUNDANCY_KEY, &tweak, inner_len, &ip_packet);
@@ -561,7 +609,10 @@ mod tests {
 
         let mut payload = vec![0u8; CELL_PAYLOAD_LEN];
         let hdr_bytes = serialize_header(&RedundancyHeader {
-            inner_len, flags: 0, segment_id: 1, check,
+            inner_len,
+            flags: 0,
+            segment_id: 1,
+            check,
         });
         payload[..REDUNDANCY_HEADER_LEN].copy_from_slice(&hdr_bytes);
         payload[REDUNDANCY_HEADER_LEN..REDUNDANCY_HEADER_LEN + ip_packet.len()]
@@ -574,14 +625,17 @@ mod tests {
 
     #[test]
     fn verify_payload_nonzero_padding() {
-        let tweak     = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
+        let tweak = build_tweak(DIRECTION_FORWARD, 0, 1, 1);
         let ip_packet = vec![0xCC_u8; 30];
         let inner_len = ip_packet.len() as u16;
-        let check     = compute_check(&REDUNDANCY_KEY, &tweak, inner_len, &ip_packet);
+        let check = compute_check(&REDUNDANCY_KEY, &tweak, inner_len, &ip_packet);
 
         let mut payload = vec![0u8; CELL_PAYLOAD_LEN];
         let hdr_bytes = serialize_header(&RedundancyHeader {
-            inner_len, flags: 0, segment_id: 1, check,
+            inner_len,
+            flags: 0,
+            segment_id: 1,
+            check,
         });
         payload[..REDUNDANCY_HEADER_LEN].copy_from_slice(&hdr_bytes);
         payload[REDUNDANCY_HEADER_LEN..REDUNDANCY_HEADER_LEN + ip_packet.len()]
@@ -598,34 +652,44 @@ mod tests {
         // spec/vectors/redundancy_check.json — computed by tools/gen-redundancy-vectors.py
         // using Python hashlib.blake2b independently of the Rust blake2 crate.
         use serde_json::Value;
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/spec/vectors/redundancy_check.json");
-        let raw  = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/spec/vectors/redundancy_check.json"
+        );
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
         let vectors: Vec<Value> =
             serde_json::from_str(&raw).expect("redundancy_check.json is not valid JSON");
 
         for entry in &vectors {
-            let direction     = entry["direction"].as_u64().unwrap() as u8;
-            let hop_index     = entry["hop_index"].as_u64().unwrap() as u8;
-            let epoch         = entry["epoch"].as_u64().unwrap() as u16;
-            let sequence      = entry["sequence"].as_u64().unwrap() as u64;
-            let key_hex       = entry["key"].as_str().unwrap();
-            let inner_len     = entry["inner_len"].as_u64().unwrap() as u16;
+            let direction = entry["direction"].as_u64().unwrap() as u8;
+            let hop_index = entry["hop_index"].as_u64().unwrap() as u8;
+            let epoch = entry["epoch"].as_u64().unwrap() as u16;
+            let sequence = entry["sequence"].as_u64().unwrap() as u64;
+            let key_hex = entry["key"].as_str().unwrap();
+            let inner_len = entry["inner_len"].as_u64().unwrap() as u16;
             let ip_packet_hex = entry["ip_packet"].as_str().unwrap();
-            let expected_hex  = entry["check"].as_str().unwrap();
+            let expected_hex = entry["check"].as_str().unwrap();
 
-            if expected_hex.starts_with("FILL_") { continue; }
+            if expected_hex.starts_with("FILL_") {
+                continue;
+            }
 
-            let key: [u8; 32]     = hex::decode(key_hex).unwrap().try_into().unwrap();
-            let ip_packet         = hex::decode(ip_packet_hex).unwrap();
+            let key: [u8; 32] = hex::decode(key_hex).unwrap().try_into().unwrap();
+            let ip_packet = hex::decode(ip_packet_hex).unwrap();
             let expected: [u8; 8] = hex::decode(expected_hex).unwrap().try_into().unwrap();
 
             let tweak = build_tweak(direction, hop_index, epoch, sequence);
-            let got   = compute_check(&key, &tweak, inner_len, &ip_packet);
+            let got = compute_check(&key, &tweak, inner_len, &ip_packet);
             assert_eq!(
-                got, expected,
+                got,
+                expected,
                 "check mismatch dir={} hop={} epoch={} seq={} key={}...",
-                direction, hop_index, epoch, sequence, &key_hex[..8],
+                direction,
+                hop_index,
+                epoch,
+                sequence,
+                &key_hex[..8],
             );
         }
     }
@@ -688,7 +752,12 @@ mod tests {
             ratchet: [0x48; 32],
         };
 
-        let session_keys = vec![keys_hop0.clone(), keys_hop1.clone(), keys_hop2.clone(), keys_hop3.clone()];
+        let session_keys = vec![
+            keys_hop0.clone(),
+            keys_hop1.clone(),
+            keys_hop2.clone(),
+            keys_hop3.clone(),
+        ];
         let cid: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
         let epoch: u16 = 1;
         let sequence: u64 = 42;
@@ -708,7 +777,11 @@ mod tests {
         assert_eq!(cell.serialize().len(), crate::wire_cell::CELL_TOTAL_LEN);
 
         // Guard verifies header MAC
-        assert!(verify_header_mac(&keys_hop0.hdr, &cell.transport, &cell.routing));
+        assert!(verify_header_mac(
+            &keys_hop0.hdr,
+            &cell.transport,
+            &cell.routing
+        ));
 
         // Guard (hop 0) peels
         peel_forward_layer(&keys_hop0, 0, &mut cell).expect("peel hop 0 ok");
@@ -725,8 +798,8 @@ mod tests {
 
         // Exit (hop 3) peels and recovers
         peel_forward_layer(&keys_hop3, 3, &mut cell).expect("peel hop 3 ok");
-        let (hdr, recovered_ip) = recover_exit_payload(&keys_hop3, 3, &cell)
-            .expect("exit recovery must succeed");
+        let (hdr, recovered_ip) =
+            recover_exit_payload(&keys_hop3, 3, &cell).expect("exit recovery must succeed");
 
         assert_eq!(hdr.inner_len as usize, original_ip.len());
         assert_eq!(recovered_ip, original_ip);

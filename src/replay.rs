@@ -463,7 +463,10 @@ mod tests {
             !w.check_and_insert(40),
             "replay of an in-window-accepted seq must be rejected"
         );
-        assert!(!w.check_and_insert(50), "replay of H must still be rejected");
+        assert!(
+            !w.check_and_insert(50),
+            "replay of H must still be rejected"
+        );
     }
 
     #[test]
@@ -476,7 +479,7 @@ mod tests {
         let wbits = SLIDING_WINDOW_BITS as u64;
 
         assert!(w.check_and_insert(50)); // marks slot 50
-        // Also accept a few neighbours so H is established away from 50.
+                                         // Also accept a few neighbours so H is established away from 50.
         assert!(w.check_and_insert(100));
 
         // Jump ≥ W to 100 + W + 10 = 8302. New window: (1110, 8302].
@@ -571,7 +574,10 @@ mod tests {
         // replay of the other.
         let mut s = BoundedSequenceReplaySet::new(8);
         assert!(s.check_and_insert(1));
-        assert!(s.check_and_insert(u64::MAX - 1), "distant first-seen value must not be rejected as if it were an old replay");
+        assert!(
+            s.check_and_insert(u64::MAX - 1),
+            "distant first-seen value must not be rejected as if it were an old replay"
+        );
         assert!(s.check_and_insert(u64::MAX / 2));
     }
 
@@ -593,10 +599,7 @@ mod tests {
         // acceptable again — bounded memory, not unbounded (CLAUDE.md
         // hot-path rule).
         assert!(s.check_and_insert(4));
-        assert!(
-            s.check_and_insert(0),
-            "evicted value must be re-insertable"
-        );
+        assert!(s.check_and_insert(0), "evicted value must be re-insertable");
         // The most recently seen values must still be rejected as repeats.
         assert!(!s.check_and_insert(4));
     }

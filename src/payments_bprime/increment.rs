@@ -71,9 +71,7 @@ impl IncrementTracker {
 
     #[cfg(test)]
     pub(crate) fn force_elapsed_for_test(&mut self, d: Duration) {
-        self.opened_at = Instant::now()
-            .checked_sub(d)
-            .unwrap_or(self.opened_at);
+        self.opened_at = Instant::now().checked_sub(d).unwrap_or(self.opened_at);
     }
 
     /// Evaluates both thresholds now. `value` is always the single network

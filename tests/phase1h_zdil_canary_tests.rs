@@ -44,7 +44,8 @@ fn setup_controller() -> (
 ) {
     let param_mgr = Arc::new(ZdilParameterManager::new());
     let memory_store = Arc::new(MultiTierMemoryStore::new_in_memory("node-canary-test"));
-    let controller = CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
+    let controller =
+        CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
     (controller, param_mgr, memory_store)
 }
 
@@ -54,12 +55,17 @@ fn setup_controller() -> (
 fn test_1_valid_candidate_enters_canary() {
     let (controller, param_mgr, _store) = setup_controller();
 
-    let candidate = make_test_state(100, 13335, vec![ZdilTransportId::Tls13, ZdilTransportId::Quic], 35);
+    let candidate = make_test_state(
+        100,
+        13335,
+        vec![ZdilTransportId::Tls13, ZdilTransportId::Quic],
+        35,
+    );
     let baseline_metrics = HealthMetricsSnapshot {
         circuit_build_attempts: 100,
         circuit_build_successes: 99, // 99%
         total_cells_received: 1000,
-        dropped_cells: 5,           // 0.5%
+        dropped_cells: 5, // 0.5%
         p95_handshake_latency_ms: 45.0,
         replay_surge_ratio: 1.0,
     };
@@ -71,7 +77,10 @@ fn test_1_valid_candidate_enters_canary() {
     assert_eq!(state.candidate_epoch, 100);
     assert_eq!(state.phase, CanaryPhase::Evaluating);
     assert_eq!(state.evaluation_start_unix, 1000);
-    assert_eq!(state.evaluation_end_unix, 1000 + CANARY_EVALUATION_WINDOW_SECS);
+    assert_eq!(
+        state.evaluation_end_unix,
+        1000 + CANARY_EVALUATION_WINDOW_SECS
+    );
 
     // Active parameter snapshot in param_mgr remains unchanged baseline until promotion
     assert_eq!(param_mgr.current_parameters().epoch(), 0);
@@ -83,7 +92,12 @@ fn test_1_valid_candidate_enters_canary() {
 fn test_2_canary_activation_atomic_and_scoped() {
     let (controller, param_mgr, _store) = setup_controller();
 
-    let candidate = make_test_state(101, 13335, vec![ZdilTransportId::Tls13, ZdilTransportId::Quic], 35);
+    let candidate = make_test_state(
+        101,
+        13335,
+        vec![ZdilTransportId::Tls13, ZdilTransportId::Quic],
+        35,
+    );
     controller
         .stage_candidate(&candidate, HealthMetricsSnapshot::default(), 2000)
         .unwrap();
@@ -116,7 +130,12 @@ fn test_2_canary_activation_atomic_and_scoped() {
 fn test_3_healthy_candidate_promotion() {
     let (controller, param_mgr, store) = setup_controller();
 
-    let candidate = make_test_state(102, 13335, vec![ZdilTransportId::Tls13, ZdilTransportId::Quic], 30);
+    let candidate = make_test_state(
+        102,
+        13335,
+        vec![ZdilTransportId::Tls13, ZdilTransportId::Quic],
+        30,
+    );
     let baseline = HealthMetricsSnapshot {
         circuit_build_attempts: 100,
         circuit_build_successes: 98,
@@ -125,14 +144,16 @@ fn test_3_healthy_candidate_promotion() {
         p95_handshake_latency_ms: 40.0,
         replay_surge_ratio: 1.0,
     };
-    controller.stage_candidate(&candidate, baseline, 3000).unwrap();
+    controller
+        .stage_candidate(&candidate, baseline, 3000)
+        .unwrap();
 
     // Record healthy canary metrics (50 attempts, 49 successes = 98%, 0 drops, 42ms p95)
     let canary_obs = HealthMetricsSnapshot {
         circuit_build_attempts: 50,
         circuit_build_successes: 49,
         total_cells_received: 500,
-        dropped_cells: 2, // 0.4% drop
+        dropped_cells: 2,               // 0.4% drop
         p95_handshake_latency_ms: 42.0, // +5% regression < 35% limit
         replay_surge_ratio: 1.1,
     };
@@ -140,7 +161,10 @@ fn test_3_healthy_candidate_promotion() {
 
     // Evaluate before window expires
     let dec_early = controller.evaluate_and_decide(3000 + 500);
-    assert!(matches!(dec_early, CanaryEvaluationDecision::EvaluatingHealthy { .. }));
+    assert!(matches!(
+        dec_early,
+        CanaryEvaluationDecision::EvaluatingHealthy { .. }
+    ));
 
     // Evaluate at/after window expiry (3000 + 900)
     let dec_final = controller.evaluate_and_decide(3000 + 900);
@@ -175,7 +199,9 @@ fn test_4_failed_candidate_rollback_circuit_drop() {
         p95_handshake_latency_ms: 40.0,
         replay_surge_ratio: 1.0,
     };
-    controller.stage_candidate(&candidate, baseline, 4000).unwrap();
+    controller
+        .stage_candidate(&candidate, baseline, 4000)
+        .unwrap();
 
     // Canary exhibits circuit success drop (50 attempts, 45 successes = 90%; drop = 9% > 3%)
     let bad_obs = HealthMetricsSnapshot {
@@ -192,7 +218,10 @@ fn test_4_failed_candidate_rollback_circuit_drop() {
     match dec {
         CanaryEvaluationDecision::Rollback { epoch, reason, .. } => {
             assert_eq!(epoch, 103);
-            assert!(matches!(reason, RollbackReason::CircuitSuccessDropExceeded { .. }));
+            assert!(matches!(
+                reason,
+                RollbackReason::CircuitSuccessDropExceeded { .. }
+            ));
         }
         _ => panic!("Expected rollback decision"),
     }
@@ -264,7 +293,9 @@ fn test_6_cell_drop_ratio_failure() {
         p95_handshake_latency_ms: 50.0,
         replay_surge_ratio: 1.0,
     };
-    assert!(CanaryRolloutController::check_metric_failure(&baseline, &canary_at_boundary).is_none());
+    assert!(
+        CanaryRolloutController::check_metric_failure(&baseline, &canary_at_boundary).is_none()
+    );
 
     // 2.6% drop: 26 / 1000 = 0.026 -> Fails
     let canary_failing = HealthMetricsSnapshot {
@@ -328,7 +359,9 @@ fn test_7_latency_and_replay_surge_failures() {
         p95_handshake_latency_ms: 100.0,
         replay_surge_ratio: 5.0,
     };
-    assert!(CanaryRolloutController::check_metric_failure(&baseline, &canary_replay_pass).is_none());
+    assert!(
+        CanaryRolloutController::check_metric_failure(&baseline, &canary_replay_pass).is_none()
+    );
 
     // 5.1x -> Fails
     let canary_replay_fail = HealthMetricsSnapshot {
@@ -415,7 +448,8 @@ fn test_10_crash_recovery_during_canary_discards_unpromoted_candidate() {
     let state50 = make_test_state(50, 13335, vec![ZdilTransportId::Quic], 40);
     memory_store.commit_consensus_state(state50).unwrap();
 
-    let controller1 = CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
+    let controller1 =
+        CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
 
     // Stage candidate epoch 51
     let state51 = make_test_state(51, 13335, vec![ZdilTransportId::Tls13], 30);
@@ -425,7 +459,8 @@ fn test_10_crash_recovery_during_canary_discards_unpromoted_candidate() {
     assert_eq!(controller1.current_state().phase, CanaryPhase::Evaluating);
 
     // Simulate crash/restart by constructing a new controller over the same store
-    let controller2 = CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
+    let controller2 =
+        CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
 
     // Recovery must discard unpromoted candidate epoch 51 and revert to confirmed epoch 50
     let recovered_state = controller2.current_state();
@@ -457,7 +492,10 @@ fn test_11_anti_flapping_failed_candidate_suppression() {
         .stage_candidate(&candidate, HealthMetricsSnapshot::default(), 8100)
         .expect_err("must reject suppressed candidate");
 
-    assert!(matches!(reapply_err, ParameterExtractionError::ValidationFailed(_)));
+    assert!(matches!(
+        reapply_err,
+        ParameterExtractionError::ValidationFailed(_)
+    ));
 }
 
 // ── 12. Sequential Epoch Arrivals ───────────────────────────────────────────
@@ -503,7 +541,8 @@ fn test_13_knowledge_root_mismatch_rejection() {
 
     let mut state = make_test_state(111, 13335, vec![ZdilTransportId::Quic], 40);
     // Tamper with root
-    state.merkle_root = Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string());
+    state.merkle_root =
+        Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string());
 
     let err = controller
         .stage_candidate(&state, HealthMetricsSnapshot::default(), 10000)
@@ -599,7 +638,7 @@ fn test_15_independent_state_machine_verification() {
     let mut sm_a = IndependentStateMachine::new(0.99);
     sm_a.start_canary();
     sm_a.canary_success = 0.985; // 0.5% drop < 3%
-    sm_a.canary_drop = 0.008;    // 0.8% drop < 2.5%
+    sm_a.canary_drop = 0.008; // 0.8% drop < 2.5%
     sm_a.latency_multiplier = 1.10; // 10% increase < 35%
     sm_a.observations = 50;
     sm_a.elapsed_secs = 900;

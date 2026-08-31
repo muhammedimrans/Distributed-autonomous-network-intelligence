@@ -94,7 +94,9 @@
 
 use crate::directory::HopInfo;
 use crate::handshake_codec::CELL_PAYLOAD_LEN;
+use crate::payments_bprime::acceptance::AcceptanceOutcome;
 use crate::payments_bprime::accounting::BPrimeAccountingState;
+use crate::payments_bprime::accounting::RecoverySnapshot;
 use crate::payments_bprime::concurrency::{ConcurrencyState, ConcurrencyStateSnapshot};
 use crate::payments_bprime::config::BPrimeConfig;
 use crate::payments_bprime::denomination::Denomination;
@@ -109,8 +111,6 @@ use crate::payments_bprime::recovery::{
 use crate::payments_bprime::retention::GuardPendingIncrementStore;
 use crate::payments_bprime::treasury::RoleShares;
 use crate::payments_bprime::version::VersionPolicy;
-use crate::payments_bprime::accounting::RecoverySnapshot;
-use crate::payments_bprime::acceptance::AcceptanceOutcome;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -222,10 +222,18 @@ struct ClientGuardStream {
 }
 
 impl ClientGuardStream {
-    fn open(root_secret: &[u8; 32], guard: &GuardId, thresholds: crate::payments_bprime::increment::IncrementThresholds, cid: [u8; 8]) -> Self {
+    fn open(
+        root_secret: &[u8; 32],
+        guard: &GuardId,
+        thresholds: crate::payments_bprime::increment::IncrementThresholds,
+        cid: [u8; 8],
+    ) -> Self {
         let fingerprint = bprime_guard_fingerprint(guard);
         Self {
-            credential: crate::payments_bprime::identity::DualKeyPair::derive_guard_scoped(root_secret, &fingerprint),
+            credential: crate::payments_bprime::identity::DualKeyPair::derive_guard_scoped(
+                root_secret,
+                &fingerprint,
+            ),
             tracker: IncrementTracker::open(thresholds),
             cid,
             credential_confirmed: false,
@@ -308,7 +316,13 @@ impl ClientBridge {
         privacy_level: crate::privacy::PrivacyLevel,
         guards: &[GuardId],
     ) -> Option<Self> {
-        Self::establish_in(client_state_dir()?, config, credential, privacy_level, guards)
+        Self::establish_in(
+            client_state_dir()?,
+            config,
+            credential,
+            privacy_level,
+            guards,
+        )
     }
 
     /// Directory-parameterized form of [`Self::establish`] — the real entry
@@ -347,13 +361,14 @@ impl ClientBridge {
             // zeroed placeholder here is never observable) — matches the
             // existing pattern of `state.open_stream` running ahead of any
             // wire activity for this Guard.
-            per_guard
-                .entry(g.clone())
-                .or_insert_with(|| ClientGuardStream::open(&root_secret, g, config.increment_thresholds, [0u8; 8]));
+            per_guard.entry(g.clone()).or_insert_with(|| {
+                ClientGuardStream::open(&root_secret, g, config.increment_thresholds, [0u8; 8])
+            });
         }
-        store.put(&crate::payments_bprime::persistence::DurableKey::new(
-            recovery::CONCURRENCY_STATE_KEY,
-        ), state.snapshot());
+        store.put(
+            &crate::payments_bprime::persistence::DurableKey::new(recovery::CONCURRENCY_STATE_KEY),
+            state.snapshot(),
+        );
         Some(Self {
             state,
             store,
@@ -392,10 +407,9 @@ impl ClientBridge {
         // same root + same Guard ⇒ same credential, deterministically).
         let thresholds = self.increment_thresholds;
         let root_secret = self.root_secret;
-        let stream = self
-            .per_guard
-            .entry(new_guard.clone())
-            .or_insert_with(|| ClientGuardStream::open(&root_secret, &new_guard, thresholds, new_cid));
+        let stream = self.per_guard.entry(new_guard.clone()).or_insert_with(|| {
+            ClientGuardStream::open(&root_secret, &new_guard, thresholds, new_cid)
+        });
         stream.cid = new_cid;
         stream.credential_confirmed = false;
         stream.pending = None;
@@ -433,18 +447,28 @@ impl ClientBridge {
             return None;
         }
 
-        let client_credential = crate::payments_bprime::guard_binding::ClientCredentialId(stream.credential.public.clone());
+        let client_credential = crate::payments_bprime::guard_binding::ClientCredentialId(
+            stream.credential.public.clone(),
+        );
         let mut nonce = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
         let msg = crate::payments_bprime::guard_binding::binding_message(
-            version, guard, &client_credential, denomination, epoch_id, &nonce,
+            version,
+            guard,
+            &client_credential,
+            denomination,
+            epoch_id,
+            &nonce,
         );
         let sig = stream.credential.sign(&msg);
         let fields = crate::wire_cell::BPrimeIncrementCloseFields {
             credential: if stream.credential_confirmed {
                 None
             } else {
-                Some((stream.credential.public.ml_dsa65.clone(), stream.credential.public.ed25519))
+                Some((
+                    stream.credential.public.ml_dsa65.clone(),
+                    stream.credential.public.ed25519,
+                ))
             },
             nonce,
             epoch_id,
@@ -508,8 +532,16 @@ impl ClientBridge {
     /// the one call site `ConcurrencyState::maybe_reset` is designed for.
     /// Never called on a bare process restart (restart is not a session-end
     /// signal — see `ConcurrencyState::snapshot`'s own doc).
-    pub fn on_window_boundary(&mut self, session_ended: bool, current_epoch: u64, credential_epoch_boundary: u64) {
-        if self.state.maybe_reset(session_ended, current_epoch, credential_epoch_boundary) {
+    pub fn on_window_boundary(
+        &mut self,
+        session_ended: bool,
+        current_epoch: u64,
+        credential_epoch_boundary: u64,
+    ) {
+        if self
+            .state
+            .maybe_reset(session_ended, current_epoch, credential_epoch_boundary)
+        {
             self.persist();
         }
     }
@@ -580,7 +612,8 @@ fn ensure_credential_entry<'a>(
         // this per-credential state's actual shape: exactly one stream,
         // this Guard's own. See the module doc's "why ConcurrencyState is
         // tracked on both sides".
-        let mut cs = ConcurrencyState::new(credential, crate::privacy::PrivacyLevel::L1Direct, k, r);
+        let mut cs =
+            ConcurrencyState::new(credential, crate::privacy::PrivacyLevel::L1Direct, k, r);
         let _ = cs.open_stream(guard_id_owned.clone(), false);
         PerCredential {
             concurrency: cs,
@@ -628,9 +661,12 @@ impl GuardBridge {
     /// `guard_id` — see the module doc's "named gap: Guard-side long-term
     /// identity"; caller-supplied, never fabricated here.
     pub fn boot(config: BPrimeConfig, guard_id: GuardId) -> Result<Self, String> {
-        let guard_dir = guard_state_dir().ok_or_else(|| "B′ prototype state dir: $HOME not set".to_string())?;
-        let treasury_dir = treasury_state_dir().ok_or_else(|| "B′ prototype state dir: $HOME not set".to_string())?;
-        let intent_dir = redemption_intent_dir().ok_or_else(|| "B′ prototype state dir: $HOME not set".to_string())?;
+        let guard_dir =
+            guard_state_dir().ok_or_else(|| "B′ prototype state dir: $HOME not set".to_string())?;
+        let treasury_dir = treasury_state_dir()
+            .ok_or_else(|| "B′ prototype state dir: $HOME not set".to_string())?;
+        let intent_dir = redemption_intent_dir()
+            .ok_or_else(|| "B′ prototype state dir: $HOME not set".to_string())?;
         Self::boot_in(&guard_dir, &treasury_dir, &intent_dir, config, guard_id)
     }
 
@@ -643,11 +679,14 @@ impl GuardBridge {
         config: BPrimeConfig,
         guard_id: GuardId,
     ) -> Result<Self, String> {
-        let pending_store: FileDurableStore<GuardPendingSnapshot> = open_store(Some(guard_dir.to_path_buf()))?;
+        let pending_store: FileDurableStore<GuardPendingSnapshot> =
+            open_store(Some(guard_dir.to_path_buf()))?;
         let policy_store: FileDurableStore<crate::payments_bprime::version::VersionPolicySnapshot> =
             open_store(Some(guard_dir.join("version_policy")))?;
-        let treasury_store: FileDurableStore<RecoverySnapshot> = open_store(Some(treasury_dir.to_path_buf()))?;
-        let intent_store: FileDurableStore<RedemptionIntent> = open_store(Some(intent_dir.to_path_buf()))?;
+        let treasury_store: FileDurableStore<RecoverySnapshot> =
+            open_store(Some(treasury_dir.to_path_buf()))?;
+        let intent_store: FileDurableStore<RedemptionIntent> =
+            open_store(Some(intent_dir.to_path_buf()))?;
         let concurrency_store: FileDurableStore<ConcurrencyStateSnapshot> =
             open_store(Some(guard_dir.join("concurrency")))?;
 
@@ -708,9 +747,18 @@ impl GuardBridge {
     /// `accept_closed_increment` seam, or a future real bilateral-signing
     /// call site) decides what to do with it. This function never blocks
     /// on anything and never touches `pending`/`treasury`.
-    pub fn observe_guard_forward_cell(&mut self, credential: ClientCredentialId) -> Option<ClosedIncrement> {
+    pub fn observe_guard_forward_cell(
+        &mut self,
+        credential: ClientCredentialId,
+    ) -> Option<ClosedIncrement> {
         let denomination = self.config.denomination;
-        let entry = ensure_credential_entry(&mut self.per_credential, &self.guard_id, &self.config, credential, false);
+        let entry = ensure_credential_entry(
+            &mut self.per_credential,
+            &self.guard_id,
+            &self.config,
+            credential,
+            false,
+        );
         entry.tracker.record_bytes(CELL_PAYLOAD_LEN as u64);
         entry.tracker.try_close(denomination)
     }
@@ -733,7 +781,13 @@ impl GuardBridge {
         credential: ClientCredentialId,
         increment: GuardBoundIncrement,
     ) -> AcceptanceOutcome {
-        let entry = ensure_credential_entry(&mut self.per_credential, &self.guard_id, &self.config, credential, false);
+        let entry = ensure_credential_entry(
+            &mut self.per_credential,
+            &self.guard_id,
+            &self.config,
+            credential,
+            false,
+        );
         recovery::durable_accept_increment(
             &mut entry.concurrency,
             &mut self.concurrency_store,
@@ -750,7 +804,12 @@ impl GuardBridge {
     /// intent → Treasury commit → Guard cleanup → intent delete), then
     /// persists. Idempotent: a repeated call for an already-redeemed epoch
     /// is a safe no-op via `PayoutIdempotency`.
-    pub fn run_epoch_tick(&mut self, epoch_id: u64, alpha: f64, shares: RoleShares) -> Option<RedemptionOutcome> {
+    pub fn run_epoch_tick(
+        &mut self,
+        epoch_id: u64,
+        alpha: f64,
+        shares: RoleShares,
+    ) -> Option<RedemptionOutcome> {
         recovery::durable_redeem_batch(
             &mut self.pending,
             &mut self.pending_store,
@@ -784,8 +843,16 @@ impl GuardBridge {
     /// P8 bounded-retention sweep — call periodically (e.g. once per
     /// epoch tick, alongside `run_epoch_tick`), not on the packet-forward
     /// hot path.
-    pub fn sweep(&mut self, current_epoch: u64) -> Vec<crate::payments_bprime::accounting::Nullifier> {
-        recovery::durable_sweep(&mut self.pending, &mut self.pending_store, current_epoch, self.config.n_grace_epochs)
+    pub fn sweep(
+        &mut self,
+        current_epoch: u64,
+    ) -> Vec<crate::payments_bprime::accounting::Nullifier> {
+        recovery::durable_sweep(
+            &mut self.pending,
+            &mut self.pending_store,
+            current_epoch,
+            self.config.n_grace_epochs,
+        )
     }
 
     pub fn pending_count(&self) -> usize {

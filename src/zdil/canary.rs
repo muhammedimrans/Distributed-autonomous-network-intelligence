@@ -153,22 +153,38 @@ pub enum RollbackReason {
 impl fmt::Display for RollbackReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CircuitSuccessDropExceeded { baseline_rate, canary_rate, allowed_drop } => {
+            Self::CircuitSuccessDropExceeded {
+                baseline_rate,
+                canary_rate,
+                allowed_drop,
+            } => {
                 write!(
                     f,
                     "circuit build success dropped: baseline {baseline_rate}bp, canary {canary_rate}bp, max allowed drop {allowed_drop}bp"
                 )
             }
-            Self::CellDropRatioExceeded { observed_ratio_bp, threshold_bp } => {
-                write!(f, "cell drop ratio {observed_ratio_bp}bp exceeded threshold {threshold_bp}bp")
+            Self::CellDropRatioExceeded {
+                observed_ratio_bp,
+                threshold_bp,
+            } => {
+                write!(
+                    f,
+                    "cell drop ratio {observed_ratio_bp}bp exceeded threshold {threshold_bp}bp"
+                )
             }
-            Self::LatencyRegressionExceeded { baseline_p95_ms, canary_p95_ms } => {
+            Self::LatencyRegressionExceeded {
+                baseline_p95_ms,
+                canary_p95_ms,
+            } => {
                 write!(
                     f,
                     "handshake latency regression: baseline {baseline_p95_ms}ms, canary {canary_p95_ms}ms"
                 )
             }
-            Self::ReplaySurgeExceeded { surge_ratio_tenth, threshold_tenth } => {
+            Self::ReplaySurgeExceeded {
+                surge_ratio_tenth,
+                threshold_tenth,
+            } => {
                 write!(
                     f,
                     "replay surge {surge_ratio_tenth}/10 exceeded threshold {threshold_tenth}/10"
@@ -186,10 +202,7 @@ impl fmt::Display for RollbackReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CanaryEvaluationDecision {
     /// Insufficient samples observed; continue evaluation.
-    NeedsMoreObservations {
-        current_count: u64,
-        required: u64,
-    },
+    NeedsMoreObservations { current_count: u64, required: u64 },
     /// Evaluation window still active and all metrics healthy.
     EvaluatingHealthy {
         elapsed_secs: u64,
@@ -294,7 +307,10 @@ impl CanaryRolloutController {
 
         // If stored state was evaluating, mark it safely as RolledBack due to restart
         let (phase, rollback_reason) = if snap.canary_state.phase == CanaryPhase::Evaluating {
-            (CanaryPhase::RolledBack, Some(RollbackReason::RestartDuringEvaluation))
+            (
+                CanaryPhase::RolledBack,
+                Some(RollbackReason::RestartDuringEvaluation),
+            )
         } else {
             (snap.canary_state.phase, None)
         };
@@ -378,7 +394,8 @@ impl CanaryRolloutController {
         };
         let mut snap = self.memory_store.get_snapshot();
         snap.canary_state = canary_record;
-        snap.epoch_history.insert(candidate_state.epoch, candidate_state.clone());
+        snap.epoch_history
+            .insert(candidate_state.epoch, candidate_state.clone());
         let _ = self.memory_store.save_to_disk();
 
         Ok(())
@@ -405,7 +422,10 @@ impl CanaryRolloutController {
 
     /// Resolves active parameters for a given probe / connection context.
     /// If canary applies, returns Arc to candidate snapshot; otherwise returns Arc to baseline snapshot.
-    pub fn resolve_parameters_for_context(&self, is_canary_probe: bool) -> Arc<ActiveZdilParameters> {
+    pub fn resolve_parameters_for_context(
+        &self,
+        is_canary_probe: bool,
+    ) -> Arc<ActiveZdilParameters> {
         let state = self.state.read().expect("lock poisoned");
         if is_canary_probe && state.phase == CanaryPhase::Evaluating {
             if let Some(ref candidate) = state.candidate_parameters {
@@ -447,14 +467,16 @@ impl CanaryRolloutController {
                     epoch: state.candidate_epoch,
                     merkle_root: state.candidate_root.clone(),
                 },
-                CanaryPhase::RolledBack | CanaryPhase::SafeFallback => CanaryEvaluationDecision::Rollback {
-                    epoch: state.candidate_epoch,
-                    merkle_root: state.candidate_root.clone(),
-                    reason: state
-                        .last_rollback_reason
-                        .clone()
-                        .unwrap_or(RollbackReason::EmergencyOverride("unknown".to_string())),
-                },
+                CanaryPhase::RolledBack | CanaryPhase::SafeFallback => {
+                    CanaryEvaluationDecision::Rollback {
+                        epoch: state.candidate_epoch,
+                        merkle_root: state.candidate_root.clone(),
+                        reason: state
+                            .last_rollback_reason
+                            .clone()
+                            .unwrap_or(RollbackReason::EmergencyOverride("unknown".to_string())),
+                    }
+                }
                 CanaryPhase::Evaluating => unreachable!(),
             };
         }
@@ -462,10 +484,9 @@ impl CanaryRolloutController {
         let total_obs = state.canary_metrics.total_observations();
 
         // 1. Check for immediate failure thresholds (can fail early even before min observations)
-        if let Some(reason) = Self::check_metric_failure(
-            &state.baseline_metrics,
-            &state.canary_metrics,
-        ) {
+        if let Some(reason) =
+            Self::check_metric_failure(&state.baseline_metrics, &state.canary_metrics)
+        {
             // Immediate rollback
             let epoch = state.candidate_epoch;
             let root = state.candidate_root.clone();
@@ -566,7 +587,8 @@ impl CanaryRolloutController {
             drop(guard);
 
             // 2. Commit promoted state to Tier 2 memory store
-            if let Some(committed_state) = self.memory_store.get_epoch_state(state.candidate_epoch) {
+            if let Some(committed_state) = self.memory_store.get_epoch_state(state.candidate_epoch)
+            {
                 let _ = self.memory_store.commit_consensus_state(committed_state);
             }
 
@@ -615,6 +637,9 @@ impl CanaryRolloutController {
 
     /// Returns `true` if a candidate epoch is currently suppressed under anti-flapping rules.
     pub fn is_epoch_suppressed(&self, epoch: u64) -> bool {
-        self.suppressed_epochs.read().expect("lock poisoned").contains(&epoch)
+        self.suppressed_epochs
+            .read()
+            .expect("lock poisoned")
+            .contains(&epoch)
     }
 }

@@ -6,11 +6,11 @@
 //! 3. `IntroPointPow`: Client Proof-of-Work puzzle solver and Intro Point verification engine for DoS mitigation.
 //! 4. `.zero` Top-Level Domain routing and admission controls.
 
+use data_encoding::BASE32_NOPAD;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use data_encoding::BASE32_NOPAD;
-use sha2::{Digest, Sha256};
 
 /// Version byte for Hidden Service v3 address (0x03).
 pub const HS_V3_VERSION: u8 = 0x03;
@@ -70,7 +70,11 @@ impl HsAddressV3 {
     }
 
     /// Calculate 2-byte checksum using SHA-256 (or BLAKE2) domain-separated digest.
-    pub fn calculate_checksum(version: u8, ml_dsa_pk_hash: &[u8; 32], ed25519_pk: &[u8; 32]) -> [u8; 2] {
+    pub fn calculate_checksum(
+        version: u8,
+        ml_dsa_pk_hash: &[u8; 32],
+        ed25519_pk: &[u8; 32],
+    ) -> [u8; 2] {
         let mut hasher = Sha256::new();
         hasher.update(HS_V3_CHECKSUM_PREFIX);
         hasher.update(&[version]);
@@ -100,7 +104,9 @@ impl HsAddressV3 {
         }
 
         let b32_part = &trimmed[..trimmed.len() - HS_TLD.len()].to_uppercase();
-        let raw = BASE32_NOPAD.decode(b32_part.as_bytes()).map_err(|_| "Invalid base32 encoding")?;
+        let raw = BASE32_NOPAD
+            .decode(b32_part.as_bytes())
+            .map_err(|_| "Invalid base32 encoding")?;
 
         if raw.len() != 67 {
             return Err("Invalid address raw byte length (expected 67 bytes)");
@@ -194,7 +200,13 @@ impl VanguardManager {
             let mut l3 = self.l3_vanguards.write().unwrap();
             l3.retain(|n| n.expires_at > now);
 
-            let l2_fps: Vec<[u8; 32]> = self.l2_vanguards.read().unwrap().iter().map(|n| n.relay_fingerprint).collect();
+            let l2_fps: Vec<[u8; 32]> = self
+                .l2_vanguards
+                .read()
+                .unwrap()
+                .iter()
+                .map(|n| n.relay_fingerprint)
+                .collect();
 
             while l3.len() < VANGUARD_L3_POOL_SIZE {
                 let mut exclude: Vec<[u8; 32]> = l3.iter().map(|n| n.relay_fingerprint).collect();
@@ -248,7 +260,10 @@ impl IntroPowChallenge {
     pub fn new(difficulty_bits: u8, lifetime_secs: u64) -> Self {
         let mut seed = [0u8; 16];
         rand_core::OsRng.fill_bytes(&mut seed);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         Self {
             seed,
             target_leading_zero_bits: difficulty_bits,
@@ -345,7 +360,7 @@ mod tests {
 
         assert_eq!(path.len(), 4);
         assert_eq!(path[0], primary_guard); // Primary Guard
-        assert_eq!(path[3], target);        // Target Relay
+        assert_eq!(path[3], target); // Target Relay
     }
 
     #[test]

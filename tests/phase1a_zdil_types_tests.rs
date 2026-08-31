@@ -45,7 +45,10 @@ fn test_zdil_phase1a_knowledge_delta_vector_reproducibility() {
     assert_eq!(canonical_json, expected_json);
 
     // Unsigned content JCS verification
-    let unsigned_canonical_json = delta.content().to_canonical_json().expect("unsigned json error");
+    let unsigned_canonical_json = delta
+        .content()
+        .to_canonical_json()
+        .expect("unsigned json error");
     let expected_unsigned_json = r#"{"epoch":14028,"node_id":"04a1f93b8e","poisson_observations":{"observed_p50_latency_ms":38,"observed_p95_latency_ms":62,"recommended_lambda_inv_ms":42},"protocol_version":"3.0.0","timestamp_bucket":1786953600,"transport_observations":[{"asn":13335,"sample_count_bucket":"50_to_200","success_rate_dp":0.88,"transport_id":"quic"},{"asn":13335,"sample_count_bucket":"200_plus","success_rate_dp":0.99,"transport_id":"tls13"}]}"#;
 
     assert_eq!(unsigned_canonical_json, expected_unsigned_json);
@@ -68,7 +71,9 @@ fn test_zdil_phase1a_merkle_state_vector() {
         poisson_parameters: ConsensusPoissonParams {
             recommended_lambda_inv_ms: 42,
         },
-        merkle_root: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()),
+        merkle_root: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        ),
     };
 
     let canonical_json = state.to_canonical_json().expect("canonical json error");
@@ -85,7 +90,10 @@ fn test_zdil_phase1a_invalid_values_rejection() {
         observed_p95_latency_ms: 20,
         recommended_lambda_inv_ms: 20,
     };
-    assert!(matches!(p_low.validate(), Err(ValidationError::InvalidLambda(20))));
+    assert!(matches!(
+        p_low.validate(),
+        Err(ValidationError::InvalidLambda(20))
+    ));
 
     // 2. Recommended lambda too high (> 75)
     let p_high = PoissonObservation {
@@ -93,7 +101,10 @@ fn test_zdil_phase1a_invalid_values_rejection() {
         observed_p95_latency_ms: 20,
         recommended_lambda_inv_ms: 80,
     };
-    assert!(matches!(p_high.validate(), Err(ValidationError::InvalidLambda(80))));
+    assert!(matches!(
+        p_high.validate(),
+        Err(ValidationError::InvalidLambda(80))
+    ));
 
     // 3. Negative success rate
     let t_neg = TransportObservation {
@@ -102,7 +113,10 @@ fn test_zdil_phase1a_invalid_values_rejection() {
         success_rate_dp: -0.5,
         sample_count_bucket: SampleCountBucket::Bucket50To200,
     };
-    assert!(matches!(t_neg.validate(), Err(ValidationError::InvalidSuccessRate(_))));
+    assert!(matches!(
+        t_neg.validate(),
+        Err(ValidationError::InvalidSuccessRate(_))
+    ));
 
     // 4. Success rate > 1.0
     let t_high = TransportObservation {
@@ -111,7 +125,10 @@ fn test_zdil_phase1a_invalid_values_rejection() {
         success_rate_dp: 1.01,
         sample_count_bucket: SampleCountBucket::Bucket50To200,
     };
-    assert!(matches!(t_high.validate(), Err(ValidationError::InvalidSuccessRate(_))));
+    assert!(matches!(
+        t_high.validate(),
+        Err(ValidationError::InvalidSuccessRate(_))
+    ));
 
     // 5. ASN 0
     let t_asn0 = TransportObservation {

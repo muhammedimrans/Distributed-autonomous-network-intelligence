@@ -481,9 +481,8 @@ async fn handle_connect_v3(
     let src_ip = IpAddr::V4(crate::tun::CLIENT_TUN_IP);
     let our_isn: u32 = rand::random();
 
-    let syn = crate::ip_pkt::build_tcp_segment(
-        src_ip, local_port, dst_ip, port, our_isn, 0, 0x02, &[],
-    );
+    let syn =
+        crate::ip_pkt::build_tcp_segment(src_ip, local_port, dst_ip, port, our_isn, 0, 0x02, &[]);
     let syn = match syn {
         Some(p) => p,
         None => {
@@ -498,35 +497,28 @@ async fn handle_connect_v3(
         return Err("[socks5-v3] V3 forward channel closed".into());
     }
 
-    let established_seq = match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        rx.recv(),
-    )
-    .await
-    {
-        Ok(Some(V3Socks5Event::Established(seq))) => seq,
-        Ok(Some(V3Socks5Event::Refused)) => {
-            v3.flows.deregister(local_port);
-            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Err(format!(
-                "[socks5-v3] connection refused by exit for {}:{}",
-                host, port
-            ));
-        }
-        Ok(Some(_)) | Ok(None) => {
-            v3.flows.deregister(local_port);
-            let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Err("[socks5-v3] unexpected event waiting for SYN-ACK".into());
-        }
-        Err(_) => {
-            v3.flows.deregister(local_port);
-            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Err(format!(
-                "[socks5-v3] connect timeout for {}:{}",
-                host, port
-            ));
-        }
-    };
+    let established_seq =
+        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+            Ok(Some(V3Socks5Event::Established(seq))) => seq,
+            Ok(Some(V3Socks5Event::Refused)) => {
+                v3.flows.deregister(local_port);
+                let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err(format!(
+                    "[socks5-v3] connection refused by exit for {}:{}",
+                    host, port
+                ));
+            }
+            Ok(Some(_)) | Ok(None) => {
+                v3.flows.deregister(local_port);
+                let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err("[socks5-v3] unexpected event waiting for SYN-ACK".into());
+            }
+            Err(_) => {
+                v3.flows.deregister(local_port);
+                let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err(format!("[socks5-v3] connect timeout for {}:{}", host, port));
+            }
+        };
 
     client
         .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -563,7 +555,14 @@ async fn handle_connect_v3(
             let seq = our_seq.fetch_add(n as u32, Ordering::Relaxed);
             let ack = peer_seq.load(Ordering::Relaxed);
             if let Some(seg) = crate::ip_pkt::build_tcp_segment(
-                src_ip, local_port, dst_ip, port, seq, ack, 0x18, &buf[..n],
+                src_ip,
+                local_port,
+                dst_ip,
+                port,
+                seq,
+                ack,
+                0x18,
+                &buf[..n],
             ) {
                 if sphinx_tx.send(seg).await.is_err() {
                     break;
@@ -572,9 +571,9 @@ async fn handle_connect_v3(
         }
         let seq = our_seq.load(Ordering::Relaxed);
         let ack = peer_seq.load(Ordering::Relaxed);
-        if let Some(fin) = crate::ip_pkt::build_tcp_segment(
-            src_ip, local_port, dst_ip, port, seq, ack, 0x11, &[],
-        ) {
+        if let Some(fin) =
+            crate::ip_pkt::build_tcp_segment(src_ip, local_port, dst_ip, port, seq, ack, 0x11, &[])
+        {
             let _ = sphinx_tx.send(fin).await;
         }
     };
@@ -1235,10 +1234,16 @@ mod v3_socks5_bridge_tests {
 
     fn syn_ack_pkt(dst_port: u16, seq: u32) -> Vec<u8> {
         crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(crate::tun::CLIENT_TUN_IP), dst_port,
-            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 80,
-            seq, 1, 0x12, &[],
-        ).unwrap()
+            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
+            dst_port,
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            80,
+            seq,
+            1,
+            0x12,
+            &[],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1248,10 +1253,16 @@ mod v3_socks5_bridge_tests {
         for _ in 0..V3_SOCKS5_PORT_COUNT {
             let (tx, _rx) = mpsc::channel(1);
             let p = table.register(tx).expect("must succeed under the cap");
-            assert!(ports.insert(p), "each registration must get a distinct port");
+            assert!(
+                ports.insert(p),
+                "each registration must get a distinct port"
+            );
         }
         let (tx, _rx) = mpsc::channel(1);
-        assert!(table.register(tx).is_none(), "must refuse once every reserved port is in use");
+        assert!(
+            table.register(tx).is_none(),
+            "must refuse once every reserved port is in use"
+        );
     }
 
     #[test]
@@ -1281,7 +1292,10 @@ mod v3_socks5_bridge_tests {
             Ok(V3Socks5Event::Established(seq)) => assert_eq!(seq, 500),
             other => panic!("flow A must receive its own SYN-ACK, got {other:?}"),
         }
-        assert!(rx_b.try_recv().is_err(), "flow B must not see flow A's event");
+        assert!(
+            rx_b.try_recv().is_err(),
+            "flow B must not see flow A's event"
+        );
     }
 
     // ── Item 3/18: a packet not addressed to the reserved synthetic range ──
@@ -1294,7 +1308,10 @@ mod v3_socks5_bridge_tests {
         let _ = table.register(tx).unwrap();
         // A real TUN-assigned ephemeral port, well outside 55000-58999.
         let pkt = syn_ack_pkt(40000, 1);
-        assert!(!table.try_deliver_backward_packet(&pkt), "must not claim a packet outside the reserved range");
+        assert!(
+            !table.try_deliver_backward_packet(&pkt),
+            "must not claim a packet outside the reserved range"
+        );
     }
 
     #[test]
@@ -1313,10 +1330,16 @@ mod v3_socks5_bridge_tests {
         let (tx, mut rx) = mpsc::channel(4);
         let port = table.register(tx).unwrap();
         let rst = crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(crate::tun::CLIENT_TUN_IP), port,
-            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 80,
-            0, 0, 0x04, &[],
-        ).unwrap();
+            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
+            port,
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            80,
+            0,
+            0,
+            0x04,
+            &[],
+        )
+        .unwrap();
         assert!(table.try_deliver_backward_packet(&rst));
         assert!(matches!(rx.try_recv(), Ok(V3Socks5Event::Refused)));
     }

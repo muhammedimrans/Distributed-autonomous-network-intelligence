@@ -1080,10 +1080,31 @@ mod directory_tests {
         // claim rather than just a no-two-hops rule. Distinct providers
         // and countries so only the AS axis can cause the exclusion.
         let nl = NodeList {
-            guards: vec![node_with_na("1.0.0.1:9001", "guard", "G1", 64512, "host-a", "DE")],
-            relays: vec![node_with_na("2.0.0.2:9002", "relay", "R1", 1111, "host-c", "IT")],
+            guards: vec![node_with_na(
+                "1.0.0.1:9001",
+                "guard",
+                "G1",
+                64512,
+                "host-a",
+                "DE",
+            )],
+            relays: vec![node_with_na(
+                "2.0.0.2:9002",
+                "relay",
+                "R1",
+                1111,
+                "host-c",
+                "IT",
+            )],
             mix_nodes: vec![],
-            exits: vec![node_with_na("5.0.0.5:9005", "exit", "E1", 64512, "host-b", "FR")],
+            exits: vec![node_with_na(
+                "5.0.0.5:9005",
+                "exit",
+                "E1",
+                64512,
+                "host-b",
+                "FR",
+            )],
             online_nodes: 3,
             total_nodes: 3,
         };
@@ -1097,10 +1118,31 @@ mod directory_tests {
     #[test]
     fn guard_exit_same_country_excludes_at_select_path_level() {
         let nl = NodeList {
-            guards: vec![node_with_na("1.0.0.1:9001", "guard", "G1", 111, "host-a", "DE")],
-            relays: vec![node_with_na("2.0.0.2:9002", "relay", "R1", 222, "host-c", "IT")],
+            guards: vec![node_with_na(
+                "1.0.0.1:9001",
+                "guard",
+                "G1",
+                111,
+                "host-a",
+                "DE",
+            )],
+            relays: vec![node_with_na(
+                "2.0.0.2:9002",
+                "relay",
+                "R1",
+                222,
+                "host-c",
+                "IT",
+            )],
             mix_nodes: vec![],
-            exits: vec![node_with_na("5.0.0.5:9005", "exit", "E1", 333, "host-b", "DE")],
+            exits: vec![node_with_na(
+                "5.0.0.5:9005",
+                "exit",
+                "E1",
+                333,
+                "host-b",
+                "DE",
+            )],
             online_nodes: 3,
             total_nodes: 3,
         };
@@ -1114,10 +1156,31 @@ mod directory_tests {
     #[test]
     fn guard_exit_different_country_path_succeeds() {
         let nl = NodeList {
-            guards: vec![node_with_na("1.0.0.1:9001", "guard", "G1", 111, "host-a", "DE")],
-            relays: vec![node_with_na("2.0.0.2:9002", "relay", "R1", 222, "host-c", "IT")],
+            guards: vec![node_with_na(
+                "1.0.0.1:9001",
+                "guard",
+                "G1",
+                111,
+                "host-a",
+                "DE",
+            )],
+            relays: vec![node_with_na(
+                "2.0.0.2:9002",
+                "relay",
+                "R1",
+                222,
+                "host-c",
+                "IT",
+            )],
             mix_nodes: vec![],
-            exits: vec![node_with_na("5.0.0.5:9005", "exit", "E1", 333, "host-b", "FR")],
+            exits: vec![node_with_na(
+                "5.0.0.5:9005",
+                "exit",
+                "E1",
+                333,
+                "host-b",
+                "FR",
+            )],
             online_nodes: 3,
             total_nodes: 3,
         };
@@ -1131,9 +1194,23 @@ mod directory_tests {
     fn guard_exit_one_side_unknown_country_never_excludes() {
         let nl = NodeList {
             guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])], // network_attribution: None
-            relays: vec![node_with_na("2.0.0.2:9002", "relay", "R1", 222, "host-c", "IT")],
+            relays: vec![node_with_na(
+                "2.0.0.2:9002",
+                "relay",
+                "R1",
+                222,
+                "host-c",
+                "IT",
+            )],
             mix_nodes: vec![],
-            exits: vec![node_with_na("5.0.0.5:9005", "exit", "E1", 333, "host-b", "DE")],
+            exits: vec![node_with_na(
+                "5.0.0.5:9005",
+                "exit",
+                "E1",
+                333,
+                "host-b",
+                "DE",
+            )],
             online_nodes: 3,
             total_nodes: 3,
         };
@@ -1152,9 +1229,23 @@ mod directory_tests {
         // data regression test in directory.rs.
         let nl = NodeList {
             guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])], // None
-            relays: vec![node_with_na("2.0.0.2:9002", "relay", "R1", 222, "host-c", "IT")],
+            relays: vec![node_with_na(
+                "2.0.0.2:9002",
+                "relay",
+                "R1",
+                222,
+                "host-c",
+                "IT",
+            )],
             mix_nodes: vec![],
-            exits: vec![node_with_na("5.0.0.5:9005", "exit", "E1", 333, "host-b", "")],
+            exits: vec![node_with_na(
+                "5.0.0.5:9005",
+                "exit",
+                "E1",
+                333,
+                "host-b",
+                "",
+            )],
             online_nodes: 3,
             total_nodes: 3,
         };
@@ -1168,7 +1259,14 @@ mod directory_tests {
     fn guard_exit_both_unknown_country_never_excludes() {
         let nl = NodeList {
             guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])],
-            relays: vec![node_with_na("2.0.0.2:9002", "relay", "R1", 222, "host-c", "IT")],
+            relays: vec![node_with_na(
+                "2.0.0.2:9002",
+                "relay",
+                "R1",
+                222,
+                "host-c",
+                "IT",
+            )],
             mix_nodes: vec![],
             exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
             online_nodes: 3,
@@ -1667,8 +1765,7 @@ mod privacy_invariants {
     #[test]
     fn connect_time_budget_l1_under_2s() {
         let lvl = PrivacyLevel::L1Direct;
-        let policy_delay_ms =
-            lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
+        let policy_delay_ms = lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
         assert!(
             policy_delay_ms < 2000,
             "L1 policy delays {}ms blow 2s budget",

@@ -1,10 +1,10 @@
 //! Reply and forward helpers: send_reply and forward.
+use crate::mix_local::{flush_mix_queue, QueueEntry};
 use crate::{
     crypto::{self, SessionKeys},
     packet::RelayCell,
     privacy::MixPolicy,
 };
-use crate::mix_local::{flush_mix_queue, QueueEntry};
 use rand_distr::{Distribution, Exp};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -94,4 +94,3 @@ pub(crate) async fn send_reply(
     .serialize();
     forward(socket, mix_queue, policy, relay, upstream, bind, morph).await;
 }
-

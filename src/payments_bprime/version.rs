@@ -105,7 +105,11 @@ impl VersionPolicy {
     /// version ever activated — a rollback must therefore always be
     /// expressed as a new, higher version number, never a reactivation of
     /// an old tag.
-    pub fn activate(&mut self, new_version: ProtocolVersion, at_epoch: u64) -> Result<(), VersionError> {
+    pub fn activate(
+        &mut self,
+        new_version: ProtocolVersion,
+        at_epoch: u64,
+    ) -> Result<(), VersionError> {
         if new_version.0 <= self.highest_ever {
             return Err(VersionError::NotMonotonicallyNewer);
         }
@@ -157,9 +161,10 @@ impl VersionPolicy {
     pub fn restore(snapshot: VersionPolicySnapshot) -> Self {
         Self {
             active: snapshot.active,
-            grace: snapshot
-                .grace
-                .map(|(version, since_epoch)| GraceEntry { version, since_epoch }),
+            grace: snapshot.grace.map(|(version, since_epoch)| GraceEntry {
+                version,
+                since_epoch,
+            }),
             highest_ever: snapshot.highest_ever,
         }
     }

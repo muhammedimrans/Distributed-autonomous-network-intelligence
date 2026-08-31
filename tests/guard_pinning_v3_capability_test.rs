@@ -48,7 +48,10 @@ fn free_port() -> u16 {
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn write_toml<T: serde::Serialize>(path: &std::path::Path, value: &T) {
@@ -99,11 +102,18 @@ async fn wait_for_log_line(path: &std::path::Path, needle: &str, attempts: u32) 
     false
 }
 
-fn spawn_logged(bin: &std::path::Path, args: &[&str], log_path: &std::path::Path, home: Option<&std::path::Path>) -> Child {
+fn spawn_logged(
+    bin: &std::path::Path,
+    args: &[&str],
+    log_path: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Child {
     let out = std::fs::File::create(log_path).expect("create log file");
     let err = out.try_clone().expect("clone log fd");
     let mut cmd = Command::new(bin);
-    cmd.args(args).stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    cmd.args(args)
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
     if let Some(h) = home {
         cmd.env("HOME", h);
     }
@@ -123,7 +133,8 @@ const ROLES: [(&str, &str, &str); 4] = [
 async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaround() {
     let _guard = SINGLETON_LOCK.lock().unwrap();
 
-    let base = std::env::temp_dir().join(format!("zero-v3-guardpin-{}-{}", std::process::id(), now()));
+    let base =
+        std::env::temp_dir().join(format!("zero-v3-guardpin-{}-{}", std::process::id(), now()));
     let homes = base.join("homes");
     let logs = base.join("logs");
     let cfg = base.join("cfg");
@@ -161,38 +172,77 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
             state_dir: base.join("admin-state"),
         },
     );
-    let _admin_child = KillOnDrop(spawn_logged(&bin, &["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()], &logs.join("admin-da.log"), None));
+    let _admin_child = KillOnDrop(spawn_logged(
+        &bin,
+        &[
+            "admin-da",
+            "start",
+            "--config",
+            admin_cfg_path.to_str().unwrap(),
+        ],
+        &logs.join("admin-da.log"),
+        None,
+    ));
     let admin_vote_url = format!("http://127.0.0.1:{admin_vote_port}/vote");
-    assert!(wait_for_http_ok(&admin_vote_url).await, "Admin DA did not come up");
+    assert!(
+        wait_for_http_ok(&admin_vote_url).await,
+        "Admin DA did not come up"
+    );
 
     for ip in ["192.0.2.2", "198.51.100.2", "203.0.113.2", "198.18.0.2"] {
-        let _ = Command::new("ip").args(["addr", "add", &format!("{ip}/32"), "dev", "lo"]).output();
+        let _ = Command::new("ip")
+            .args(["addr", "add", &format!("{ip}/32"), "dev", "lo"])
+            .output();
     }
     let trust_roster: Vec<TrustedAuthority> = (1..=2u8).map(trust_trusted_authority).collect();
     let trust_k = 2usize;
-    let roster_toml = TrustedAuthoritySet { authorities: trust_roster.clone(), k: trust_k };
+    let roster_toml = TrustedAuthoritySet {
+        authorities: trust_roster.clone(),
+        k: trust_k,
+    };
 
     for (role, addr, name) in ROLES {
         let home = homes.join(name);
         std::fs::create_dir_all(home.join(".zero_protocol")).unwrap();
-        write_toml(&home.join(".zero_protocol").join("dirauth_roots.toml"), &roster_toml);
+        write_toml(
+            &home.join(".zero_protocol").join("dirauth_roots.toml"),
+            &roster_toml,
+        );
 
-        let install_out = Command::new(&bin).args(["node", "install", "--type", role, "--bind", addr]).env("HOME", &home).output().expect("run node install");
-        assert!(install_out.status.success(), "node install failed for {name}: {}", String::from_utf8_lossy(&install_out.stderr));
+        let install_out = Command::new(&bin)
+            .args(["node", "install", "--type", role, "--bind", addr])
+            .env("HOME", &home)
+            .output()
+            .expect("run node install");
+        assert!(
+            install_out.status.success(),
+            "node install failed for {name}: {}",
+            String::from_utf8_lossy(&install_out.stderr)
+        );
 
         let submit_out = Command::new(&bin)
-            .args(["node", "submit-descriptor", "--admin-da", &format!("http://127.0.0.1:{admin_submission_port}/submit")])
+            .args([
+                "node",
+                "submit-descriptor",
+                "--admin-da",
+                &format!("http://127.0.0.1:{admin_submission_port}/submit"),
+            ])
             .env("HOME", &home)
             .output()
             .expect("run submit-descriptor");
-        assert!(submit_out.status.success(), "submit-descriptor failed for {name}: {}", String::from_utf8_lossy(&submit_out.stderr));
+        assert!(
+            submit_out.status.success(),
+            "submit-descriptor failed for {name}: {}",
+            String::from_utf8_lossy(&submit_out.stderr)
+        );
     }
 
     let mut ta_children = Vec::new();
     let mut partial_endpoints = Vec::new();
     for i in 1u8..=2 {
         let key_path = cfg.join(format!("ta{i}.key.toml"));
-        let (ml_seed, ed_seed) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
+        let (ml_seed, ed_seed) =
+            zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
         DevKeyMaterial {
             role: ROLE_TRUST_ANCHOR.to_string(),
             key_id: format!("trust-anchor-0{i}"),
@@ -222,10 +272,23 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
                 state_dir: base.join(format!("ta{i}-state")),
             },
         );
-        ta_children.push(KillOnDrop(spawn_logged(&bin, &["trust-anchor", "partial-sign", "--config", ta_cfg_path.to_str().unwrap()], &logs.join(format!("ta{i}.log")), None)));
+        ta_children.push(KillOnDrop(spawn_logged(
+            &bin,
+            &[
+                "trust-anchor",
+                "partial-sign",
+                "--config",
+                ta_cfg_path.to_str().unwrap(),
+            ],
+            &logs.join(format!("ta{i}.log")),
+            None,
+        )));
     }
     for url in &partial_endpoints {
-        assert!(wait_for_http_ok(url).await, "Trust Anchor partial-sign process did not come up on {url}");
+        assert!(
+            wait_for_http_ok(url).await,
+            "Trust Anchor partial-sign process did not come up on {url}"
+        );
     }
 
     let merge_key_path = cfg.join("ta1.key.toml");
@@ -249,16 +312,33 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
             state_dir: base.join("merge-state"),
         },
     );
-    let _merge_child = KillOnDrop(spawn_logged(&bin, &["trust-anchor", "merge-start", "--config", merge_cfg_path.to_str().unwrap(), "--interval-secs", "2"], &logs.join("merger.log"), None));
+    let _merge_child = KillOnDrop(spawn_logged(
+        &bin,
+        &[
+            "trust-anchor",
+            "merge-start",
+            "--config",
+            merge_cfg_path.to_str().unwrap(),
+            "--interval-secs",
+            "2",
+        ],
+        &logs.join("merger.log"),
+        None,
+    ));
     let dir_url = format!("http://127.0.0.1:{merger_pub_port}");
     let consensus_url = format!("{dir_url}/api/v1/consensus");
-    assert!(wait_for_http_ok(&consensus_url).await, "continuous merger did not publish a consensus in time");
+    assert!(
+        wait_for_http_ok(&consensus_url).await,
+        "continuous merger did not publish a consensus in time"
+    );
 
     let mut relays_seen = 0usize;
     for _ in 0..40 {
         if let Ok(resp) = reqwest::get(&consensus_url).await {
             if let Ok(body) = resp.bytes().await {
-                if let Ok(doc) = serde_json::from_slice::<zero_protocol::dirauth::ConsensusDocument>(&body) {
+                if let Ok(doc) =
+                    serde_json::from_slice::<zero_protocol::dirauth::ConsensusDocument>(&body)
+                {
                     relays_seen = doc.relays.len();
                     if relays_seen == 4 {
                         break;
@@ -268,17 +348,33 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert_eq!(relays_seen, 4, "authority-published consensus must contain all 4 real submitted relay descriptors");
+    assert_eq!(
+        relays_seen, 4,
+        "authority-published consensus must contain all 4 real submitted relay descriptors"
+    );
 
     let mut node_children = Vec::new();
     for (role, addr, name) in ROLES {
         let home = homes.join(name);
-        let child = spawn_logged(&bin, &["node", addr, "2", "--type", role, "--dir", &dir_url], &logs.join(format!("{name}.log")), Some(&home));
+        let child = spawn_logged(
+            &bin,
+            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &logs.join(format!("{name}.log")),
+            Some(&home),
+        );
         node_children.push(KillOnDrop(child));
     }
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Registered with directory", 60).await;
-        assert!(ok, "{name} process log must show a successful directory registration");
+        let ok = wait_for_log_line(
+            &logs.join(format!("{name}.log")),
+            "Registered with directory",
+            60,
+        )
+        .await;
+        assert!(
+            ok,
+            "{name} process log must show a successful directory registration"
+        );
     }
 
     // Client daemon — deliberately NO ZERO_REQUIRE_V3 env var. Guard
@@ -287,19 +383,40 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
     // `else` branch at the `zero_cfg.require_v3` check).
     let client_home = homes.join("client");
     std::fs::create_dir_all(client_home.join(".zero_protocol")).unwrap();
-    write_toml(&client_home.join(".zero_protocol").join("dirauth_roots.toml"), &roster_toml);
-    let _client_child = KillOnDrop(spawn_logged(&bin, &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"], &logs.join("client.log"), Some(&client_home)));
+    write_toml(
+        &client_home
+            .join(".zero_protocol")
+            .join("dirauth_roots.toml"),
+        &roster_toml,
+    );
+    let _client_child = KillOnDrop(spawn_logged(
+        &bin,
+        &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"],
+        &logs.join("client.log"),
+        Some(&client_home),
+    ));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let connect_out = Command::new(&bin).args(["daemon", "--connect", "2"]).env("HOME", &client_home).output();
+    let connect_out = Command::new(&bin)
+        .args(["daemon", "--connect", "2"])
+        .env("HOME", &client_home)
+        .output();
     if let Ok(out) = connect_out {
-        eprintln!("[test] daemon --connect: stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        eprintln!(
+            "[test] daemon --connect: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     let circuit_built = wait_for_log_line(&logs.join("client.log"), "Circuit[0] built", 80).await;
     let vpn_connected = wait_for_log_line(&logs.join("client.log"), "VPN connected", 20).await;
 
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
-        let tail = if content.len() > 4000 { &content[content.len() - 4000..] } else { &content[..] };
+        let tail = if content.len() > 4000 {
+            &content[content.len() - 4000..]
+        } else {
+            &content[..]
+        };
         eprintln!("=== client.log (last 4000 bytes) ===\n{tail}");
     }
     eprintln!(

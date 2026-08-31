@@ -142,7 +142,9 @@ impl ConcurrencyState {
     /// Returns `Result`, which is already `#[must_use]` in `std`.
     pub fn authorize(&mut self, guard: &GuardId) -> Result<AcceptAuthorization, AcceptDecision> {
         match self.try_accept_increment(guard) {
-            AcceptDecision::Accept => Ok(AcceptAuthorization { guard: guard.clone() }),
+            AcceptDecision::Accept => Ok(AcceptAuthorization {
+                guard: guard.clone(),
+            }),
             other => Err(other),
         }
     }
@@ -163,7 +165,11 @@ impl ConcurrencyState {
     /// of the window, never looser, so it can never widen the MAX_LOSS
     /// bound even if some future call site forgets this step.
     pub fn release(&mut self, token: AcceptAuthorization) {
-        if let Some(stream) = self.active_streams.iter_mut().find(|s| s.guard == token.guard) {
+        if let Some(stream) = self
+            .active_streams
+            .iter_mut()
+            .find(|s| s.guard == token.guard)
+        {
             stream.optimistic_count = stream.optimistic_count.saturating_sub(1);
         }
     }
@@ -191,7 +197,12 @@ impl ConcurrencyState {
     /// single call site production code should use instead of invoking
     /// `reset_window` against ad hoc conditions scattered elsewhere.
     /// Returns whether a reset actually happened.
-    pub fn maybe_reset(&mut self, session_ended: bool, current_epoch: u64, credential_epoch_boundary: u64) -> bool {
+    pub fn maybe_reset(
+        &mut self,
+        session_ended: bool,
+        current_epoch: u64,
+        credential_epoch_boundary: u64,
+    ) -> bool {
         if window_expired(session_ended, current_epoch, credential_epoch_boundary) {
             self.reset_window();
             true
@@ -258,6 +269,10 @@ pub struct ConcurrencyStateSnapshot {
 /// is the caller's own signal (e.g. V3 daemon session teardown); the
 /// epoch comparison is a plain integer check, so this needs no wall
 /// clock and stays deterministic under test.
-pub fn window_expired(session_ended: bool, current_epoch: u64, credential_epoch_boundary: u64) -> bool {
+pub fn window_expired(
+    session_ended: bool,
+    current_epoch: u64,
+    credential_epoch_boundary: u64,
+) -> bool {
     session_ended || current_epoch >= credential_epoch_boundary
 }

@@ -31,11 +31,18 @@ fn cr(port: u16, circuit_id: u32, key_byte: u8) -> CircuitRef {
 
 /// Establish + join one splice pair, returning the cookie plus the two
 /// legs' circuit IDs, ready for `check_splice_and_replay`.
-fn spliced_pair(table: &RendezvousTable, cookie_byte: u8, client_cid: u32, service_cid: u32) -> RendezvousCookie {
+fn spliced_pair(
+    table: &RendezvousTable,
+    cookie_byte: u8,
+    client_cid: u32,
+    service_cid: u32,
+) -> RendezvousCookie {
     let cookie = RendezvousCookie([cookie_byte; 32]);
     let client = cr(9001, client_cid, 1);
     let service = cr(9002, service_cid, 2);
-    table.establish(cookie, client).expect("establish must succeed");
+    table
+        .establish(cookie, client)
+        .expect("establish must succeed");
     table.join(&cookie, service).expect("join must succeed");
     cookie
 }
@@ -66,7 +73,10 @@ fn splice_duplicate_payload_is_rejected() {
         SpliceForward::Forward(_)
     ));
     assert!(
-        matches!(table.check_splice_and_replay(11, payload), SpliceForward::Replay),
+        matches!(
+            table.check_splice_and_replay(11, payload),
+            SpliceForward::Replay
+        ),
         "an exact byte-for-byte replay must be rejected"
     );
 }
@@ -141,17 +151,29 @@ fn splice_replay_state_is_isolated_across_different_spliced_pairs() {
 
     let payload = b"identical bytes on two unrelated sessions";
     assert!(
-        matches!(table.check_splice_and_replay(15, payload), SpliceForward::Forward(_)),
+        matches!(
+            table.check_splice_and_replay(15, payload),
+            SpliceForward::Forward(_)
+        ),
         "first pair's first message must be accepted"
     );
     assert!(
-        matches!(table.check_splice_and_replay(16, payload), SpliceForward::Forward(_)),
+        matches!(
+            table.check_splice_and_replay(16, payload),
+            SpliceForward::Forward(_)
+        ),
         "second, unrelated pair must accept the same bytes independently — \
          no cross-circuit interference"
     );
     // Each pair's own window still rejects its own replay correctly.
-    assert!(matches!(table.check_splice_and_replay(15, payload), SpliceForward::Replay));
-    assert!(matches!(table.check_splice_and_replay(16, payload), SpliceForward::Replay));
+    assert!(matches!(
+        table.check_splice_and_replay(15, payload),
+        SpliceForward::Replay
+    ));
+    assert!(matches!(
+        table.check_splice_and_replay(16, payload),
+        SpliceForward::Replay
+    ));
 }
 
 // ── Part 2: teardown cleanup ────────────────────────────────────────────────
@@ -201,8 +223,14 @@ fn concurrent_identical_submissions_only_one_is_forwarded() {
             SpliceForward::NotSpliced => panic!("must be recognized as spliced"),
         }
     }
-    assert_eq!(forwarded, 1, "exactly one of the racing identical submissions must win");
-    assert_eq!(replayed, 15, "every other identical submission must be rejected as a replay");
+    assert_eq!(
+        forwarded, 1,
+        "exactly one of the racing identical submissions must win"
+    );
+    assert_eq!(
+        replayed, 15,
+        "every other identical submission must be rejected as a replay"
+    );
 }
 
 // ── Part 2: ReplayWindow::with_capacity + splice_content_hash ──────────────
@@ -235,7 +263,10 @@ fn splice_content_hash_is_deterministic_and_distinguishes_distinct_payloads() {
     let a_again = splice_content_hash(b"payload A");
     let b = splice_content_hash(b"payload B");
     assert_eq!(a, a_again, "hash must be deterministic for identical input");
-    assert_ne!(a, b, "distinct payloads must (in practice) hash differently");
+    assert_ne!(
+        a, b,
+        "distinct payloads must (in practice) hash differently"
+    );
 }
 
 // ── Part 2 evidence: RelayCell truly has no field to key SlidingReplayWindow on ─
@@ -249,7 +280,10 @@ fn relay_cell_still_has_no_sequence_field_after_the_splice_replay_fix() {
         circuit_id: 7,
         blob: vec![1, 2, 3],
     };
-    let RelayCell { circuit_id: _, blob: _ } = cell;
+    let RelayCell {
+        circuit_id: _,
+        blob: _,
+    } = cell;
 }
 
 // ── Part 3: telemetry fixes ─────────────────────────────────────────────────
@@ -268,7 +302,15 @@ fn prometheus_output_exposes_new_counter_with_no_prohibited_label() {
     obs::event_hs_unexpected_intro_message();
     let out = obs::render_prometheus();
     assert!(out.contains("zp_hs_unexpected_intro_messages_total"));
-    for forbidden in ["peer", "circuit", "cid", "destination", "addr", "cookie", "pubkey"] {
+    for forbidden in [
+        "peer",
+        "circuit",
+        "cid",
+        "destination",
+        "addr",
+        "cookie",
+        "pubkey",
+    ] {
         assert!(
             !out.contains(forbidden),
             "prohibited label `{}` present in metrics output",

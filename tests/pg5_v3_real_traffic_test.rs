@@ -53,7 +53,10 @@ fn free_port() -> u16 {
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn write_toml<T: serde::Serialize>(path: &std::path::Path, value: &T) {
@@ -114,7 +117,9 @@ fn spawn_logged(
     let out = std::fs::File::create(log_path).expect("create log file");
     let err = out.try_clone().expect("clone log fd");
     let mut cmd = Command::new(bin);
-    cmd.args(args).stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    cmd.args(args)
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
     if let Some(h) = home {
         cmd.env("HOME", h);
     }
@@ -146,7 +151,9 @@ const RESPONSE_MARKER: &str = "ZERO-V3-TESTNET-REAL-TRAFFIC-9f3c2e7a";
 /// `src/forwarder.rs`'s own `syn_opens_a_real_destination_connection_...`
 /// unit tests, just reachable over a real socket instead of in-process.
 async fn start_test_target(bind_addr: &str) -> u16 {
-    let listener = tokio::net::TcpListener::bind(bind_addr).await.expect("bind test target");
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .expect("bind test target");
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
@@ -190,7 +197,9 @@ async fn socks5_connect_and_roundtrip(
     let mut greet = [0u8; 2];
     s.read_exact(&mut greet).await?;
     if greet != [0x05, 0x00] {
-        return Err(std::io::Error::other(format!("bad SOCKS5 greeting reply: {greet:?}")));
+        return Err(std::io::Error::other(format!(
+            "bad SOCKS5 greeting reply: {greet:?}"
+        )));
     }
     let mut req = vec![0x05, 0x01, 0x00, 0x01]; // ver 5, CMD=CONNECT, rsv, ATYP=IPv4
     req.extend_from_slice(&target_ip);
@@ -199,7 +208,10 @@ async fn socks5_connect_and_roundtrip(
     let mut reply = [0u8; 10];
     s.read_exact(&mut reply).await?;
     if reply[1] != 0x00 {
-        return Err(std::io::Error::other(format!("SOCKS5 CONNECT failed, REP=0x{:02x}", reply[1])));
+        return Err(std::io::Error::other(format!(
+            "SOCKS5 CONNECT failed, REP=0x{:02x}",
+            reply[1]
+        )));
     }
     s.write_all(send).await?;
     let mut out = Vec::new();
@@ -222,7 +234,11 @@ async fn socks5_connect_and_roundtrip(
 /// `(circuit_built, vpn_connected, http_ok, response_contains_marker)` so
 /// the caller can report per-run PASS/FAIL without panicking mid-run.
 async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
-    let base = std::env::temp_dir().join(format!("zero-v3-traffic-{run_label}-{}-{}", std::process::id(), now()));
+    let base = std::env::temp_dir().join(format!(
+        "zero-v3-traffic-{run_label}-{}-{}",
+        std::process::id(),
+        now()
+    ));
     let homes = base.join("homes");
     let logs = base.join("logs");
     let cfg = base.join("cfg");
@@ -263,40 +279,75 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     );
     let _admin_child = KillOnDrop(spawn_logged(
         &bin,
-        &["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()],
+        &[
+            "admin-da",
+            "start",
+            "--config",
+            admin_cfg_path.to_str().unwrap(),
+        ],
         &logs.join("admin-da.log"),
         None,
         &[],
     ));
     let admin_vote_url = format!("http://127.0.0.1:{admin_vote_port}/vote");
-    assert!(wait_for_http_ok(&admin_vote_url).await, "[{run_label}] Admin DA did not come up");
+    assert!(
+        wait_for_http_ok(&admin_vote_url).await,
+        "[{run_label}] Admin DA did not come up"
+    );
 
     // 2. Real identities + real descriptor submission, before any TA round.
-    for ip in ["192.0.2.2", "198.51.100.2", "203.0.113.2", "198.18.0.2", "198.18.0.3"] {
-        let _ = Command::new("ip").args(["addr", "add", &format!("{ip}/32"), "dev", "lo"]).output();
+    for ip in [
+        "192.0.2.2",
+        "198.51.100.2",
+        "203.0.113.2",
+        "198.18.0.2",
+        "198.18.0.3",
+    ] {
+        let _ = Command::new("ip")
+            .args(["addr", "add", &format!("{ip}/32"), "dev", "lo"])
+            .output();
     }
     let trust_roster: Vec<TrustedAuthority> = (1..=2u8).map(trust_trusted_authority).collect();
     let trust_k = 2usize;
-    let roster_toml = TrustedAuthoritySet { authorities: trust_roster.clone(), k: trust_k };
+    let roster_toml = TrustedAuthoritySet {
+        authorities: trust_roster.clone(),
+        k: trust_k,
+    };
 
     for (role, addr, name) in ROLES {
         let home = homes.join(name);
         std::fs::create_dir_all(home.join(".zero_protocol")).unwrap();
-        write_toml(&home.join(".zero_protocol").join("dirauth_roots.toml"), &roster_toml);
+        write_toml(
+            &home.join(".zero_protocol").join("dirauth_roots.toml"),
+            &roster_toml,
+        );
 
         let install_out = Command::new(&bin)
             .args(["node", "install", "--type", role, "--bind", addr])
             .env("HOME", &home)
             .output()
             .expect("run node install");
-        assert!(install_out.status.success(), "[{run_label}] node install failed for {name}: {}", String::from_utf8_lossy(&install_out.stderr));
+        assert!(
+            install_out.status.success(),
+            "[{run_label}] node install failed for {name}: {}",
+            String::from_utf8_lossy(&install_out.stderr)
+        );
 
         let submit_out = Command::new(&bin)
-            .args(["node", "submit-descriptor", "--admin-da", &format!("http://127.0.0.1:{admin_submission_port}/submit")])
+            .args([
+                "node",
+                "submit-descriptor",
+                "--admin-da",
+                &format!("http://127.0.0.1:{admin_submission_port}/submit"),
+            ])
             .env("HOME", &home)
             .output()
             .expect("run submit-descriptor");
-        assert!(submit_out.status.success(), "[{run_label}] submit-descriptor failed for {name}: {}", String::from_utf8_lossy(&submit_out.stderr));
+        assert!(
+            submit_out.status.success(),
+            "[{run_label}] submit-descriptor failed for {name}: {}",
+            String::from_utf8_lossy(&submit_out.stderr)
+        );
     }
 
     // 3. Two Trust Anchor partial-signers + a continuous merger.
@@ -304,7 +355,8 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     let mut partial_endpoints = Vec::new();
     for i in 1u8..=2 {
         let key_path = cfg.join(format!("ta{i}.key.toml"));
-        let (ml_seed, ed_seed) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
+        let (ml_seed, ed_seed) =
+            zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
         DevKeyMaterial {
             role: ROLE_TRUST_ANCHOR.to_string(),
             key_id: format!("trust-anchor-0{i}"),
@@ -336,14 +388,22 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         );
         ta_children.push(KillOnDrop(spawn_logged(
             &bin,
-            &["trust-anchor", "partial-sign", "--config", ta_cfg_path.to_str().unwrap()],
+            &[
+                "trust-anchor",
+                "partial-sign",
+                "--config",
+                ta_cfg_path.to_str().unwrap(),
+            ],
             &logs.join(format!("ta{i}.log")),
             None,
             &[],
         )));
     }
     for url in &partial_endpoints {
-        assert!(wait_for_http_ok(url).await, "[{run_label}] Trust Anchor partial-sign process did not come up on {url}");
+        assert!(
+            wait_for_http_ok(url).await,
+            "[{run_label}] Trust Anchor partial-sign process did not come up on {url}"
+        );
     }
 
     let merge_key_path = cfg.join("ta1.key.toml");
@@ -369,20 +429,32 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     );
     let _merge_child = KillOnDrop(spawn_logged(
         &bin,
-        &["trust-anchor", "merge-start", "--config", merge_cfg_path.to_str().unwrap(), "--interval-secs", "2"],
+        &[
+            "trust-anchor",
+            "merge-start",
+            "--config",
+            merge_cfg_path.to_str().unwrap(),
+            "--interval-secs",
+            "2",
+        ],
         &logs.join("merger.log"),
         None,
         &[],
     ));
     let dir_url = format!("http://127.0.0.1:{merger_pub_port}");
     let consensus_url = format!("{dir_url}/api/v1/consensus");
-    assert!(wait_for_http_ok(&consensus_url).await, "[{run_label}] continuous merger did not publish a consensus in time");
+    assert!(
+        wait_for_http_ok(&consensus_url).await,
+        "[{run_label}] continuous merger did not publish a consensus in time"
+    );
 
     let mut relays_seen = 0usize;
     for _ in 0..40 {
         if let Ok(resp) = reqwest::get(&consensus_url).await {
             if let Ok(body) = resp.bytes().await {
-                if let Ok(doc) = serde_json::from_slice::<zero_protocol::dirauth::ConsensusDocument>(&body) {
+                if let Ok(doc) =
+                    serde_json::from_slice::<zero_protocol::dirauth::ConsensusDocument>(&body)
+                {
                     relays_seen = doc.relays.len();
                     if relays_seen == 4 {
                         break;
@@ -398,12 +470,26 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     let mut node_children = Vec::new();
     for (role, addr, name) in ROLES {
         let home = homes.join(name);
-        let child = spawn_logged(&bin, &["node", addr, "2", "--type", role, "--dir", &dir_url], &logs.join(format!("{name}.log")), Some(&home), &[]);
+        let child = spawn_logged(
+            &bin,
+            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &logs.join(format!("{name}.log")),
+            Some(&home),
+            &[],
+        );
         node_children.push(KillOnDrop(child));
     }
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Registered with directory", 60).await;
-        assert!(ok, "[{run_label}] {name} process log must show a successful directory registration");
+        let ok = wait_for_log_line(
+            &logs.join(format!("{name}.log")),
+            "Registered with directory",
+            60,
+        )
+        .await;
+        assert!(
+            ok,
+            "[{run_label}] {name} process log must show a successful directory registration"
+        );
     }
 
     // 4b. The real local test target — bound to 198.18.0.3, a RFC 2544
@@ -418,7 +504,12 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     // (`Socks5V3Context`) instead of the direct bypass-Sphinx path.
     let client_home = homes.join("client");
     std::fs::create_dir_all(client_home.join(".zero_protocol")).unwrap();
-    write_toml(&client_home.join(".zero_protocol").join("dirauth_roots.toml"), &roster_toml);
+    write_toml(
+        &client_home
+            .join(".zero_protocol")
+            .join("dirauth_roots.toml"),
+        &roster_toml,
+    );
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
         &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"],
@@ -427,9 +518,16 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         &[("ZERO_REQUIRE_V3", "1")],
     ));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let connect_out = Command::new(&bin).args(["daemon", "--connect", "2"]).env("HOME", &client_home).output();
+    let connect_out = Command::new(&bin)
+        .args(["daemon", "--connect", "2"])
+        .env("HOME", &client_home)
+        .output();
     if let Ok(out) = connect_out {
-        eprintln!("[{run_label}] daemon --connect: stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        eprintln!(
+            "[{run_label}] daemon --connect: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     let circuit_built = wait_for_log_line(&logs.join("client.log"), "Circuit[0] built", 80).await;
@@ -452,7 +550,11 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
                 eprintln!(
                     "[{run_label}] SOCKS5 response ({} bytes): {}",
                     resp_bytes.len(),
-                    if resp.len() > 300 { &resp[..300] } else { &resp }
+                    if resp.len() > 300 {
+                        &resp[..300]
+                    } else {
+                        &resp
+                    }
                 );
             }
             Err(e) => {
@@ -462,11 +564,19 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     }
 
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
-        let tail = if content.len() > 4000 { &content[content.len() - 4000..] } else { &content[..] };
+        let tail = if content.len() > 4000 {
+            &content[content.len() - 4000..]
+        } else {
+            &content[..]
+        };
         eprintln!("[{run_label}] === client.log (last 4000 bytes) ===\n{tail}");
     }
     if let Ok(content) = std::fs::read_to_string(logs.join("exit.log")) {
-        let tail = if content.len() > 3000 { &content[content.len() - 3000..] } else { &content[..] };
+        let tail = if content.len() > 3000 {
+            &content[content.len() - 3000..]
+        } else {
+            &content[..]
+        };
         eprintln!("[{run_label}] === exit.log (last 3000 bytes) ===\n{tail}");
     }
 
@@ -478,7 +588,12 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     );
 
     let _ = std::fs::remove_dir_all(&base);
-    (circuit_built, vpn_connected, http_ok, response_contains_marker)
+    (
+        circuit_built,
+        vpn_connected,
+        http_ok,
+        response_contains_marker,
+    )
 }
 
 /// Runs the full real bring-up + real forward/return SOCKS5 traffic pass
@@ -492,14 +607,25 @@ async fn test_real_forward_and_return_traffic_three_runs() {
     for i in 1..=3 {
         let label = format!("run{i}");
         let r = run_one_traffic_pass(&label).await;
-        eprintln!("[test] {label}: circuit_built={} vpn_connected={} http_ok={} marker_ok={}", r.0, r.1, r.2, r.3);
+        eprintln!(
+            "[test] {label}: circuit_built={} vpn_connected={} http_ok={} marker_ok={}",
+            r.0, r.1, r.2, r.3
+        );
         results.push((label, r));
     }
     for (label, (circuit_built, vpn_connected, http_ok, marker_ok)) in &results {
         eprintln!(
             "[test] FINAL {label}: REAL CIRCUIT={} FORWARD/RETURN TRAFFIC={}",
-            if *circuit_built && *vpn_connected { "PASS" } else { "FAIL" },
-            if *http_ok && *marker_ok { "PASS" } else { "FAIL" }
+            if *circuit_built && *vpn_connected {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            if *http_ok && *marker_ok {
+                "PASS"
+            } else {
+                "FAIL"
+            }
         );
     }
     // The authority + node bring-up (circuit build) is the load-bearing,
@@ -509,6 +635,9 @@ async fn test_real_forward_and_return_traffic_three_runs() {
     // one run doesn't mask the other runs' evidence; see this task's own
     // FINAL RESPONSE for the honest per-run tally.
     for (label, (circuit_built, vpn_connected, _, _)) in &results {
-        assert!(*circuit_built && *vpn_connected, "{label}: real 3-hop V3 circuit must build and VPN must connect");
+        assert!(
+            *circuit_built && *vpn_connected,
+            "{label}: real 3-hop V3 circuit must build and VPN must connect"
+        );
     }
 }

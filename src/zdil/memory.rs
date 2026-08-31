@@ -5,17 +5,17 @@
 //! and Knowledge Deltas with zeroization of sensitive buffers and strictly enforced
 //! privacy schemas.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use serde::{Deserialize, Serialize};
 
 use crate::zdil::ring_buffer::EphemeralRingBuffer;
 use crate::zdil::types::{
     AsnTransportRanking, CanaryPhase, CanaryState, ConsensusPoissonParams, KnowledgeDelta,
-    MerkleKnowledgeState, TransportObservation, ZdilTransportId,
-    POISSON_LAMBDA_INV_DEFAULT_MS, ZDIL_PROTOCOL_VERSION,
+    MerkleKnowledgeState, TransportObservation, ZdilTransportId, POISSON_LAMBDA_INV_DEFAULT_MS,
+    ZDIL_PROTOCOL_VERSION,
 };
 
 /// Default file name for the Tier 2 persistent knowledge DB.
@@ -32,16 +32,14 @@ pub const TIER3_DEFAULT_POISSON_LAMBDA_INV_MS: u64 = POISSON_LAMBDA_INV_DEFAULT_
 
 /// Tier 3 compiled constant default transport rankings for fallback.
 pub fn tier3_default_transport_rankings() -> Vec<AsnTransportRanking> {
-    vec![
-        AsnTransportRanking {
-            asn: 0, // Fallback ASN
-            ranking: vec![
-                ZdilTransportId::Tls13,
-                ZdilTransportId::Quic,
-                ZdilTransportId::RawUdp,
-            ],
-        }
-    ]
+    vec![AsnTransportRanking {
+        asn: 0, // Fallback ASN
+        ranking: vec![
+            ZdilTransportId::Tls13,
+            ZdilTransportId::Quic,
+            ZdilTransportId::RawUdp,
+        ],
+    }]
 }
 
 /// Tier 3 compiled constant fallback MerkleKnowledgeState.
@@ -132,12 +130,7 @@ impl MultiTierMemoryStore {
     }
 
     /// Load store from a specified path or initialize a fresh default on disk corruption/absence.
-    pub fn load_or_create(
-        node_id: &str,
-        path: PathBuf,
-        capacity: usize,
-        ttl_seconds: u64,
-    ) -> Self {
+    pub fn load_or_create(node_id: &str, path: PathBuf, capacity: usize, ttl_seconds: u64) -> Self {
         let snapshot = if path.exists() {
             match std::fs::read_to_string(&path) {
                 Ok(content) => match serde_json::from_str::<Tier2KnowledgeSnapshot>(&content) {
@@ -210,7 +203,10 @@ impl MultiTierMemoryStore {
     pub fn commit_consensus_state(&self, state: MerkleKnowledgeState) -> Result<(), String> {
         let epoch = state.epoch;
         {
-            let mut snap = self.snapshot.write().map_err(|_| "lock poisoned".to_string())?;
+            let mut snap = self
+                .snapshot
+                .write()
+                .map_err(|_| "lock poisoned".to_string())?;
             snap.epoch_history.insert(epoch, state);
             snap.active_epoch = epoch;
 
@@ -224,14 +220,19 @@ impl MultiTierMemoryStore {
             snap.last_updated = Self::unix_now();
         }
 
-        self.metrics.tier2_state_saves.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .tier2_state_saves
+            .fetch_add(1, Ordering::Relaxed);
         self.save_to_disk()
     }
 
     /// Store a locally generated Knowledge Delta for the epoch.
     pub fn record_local_delta(&self, epoch: u64, delta: KnowledgeDelta) -> Result<(), String> {
         {
-            let mut snap = self.snapshot.write().map_err(|_| "lock poisoned".to_string())?;
+            let mut snap = self
+                .snapshot
+                .write()
+                .map_err(|_| "lock poisoned".to_string())?;
             snap.local_delta_history.insert(epoch, delta);
 
             while snap.local_delta_history.len() > MAX_PERSISTED_EPOCHS {
@@ -249,7 +250,10 @@ impl MultiTierMemoryStore {
     /// Update the canary rollout state.
     pub fn update_canary_state(&self, canary: CanaryState) -> Result<(), String> {
         {
-            let mut snap = self.snapshot.write().map_err(|_| "lock poisoned".to_string())?;
+            let mut snap = self
+                .snapshot
+                .write()
+                .map_err(|_| "lock poisoned".to_string())?;
             snap.canary_state = canary;
             snap.last_updated = Self::unix_now();
         }
@@ -258,7 +262,10 @@ impl MultiTierMemoryStore {
 
     /// Perform automated rollback to previous epoch snapshot (ADR-0025).
     pub fn rollback_to_previous_epoch(&self) -> Result<MerkleKnowledgeState, String> {
-        let mut snap = self.snapshot.write().map_err(|_| "lock poisoned".to_string())?;
+        let mut snap = self
+            .snapshot
+            .write()
+            .map_err(|_| "lock poisoned".to_string())?;
         let current_epoch = snap.active_epoch;
 
         // Find the most recent epoch prior to active_epoch
@@ -307,7 +314,9 @@ impl MultiTierMemoryStore {
 
     /// Returns the currently active, bounded runtime parameter snapshot.
     pub fn active_parameters(&self) -> crate::zdil::params::ActiveZdilParameters {
-        crate::zdil::params::ActiveZdilParameters::from_knowledge_state_safe(&self.active_knowledge_state())
+        crate::zdil::params::ActiveZdilParameters::from_knowledge_state_safe(
+            &self.active_knowledge_state(),
+        )
     }
 
     /// Retrieve a historical snapshot by epoch.
@@ -334,7 +343,10 @@ impl MultiTierMemoryStore {
             return Ok(());
         }
 
-        let snap = self.snapshot.read().map_err(|_| "lock poisoned".to_string())?;
+        let snap = self
+            .snapshot
+            .read()
+            .map_err(|_| "lock poisoned".to_string())?;
         if let Some(parent) = self.db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }

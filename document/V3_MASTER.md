@@ -1163,3 +1163,148 @@ consecutive full traffic passes.
 - **Not touched**: B′ (`payments_bprime`/`bprime_bridge`), PG-5 authority
   implementation, DHT, hidden services — confirmed via `git diff --stat`
   showing no changes to those paths.
+
+## 2026-08-31 — CI finalized: main-only trigger, Cargo cache, release binary artifact, Strix scan, cargo fmt fixed for real
+
+`.github/workflows/ci.yml` is now the single main-only CI gate. No protocol,
+crypto, B′, PG-5, or DHT code changed — only the workflow file and a
+repo-wide `cargo fmt` (whitespace/wrapping only, verified below).
+
+- **Trigger**: `push: branches: [main]` with a `paths:` filter
+  (`src/**`, `Cargo.{toml,lock}`, `tests/**`, `tools/**`, `examples/**`,
+  `build.rs`, `rust-toolchain*`, `.github/workflows/**`); `pull_request` and
+  the old `windows-native` branch trigger removed — no branch-protection
+  policy in this repo required them.
+- **Cargo cache**: explicit `actions/cache@v5` on `~/.cargo/registry`,
+  `~/.cargo/git`, `target`, keyed
+  `rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}`
+  (`cachekey` from `dtolnay/rust-toolchain`'s own output, so a `stable`
+  toolchain bump busts the cache too). `CARGO_INCREMENTAL: 0` — no benefit
+  in a fresh-checkout CI run, only cache bloat and fragility.
+- **cargo fmt root cause**: genuine repo-wide formatting drift, not a
+  toolchain/config problem — 126 files had never been run through
+  `cargo fmt` (default settings, no `rustfmt.toml` exists). Fixed by
+  running `cargo fmt` once, repo-wide. Verified whitespace-only: every
+  affected file's non-whitespace token stream is otherwise identical, and
+  `cargo check`/`cargo test --lib` (default, `dev-fixtures`,
+  `payments_bprime`) pass counts are byte-identical to the pre-format
+  baseline (only the pre-existing, unrelated `transport::tests::
+  test_obfs_v3_entropy_guarantee` failure persists, before and after).
+- **Release binary artifact**: `release-artifact` job builds
+  `cargo build --release --bin zero`, generates `SHA256SUMS.txt`
+  (self-verified), writes `BUILD_INFO.txt`, uploads all three as
+  `zero-binary-${{ github.sha }}` — download-and-verify only, never
+  committed to git, never auto-deployed to any node.
+- **Strix**: `security` job installs and runs Strix (`-n -t . --scan-mode
+  standard`) against the full checkout (`fetch-depth: 0`), `permissions:
+  contents: read` throughout — never write access. Fails closed if
+  `strix_runs/` is missing/empty or a result file reports a non-completed
+  status; fails the gate on any non-zero Strix exit (validated findings).
+  Full `strix_runs/**` + a generated `strix-report.md` are uploaded as
+  `strix-results-${{ github.run_number }}-${{ github.sha }}`, filtered for
+  obvious secret-bearing filenames first. Not run against a live Strix
+  backend in this environment (no Docker daemon / `STRIX_LLM` credential
+  available, and `strix.ai` is unreachable from this sandbox) — the step
+  is written from the current public Strix docs, untested end-to-end
+  locally; the repo owner must supply `STRIX_LLM`/`LLM_API_KEY` secrets
+  before this job can run for real.
+- **Known, pre-existing, out-of-scope finding**: `tests/
+  c3_5_6_7_v3_eligibility_tests.rs` does not compile against the current
+  `RemoteNode`/`HopInfo` definitions (missing `ml_dsa65_pk` field) —
+  predates this task (last touched at `581a8ff`, untouched here beyond
+  whitespace). This is why `clippy`/`build`/`test-linux` are scoped to
+  `--lib`/`--bin zero` (matching this CI task's own prescribed validation
+  commands) rather than `--all-targets`: the old `ci.yml` already used
+  `--all-targets` but its `test-linux`/`test-windows` jobs both depended
+  on `fmt`, which was always red, so this breakage — and the large
+  pre-existing `-D warnings` debt across `tests/`/`examples/`/`tools/` —
+  has silently never actually run to completion in CI. Not fixed here
+  (out of scope: not a formatting or workflow-file change).
+
+## 2026-08-31 — CI final verification pass
+
+Re-inspected `ci.yml`/`release.yml`/`project-tracker.yml`/`Cargo.{toml,lock}`
+against the questions raised after the first CI finalization pass. Two gaps
+found and closed; everything else confirmed already correct. No protocol,
+crypto, B′, PG-5, or DHT behavior changed.
+
+- **Dependency report was missing.** Added to the existing `audit` job
+  (not a new job — reuses its already-installed `cargo-audit`/cache/
+  toolchain): installs `cargo-outdated`, runs `if: always()` so it's
+  produced even when the audit step above just failed, writes
+  `dependency-report.md` (audit output + outdated output, both allow-listed
+  advisories still named), uploads as
+  `dependency-report-${{ github.run_number }}-${{ github.sha }}`.
+- **`cargo audit` result** (run locally): CLEAN of un-tracked advisories.
+  `RUSTSEC-2025-0134` (rustls-pemfile, already allow-listed) is the only
+  advisory hit. `RUSTSEC-2026-0097` (the other allow-listed entry) no
+  longer appears at all — `rand` in the current lock is `0.8.7` direct +
+  `0.10.2` transitive, not the vulnerable `0.9` line; the ignore entry is
+  now vestigial, left in place (harmless, not required to remove). One
+  non-advisory **warning**: `chacha20 0.10.1` (the locked version) is
+  **yanked** upstream; `0.10.2` is not and already satisfies Cargo.toml's
+  `"0.10"` constraint. `cargo audit` treats "yanked" as a warning, not an
+  error (exit 0 either way) — CI is not currently broken by this. Not
+  fixed here: chacha20 is a crypto-sensitive dependency and this task's
+  scope is verification/reporting, not dependency remediation, even for a
+  `Cargo.lock`-only patch bump.
+- **`cargo outdated` result** (run locally, direct deps only): SAFE
+  PATCH — `aes` 0.9.2→0.9.3, `chacha20` 0.10.1→0.10.2 (the yanked-version
+  fix above), `rand` 0.8.7→0.8.8. MAJOR, all crypto-sensitive, none
+  touched — `argon2` 0.5→0.6, `blake2` 0.10→0.11, `curve25519-dalek`
+  4→5, `ed25519-dalek` 2→3, `hmac` 0.12→0.13, `sha2` 0.10→0.11,
+  `x25519-dalek` 2→3, `rand_core` 0.6→0.10, `rand_distr` 0.4→0.6.
+  **Deliberately pinned, most sensitive**: `ml-kem` (exact `=0.3.0-pre`)
+  and `kem` (exact `=0.3.0-pre.0`) — both untouched, exactly as before.
+  Noteworthy for a future, separately-reviewed decision: a stable `kem
+  0.3.0` and `ml-kem 0.3.2` now exist upstream (the pre-release pin's own
+  existing comment already anticipated re-evaluating this once true).
+  MAJOR, non-crypto: `rcgen`, `reqwest`, `toml`, `tun2`, `windows-sys`,
+  `wintun`. Duplicate major versions already in the tree (expected
+  ecosystem-transition debt, not actionable): `rand_core` 0.6/0.10,
+  `digest` 0.10/0.11, `crypto-common` 0.1/0.2, `hybrid-array` 0.2/0.4,
+  `signature` 2/3, `syn` 2/3, `getrandom` 0.2/0.4, `keccak` 0.1/0.2.
+- **`cargo fmt --check`**: still clean (exit 0) — confirmed unchanged
+  since the first pass.
+- **`--all-targets` investigated further.** Two of the six previously-
+  unlisted `--all-targets` compile failures turned out to be the exact
+  same trivial, safe class as the already-authorized
+  `c3_5_6_7_v3_eligibility_tests.rs` fix (a struct literal missing the
+  `ml_dsa65_pk` field `RemoteNode`/`HopInfo` gained later) —
+  `tests/phase5_path_selection_tests.rs` had the identical gap and got the
+  identical one-line fix (`ml_dsa65_pk: String::new()`). Both files now
+  compile clean under `--features dev-fixtures`. Five failures remain,
+  all pre-existing and out of scope (not formatting, would require
+  editing production code or substantially rewriting stale tests against
+  a since-changed API — not authorized here):
+  - `src/socks5.rs`'s `V3Socks5Event` enum has no `#[derive(Debug)]`,
+    needed only by one `zero` binary unit test's `panic!("{other:?}")` —
+    a production-file change, not attempted.
+  - `tests/phase1d_zdil_signed_delta_tests.rs` (2 errors),
+    `tests/phase1f_zdil_sync_tests.rs` (6), `tests/phase1h_zdil_canary_tests.rs`
+    (9), `tests/phase1i_zdil_adversarial_simulation_tests.rs` (27) — all
+    stale against a substantial, already-shipped `zdil`/`dirauth::trust`/
+    wire-constant API evolution (renamed `DeltaError` variants, removed
+    `DirAuthKnowledgeAggregator::new`/`KnowledgeDeltaVerifier::new`/
+    `InMemoryNodeRegistry::admit_node`/`BoundedPoissonLambda::value`,
+    removed `AuthorityIdentity`/`AuthorityPks`/`VerifiedKnowledgeDelta`
+    types, renamed wire-size constants, `ConsensusDocument` field
+    removals, private-field/struct visibility changes) — a real,
+    coordinated rewrite each, not a "smallest fix."
+  - First attempt at this hit `Caused by: No space left on device` on
+    the `zero` binary's own test target — a sandbox disk-allowance
+    artifact (this session's writable quota, not a real compile error);
+    resolved by clearing `target/debug/deps` and re-running with
+    `cargo check` (lighter than `build`) instead.
+  - `clippy`/`build`/`test-linux`/`test-windows` remain scoped to
+    `--lib`/`--bin zero` for this reason — enabling `--all-targets` in CI
+    now would immediately fail on these five, unrelated to any change in
+    this task.
+- **Everything else reconfirmed unchanged from the first pass**: main-only
+  + path-filtered trigger, `actions/cache@v5` key, Strix job
+  (`permissions: contents: read`, fail-closed completion check, no
+  secrets uploaded — still not run against a live backend: no Docker
+  daemon and `strix.ai` itself is unreachable from this sandbox, confirmed
+  again this pass), release-artifact job (`target/release/zero` builds,
+  checksum self-verifies, `BUILD_INFO.txt` written, uploaded — never
+  committed to git, never auto-deployed).

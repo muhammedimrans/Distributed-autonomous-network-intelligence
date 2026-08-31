@@ -670,9 +670,8 @@ fn assess_performance() -> SubsystemReport {
         crate::replay::WINDOW_SIZE
     ));
     evidence.push("Memory per circuit: ~32KB session keys + buffers (3 hops × ~10KB)".to_string());
-    evidence.push(
-        "L3 cover traffic: cover cells, multipath across 3 parallel circuits".to_string(),
-    );
+    evidence
+        .push("L3 cover traffic: cover cells, multipath across 3 parallel circuits".to_string());
 
     SubsystemReport::partial(
         "Performance Baseline",

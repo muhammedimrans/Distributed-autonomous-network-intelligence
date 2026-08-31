@@ -117,7 +117,11 @@ async fn handle_submit_conn(
                 body_start = Some(i + 4);
                 content_length = head
                     .lines()
-                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().to_string())
+                    })
                     .and_then(|v| v.parse::<usize>().ok());
             }
         }
@@ -150,7 +154,10 @@ async fn handle_submit_conn(
             if let Some(dir) = &state_dir {
                 let durable = s.durable_state();
                 if let Err(e) = save_admin_durable_state(dir, &durable) {
-                    eprintln!("[admin-da] WARNING: failed to persist durable state to {}: {e}", dir.display());
+                    eprintln!(
+                        "[admin-da] WARNING: failed to persist durable state to {}: {e}",
+                        dir.display()
+                    );
                 }
             }
         }
@@ -266,7 +273,10 @@ pub enum PublicationUpdateError {
     /// byte-identical resubmission at the SAME period (e.g. a retried
     /// publish after a transient network failure) is tolerated as a
     /// harmless no-op, not an error.
-    NotNewer { current_period: u64, candidate_period: u64 },
+    NotNewer {
+        current_period: u64,
+        candidate_period: u64,
+    },
 }
 
 impl std::fmt::Display for PublicationUpdateError {
@@ -305,15 +315,27 @@ impl PublicationState {
 
     /// Cheap: a lock-guarded `Arc` clone, never a full re-serialize.
     pub fn current_bytes(&self) -> Arc<Vec<u8>> {
-        self.0.read().expect("publication state lock poisoned").1.clone()
+        self.0
+            .read()
+            .expect("publication state lock poisoned")
+            .1
+            .clone()
     }
 
     pub fn current_period(&self) -> u64 {
-        self.0.read().expect("publication state lock poisoned").0.period
+        self.0
+            .read()
+            .expect("publication state lock poisoned")
+            .0
+            .period
     }
 
     pub fn current_document(&self) -> ConsensusDocument {
-        self.0.read().expect("publication state lock poisoned").0.clone()
+        self.0
+            .read()
+            .expect("publication state lock poisoned")
+            .0
+            .clone()
     }
 
     /// Replace the currently served consensus with `candidate` — only if
@@ -360,7 +382,11 @@ impl PublicationState {
 pub async fn start_publication_server(
     bind: &str,
     doc: ConsensusDocument,
-) -> std::io::Result<(std::net::SocketAddr, Arc<PublicationState>, tokio::task::JoinHandle<()>)> {
+) -> std::io::Result<(
+    std::net::SocketAddr,
+    Arc<PublicationState>,
+    tokio::task::JoinHandle<()>,
+)> {
     let state = PublicationState::new(doc);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
@@ -398,7 +424,7 @@ pub(crate) mod topology {
     use crate::dirauth::dev_admin_da::DevAdminDaIdentity;
     use crate::dirauth::dev_pg5_config::{AuthorityPoolConfig, AuthorityPoolConfigError};
     use crate::dirauth::dev_trust_anchor::{
-        validate_candidate, sign, DevTrustAnchorIdentity, RawCandidate, TrustAnchorHeldState,
+        sign, validate_candidate, DevTrustAnchorIdentity, RawCandidate, TrustAnchorHeldState,
     };
     use crate::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet};
     use std::collections::{BTreeMap, BTreeSet};
@@ -544,8 +570,7 @@ pub(crate) mod topology {
             .map(|&i| DevTrustAnchorIdentity::dev_fixture(i))
             .collect();
         let signer_refs: Vec<&DevTrustAnchorIdentity> = signer_identities.iter().collect();
-        let signed_doc =
-            sign(validated, &signer_refs).map_err(RoundError::SignFailed)?;
+        let signed_doc = sign(validated, &signer_refs).map_err(RoundError::SignFailed)?;
 
         Ok(RoundOutcome {
             signed_doc,
@@ -644,12 +669,16 @@ mod tests {
     // -----------------------------------------------------------------
     #[tokio::test]
     async fn test_28_submission_endpoint_accepts_valid_descriptor() {
-        let state = Arc::new(Mutex::new(DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1))));
+        let state = Arc::new(Mutex::new(DevAdminDaState::new(
+            DevAdminDaIdentity::dev_fixture(1),
+        )));
         let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
             .await
             .expect("bind");
         let desc = one_relay_desc("203.0.121.2");
-        let status = submit_descriptor_over_http(addr, &desc).await.expect("post");
+        let status = submit_descriptor_over_http(addr, &desc)
+            .await
+            .expect("post");
         assert_eq!(status, 200);
         assert_eq!(state.lock().unwrap().accepted_count(), 1);
     }
@@ -659,13 +688,19 @@ mod tests {
     // -----------------------------------------------------------------
     #[tokio::test]
     async fn test_29_submission_endpoint_rejects_rate_limited() {
-        let state = Arc::new(Mutex::new(DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1))));
+        let state = Arc::new(Mutex::new(DevAdminDaState::new(
+            DevAdminDaIdentity::dev_fixture(1),
+        )));
         let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
             .await
             .expect("bind");
         let desc = one_relay_desc("203.0.121.3");
-        let status1 = submit_descriptor_over_http(addr, &desc).await.expect("post1");
-        let status2 = submit_descriptor_over_http(addr, &desc).await.expect("post2");
+        let status1 = submit_descriptor_over_http(addr, &desc)
+            .await
+            .expect("post1");
+        let status2 = submit_descriptor_over_http(addr, &desc)
+            .await
+            .expect("post2");
         assert_eq!(status1, 200);
         assert_eq!(status2, 429);
     }
@@ -676,7 +711,9 @@ mod tests {
     // -----------------------------------------------------------------
     #[tokio::test]
     async fn test_30_submission_endpoint_rejects_malformed_body_without_crashing() {
-        let state = Arc::new(Mutex::new(DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1))));
+        let state = Arc::new(Mutex::new(DevAdminDaState::new(
+            DevAdminDaIdentity::dev_fixture(1),
+        )));
         let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
             .await
             .expect("bind");
@@ -702,7 +739,9 @@ mod tests {
 
         // Server still alive and functional afterward.
         let desc = one_relay_desc("203.0.121.4");
-        let status = submit_descriptor_over_http(addr, &desc).await.expect("post ok");
+        let status = submit_descriptor_over_http(addr, &desc)
+            .await
+            .expect("post ok");
         assert_eq!(status, 200);
     }
 
@@ -789,7 +828,10 @@ mod tests {
             crate::directory::DirectoryClient::new(&url)
         });
 
-        let nodes = fetch_result.fetch_nodes().await.expect("fetch_nodes must succeed");
+        let nodes = fetch_result
+            .fetch_nodes()
+            .await
+            .expect("fetch_nodes must succeed");
         // `one_relay_desc` builds a `NodeRole::Guard` descriptor, which
         // `nodelist_from_consensus` routes into `guards`, not `relays`.
         assert_eq!(nodes.guards.len(), 1);
@@ -862,7 +904,15 @@ mod tests {
     #[test]
     fn test_34_insufficient_admin_votes_no_candidate() {
         let descs = vec![one_relay_desc("203.0.121.7")];
-        let result = run_pg5_round(&descs, 5, &[1, 2], 5, &all_online(5), current_period(), now());
+        let result = run_pg5_round(
+            &descs,
+            5,
+            &[1, 2],
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        );
         assert!(matches!(
             result,
             Err(RoundError::InsufficientAdminVotes { got: 2, .. })
@@ -875,7 +925,15 @@ mod tests {
     #[test]
     fn test_35_insufficient_trust_anchors_no_signature() {
         let descs = vec![one_relay_desc("203.0.121.8")];
-        let result = run_pg5_round(&descs, 5, &all_online(5), 5, &[1, 2], current_period(), now());
+        let result = run_pg5_round(
+            &descs,
+            5,
+            &all_online(5),
+            5,
+            &[1, 2],
+            current_period(),
+            now(),
+        );
         assert!(matches!(
             result,
             Err(RoundError::InsufficientTrustAnchors { got: 2, .. })
@@ -945,7 +1003,9 @@ mod tests {
     #[test]
     fn test_38_trust_anchor_cannot_reduce_admin_k() {
         use crate::dirauth::consensus::{aggregate, AggregateContext};
-        use crate::dirauth::dev_trust_anchor::{validate_candidate, RawCandidate, TrustAnchorHeldState, ValidationError};
+        use crate::dirauth::dev_trust_anchor::{
+            validate_candidate, RawCandidate, TrustAnchorHeldState, ValidationError,
+        };
         use std::collections::{BTreeMap, BTreeSet};
 
         let descs = vec![one_relay_desc("203.0.121.11")];
@@ -984,9 +1044,13 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: Vec::new(),
         };
-        let malicious_candidate_doc = aggregate(&votes, &malicious_ctx).expect("aggregate with k=2 succeeds structurally");
+        let malicious_candidate_doc =
+            aggregate(&votes, &malicious_ctx).expect("aggregate with k=2 succeeds structurally");
 
-        let admin_roster = TrustedAuthoritySet { authorities: ids, k: 2 };
+        let admin_roster = TrustedAuthoritySet {
+            authorities: ids,
+            k: 2,
+        };
         // The trust anchor's OWN held state still says admin_k=3 (the
         // real threshold) — it never reads the candidate's implied k.
         let held = TrustAnchorHeldState {
@@ -1014,10 +1078,7 @@ mod tests {
     async fn test_e2e_full_5_of_5_participation() {
         let _singleton_guard = CONSENSUS_SINGLETON_LOCK.lock().unwrap();
         reset_shared_consensus_state();
-        let descs = vec![
-            one_relay_desc("203.0.122.1"),
-            one_relay_desc("203.0.122.2"),
-        ];
+        let descs = vec![one_relay_desc("203.0.122.1"), one_relay_desc("203.0.122.2")];
         let outcome = run_pg5_round(
             &descs,
             5,
@@ -1051,23 +1112,47 @@ mod tests {
     #[test]
     fn test_e2e_1_admin_offline_still_reaches_threshold() {
         let descs = vec![one_relay_desc("203.0.122.3")];
-        let outcome = run_pg5_round(&descs, 5, &[1, 2, 3, 4], 5, &all_online(5), current_period(), now())
-            .expect("4-of-5 admin still clears ADMIN_K=3");
+        let outcome = run_pg5_round(
+            &descs,
+            5,
+            &[1, 2, 3, 4],
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        )
+        .expect("4-of-5 admin still clears ADMIN_K=3");
         assert_eq!(outcome.admin_votes_used, 4);
     }
 
     #[test]
     fn test_e2e_2_admin_offline_still_reaches_threshold() {
         let descs = vec![one_relay_desc("203.0.122.4")];
-        let outcome = run_pg5_round(&descs, 5, &[1, 2, 3], 5, &all_online(5), current_period(), now())
-            .expect("3-of-5 admin exactly clears ADMIN_K=3");
+        let outcome = run_pg5_round(
+            &descs,
+            5,
+            &[1, 2, 3],
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        )
+        .expect("3-of-5 admin exactly clears ADMIN_K=3");
         assert_eq!(outcome.admin_votes_used, 3);
     }
 
     #[test]
     fn test_e2e_3_admin_offline_fails_closed() {
         let descs = vec![one_relay_desc("203.0.122.5")];
-        let result = run_pg5_round(&descs, 5, &[1, 2], 5, &all_online(5), current_period(), now());
+        let result = run_pg5_round(
+            &descs,
+            5,
+            &[1, 2],
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        );
         assert!(matches!(
             result,
             Err(RoundError::InsufficientAdminVotes { got: 2, .. })
@@ -1080,23 +1165,47 @@ mod tests {
     #[test]
     fn test_e2e_1_trust_anchor_offline_still_reaches_threshold() {
         let descs = vec![one_relay_desc("203.0.122.6")];
-        let outcome = run_pg5_round(&descs, 5, &all_online(5), 5, &[1, 2, 3, 4], current_period(), now())
-            .expect("4-of-5 trust anchors still clears TRUST_K=3");
+        let outcome = run_pg5_round(
+            &descs,
+            5,
+            &all_online(5),
+            5,
+            &[1, 2, 3, 4],
+            current_period(),
+            now(),
+        )
+        .expect("4-of-5 trust anchors still clears TRUST_K=3");
         assert_eq!(outcome.trust_anchor_signers, 3);
     }
 
     #[test]
     fn test_e2e_2_trust_anchor_offline_still_reaches_threshold() {
         let descs = vec![one_relay_desc("203.0.122.7")];
-        let outcome = run_pg5_round(&descs, 5, &all_online(5), 5, &[1, 2, 3], current_period(), now())
-            .expect("3-of-5 trust anchors exactly clears TRUST_K=3");
+        let outcome = run_pg5_round(
+            &descs,
+            5,
+            &all_online(5),
+            5,
+            &[1, 2, 3],
+            current_period(),
+            now(),
+        )
+        .expect("3-of-5 trust anchors exactly clears TRUST_K=3");
         assert_eq!(outcome.trust_anchor_signers, 3);
     }
 
     #[test]
     fn test_e2e_3_trust_anchor_offline_fails_closed() {
         let descs = vec![one_relay_desc("203.0.122.8")];
-        let result = run_pg5_round(&descs, 5, &all_online(5), 5, &[1, 2], current_period(), now());
+        let result = run_pg5_round(
+            &descs,
+            5,
+            &all_online(5),
+            5,
+            &[1, 2],
+            current_period(),
+            now(),
+        );
         assert!(matches!(
             result,
             Err(RoundError::InsufficientTrustAnchors { got: 2, .. })
@@ -1124,16 +1233,11 @@ mod tests {
             let online: Vec<u8> = (1..=n as u8).collect();
 
             // Exactly k online must succeed.
-            let ok = run_pg5_round(
-                &descs,
-                n,
-                &online[..k],
-                n,
-                &online[..k],
-                period,
-                t,
+            let ok = run_pg5_round(&descs, n, &online[..k], n, &online[..k], period, t);
+            assert!(
+                ok.is_ok(),
+                "n={n} k={k}: exactly-k-online must succeed, got {ok:?}"
             );
-            assert!(ok.is_ok(), "n={n} k={k}: exactly-k-online must succeed, got {ok:?}");
             let outcome = ok.unwrap();
             assert_eq!(outcome.admin_pool.k, k);
             assert_eq!(outcome.trust_pool.k, k);
@@ -1246,8 +1350,16 @@ mod tests {
     fn test_admin_trust_pool_independence() {
         let descs = vec![one_relay_desc("203.0.133.1")];
         // Admin n=3, Trust n=5 — mismatched on purpose.
-        let outcome = run_pg5_round(&descs, 3, &[1, 2, 3], 5, &all_online(5), current_period(), now())
-            .expect("mismatched pool sizes must work");
+        let outcome = run_pg5_round(
+            &descs,
+            3,
+            &[1, 2, 3],
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        )
+        .expect("mismatched pool sizes must work");
         assert_eq!(outcome.admin_pool.n, 3);
         assert_eq!(outcome.trust_pool.n, 5);
         assert_eq!(outcome.admin_pool.k, 2);
@@ -1292,7 +1404,10 @@ mod tests {
             let id1 = DevAdminDaIdentity::dev_fixture(1);
             let this_material = (id1.ml_dsa65_pk.clone(), id1.ed25519_pk);
             if let Some(prior) = &prior_key_material {
-                assert_eq!(prior, &this_material, "admin-DA-1's key material changed across scale-up at n={n}");
+                assert_eq!(
+                    prior, &this_material,
+                    "admin-DA-1's key material changed across scale-up at n={n}"
+                );
             }
             prior_key_material = Some(this_material);
 
@@ -1310,34 +1425,81 @@ mod tests {
         let descs = vec![one_relay_desc("203.0.134.2")];
         let before = run_pg5_round(&descs, 1, &[1], 1, &[1], current_period(), now()).expect("n=1");
         assert_eq!(before.admin_pool.k, 1);
-        let after = run_pg5_round(&descs, 2, &[1, 2], 2, &[1, 2], current_period(), now()).expect("n=2");
+        let after =
+            run_pg5_round(&descs, 2, &[1, 2], 2, &[1, 2], current_period(), now()).expect("n=2");
         assert_eq!(after.admin_pool.k, 2);
     }
 
     #[test]
     fn test_scale_up_2_to_3() {
         let descs = vec![one_relay_desc("203.0.134.3")];
-        let before = run_pg5_round(&descs, 2, &[1, 2], 2, &[1, 2], current_period(), now()).expect("n=2");
+        let before =
+            run_pg5_round(&descs, 2, &[1, 2], 2, &[1, 2], current_period(), now()).expect("n=2");
         assert_eq!(before.admin_pool.k, 2);
-        let after = run_pg5_round(&descs, 3, &[1, 2, 3], 3, &[1, 2, 3], current_period(), now()).expect("n=3");
+        let after = run_pg5_round(
+            &descs,
+            3,
+            &[1, 2, 3],
+            3,
+            &[1, 2, 3],
+            current_period(),
+            now(),
+        )
+        .expect("n=3");
         assert_eq!(after.admin_pool.k, 2);
     }
 
     #[test]
     fn test_scale_up_3_to_4() {
         let descs = vec![one_relay_desc("203.0.134.4")];
-        let before = run_pg5_round(&descs, 3, &[1, 2, 3], 3, &[1, 2, 3], current_period(), now()).expect("n=3");
+        let before = run_pg5_round(
+            &descs,
+            3,
+            &[1, 2, 3],
+            3,
+            &[1, 2, 3],
+            current_period(),
+            now(),
+        )
+        .expect("n=3");
         assert_eq!(before.admin_pool.k, 2);
-        let after = run_pg5_round(&descs, 4, &[1, 2, 3, 4], 4, &[1, 2, 3, 4], current_period(), now()).expect("n=4");
+        let after = run_pg5_round(
+            &descs,
+            4,
+            &[1, 2, 3, 4],
+            4,
+            &[1, 2, 3, 4],
+            current_period(),
+            now(),
+        )
+        .expect("n=4");
         assert_eq!(after.admin_pool.k, 3);
     }
 
     #[test]
     fn test_scale_up_4_to_5() {
         let descs = vec![one_relay_desc("203.0.134.5")];
-        let before = run_pg5_round(&descs, 4, &[1, 2, 3, 4], 4, &[1, 2, 3, 4], current_period(), now()).expect("n=4");
+        let before = run_pg5_round(
+            &descs,
+            4,
+            &[1, 2, 3, 4],
+            4,
+            &[1, 2, 3, 4],
+            current_period(),
+            now(),
+        )
+        .expect("n=4");
         assert_eq!(before.admin_pool.k, 3);
-        let after = run_pg5_round(&descs, 5, &all_online(5), 5, &all_online(5), current_period(), now()).expect("n=5");
+        let after = run_pg5_round(
+            &descs,
+            5,
+            &all_online(5),
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        )
+        .expect("n=5");
         assert_eq!(after.admin_pool.k, 3);
     }
 
@@ -1397,7 +1559,10 @@ mod tests {
             previous_revocations: Vec::new(),
         };
         let unsigned_document = aggregate(&votes, &ctx).expect("aggregate structurally succeeds");
-        let admin_roster = TrustedAuthoritySet { authorities: admin_roster_entries, k: 2 };
+        let admin_roster = TrustedAuthoritySet {
+            authorities: admin_roster_entries,
+            k: 2,
+        };
         let held = TrustAnchorHeldState {
             period,
             prev_hash: String::new(),
@@ -1408,7 +1573,10 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             admin_k: 2,
         };
-        let candidate = RawCandidate { unsigned_document, vote_set: votes };
+        let candidate = RawCandidate {
+            unsigned_document,
+            vote_set: votes,
+        };
         let result = validate_candidate(candidate, &admin_roster, &held, t, |_| Ok(()));
         assert!(matches!(
             result,
@@ -1455,7 +1623,12 @@ mod tests {
         // out, same as any other consumer of `revoked` in this codebase.
         let mut roster = trust_anchor_roster(5);
         assert!(roster.get("trust-anchor-03").is_some());
-        roster.authorities.iter_mut().find(|a| a.key_id == "trust-anchor-03").unwrap().revoked = true;
+        roster
+            .authorities
+            .iter_mut()
+            .find(|a| a.key_id == "trust-anchor-03")
+            .unwrap()
+            .revoked = true;
         assert!(roster.get("trust-anchor-03").is_none());
         // n itself (`authorities.len()`) is unchanged — revocation is not
         // the same operation as shrinking the roster.
@@ -1469,14 +1642,20 @@ mod tests {
     fn test_n1_production_guardrail() {
         let cfg = AuthorityPoolConfig::new(1).unwrap();
         assert!(cfg.is_below_bft_safe_minimum());
-        assert_eq!(cfg.k, 1, "n=1 means a single compromised authority is a full compromise");
+        assert_eq!(
+            cfg.k, 1,
+            "n=1 means a single compromised authority is a full compromise"
+        );
     }
 
     #[test]
     fn test_n2_production_guardrail() {
         let cfg = AuthorityPoolConfig::new(2).unwrap();
         assert!(cfg.is_below_bft_safe_minimum());
-        assert_eq!(cfg.k, 2, "n=2 means a single offline authority halts the pool entirely");
+        assert_eq!(
+            cfg.k, 2,
+            "n=2 means a single offline authority halts the pool entirely"
+        );
     }
 
     /// §13 item 15 — n=5 (this program's maximum) full operation,
@@ -1486,12 +1665,23 @@ mod tests {
         let _singleton_guard = CONSENSUS_SINGLETON_LOCK.lock().unwrap();
         reset_shared_consensus_state();
         let descs = vec![one_relay_desc("203.0.137.1")];
-        let outcome = run_pg5_round(&descs, 5, &all_online(5), 5, &all_online(5), current_period(), now())
-            .expect("n=5 full operation");
-        assert!(!AuthorityPoolConfig::new(5).unwrap().is_below_bft_safe_minimum());
-        let (addr, _state, _handle) = start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
-            .await
-            .expect("bind");
+        let outcome = run_pg5_round(
+            &descs,
+            5,
+            &all_online(5),
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        )
+        .expect("n=5 full operation");
+        assert!(!AuthorityPoolConfig::new(5)
+            .unwrap()
+            .is_below_bft_safe_minimum());
+        let (addr, _state, _handle) =
+            start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
+                .await
+                .expect("bind");
         let url = format!("http://{addr}");
         let roster = trust_anchor_roster(5);
         let client = with_temp_home_containing_trust_roots(&roster, || {
@@ -1550,9 +1740,13 @@ mod tests {
     #[test]
     fn test_consensus_verification_at_minimum_n() {
         let descs = vec![one_relay_desc("203.0.139.1")];
-        let outcome = run_pg5_round(&descs, 1, &[1], 1, &[1], current_period(), now())
-            .expect("n=1 round");
-        assert_eq!(outcome.signed_doc.signatures.len(), 2, "1 signer * (ML-DSA-65 + Ed25519)");
+        let outcome =
+            run_pg5_round(&descs, 1, &[1], 1, &[1], current_period(), now()).expect("n=1 round");
+        assert_eq!(
+            outcome.signed_doc.signatures.len(),
+            2,
+            "1 signer * (ML-DSA-65 + Ed25519)"
+        );
         assert!(!outcome.signed_doc.relays.is_empty());
     }
 
@@ -1574,11 +1768,20 @@ mod tests {
         let exit_desc = build_self_descriptor(&exit_id).expect("build exit");
         let descs = vec![guard_desc, mix_desc, exit_desc];
 
-        let outcome = run_pg5_round(&descs, 3, &[1, 2, 3], 3, &[1, 2, 3], current_period(), now())
-            .expect("n=3 round with mixed roles");
-        let (addr, _state, _handle) = start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
-            .await
-            .expect("bind");
+        let outcome = run_pg5_round(
+            &descs,
+            3,
+            &[1, 2, 3],
+            3,
+            &[1, 2, 3],
+            current_period(),
+            now(),
+        )
+        .expect("n=3 round with mixed roles");
+        let (addr, _state, _handle) =
+            start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
+                .await
+                .expect("bind");
         let url = format!("http://{addr}");
         let roster = trust_anchor_roster(3);
         let client = with_temp_home_containing_trust_roots(&roster, || {

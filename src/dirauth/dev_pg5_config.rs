@@ -128,7 +128,10 @@ mod tests {
 
     #[test]
     fn zero_rejected() {
-        assert_eq!(AuthorityPoolConfig::new(0), Err(AuthorityPoolConfigError::Zero));
+        assert_eq!(
+            AuthorityPoolConfig::new(0),
+            Err(AuthorityPoolConfigError::Zero)
+        );
     }
 
     #[test]
@@ -141,11 +144,21 @@ mod tests {
 
     #[test]
     fn n_below_3_flagged_insufficient_bft() {
-        assert!(AuthorityPoolConfig::new(1).unwrap().is_below_bft_safe_minimum());
-        assert!(AuthorityPoolConfig::new(2).unwrap().is_below_bft_safe_minimum());
-        assert!(!AuthorityPoolConfig::new(3).unwrap().is_below_bft_safe_minimum());
-        assert!(!AuthorityPoolConfig::new(4).unwrap().is_below_bft_safe_minimum());
-        assert!(!AuthorityPoolConfig::new(5).unwrap().is_below_bft_safe_minimum());
+        assert!(AuthorityPoolConfig::new(1)
+            .unwrap()
+            .is_below_bft_safe_minimum());
+        assert!(AuthorityPoolConfig::new(2)
+            .unwrap()
+            .is_below_bft_safe_minimum());
+        assert!(!AuthorityPoolConfig::new(3)
+            .unwrap()
+            .is_below_bft_safe_minimum());
+        assert!(!AuthorityPoolConfig::new(4)
+            .unwrap()
+            .is_below_bft_safe_minimum());
+        assert!(!AuthorityPoolConfig::new(5)
+            .unwrap()
+            .is_below_bft_safe_minimum());
     }
 
     #[test]

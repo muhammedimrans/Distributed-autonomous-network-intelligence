@@ -225,10 +225,7 @@ impl HiddenService {
     pub async fn handle_introduce2(&self, encrypted_payload: &[u8]) -> Option<IntroduceDecrypted> {
         use blake2::{digest::VariableOutput, Blake2bVar};
         use blake2::{Blake2b, Digest};
-        use chacha20poly1305::{
-            aead::Aead,
-            Key, KeyInit, XChaCha20Poly1305, XNonce,
-        };
+        use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
         use std::io::Write;
         type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
 

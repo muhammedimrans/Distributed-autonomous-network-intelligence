@@ -87,7 +87,11 @@ fn daemon_rs_tun_stack_is_unreachable_for_require_v3() {
     // arm — grep confirms there is exactly one send site into it besides
     // the splitter's own conditional.
     let sends: Vec<_> = src.match_indices("ts_tx.send(pkt)").collect();
-    assert_eq!(sends.len(), 1, "tun_stack_tx must have exactly one feed site, and it must be require_v3-gated");
+    assert_eq!(
+        sends.len(),
+        1,
+        "tun_stack_tx must have exactly one feed site, and it must be require_v3-gated"
+    );
 }
 
 // ── Item 2: SOCKS5 TCP enters the V3 forward path before the classical ────
@@ -95,10 +99,12 @@ fn daemon_rs_tun_stack_is_unreachable_for_require_v3() {
 #[test]
 fn socks5_rs_dispatches_to_v3_bridge_before_direct_exit_connect() {
     let src = read_src("socks5.rs");
-    let v3_dispatch = src.find("return handle_connect_v3(&mut client, &host, port, v3_ctx).await;")
+    let v3_dispatch = src
+        .find("return handle_connect_v3(&mut client, &host, port, v3_ctx).await;")
         .expect("handle_connect_v3 dispatch must exist");
-    let direct_connect = src.find("TcpStream::connect(exit_addr),")
-        .expect("the classical direct-connect fallback must still exist for non-require_v3 circuits");
+    let direct_connect = src.find("TcpStream::connect(exit_addr),").expect(
+        "the classical direct-connect fallback must still exist for non-require_v3 circuits",
+    );
     assert!(v3_dispatch < direct_connect, "the V3 bridge dispatch must be checked, and return, before the direct Exit connect is ever reached");
 }
 
@@ -113,23 +119,37 @@ fn no_new_direct_exit_connect_was_introduced() {
     // Match the actual call expression (trailing comma — it's an argument
     // to tokio::time::timeout), not the several doc-comment mentions of
     // the same string used to explain what this remediation replaced.
-    let occurrences: Vec<_> = socks5_src.match_indices("TcpStream::connect(exit_addr),").collect();
+    let occurrences: Vec<_> = socks5_src
+        .match_indices("TcpStream::connect(exit_addr),")
+        .collect();
     // Exactly the one pre-existing classical call site — proven
     // unreachable for require_v3 by the dispatch-order test above.
-    assert_eq!(occurrences.len(), 1, "no additional direct-to-exit connect call sites may exist in socks5.rs");
+    assert_eq!(
+        occurrences.len(),
+        1,
+        "no additional direct-to-exit connect call sites may exist in socks5.rs"
+    );
 
     let tun_stack_src = read_src("tun_stack.rs");
     assert!(
-        tun_stack_src.contains("async fn connect_exit(exit_proxy: SocketAddr) -> Result<TcpStream, String> {"),
+        tun_stack_src.contains(
+            "async fn connect_exit(exit_proxy: SocketAddr) -> Result<TcpStream, String> {"
+        ),
         "tun_stack.rs's legacy connect_exit must still exist (rule 11: do not delete legacy files)"
     );
     // handle_connect_v3 (the new bridge) must never itself call
     // TcpStream::connect against an exit/destination socket — it only
     // ever writes synthetic segments into `sphinx_tx`.
     let hcv3_start = socks5_src.find("async fn handle_connect_v3(").unwrap();
-    let hcv3_end = socks5_src[hcv3_start..].find("\n/// Handle a SOCKS5 CONNECT to a `.zero`").map(|i| hcv3_start + i).unwrap_or(socks5_src.len());
+    let hcv3_end = socks5_src[hcv3_start..]
+        .find("\n/// Handle a SOCKS5 CONNECT to a `.zero`")
+        .map(|i| hcv3_start + i)
+        .unwrap_or(socks5_src.len());
     let hcv3_body = &socks5_src[hcv3_start..hcv3_end];
-    assert!(!hcv3_body.contains("TcpStream::connect"), "handle_connect_v3 must never open its own direct socket to the destination or exit");
+    assert!(
+        !hcv3_body.contains("TcpStream::connect"),
+        "handle_connect_v3 must never open its own direct socket to the destination or exit"
+    );
 }
 
 // ── Item 6/17 (structural half): no legacy Sphinx/MSG_SPHINX terms in the ─
@@ -138,16 +158,27 @@ fn no_new_direct_exit_connect_was_introduced() {
 fn v3_bridge_code_contains_no_legacy_sphinx_terms() {
     let socks5_src = read_src("socks5.rs");
     let hcv3_start = socks5_src.find("async fn handle_connect_v3(").unwrap();
-    let hcv3_end = socks5_src[hcv3_start..].find("\n/// Handle a SOCKS5 CONNECT to a `.zero`").map(|i| hcv3_start + i).unwrap_or(socks5_src.len());
+    let hcv3_end = socks5_src[hcv3_start..]
+        .find("\n/// Handle a SOCKS5 CONNECT to a `.zero`")
+        .map(|i| hcv3_start + i)
+        .unwrap_or(socks5_src.len());
     let hcv3_body = &socks5_src[hcv3_start..hcv3_end];
     for term in ["MSG_SPHINX", "SphinxPacket", "sphinx::build_sphinx_packet"] {
-        assert!(!hcv3_body.contains(term), "handle_connect_v3 must never reference legacy term '{term}'");
+        assert!(
+            !hcv3_body.contains(term),
+            "handle_connect_v3 must never reference legacy term '{term}'"
+        );
     }
 
     let daemon_src = read_src("daemon.rs");
-    let flows_start = daemon_src.find("let socks5_v3_flows: Option<Arc<crate::socks5::V3SocksFlowTable>>").unwrap();
+    let flows_start = daemon_src
+        .find("let socks5_v3_flows: Option<Arc<crate::socks5::V3SocksFlowTable>>")
+        .unwrap();
     let flows_window = &daemon_src[flows_start..(flows_start + 600).min(daemon_src.len())];
-    assert!(flows_window.contains("if zero_cfg.require_v3"), "the SOCKS5 V3 bridge must be gated on require_v3, matching the TUN splitter's own gating");
+    assert!(
+        flows_window.contains("if zero_cfg.require_v3"),
+        "the SOCKS5 V3 bridge must be gated on require_v3, matching the TUN splitter's own gating"
+    );
 }
 
 // ── Item 15 (structural half): V3TcpFlow carries a cid field, and every ───
@@ -156,7 +187,10 @@ fn v3_bridge_code_contains_no_legacy_sphinx_terms() {
 #[test]
 fn v3_tcp_flow_carries_and_checks_a_circuit_id() {
     let src = read_src("forwarder.rs");
-    assert!(src.contains("cid: [u8; 8],"), "V3TcpFlow must carry the owning circuit's CID");
+    assert!(
+        src.contains("cid: [u8; 8],"),
+        "V3TcpFlow must carry the owning circuit's CID"
+    );
     assert!(
         src.contains("tc.get(&flow).filter(|f| f.cid == v3_ctx.cid).cloned()"),
         "the existing-flow lookup must be scoped to the current circuit's CID"
@@ -172,9 +206,17 @@ fn v3_tcp_flow_carries_and_checks_a_circuit_id() {
 #[test]
 fn v3_tcp_flow_table_is_capacity_bounded_before_insert() {
     let src = read_src("forwarder.rs");
-    let cap_check = src.find("tc.len() >= MAX_V3_TCP_FLOWS").expect("capacity check must exist");
-    let insert = src[cap_check..].find("tc.insert(").map(|i| cap_check + i).expect("insertion must follow the capacity check");
-    assert!(cap_check < insert, "capacity must be checked before a new flow is inserted, not after");
+    let cap_check = src
+        .find("tc.len() >= MAX_V3_TCP_FLOWS")
+        .expect("capacity check must exist");
+    let insert = src[cap_check..]
+        .find("tc.insert(")
+        .map(|i| cap_check + i)
+        .expect("insertion must follow the capacity check");
+    assert!(
+        cap_check < insert,
+        "capacity must be checked before a new flow is inserted, not after"
+    );
 }
 
 // ── Item 14: a real destination-connection failure or error propagates a ──
@@ -188,18 +230,34 @@ fn connection_failure_and_close_propagate_through_the_backward_path() {
     let v3_start = src.find("pub async fn forward_packet_v3(").unwrap();
     let v3_body = &src[v3_start..];
     // Connect failure -> RST (flags 0x14) rather than a silent hang.
-    let connect_fail = v3_body.find("crate::obs::event_transport_send_failed();").expect("connect-failure telemetry must exist in forward_packet_v3");
+    let connect_fail = v3_body
+        .find("crate::obs::event_transport_send_failed();")
+        .expect("connect-failure telemetry must exist in forward_packet_v3");
     let window = &v3_body[connect_fail..(connect_fail + 800).min(v3_body.len())];
-    assert!(window.contains("0x14"), "a failed destination connect must produce a RST toward the client");
+    assert!(
+        window.contains("0x14"),
+        "a failed destination connect must produce a RST toward the client"
+    );
     // Real destination EOF -> table removal (scoped to this circuit's cid,
     // per the item-15 test above) followed by a real FIN toward the client.
     // `v3_body` (scoped above) excludes the classical forward_packet's own
     // unrelated `if n == 0 {` branch.
-    let eof_branch = v3_body.find("if n == 0 {").expect("clean-EOF branch must exist in forward_packet_v3");
+    let eof_branch = v3_body
+        .find("if n == 0 {")
+        .expect("clean-EOF branch must exist in forward_packet_v3");
     let window = &v3_body[eof_branch..(eof_branch + 1100).min(v3_body.len())];
-    assert!(window.contains("tc.remove(&flow_clone);"), "a clean destination close must remove the flow entry");
-    assert!(window.contains("0x11,"), "a clean destination close must produce a real FIN toward the client");
-    assert!(window.contains("send_v3_backward_ip(&v3_ctx, &fin).await;"), "the FIN must actually be sent through the V3 backward path");
+    assert!(
+        window.contains("tc.remove(&flow_clone);"),
+        "a clean destination close must remove the flow entry"
+    );
+    assert!(
+        window.contains("0x11,"),
+        "a clean destination close must produce a real FIN toward the client"
+    );
+    assert!(
+        window.contains("send_v3_backward_ip(&v3_ctx, &fin).await;"),
+        "the FIN must actually be sent through the V3 backward path"
+    );
 }
 
 // ── Regression: existing frozen wire geometry untouched by this ───────────
