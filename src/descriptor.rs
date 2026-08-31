@@ -136,13 +136,25 @@ pub struct RelayDescriptor {
 // Fingerprint / canonical / sign / verify
 // ---------------------------------------------------------------------------
 
-/// `fingerprint` = `b2:` ‖ lowercase hex(BLAKE2b-256(ml_dsa_65_pk)).
-pub fn fingerprint_from_ml_dsa65_pk(ml_dsa65_pk: &[u8]) -> String {
+/// Raw 32-byte BLAKE2b-256 digest underlying `fingerprint_from_ml_dsa65_pk`
+/// — the same value, without the `"b2:"` + hex display encoding. ADR 0028
+/// carries exactly this raw form on the wire (`EXTEND`'s
+/// `next_hop_fingerprint`), so this is factored out rather than having the
+/// wire path hex-decode the display string back into bytes.
+pub fn fingerprint_digest_from_ml_dsa65_pk(ml_dsa65_pk: &[u8]) -> [u8; 32] {
     let mut h = Blake2bVar::new(32).expect("32 is a valid BLAKE2b output size");
     h.update(ml_dsa65_pk);
     let mut out = [0u8; 32];
     h.finalize_variable(&mut out).expect("output size matches");
-    format!("b2:{}", hex::encode(out))
+    out
+}
+
+/// `fingerprint` = `b2:` ‖ lowercase hex(BLAKE2b-256(ml_dsa_65_pk)).
+pub fn fingerprint_from_ml_dsa65_pk(ml_dsa65_pk: &[u8]) -> String {
+    format!(
+        "b2:{}",
+        hex::encode(fingerprint_digest_from_ml_dsa65_pk(ml_dsa65_pk))
+    )
 }
 
 impl RelayDescriptorContent {
@@ -518,7 +530,10 @@ mod tests {
                 .sig,
         )
         .unwrap();
-        assert_eq!(ml_untouched, ml_sig_orig, "ml-dsa-65 bytes must be unchanged");
+        assert_eq!(
+            ml_untouched, ml_sig_orig,
+            "ml-dsa-65 bytes must be unchanged"
+        );
         assert!(
             ml_dsa65_verify(&ml.verifying_key, &canon, &ml_untouched),
             "ml-dsa-65 alone must still verify after ed25519-only tamper"
@@ -551,8 +566,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/spec/vectors/descriptor_relay.json"
         );
-        let raw = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
         let v: Value = serde_json::from_str(&raw).expect("vector json");
 
         let unsigned: RelayDescriptorContent =
@@ -586,7 +601,12 @@ mod tests {
         );
 
         // Negative: flip ed25519 sig in the loaded vector descriptor.
-        let sig = &mut desc.signatures.iter_mut().find(|s| s.alg == ALG_ED25519).unwrap().sig;
+        let sig = &mut desc
+            .signatures
+            .iter_mut()
+            .find(|s| s.alg == ALG_ED25519)
+            .unwrap()
+            .sig;
         let mut b = hex::decode(&*sig).unwrap();
         b[1] ^= 0xff;
         *sig = hex::encode(b);

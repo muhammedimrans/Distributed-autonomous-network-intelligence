@@ -71,7 +71,8 @@ fn malformed_capability_length_cannot_be_constructed_or_deserialized() {
     // than reading out-of-bounds or panicking.
     let mut bytes = ad.serialize();
     bytes.truncate(bytes.len() - 500); // cut deep into the 1184-byte key
-    let (decoded, _) = NodeAd::deserialize(&bytes).expect("must still parse the non-truncated prefix");
+    let (decoded, _) =
+        NodeAd::deserialize(&bytes).expect("must still parse the non-truncated prefix");
     assert!(
         decoded.ml_kem_768.is_none(),
         "a truncated capability field must decode to None, never a partial/garbage key"
@@ -103,7 +104,13 @@ fn old_v2_wire_format_without_capability_field_still_parses() {
     let sk = make_sk();
     let spk: [u8; 32] = sk.verifying_key().to_bytes();
     let (xpk, _) = zero_protocol::crypto::generate_keypair();
-    let ad = NodeAd::create(spk, xpk, "10.0.0.5:9005".to_string(), "guard".to_string(), &sk);
+    let ad = NodeAd::create(
+        spk,
+        xpk,
+        "10.0.0.5:9005".to_string(),
+        "guard".to_string(),
+        &sk,
+    );
     // ad.ml_kem_768 is None by default (create() never sets it) — this IS
     // the V2-shaped ad already, since serialize() only appends the
     // has_ml_kem_768 byte, no bytes are added beyond that single 0x00.
@@ -131,10 +138,34 @@ fn require_v3_path_selection_rejects_non_capable_discovered_relays() {
 
     // All four are signed and verify() — but none carries ml_kem_768,
     // reproducing the exact original bug (`FIRST_MULTI_NODE_V3_TESTNET_REPORT.md`).
-    let guard = NodeAd::create(sk_g.verifying_key().to_bytes(), [1u8; 32], "10.1.0.1:9001".into(), "guard".into(), &sk_g);
-    let mix1 = NodeAd::create(sk_m1.verifying_key().to_bytes(), [2u8; 32], "10.1.0.2:9002".into(), "mix".into(), &sk_m1);
-    let mix2 = NodeAd::create(sk_m2.verifying_key().to_bytes(), [3u8; 32], "10.1.0.3:9003".into(), "mix".into(), &sk_m2);
-    let exit = NodeAd::create(sk_e.verifying_key().to_bytes(), [4u8; 32], "10.1.0.4:9004".into(), "exit".into(), &sk_e);
+    let guard = NodeAd::create(
+        sk_g.verifying_key().to_bytes(),
+        [1u8; 32],
+        "10.1.0.1:9001".into(),
+        "guard".into(),
+        &sk_g,
+    );
+    let mix1 = NodeAd::create(
+        sk_m1.verifying_key().to_bytes(),
+        [2u8; 32],
+        "10.1.0.2:9002".into(),
+        "mix".into(),
+        &sk_m1,
+    );
+    let mix2 = NodeAd::create(
+        sk_m2.verifying_key().to_bytes(),
+        [3u8; 32],
+        "10.1.0.3:9003".into(),
+        "mix".into(),
+        &sk_m2,
+    );
+    let exit = NodeAd::create(
+        sk_e.verifying_key().to_bytes(),
+        [4u8; 32],
+        "10.1.0.4:9004".into(),
+        "exit".into(),
+        &sk_e,
+    );
 
     for ad in [&guard, &mix1, &mix2, &exit] {
         assert!(ad.verify(), "signature itself must still be valid");
@@ -193,7 +224,10 @@ fn require_v3_path_selection_accepts_capable_discovered_relays() {
 
     let path = zero_protocol::directory::select_path_require_v3(&nodes, 3, None)
         .expect("four real, signed, ML-KEM-768-capable relays must select a path");
-    assert!(path.hops.len() >= 3, "must include guard + at least one middle hop + exit");
+    assert!(
+        path.hops.len() >= 3,
+        "must include guard + at least one middle hop + exit"
+    );
 }
 
 // ── Item 8: capability cannot be substituted between relay identities ─────
@@ -215,8 +249,8 @@ fn capability_cannot_be_transplanted_onto_a_different_identity() {
         &sk_b,
     );
     ad_b.ml_kem_768 = ad_a.ml_kem_768; // steal A's capability bytes
-    // ad_b is NOT re-signed — the attacker cannot produce a valid signature
-    // for sk_b's identity over this modified content.
+                                       // ad_b is NOT re-signed — the attacker cannot produce a valid signature
+                                       // for sk_b's identity over this modified content.
     assert!(
         !ad_b.verify(),
         "grafting another relay's capability onto this identity without re-signing must fail verify()"
@@ -231,7 +265,10 @@ fn capability_survives_the_signed_dns_record_wrapper_used_for_dht_storage() {
     let record = ad
         .to_signed_dns_record(&sk)
         .expect("guard/mix/exit roles have an infrastructure domain");
-    assert!(record.verify(), "the outer DNS-record signature must also be valid");
+    assert!(
+        record.verify(),
+        "the outer DNS-record signature must also be valid"
+    );
     let recovered = NodeAd::from_dns_record(&record).expect("must decode back to a NodeAd");
     assert_eq!(recovered.ml_kem_768, ad.ml_kem_768);
     assert!(recovered.verify());
@@ -246,7 +283,10 @@ fn discovered_remote_node_reports_v3_capable() {
     let sk = make_sk();
     let ad = make_capable_ad("mix", "10.5.0.1:9002", &sk);
     let remote: RemoteNode = ad.to_remote_node();
-    assert!(remote.is_v3_capable(), "a DHT-discovered, signed, capable relay must report V3-capable");
+    assert!(
+        remote.is_v3_capable(),
+        "a DHT-discovered, signed, capable relay must report V3-capable"
+    );
 }
 
 // ── Item 11: discovered relay can establish a real V3 handshake ───────────
@@ -263,14 +303,22 @@ async fn discovered_relay_capability_key_completes_a_real_v3_handshake() {
     let sk = make_sk();
     let spk: [u8; 32] = sk.verifying_key().to_bytes();
     let (relay_x25519_pk, relay_x25519_sk) = zero_protocol::crypto::generate_keypair();
-    let mut ad = NodeAd::create(spk, relay_x25519_pk, "10.6.0.1:9001".to_string(), "guard".to_string(), &sk);
+    let mut ad = NodeAd::create(
+        spk,
+        relay_x25519_pk,
+        "10.6.0.1:9001".to_string(),
+        "guard".to_string(),
+        &sk,
+    );
     ad.ml_kem_768 = Some(relay_ek);
     ad.sign(&sk);
 
     // Round-trip through the wire format, exactly as a DHT consumer would.
     let (discovered, _) = NodeAd::deserialize(&ad.serialize()).unwrap();
     assert!(discovered.verify());
-    let discovered_ek = discovered.ml_kem_768.expect("capability must have survived discovery");
+    let discovered_ek = discovered
+        .ml_kem_768
+        .expect("capability must have survived discovery");
 
     let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = relay_sock.local_addr().unwrap();
@@ -294,7 +342,10 @@ async fn discovered_relay_capability_key_completes_a_real_v3_handshake() {
             &consensus_hash,
         )
         .unwrap();
-        relay_sock.send_to(&resp_cell.serialize(), from).await.unwrap();
+        relay_sock
+            .send_to(&resp_cell.serialize(), from)
+            .await
+            .unwrap();
     });
 
     // Uses the *discovered* (post-DHT-round-trip) key, not the original —
@@ -329,7 +380,9 @@ fn complete_four_hop_path_selected_entirely_from_dht_discovered_relays() {
         .iter()
         .zip(roles.iter())
         .enumerate()
-        .map(|(i, (sk, role))| make_capable_ad(role, &format!("10.{}.0.{}:900{}", i + 10, i + 1, i + 1), sk))
+        .map(|(i, (sk, role))| {
+            make_capable_ad(role, &format!("10.{}.0.{}:900{}", i + 10, i + 1, i + 1), sk)
+        })
         .collect();
 
     // Simulate DHT storage + retrieval for all four.
@@ -344,7 +397,10 @@ fn complete_four_hop_path_selected_entirely_from_dht_discovered_relays() {
     let nodes = NodeList {
         guards: vec![discovered[0].to_remote_node()],
         relays: vec![],
-        mix_nodes: vec![discovered[1].to_remote_node(), discovered[2].to_remote_node()],
+        mix_nodes: vec![
+            discovered[1].to_remote_node(),
+            discovered[2].to_remote_node(),
+        ],
         exits: vec![discovered[3].to_remote_node()],
         online_nodes: 4,
         total_nodes: 4,
@@ -352,7 +408,10 @@ fn complete_four_hop_path_selected_entirely_from_dht_discovered_relays() {
 
     let path = zero_protocol::directory::select_path_require_v3(&nodes, 3, None)
         .expect("a fully DHT-discovered 4-node topology must select a complete V3 path");
-    assert!(path.hops.iter().all(|h| h.is_v3_capable()), "every selected hop must itself report V3-capable");
+    assert!(
+        path.hops.iter().all(|h| h.is_v3_capable()),
+        "every selected hop must itself report V3-capable"
+    );
     assert_eq!(
         path.hops.first().map(|h| h.node_type.as_str()),
         Some("guard"),

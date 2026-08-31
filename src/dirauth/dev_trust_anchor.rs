@@ -27,7 +27,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::crypto::{dual_sign, dual_verify, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN};
+use crate::crypto::{
+    dual_sign, dual_verify, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN,
+};
 use crate::descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
 use crate::dirauth::consensus::{aggregate, AggregateContext, ConsensusDocument};
 use crate::dirauth::sr::SrCommit;
@@ -117,7 +119,9 @@ impl DevTrustAnchorIdentity {
         };
         let ed25519_pk = {
             use ed25519_dalek::SigningKey;
-            SigningKey::from_bytes(&ed25519_seed).verifying_key().to_bytes()
+            SigningKey::from_bytes(&ed25519_seed)
+                .verifying_key()
+                .to_bytes()
         };
         Self {
             key_id,
@@ -174,8 +178,12 @@ pub struct TrustAnchorHeldState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     Canonicalize(String),
-    UnknownVoter { voter: String },
-    VoteSignatureInvalid { voter: String },
+    UnknownVoter {
+        voter: String,
+    },
+    VoteSignatureInvalid {
+        voter: String,
+    },
     AggregateFailed(String),
     /// THE load-bearing rejection: re-running `aggregate()` on the
     /// original vote set did not byte-for-byte reproduce the candidate.
@@ -250,15 +258,23 @@ pub fn validate_candidate(
     for v in &raw.vote_set {
         let auth = admin_roster
             .get(&v.voter)
-            .ok_or_else(|| ValidationError::UnknownVoter { voter: v.voter.clone() })?;
+            .ok_or_else(|| ValidationError::UnknownVoter {
+                voter: v.voter.clone(),
+            })?;
         let ml_pk = auth
             .ml_dsa65_pk()
-            .map_err(|_| ValidationError::VoteSignatureInvalid { voter: v.voter.clone() })?;
+            .map_err(|_| ValidationError::VoteSignatureInvalid {
+                voter: v.voter.clone(),
+            })?;
         let ed_pk = auth
             .ed25519_pk()
-            .map_err(|_| ValidationError::VoteSignatureInvalid { voter: v.voter.clone() })?;
+            .map_err(|_| ValidationError::VoteSignatureInvalid {
+                voter: v.voter.clone(),
+            })?;
         if !v.verify(&ml_pk, &ed_pk) {
-            return Err(ValidationError::VoteSignatureInvalid { voter: v.voter.clone() });
+            return Err(ValidationError::VoteSignatureInvalid {
+                voter: v.voter.clone(),
+            });
         }
     }
 
@@ -354,8 +370,8 @@ pub fn sign(
         .map_err(|e| format!("canonicalize before sign: {e}"))?;
     let mut sigs = Vec::with_capacity(signers.len() * 2);
     for signer in signers {
-        let dual: DualSignature =
-            dual_sign(&signer.ml_dsa65_seed, &signer.ed25519_seed, &msg).ok_or("dual_sign failed")?;
+        let dual: DualSignature = dual_sign(&signer.ml_dsa65_seed, &signer.ed25519_seed, &msg)
+            .ok_or("dual_sign failed")?;
         sigs.push(SignatureEntry {
             alg: ALG_ML_DSA65.to_string(),
             key_id: signer.key_id.clone(),
@@ -491,7 +507,10 @@ mod tests {
         };
         let votes = vec![vote1, vote2, vote3];
         let unsigned = aggregate(&votes, &ctx).expect("aggregate");
-        let raw = RawCandidate { unsigned_document: unsigned, vote_set: votes };
+        let raw = RawCandidate {
+            unsigned_document: unsigned,
+            vote_set: votes,
+        };
 
         let result = validate_candidate(raw, &roster(3), &held, now(), accept_policy);
         assert!(result.is_ok(), "expected Ok, got {:?}", result.err());
@@ -508,8 +527,11 @@ mod tests {
         let mut v = vote.clone();
         v.voter = identity.key_id.clone();
         v.signatures.clear();
-        v.sign(&dev_admin_seed_for_test(identity), &dev_admin_ed_seed_for_test(identity))
-            .expect("sign");
+        v.sign(
+            &dev_admin_seed_for_test(identity),
+            &dev_admin_ed_seed_for_test(identity),
+        )
+        .expect("sign");
         v
     }
 
@@ -564,7 +586,10 @@ mod tests {
             vote_set: vec![vote1],
         };
         let result = validate_candidate(raw_candidate, &roster(1), &held, now(), accept_policy);
-        assert!(matches!(result, Err(ValidationError::VoteSignatureInvalid { .. })));
+        assert!(matches!(
+            result,
+            Err(ValidationError::VoteSignatureInvalid { .. })
+        ));
     }
 
     /// Item 13 — ADMIN_K validation: held.admin_k (never the candidate)
@@ -607,7 +632,10 @@ mod tests {
             previous_revocations: vec![],
         };
         let doc_k3 = aggregate(&[vote1, vote2], &ctx3).unwrap();
-        assert!(doc_k3.relays.is_empty(), "below ADMIN_K must omit, not include");
+        assert!(
+            doc_k3.relays.is_empty(),
+            "below ADMIN_K must omit, not include"
+        );
     }
 
     /// Item 14 — aggregate re-derivation succeeds for a genuine candidate.
@@ -629,7 +657,10 @@ mod tests {
             previous_revocations: vec![],
         };
         let unsigned = aggregate(&[vote1.clone()], &ctx).unwrap();
-        let raw = RawCandidate { unsigned_document: unsigned, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: unsigned,
+            vote_set: vec![vote1],
+        };
         let result = validate_candidate(raw, &roster(1), &held, now(), accept_policy);
         assert!(result.is_ok(), "{:?}", result.err());
     }
@@ -665,15 +696,28 @@ mod tests {
             },
             endpoints: vec![],
             capabilities: vec![],
-            exit_policy: crate::descriptor::ExitPolicy { allow: vec![], deny: vec![] },
-            bandwidth: crate::descriptor::Bandwidth { advertised_mbps: 0, measured_mbps: 0 },
+            exit_policy: crate::descriptor::ExitPolicy {
+                allow: vec![],
+                deny: vec![],
+            },
+            bandwidth: crate::descriptor::Bandwidth {
+                advertised_mbps: 0,
+                measured_mbps: 0,
+            },
             family: vec![],
             contact: String::new(),
-            stake: crate::descriptor::Stake { amount: "0".into(), locked_until: String::new(), proof: String::new() },
+            stake: crate::descriptor::Stake {
+                amount: "0".into(),
+                locked_until: String::new(),
+                proof: String::new(),
+            },
             version: "3.0.0".into(),
             published: String::new(),
         });
-        let raw = RawCandidate { unsigned_document: tampered, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: tampered,
+            vote_set: vec![vote1],
+        };
         let result = validate_candidate(raw, &roster(1), &held, now(), accept_policy);
         assert_eq!(
             result.unwrap_err(),
@@ -701,7 +745,10 @@ mod tests {
             previous_revocations: vec![],
         };
         let unsigned = aggregate(&[vote1.clone()], &ctx).unwrap();
-        let raw = RawCandidate { unsigned_document: unsigned, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: unsigned,
+            vote_set: vec![vote1],
+        };
         let validated = validate_candidate(raw, &roster(1), &held, now(), accept_policy).unwrap();
 
         let ta1 = DevTrustAnchorIdentity::dev_fixture(1);
@@ -745,7 +792,10 @@ mod tests {
             previous_revocations: vec![],
         };
         let wrong_prev_hash_doc = aggregate(&[vote1.clone()], &ctx).unwrap();
-        let raw = RawCandidate { unsigned_document: wrong_prev_hash_doc, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: wrong_prev_hash_doc,
+            vote_set: vec![vote1],
+        };
         let result = validate_candidate(raw, &roster(1), &held, now(), accept_policy);
         assert_eq!(result.unwrap_err(), ValidationError::AggregationMismatch);
     }
@@ -794,10 +844,17 @@ mod tests {
             signatures: vec![],
         };
         let _ = wrong_period_ctx;
-        let raw = RawCandidate { unsigned_document: candidate_doc, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: candidate_doc,
+            vote_set: vec![vote1],
+        };
         let result = validate_candidate(raw, &roster(1), &held, now(), accept_policy);
         assert!(
-            matches!(result, Err(ValidationError::AggregateFailed(_)) | Err(ValidationError::AggregationMismatch)),
+            matches!(
+                result,
+                Err(ValidationError::AggregateFailed(_))
+                    | Err(ValidationError::AggregationMismatch)
+            ),
             "{:?}",
             result
         );
@@ -823,7 +880,10 @@ mod tests {
             previous_revocations: vec![],
         };
         let unsigned = aggregate(&[vote1.clone()], &ctx).unwrap();
-        let raw = RawCandidate { unsigned_document: unsigned, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: unsigned,
+            vote_set: vec![vote1],
+        };
         // now_unix ten hours in the future — well outside ± skew.
         let far_future = now() + 10 * 3600;
         let result = validate_candidate(raw, &roster(1), &held, far_future, accept_policy);
@@ -861,7 +921,10 @@ mod tests {
             merkle_knowledge_root: None,
             signatures: vec![],
         };
-        let raw = RawCandidate { unsigned_document: candidate_doc, vote_set: vec![vote1, vote2] };
+        let raw = RawCandidate {
+            unsigned_document: candidate_doc,
+            vote_set: vec![vote1, vote2],
+        };
         let result = validate_candidate(raw, &roster(2), &held, now(), accept_policy);
         assert!(matches!(result, Err(ValidationError::AggregateFailed(_))));
     }
@@ -891,7 +954,10 @@ mod tests {
         // an out-of-range value a correct re-derivation would never
         // produce.
         tampered.params.insert("path_len_l2".to_string(), 999);
-        let raw = RawCandidate { unsigned_document: tampered, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: tampered,
+            vote_set: vec![vote1],
+        };
         let result = validate_candidate(raw, &roster(1), &held, now(), accept_policy);
         assert_eq!(result.unwrap_err(), ValidationError::AggregationMismatch);
     }
@@ -937,7 +1003,10 @@ mod tests {
             crate::dirauth::sr::SHARED_RANDOM_PLACEHOLDER,
             "with 1 eligible reveal and k=1, a real shared_random must be computed, not the placeholder"
         );
-        let raw = RawCandidate { unsigned_document: unsigned, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: unsigned,
+            vote_set: vec![vote1],
+        };
         let result = validate_candidate(raw, &roster(1), &held, now(), accept_policy);
         assert!(result.is_ok(), "{:?}", result.err());
     }
@@ -963,7 +1032,10 @@ mod tests {
         };
         let mut tampered = aggregate(&[vote1.clone()], &ctx).unwrap();
         tampered.shared_random = "ff".repeat(32);
-        let raw = RawCandidate { unsigned_document: tampered, vote_set: vec![vote1] };
+        let raw = RawCandidate {
+            unsigned_document: tampered,
+            vote_set: vec![vote1],
+        };
         let result = validate_candidate(raw, &roster(1), &held, now(), accept_policy);
         assert_eq!(result.unwrap_err(), ValidationError::AggregationMismatch);
     }
@@ -992,17 +1064,26 @@ mod tests {
             previous_revocations: held.previous_revocations.clone(),
         };
         let correct = aggregate(&[vote1.clone()], &ctx).unwrap();
-        assert_eq!(correct.revocations, held.previous_revocations, "carry-forward must appear");
+        assert_eq!(
+            correct.revocations, held.previous_revocations,
+            "carry-forward must appear"
+        );
 
         // A dishonest candidate that drops the carried-forward revocation.
         let mut dropped = correct.clone();
         dropped.revocations.clear();
-        let raw_bad = RawCandidate { unsigned_document: dropped, vote_set: vec![vote1.clone()] };
+        let raw_bad = RawCandidate {
+            unsigned_document: dropped,
+            vote_set: vec![vote1.clone()],
+        };
         let result = validate_candidate(raw_bad, &roster(1), &held, now(), accept_policy);
         assert_eq!(result.unwrap_err(), ValidationError::AggregationMismatch);
 
         // The correct candidate (carrying it forward) validates fine.
-        let raw_good = RawCandidate { unsigned_document: correct, vote_set: vec![vote1] };
+        let raw_good = RawCandidate {
+            unsigned_document: correct,
+            vote_set: vec![vote1],
+        };
         let result_good = validate_candidate(raw_good, &roster(1), &held, now(), accept_policy);
         assert!(result_good.is_ok(), "{:?}", result_good.err());
     }
@@ -1066,6 +1147,9 @@ mod tests {
         // `ValidatedConsensusBody`, the guarantee this test documents
         // would be broken:
         //   let _ = sign(some_consensus_document, &[]);   // <-- would not compile
-        assert!(true, "see doc comment — the real guarantee is enforced by the type system");
+        assert!(
+            true,
+            "see doc comment — the real guarantee is enforced by the type system"
+        );
     }
 }

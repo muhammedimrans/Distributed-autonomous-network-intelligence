@@ -975,15 +975,13 @@ impl ExitForwarder {
                     // Multiple datagrams: keep listening until the flow
                     // goes idle, not just a single reply (Phase 4/8 item 5).
                     loop {
-                        let (n, from_addr) = match tokio::time::timeout(
-                            UDP_IDLE_TIMEOUT,
-                            sock.recv_from(&mut buf),
-                        )
-                        .await
-                        {
-                            Ok(Ok(r)) => r,
-                            _ => break,
-                        };
+                        let (n, from_addr) =
+                            match tokio::time::timeout(UDP_IDLE_TIMEOUT, sock.recv_from(&mut buf))
+                                .await
+                            {
+                                Ok(Ok(r)) => r,
+                                _ => break,
+                            };
                         if let Some(ip_pkt) =
                             build_udp_reply_ip(&buf[..n], from_addr, orig_ip, orig_port)
                         {
@@ -995,7 +993,11 @@ impl ExitForwarder {
             }
             6 => {
                 let off = crate::ip_pkt::l4_offset(pkt)?;
-                let tcp_flags = if pkt.len() > off + 13 { pkt[off + 13] } else { 0 };
+                let tcp_flags = if pkt.len() > off + 13 {
+                    pkt[off + 13]
+                } else {
+                    0
+                };
                 let tcp_off = ((pkt[off + 12] >> 4) as usize) * 4;
                 let payload = if pkt.len() > off + tcp_off {
                     pkt[off + tcp_off..].to_vec()
@@ -1044,7 +1046,13 @@ impl ExitForwarder {
                             let ack = client_seq_in_pkt.wrapping_add(1);
                             let seq = flow_state.server_seq.load(Ordering::Relaxed);
                             if let Some(ip_pkt) = build_v3_tcp_reply_ip(
-                                &[], dst_sock, orig_ip, orig_port, seq, ack, 0x11,
+                                &[],
+                                dst_sock,
+                                orig_ip,
+                                orig_port,
+                                seq,
+                                ack,
+                                0x11,
                             ) {
                                 send_v3_backward_ip(&v3_ctx, &ip_pkt).await;
                             }
@@ -1078,7 +1086,8 @@ impl ExitForwarder {
                         {
                             Ok(Ok(stream)) => {
                                 let our_isn: u32 = rand::random();
-                                let client_seq = Arc::new(AtomicU32::new(client_isn.wrapping_add(1)));
+                                let client_seq =
+                                    Arc::new(AtomicU32::new(client_isn.wrapping_add(1)));
                                 let server_seq = Arc::new(AtomicU32::new(our_isn.wrapping_add(1)));
                                 let stream = Arc::new(tokio::sync::Mutex::new(stream));
                                 {
@@ -1100,8 +1109,13 @@ impl ExitForwarder {
                                 // for a real reply — accepts what follows
                                 // instead of RSTing an unsolicited segment.
                                 if let Some(synack) = build_v3_tcp_reply_ip(
-                                    &[], dst_sock, orig_ip, orig_port,
-                                    our_isn, client_isn.wrapping_add(1), 0x12,
+                                    &[],
+                                    dst_sock,
+                                    orig_ip,
+                                    orig_port,
+                                    our_isn,
+                                    client_isn.wrapping_add(1),
+                                    0x12,
                                 ) {
                                     send_v3_backward_ip(&v3_ctx, &synack).await;
                                 }
@@ -1118,7 +1132,8 @@ impl ExitForwarder {
                                     let mut buf = vec![0u8; crate::onion_bwd::MAX_BWD_IP_LEN - 40];
                                     let read_result = {
                                         let mut s = stream.lock().await;
-                                        tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read(&mut buf)).await
+                                        tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read(&mut buf))
+                                            .await
                                     };
                                     let n = match read_result {
                                         Ok(Ok(n)) => n,
@@ -1133,14 +1148,22 @@ impl ExitForwarder {
                                                 // itself owns — a later circuit
                                                 // may already have replaced it
                                                 // under the same 5-tuple.
-                                                if tc.get(&flow_clone).map(|f| f.cid) == Some(flow_cid) {
+                                                if tc.get(&flow_clone).map(|f| f.cid)
+                                                    == Some(flow_cid)
+                                                {
                                                     tc.remove(&flow_clone);
                                                 }
                                             }
                                             let ack = client_seq.load(Ordering::Relaxed);
                                             let seq = server_seq.load(Ordering::Relaxed);
                                             if let Some(rst) = build_v3_tcp_reply_ip(
-                                                &[], dst_sock, orig_ip, orig_port, seq, ack, 0x04,
+                                                &[],
+                                                dst_sock,
+                                                orig_ip,
+                                                orig_port,
+                                                seq,
+                                                ack,
+                                                0x04,
                                             ) {
                                                 send_v3_backward_ip(&v3_ctx, &rst).await;
                                             }
@@ -1151,14 +1174,21 @@ impl ExitForwarder {
                                     if n == 0 {
                                         {
                                             let mut tc = v3_tcp_conns.lock().unwrap();
-                                            if tc.get(&flow_clone).map(|f| f.cid) == Some(flow_cid) {
+                                            if tc.get(&flow_clone).map(|f| f.cid) == Some(flow_cid)
+                                            {
                                                 tc.remove(&flow_clone);
                                             }
                                         }
                                         let ack = client_seq.load(Ordering::Relaxed);
                                         let seq = server_seq.load(Ordering::Relaxed);
                                         if let Some(fin) = build_v3_tcp_reply_ip(
-                                            &[], dst_sock, orig_ip, orig_port, seq, ack, 0x11,
+                                            &[],
+                                            dst_sock,
+                                            orig_ip,
+                                            orig_port,
+                                            seq,
+                                            ack,
+                                            0x11,
                                         ) {
                                             send_v3_backward_ip(&v3_ctx, &fin).await;
                                         }
@@ -1167,7 +1197,13 @@ impl ExitForwarder {
                                     let ack = client_seq.load(Ordering::Relaxed);
                                     let seq = server_seq.fetch_add(n as u32, Ordering::Relaxed);
                                     if let Some(ip_pkt) = build_v3_tcp_reply_ip(
-                                        &buf[..n], dst_sock, orig_ip, orig_port, seq, ack, 0x18,
+                                        &buf[..n],
+                                        dst_sock,
+                                        orig_ip,
+                                        orig_port,
+                                        seq,
+                                        ack,
+                                        0x18,
                                     ) {
                                         send_v3_backward_ip(&v3_ctx, &ip_pkt).await;
                                     }
@@ -1180,8 +1216,13 @@ impl ExitForwarder {
                                 // instead of leaving it to hang waiting for a
                                 // SYN-ACK that will never arrive.
                                 if let Some(rst) = build_v3_tcp_reply_ip(
-                                    &[], dst_sock, orig_ip, orig_port,
-                                    0, client_isn.wrapping_add(1), 0x14,
+                                    &[],
+                                    dst_sock,
+                                    orig_ip,
+                                    orig_port,
+                                    0,
+                                    client_isn.wrapping_add(1),
+                                    0x14,
                                 ) {
                                     send_v3_backward_ip(&v3_ctx, &rst).await;
                                 }
@@ -1205,7 +1246,13 @@ impl ExitForwarder {
                             // to synthesize for a connection it never actually
                             // controlled the far end of.
                             if let Some(ack_pkt) = build_v3_tcp_reply_ip(
-                                &[], dst_sock, orig_ip, orig_port, seq, ack, 0x10,
+                                &[],
+                                dst_sock,
+                                orig_ip,
+                                orig_port,
+                                seq,
+                                ack,
+                                0x10,
                             ) {
                                 send_v3_backward_ip(&v3_ctx, &ack_pkt).await;
                             }
@@ -1600,29 +1647,50 @@ mod v3_tcp_bridge_tests {
             let (n, from) = relay_sock.recv_from(&mut buf).await.unwrap();
             let cell = crate::wire_cell::WireCell::parse(&buf[..n]).unwrap();
             let (resp_cell, relay_keys) = crate::handshake_runtime::relay_handle_v3_create(
-                &cell, &relay_sk_c, &relay_pk_c, &relay_mlkem_c, &relay_fp_c, network_id, &hash_c,
+                &cell,
+                &relay_sk_c,
+                &relay_pk_c,
+                &relay_mlkem_c,
+                &relay_fp_c,
+                network_id,
+                &hash_c,
             )
             .unwrap();
-            relay_sock.send_to(&resp_cell.serialize(), from).await.unwrap();
+            relay_sock
+                .send_to(&resp_cell.serialize(), from)
+                .await
+                .unwrap();
             relay_keys
         });
 
         let client_keys = crate::handshake_runtime::client_handshake_v3(
-            &client_sock, relay_addr, hop_index, cid, epoch, network_id,
-            &relay_fingerprint, &relay_pk, &relay_mlkem_ek, &consensus_hash,
+            &client_sock,
+            relay_addr,
+            hop_index,
+            cid,
+            epoch,
+            network_id,
+            &relay_fingerprint,
+            &relay_pk,
+            &relay_mlkem_ek,
+            &consensus_hash,
             std::time::Duration::from_secs(5),
         )
         .await
         .unwrap();
 
         let relay_keys = relay_task.await.unwrap();
-        SessionPair { client_side: client_keys, relay_side: relay_keys }
+        SessionPair {
+            client_side: client_keys,
+            relay_side: relay_keys,
+        }
     }
 
     /// Build a real `V3ReplyCtx` whose backward cells are sent, real UDP
     /// wire bytes and all, to `upstream_sock` — the test's own "client".
     async fn test_ctx(sess: &SessionPair, cid: [u8; 8]) -> (V3ReplyCtx, tokio::net::UdpSocket) {
-        let exit_sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let exit_sock =
+            std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let upstream_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_sock.local_addr().unwrap();
         let ctx = V3ReplyCtx {
@@ -1641,18 +1709,28 @@ mod v3_tcp_bridge_tests {
     /// Receive one backward WireCell off `upstream_sock` and open it with
     /// the client-side session keys — exactly what `daemon.rs`'s inbound
     /// task does with a real hop's reply.
-    async fn recv_and_open(upstream_sock: &tokio::net::UdpSocket, sess: &SessionPair) -> (crate::onion_fwd::RedundancyHeader, Vec<u8>) {
+    async fn recv_and_open(
+        upstream_sock: &tokio::net::UdpSocket,
+        sess: &SessionPair,
+    ) -> (crate::onion_fwd::RedundancyHeader, Vec<u8>) {
         let mut buf = [0u8; 4096];
-        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(5), upstream_sock.recv_from(&mut buf))
-            .await
-            .expect("backward cell must arrive")
-            .unwrap();
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            upstream_sock.recv_from(&mut buf),
+        )
+        .await
+        .expect("backward cell must arrive")
+        .unwrap();
         let cell = crate::wire_cell::WireCell::parse(&buf[..n]).unwrap();
-        crate::onion_bwd::client_peel_and_open_return_cell(&[sess.client_side.clone()], &cell).unwrap()
+        crate::onion_bwd::client_peel_and_open_return_cell(&[sess.client_side.clone()], &cell)
+            .unwrap()
     }
 
     fn permissive_policy() -> ExitPolicy {
-        ExitPolicy { block_private_ip: false, ..Default::default() }
+        ExitPolicy {
+            block_private_ip: false,
+            ..Default::default()
+        }
     }
 
     // ── Items 8, 9, 10: real SYN → real exit-side connect → real SYN-ACK, ──
@@ -1681,23 +1759,54 @@ mod v3_tcp_bridge_tests {
         let src_port = 55123u16;
         let client_isn = 1000u32;
         let syn = crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)), src_port, dst.ip(), dst.port(),
-            client_isn, 0, 0x02, &[],
-        ).unwrap();
-        forwarder.forward_packet_v3(&syn, &policy, ctx.clone()).await;
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+            src_port,
+            dst.ip(),
+            dst.port(),
+            client_isn,
+            0,
+            0x02,
+            &[],
+        )
+        .unwrap();
+        forwarder
+            .forward_packet_v3(&syn, &policy, ctx.clone())
+            .await;
 
         let (_hdr, synack_ip) = recv_and_open(&upstream_sock, &sess).await;
         let off = 20; // IPv4, no options
-        assert_eq!(synack_ip[off + 13] & 0x12, 0x12, "must be a real SYN-ACK, not a hardcoded flags byte");
-        let synack_ack = u32::from_be_bytes([synack_ip[off+8], synack_ip[off+9], synack_ip[off+10], synack_ip[off+11]]);
-        assert_eq!(synack_ack, client_isn.wrapping_add(1), "SYN-ACK ack must be the client's real ISN + 1");
+        assert_eq!(
+            synack_ip[off + 13] & 0x12,
+            0x12,
+            "must be a real SYN-ACK, not a hardcoded flags byte"
+        );
+        let synack_ack = u32::from_be_bytes([
+            synack_ip[off + 8],
+            synack_ip[off + 9],
+            synack_ip[off + 10],
+            synack_ip[off + 11],
+        ]);
+        assert_eq!(
+            synack_ack,
+            client_isn.wrapping_add(1),
+            "SYN-ACK ack must be the client's real ISN + 1"
+        );
 
         let payload = b"hello-through-v3";
         let data_pkt = crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)), src_port, dst.ip(), dst.port(),
-            client_isn.wrapping_add(1), 0, 0x18, payload,
-        ).unwrap();
-        forwarder.forward_packet_v3(&data_pkt, &policy, ctx.clone()).await;
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+            src_port,
+            dst.ip(),
+            dst.port(),
+            client_isn.wrapping_add(1),
+            0,
+            0x18,
+            payload,
+        )
+        .unwrap();
+        forwarder
+            .forward_packet_v3(&data_pkt, &policy, ctx.clone())
+            .await;
 
         // First backward cell for the data packet is the exit's ACK of it;
         // the second carries the real destination's echoed bytes.
@@ -1705,7 +1814,11 @@ mod v3_tcp_bridge_tests {
         assert_eq!(ack_ip[off + 13] & 0x10, 0x10, "must ACK the client's data");
         let (_hdr, echo_ip) = recv_and_open(&upstream_sock, &sess).await;
         let tcp_off = ((echo_ip[off + 12] >> 4) as usize) * 4;
-        assert_eq!(&echo_ip[off + tcp_off..], payload, "recovered bytes must equal what the real destination echoed");
+        assert_eq!(
+            &echo_ip[off + tcp_off..],
+            payload,
+            "recovered bytes must equal what the real destination echoed"
+        );
     }
 
     // ── Item 15 (TCP-specific): V3TcpFlow lookups are scoped to the ────────
@@ -1728,7 +1841,9 @@ mod v3_tcp_bridge_tests {
                             use tokio::io::{AsyncReadExt, AsyncWriteExt};
                             let mut buf = [0u8; 256];
                             while let Ok(n) = sock.read(&mut buf).await {
-                                if n == 0 { break; }
+                                if n == 0 {
+                                    break;
+                                }
                                 let _ = sock.write_all(&buf[..n]).await;
                             }
                         });
@@ -1753,21 +1868,61 @@ mod v3_tcp_bridge_tests {
         let src_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2));
         let src_port = 55200u16;
 
-        let syn_a = crate::ip_pkt::build_tcp_segment(src_ip, src_port, dst.ip(), dst.port(), 100, 0, 0x02, &[]).unwrap();
-        forwarder.forward_packet_v3(&syn_a, &policy, ctx_a.clone()).await;
+        let syn_a = crate::ip_pkt::build_tcp_segment(
+            src_ip,
+            src_port,
+            dst.ip(),
+            dst.port(),
+            100,
+            0,
+            0x02,
+            &[],
+        )
+        .unwrap();
+        forwarder
+            .forward_packet_v3(&syn_a, &policy, ctx_a.clone())
+            .await;
         let _ = recv_and_open(&up_a, &sess_a).await; // circuit A's SYN-ACK
 
         // Circuit B opens on the exact same 5-tuple while A's flow is still live.
-        let syn_b = crate::ip_pkt::build_tcp_segment(src_ip, src_port, dst.ip(), dst.port(), 200, 0, 0x02, &[]).unwrap();
-        forwarder.forward_packet_v3(&syn_b, &policy, ctx_b.clone()).await;
+        let syn_b = crate::ip_pkt::build_tcp_segment(
+            src_ip,
+            src_port,
+            dst.ip(),
+            dst.port(),
+            200,
+            0,
+            0x02,
+            &[],
+        )
+        .unwrap();
+        forwarder
+            .forward_packet_v3(&syn_b, &policy, ctx_b.clone())
+            .await;
         let _ = recv_and_open(&up_b, &sess_b).await; // circuit B's own, independent SYN-ACK
 
-        assert_eq!(accept_count.load(O::Relaxed), 2, "circuit B must open its own real connection, never reuse circuit A's");
+        assert_eq!(
+            accept_count.load(O::Relaxed),
+            2,
+            "circuit B must open its own real connection, never reuse circuit A's"
+        );
 
         // Data sent under circuit A's CID must still reach A's connection,
         // not B's — proven by A's echo arriving on A's backward channel.
-        let data_a = crate::ip_pkt::build_tcp_segment(src_ip, src_port, dst.ip(), dst.port(), 101, 0, 0x18, b"from-A").unwrap();
-        forwarder.forward_packet_v3(&data_a, &policy, ctx_a.clone()).await;
+        let data_a = crate::ip_pkt::build_tcp_segment(
+            src_ip,
+            src_port,
+            dst.ip(),
+            dst.port(),
+            101,
+            0,
+            0x18,
+            b"from-A",
+        )
+        .unwrap();
+        forwarder
+            .forward_packet_v3(&data_a, &policy, ctx_a.clone())
+            .await;
         let _ = recv_and_open(&up_a, &sess_a).await; // A's ACK of its own data
         let (_hdr, echo_a) = recv_and_open(&up_a, &sess_a).await;
         let off = 20;
@@ -1776,8 +1931,15 @@ mod v3_tcp_bridge_tests {
 
         // Nothing was ever delivered to circuit B's backward channel for A's data.
         let mut probe = [0u8; 64];
-        let none_for_b = tokio::time::timeout(std::time::Duration::from_millis(300), up_b.recv_from(&mut probe)).await;
-        assert!(none_for_b.is_err(), "circuit A's data must never surface on circuit B's backward channel");
+        let none_for_b = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            up_b.recv_from(&mut probe),
+        )
+        .await;
+        assert!(
+            none_for_b.is_err(),
+            "circuit A's data must never surface on circuit B's backward channel"
+        );
     }
 
     // ── Step 5 "memory usage bounded": v3_tcp_conns refuses new flows at ───
@@ -1787,7 +1949,13 @@ mod v3_tcp_bridge_tests {
         let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = listener.local_addr().unwrap();
-        tokio::spawn(async move { loop { if listener.accept().await.is_err() { break; } } });
+        tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
         let stream = tokio::net::TcpStream::connect(dst).await.unwrap();
         let filler = V3TcpFlow {
             stream: std::sync::Arc::new(tokio::sync::Mutex::new(stream)),
@@ -1815,14 +1983,32 @@ mod v3_tcp_bridge_tests {
         let (ctx, upstream_sock) = test_ctx(&sess, [0xE1u8; 8]).await;
         let policy = permissive_policy();
         let syn = crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)), 59999, dst.ip(), dst.port(), 1, 0, 0x02, &[],
-        ).unwrap();
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+            59999,
+            dst.ip(),
+            dst.port(),
+            1,
+            0,
+            0x02,
+            &[],
+        )
+        .unwrap();
         forwarder.forward_packet_v3(&syn, &policy, ctx).await;
 
         let table_len = forwarder.v3_tcp_conns.lock().unwrap().len();
-        assert_eq!(table_len, MAX_V3_TCP_FLOWS, "a SYN at capacity must not grow the table");
+        assert_eq!(
+            table_len, MAX_V3_TCP_FLOWS,
+            "a SYN at capacity must not grow the table"
+        );
         let mut probe = [0u8; 64];
-        let no_synack = tokio::time::timeout(std::time::Duration::from_millis(300), upstream_sock.recv_from(&mut probe)).await;
-        assert!(no_synack.is_err(), "a refused-at-capacity SYN must not produce a SYN-ACK");
+        let no_synack = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            upstream_sock.recv_from(&mut probe),
+        )
+        .await;
+        assert!(
+            no_synack.is_err(),
+            "a refused-at-capacity SYN must not produce a SYN-ACK"
+        );
     }
 }

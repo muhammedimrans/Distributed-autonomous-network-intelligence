@@ -86,7 +86,11 @@ impl GuardPendingIncrementStore {
     /// `acceptance::accept_increment`, which is the only way external code
     /// can insert a new increment at all, and it always goes through
     /// `ConcurrencyState` first (see `super::acceptance`).
-    pub(super) fn accept(&mut self, increment: GuardBoundIncrement, policy: &VersionPolicy) -> AcceptOutcome {
+    pub(super) fn accept(
+        &mut self,
+        increment: GuardBoundIncrement,
+        policy: &VersionPolicy,
+    ) -> AcceptOutcome {
         if !policy.accepts_new(increment.version) {
             return AcceptOutcome::RejectedVersionNotAccepted;
         }
@@ -163,7 +167,11 @@ impl GuardPendingIncrementStore {
     /// total value. Idempotent in the sense that calling this again finds
     /// nothing left in `PENDING` for that key (already moved to
     /// `BATCHED`), so it never double-batches the same material.
-    pub fn batch_for_redemption(&mut self, guard: &GuardId, epoch_id: u64) -> (Vec<Nullifier>, u64) {
+    pub fn batch_for_redemption(
+        &mut self,
+        guard: &GuardId,
+        epoch_id: u64,
+    ) -> (Vec<Nullifier>, u64) {
         let mut batched = Vec::new();
         let mut total = 0u64;
         for (n, rec) in self.records.iter_mut() {
@@ -212,7 +220,9 @@ impl GuardPendingIncrementStore {
         let Some(rec) = self.records.get_mut(n) else {
             return false;
         };
-        rec.state = RetentionState::Quarantined { since_epoch: at_epoch };
+        rec.state = RetentionState::Quarantined {
+            since_epoch: at_epoch,
+        };
         true
     }
 

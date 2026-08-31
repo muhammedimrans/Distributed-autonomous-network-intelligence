@@ -51,9 +51,15 @@ pub enum DeltaError {
     /// Duplicate delta submitted by node in same epoch (ADR-0022 §3.2).
     ReplayedSubmission { node_id: String, epoch: u64 },
     /// Delta epoch is older than allowed consensus window.
-    StaleEpoch { delta_epoch: u64, current_epoch: u64 },
+    StaleEpoch {
+        delta_epoch: u64,
+        current_epoch: u64,
+    },
     /// Delta epoch is ahead of allowed consensus window.
-    FutureEpoch { delta_epoch: u64, current_epoch: u64 },
+    FutureEpoch {
+        delta_epoch: u64,
+        current_epoch: u64,
+    },
     /// Signing operation failed.
     SigningFailed(String),
     /// Canonical RFC 8785 serialization failed.
@@ -72,30 +78,59 @@ impl fmt::Display for DeltaError {
             Self::Validation(e) => write!(f, "delta validation error: {e}"),
             Self::MalformedJson(e) => write!(f, "malformed JSON in knowledge delta: {e}"),
             Self::UnsupportedProtocolVersion(v) => {
-                write!(f, "unsupported protocol version '{v}', expected '{ZDIL_PROTOCOL_VERSION}'")
+                write!(
+                    f,
+                    "unsupported protocol version '{v}', expected '{ZDIL_PROTOCOL_VERSION}'"
+                )
             }
             Self::EmptyNodeId => write!(f, "node_id cannot be empty"),
-            Self::UnauthorizedNode(id) => write!(f, "node '{id}' is not admitted in consensus directory"),
+            Self::UnauthorizedNode(id) => {
+                write!(f, "node '{id}' is not admitted in consensus directory")
+            }
             Self::InvalidEpoch { epoch, reason } => write!(f, "invalid epoch {epoch}: {reason}"),
-            Self::EpochBucketMismatch { epoch, bucket_epoch } => {
-                write!(f, "epoch {epoch} does not match timestamp bucket epoch {bucket_epoch}")
+            Self::EpochBucketMismatch {
+                epoch,
+                bucket_epoch,
+            } => {
+                write!(
+                    f,
+                    "epoch {epoch} does not match timestamp bucket epoch {bucket_epoch}"
+                )
             }
             Self::UnalignedTimestampBucket(ts) => {
                 write!(f, "timestamp_bucket {ts} is not aligned to 900s boundary")
             }
             Self::InvalidSignatureHex(e) => write!(f, "signature is not valid hex: {e}"),
             Self::InvalidSignatureLength { expected, actual } => {
-                write!(f, "signature length {actual} bytes does not match expected {expected} bytes")
+                write!(
+                    f,
+                    "signature length {actual} bytes does not match expected {expected} bytes"
+                )
             }
             Self::InvalidSignature => write!(f, "ML-DSA-65 signature verification failed"),
             Self::ReplayedSubmission { node_id, epoch } => {
-                write!(f, "duplicate delta submission for node '{node_id}' in epoch {epoch}")
+                write!(
+                    f,
+                    "duplicate delta submission for node '{node_id}' in epoch {epoch}"
+                )
             }
-            Self::StaleEpoch { delta_epoch, current_epoch } => {
-                write!(f, "stale delta epoch {delta_epoch} (current epoch: {current_epoch})")
+            Self::StaleEpoch {
+                delta_epoch,
+                current_epoch,
+            } => {
+                write!(
+                    f,
+                    "stale delta epoch {delta_epoch} (current epoch: {current_epoch})"
+                )
             }
-            Self::FutureEpoch { delta_epoch, current_epoch } => {
-                write!(f, "future delta epoch {delta_epoch} (current epoch: {current_epoch})")
+            Self::FutureEpoch {
+                delta_epoch,
+                current_epoch,
+            } => {
+                write!(
+                    f,
+                    "future delta epoch {delta_epoch} (current epoch: {current_epoch})"
+                )
             }
             Self::SigningFailed(e) => write!(f, "failed to sign knowledge delta: {e}"),
             Self::CanonicalizationFailed(e) => write!(f, "canonicalization failed: {e}"),
@@ -196,7 +231,8 @@ impl DeltaReplayTracker {
 
     /// Returns whether a node has already submitted for an epoch without mutating.
     pub fn has_submitted(&self, node_id: &str, epoch: u64) -> bool {
-        self.submitted_entries.contains(&(epoch, node_id.to_string()))
+        self.submitted_entries
+            .contains(&(epoch, node_id.to_string()))
     }
 
     /// Prunes tracked submissions for epochs strictly older than `cutoff_epoch`.
@@ -252,7 +288,9 @@ impl KnowledgeDeltaSigner {
 
         // 2. Alignment validation
         if !is_bucket_boundary(content.timestamp_bucket) {
-            return Err(DeltaError::UnalignedTimestampBucket(content.timestamp_bucket));
+            return Err(DeltaError::UnalignedTimestampBucket(
+                content.timestamp_bucket,
+            ));
         }
         let expected_epoch = compute_epoch(content.timestamp_bucket);
         if content.epoch != expected_epoch && expected_epoch != 0 {
@@ -374,7 +412,9 @@ impl KnowledgeDeltaVerifier {
         }
 
         if delta.timestamp_bucket == 0 {
-            return Err(DeltaError::Validation(ValidationError::InvalidTimestampBucket));
+            return Err(DeltaError::Validation(
+                ValidationError::InvalidTimestampBucket,
+            ));
         }
 
         // 15-minute boundary alignment check
@@ -478,8 +518,8 @@ impl KnowledgeDeltaVerifier {
         current_epoch: u64,
         max_epoch_drift: u64,
     ) -> Result<KnowledgeDelta, DeltaError> {
-        let delta: KnowledgeDelta = serde_json::from_str(json_str)
-            .map_err(|e| DeltaError::MalformedJson(e.to_string()))?;
+        let delta: KnowledgeDelta =
+            serde_json::from_str(json_str).map_err(|e| DeltaError::MalformedJson(e.to_string()))?;
 
         Self::verify_and_admit(
             &delta,

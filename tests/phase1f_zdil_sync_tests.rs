@@ -149,7 +149,11 @@ fn test_valid_consensus_and_valid_snapshot_synchronization() {
 
     let rankings = vec![AsnTransportRanking {
         asn: 13335,
-        ranking: vec![ZdilTransportId::Tls13, ZdilTransportId::Quic, ZdilTransportId::RawUdp],
+        ranking: vec![
+            ZdilTransportId::Tls13,
+            ZdilTransportId::Quic,
+            ZdilTransportId::RawUdp,
+        ],
     }];
     let (state, root, raw_snapshot) = make_valid_snapshot(epoch, rankings, 42);
 
@@ -261,7 +265,9 @@ fn test_invalid_consensus_signature_rejected() {
     consensus.valid_until = "2026-08-16T11:00:00Z".to_string();
     let raw_consensus = serde_json::to_vec(&consensus).unwrap();
 
-    let store = Arc::new(MultiTierMemoryStore::new_in_memory("node-bad-consensus-sig"));
+    let store = Arc::new(MultiTierMemoryStore::new_in_memory(
+        "node-bad-consensus-sig",
+    ));
     let synchronizer = KnowledgeStateSynchronizer::new(store);
 
     let err = synchronizer
@@ -304,17 +310,16 @@ fn test_tampered_merkle_root_in_snapshot_rejected() {
     state.poisson_parameters.recommended_lambda_inv_ms = 45;
     let tampered_raw = serde_json::to_vec(&state).unwrap();
 
-    let store = Arc::new(MultiTierMemoryStore::new_in_memory("node-tampered-snapshot"));
+    let store = Arc::new(MultiTierMemoryStore::new_in_memory(
+        "node-tampered-snapshot",
+    ));
     let synchronizer = KnowledgeStateSynchronizer::new(store.clone());
 
     let err = synchronizer
         .synchronize_from_verified_consensus(&consensus, &tampered_raw)
         .unwrap_err();
 
-    assert!(matches!(
-        err,
-        KnowledgeSyncError::MerkleRootMismatch { .. }
-    ));
+    assert!(matches!(err, KnowledgeSyncError::MerkleRootMismatch { .. }));
 
     // Active state must NOT be updated
     assert_eq!(store.active_knowledge_state().epoch, 0);
@@ -337,17 +342,16 @@ fn test_tampered_transport_rankings_rejected() {
     state.transport_rankings[0].ranking.reverse();
     let tampered_raw = serde_json::to_vec(&state).unwrap();
 
-    let store = Arc::new(MultiTierMemoryStore::new_in_memory("node-tamper-transports"));
+    let store = Arc::new(MultiTierMemoryStore::new_in_memory(
+        "node-tamper-transports",
+    ));
     let synchronizer = KnowledgeStateSynchronizer::new(store.clone());
 
     let err = synchronizer
         .synchronize_from_verified_consensus(&consensus, &tampered_raw)
         .unwrap_err();
 
-    assert!(matches!(
-        err,
-        KnowledgeSyncError::MerkleRootMismatch { .. }
-    ));
+    assert!(matches!(err, KnowledgeSyncError::MerkleRootMismatch { .. }));
 }
 
 // ── 4. Epoch & Freshness Rollback Tests ──────────────────────────────────────

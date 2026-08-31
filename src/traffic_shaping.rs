@@ -6,9 +6,9 @@
 //! 3. Link-level slot pacer injecting real packets, L3 loop cells, or constant dummy padding.
 //! 4. Synthetic Chaff & Loop Cell Generator adhering to 1320-byte wire geometry.
 
-use std::time::{Duration, Instant};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 use crate::packet::{RELAY_COVER, RELAY_LOOP};
 use crate::wire_cell::CELL_TOTAL_LEN;
@@ -63,9 +63,9 @@ impl RateLadderStep {
     /// Time interval between consecutive slot emissions.
     pub fn slot_interval(&self) -> Duration {
         match self {
-            Self::Step0_50 => Duration::from_micros(20_000),   // 20.0 ms
-            Self::Step1_200 => Duration::from_micros(5_000),   // 5.0 ms
-            Self::Step2_800 => Duration::from_micros(1_250),   // 1.25 ms
+            Self::Step0_50 => Duration::from_micros(20_000), // 20.0 ms
+            Self::Step1_200 => Duration::from_micros(5_000), // 5.0 ms
+            Self::Step2_800 => Duration::from_micros(1_250), // 1.25 ms
             Self::Step3_3200 => Duration::from_nanos(312_500), // 312.5 µs
         }
     }
@@ -103,7 +103,7 @@ impl PoissonDelay {
         // Clamp uniform sample to (0, 1) exclusive to avoid ln(0) or ln(1)=0
         let u = uniform_sample.clamp(1e-9, 1.0 - 1e-9);
         let sample_ms = -u.ln() * mean_ms;
-        
+
         let dur = Duration::from_secs_f64(sample_ms / 1000.0);
         if max_clamp.is_zero() {
             dur
@@ -305,7 +305,11 @@ impl LinkShaper {
 
     /// Request a transition to a new rate ladder step.
     /// Fails closed if attempted before `MIN_RATE_STEP_HOLD_SECS` (60s) has elapsed (§12.3).
-    pub fn try_step_transition(&mut self, new_step: RateLadderStep, now: Instant) -> Result<(), &'static str> {
+    pub fn try_step_transition(
+        &mut self,
+        new_step: RateLadderStep,
+        now: Instant,
+    ) -> Result<(), &'static str> {
         if new_step == self.current_step {
             return Ok(());
         }
@@ -355,7 +359,11 @@ impl LinkShaper {
 
     /// Summary metrics of shaped link traffic.
     pub fn metrics(&self) -> (u64, u64, u64) {
-        (self.real_cells_count, self.loop_cells_count, self.padding_cells_count)
+        (
+            self.real_cells_count,
+            self.loop_cells_count,
+            self.padding_cells_count,
+        )
     }
 }
 
@@ -370,13 +378,25 @@ mod tests {
     #[test]
     fn test_rate_ladder_intervals_and_rates() {
         assert_eq!(RateLadderStep::Step0_50.cells_per_sec(), 50);
-        assert_eq!(RateLadderStep::Step0_50.slot_interval(), Duration::from_millis(20));
+        assert_eq!(
+            RateLadderStep::Step0_50.slot_interval(),
+            Duration::from_millis(20)
+        );
         assert_eq!(RateLadderStep::Step1_200.cells_per_sec(), 200);
-        assert_eq!(RateLadderStep::Step1_200.slot_interval(), Duration::from_millis(5));
+        assert_eq!(
+            RateLadderStep::Step1_200.slot_interval(),
+            Duration::from_millis(5)
+        );
         assert_eq!(RateLadderStep::Step2_800.cells_per_sec(), 800);
-        assert_eq!(RateLadderStep::Step2_800.slot_interval(), Duration::from_micros(1250));
+        assert_eq!(
+            RateLadderStep::Step2_800.slot_interval(),
+            Duration::from_micros(1250)
+        );
         assert_eq!(RateLadderStep::Step3_3200.cells_per_sec(), 3200);
-        assert_eq!(RateLadderStep::Step3_3200.slot_interval(), Duration::from_nanos(312500));
+        assert_eq!(
+            RateLadderStep::Step3_3200.slot_interval(),
+            Duration::from_nanos(312500)
+        );
     }
 
     #[test]
@@ -406,12 +426,14 @@ mod tests {
         let mut shaper = LinkShaper::new(RateLadderStep::Step1_200, t0);
 
         // Transition at t0 + 10s must fail
-        let res = shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(10));
+        let res =
+            shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(10));
         assert!(res.is_err());
         assert_eq!(shaper.current_step(), RateLadderStep::Step1_200);
 
         // Transition at t0 + 61s must succeed
-        let res = shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(61));
+        let res =
+            shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(61));
         assert!(res.is_ok());
         assert_eq!(shaper.current_step(), RateLadderStep::Step2_800);
     }

@@ -258,7 +258,9 @@ pub fn event_handshake_failed(kind: HandshakeKind) {
 /// that was missing.
 #[inline]
 pub fn event_session_miss(kind: SessionMissKind) {
-    COUNTERS.session_misses_total.fetch_add(1, Ordering::Relaxed);
+    COUNTERS
+        .session_misses_total
+        .fetch_add(1, Ordering::Relaxed);
     let c = match kind {
         SessionMissKind::Cell => &COUNTERS.session_misses_cell,
         SessionMissKind::Relay => &COUNTERS.session_misses_relay,
@@ -311,7 +313,9 @@ pub fn event_inbound_poll_received() {
 /// count of an individual packet.
 #[inline]
 pub fn event_ip_hop_packet(kind: IpHopTrafficKind) {
-    COUNTERS.ip_hop_packets_total.fetch_add(1, Ordering::Relaxed);
+    COUNTERS
+        .ip_hop_packets_total
+        .fetch_add(1, Ordering::Relaxed);
     let c = match kind {
         IpHopTrafficKind::Icmp => &COUNTERS.ip_hop_packets_icmp,
         IpHopTrafficKind::Tcp => &COUNTERS.ip_hop_packets_tcp,
@@ -533,7 +537,9 @@ pub fn render_prometheus() -> String {
         "zp_inbound_polls_received_total {}\n",
         s.inbound_polls_received
     ));
-    out.push_str("# HELP zp_ip_hop_packets_total IP packets crossing a TUN/relay hop, all kinds.\n");
+    out.push_str(
+        "# HELP zp_ip_hop_packets_total IP packets crossing a TUN/relay hop, all kinds.\n",
+    );
     out.push_str("# TYPE zp_ip_hop_packets_total counter\n");
     out.push_str(&format!(
         "zp_ip_hop_packets_total {}\n",

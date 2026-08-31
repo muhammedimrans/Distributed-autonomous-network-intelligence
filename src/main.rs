@@ -12,48 +12,50 @@
 //!   zero daemon --connect 2              ← connect at L2
 //!   zero daemon --disconnect             ← disconnect
 
-mod obs;
 mod accounting;
 mod bootstrap;
+#[cfg(feature = "payments_bprime")]
+mod bprime_bridge;
+mod bwd_reassembly;
 mod client;
 mod config;
 mod crypto;
-mod mtu;
-mod hs_v3;
-mod transcript;
-mod kdf;
+mod daemon;
+mod deep_tests;
+mod descriptor;
+#[cfg(feature = "dev-fixtures")]
+mod dev_consensus_service;
+mod dht;
+mod dirauth;
+mod directory;
 mod handshake_codec;
 mod handshake_engine;
 mod handshake_runtime;
+mod hs_v3;
+mod kdf;
+mod mtu;
+mod obs;
+mod onion_bwd;
+mod onion_fwd;
 #[cfg(feature = "payments_bprime")]
 mod payments_bprime;
-#[cfg(feature = "payments_bprime")]
-mod bprime_bridge;
-mod daemon;
-mod deep_tests;
-mod dht;
-mod directory;
-mod dirauth;
-#[cfg(feature = "dev-fixtures")]
-mod dev_consensus_service;
-mod descriptor;
+mod transcript;
 mod wire_cell;
-mod onion_fwd;
-mod onion_bwd;
-mod bwd_reassembly;
 // Referenced only by traffic_shaping.rs's (uncalled, per
 // docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29) dead
 // PoissonDelay::sample_with_zdil_params/sample_with_bounded_lambda function
 // signatures. Declaring the module lets that existing, pre-written code
 // type-check; it adds no new call site and wires nothing into any runtime
 // path — R0 is a build-restoration pass only.
-mod zdil;
+mod circuit;
 mod consensus_fetch;
+mod consensus_index;
 mod consensus_params;
 mod dns;
 mod forwarder;
 mod gossip;
 mod guard;
+mod hs_relay;
 mod ip_pkt;
 mod ipc;
 mod key_protect;
@@ -61,8 +63,6 @@ mod level_tests;
 mod mix_local;
 mod morphing;
 mod nat;
-mod circuit;
-mod hs_relay;
 mod node_loop;
 mod packet;
 mod path_selection;
@@ -83,6 +83,7 @@ mod tun_stack;
 mod tun_windows;
 mod url_validation;
 mod vpn;
+mod zdil;
 mod zero_dns;
 
 mod admission;
@@ -105,9 +106,9 @@ mod node_install;
 mod node_monitor;
 mod node_ops;
 mod operational_monitor;
+mod relay_publish;
 mod release_manager;
 mod release_signing;
-mod relay_publish;
 mod rendezvous;
 mod rendezvous_circuit;
 
@@ -200,9 +201,14 @@ async fn main() {
         Some("node") if args.get(2).map(String::as_str) == Some("submit-descriptor") => {
             #[cfg(feature = "dev-fixtures")]
             {
-                let admin_da_url = args.windows(2).find(|w| w[0] == "--admin-da").map(|w| w[1].clone());
+                let admin_da_url = args
+                    .windows(2)
+                    .find(|w| w[0] == "--admin-da")
+                    .map(|w| w[1].clone());
                 let Some(admin_da_url) = admin_da_url else {
-                    eprintln!("Usage: zero node submit-descriptor --admin-da <http://host:port/submit>");
+                    eprintln!(
+                        "Usage: zero node submit-descriptor --admin-da <http://host:port/submit>"
+                    );
                     std::process::exit(1);
                 };
                 let Some(desc) = relay_publish::read_self_descriptor() else {
@@ -218,7 +224,9 @@ async fn main() {
                 {
                     Ok(a) => a,
                     Err(e) => {
-                        eprintln!("[submit-descriptor] invalid --admin-da URL '{admin_da_url}': {e}");
+                        eprintln!(
+                            "[submit-descriptor] invalid --admin-da URL '{admin_da_url}': {e}"
+                        );
                         std::process::exit(1);
                     }
                 };
@@ -261,7 +269,8 @@ async fn main() {
                 .find(|w| w[0] == "--monitor-port")
                 .and_then(|w| w[1].parse().ok());
             if let Some(t) = explicit_type {
-                node_loop::run_node_typed_with_monitor(addr, level, &dir_url, &t, monitor_port).await;
+                node_loop::run_node_typed_with_monitor(addr, level, &dir_url, &t, monitor_port)
+                    .await;
             } else {
                 node_loop::run_node_with_directory(addr, level, &dir_url).await;
             }
@@ -304,21 +313,33 @@ async fn main() {
             {
                 match args.get(2).map(String::as_str) {
                     Some("keygen") => {
-                        let out = args.windows(2).find(|w| w[0] == "--out").map(|w| std::path::PathBuf::from(&w[1]));
-                        let key_id = args.windows(2).find(|w| w[0] == "--key-id").map(|w| w[1].clone());
+                        let out = args
+                            .windows(2)
+                            .find(|w| w[0] == "--out")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
+                        let key_id = args
+                            .windows(2)
+                            .find(|w| w[0] == "--key-id")
+                            .map(|w| w[1].clone());
                         let index: Option<u8> = args
                             .windows(2)
                             .find(|w| w[0] == "--index")
                             .and_then(|w| w[1].parse().ok());
                         match (out, key_id) {
                             (Some(out), Some(key_id)) => {
-                                if let Err(e) =
-                                    dirauth::dev_pg5_process::keygen(dirauth::dev_pg5_process::ROLE_ADMIN_DA, key_id, index, &out)
-                                {
+                                if let Err(e) = dirauth::dev_pg5_process::keygen(
+                                    dirauth::dev_pg5_process::ROLE_ADMIN_DA,
+                                    key_id,
+                                    index,
+                                    &out,
+                                ) {
                                     eprintln!("[admin-da keygen] {e}");
                                     std::process::exit(1);
                                 }
-                                println!("wrote DEV_TEST_ONLY admin-DA key material to {}", out.display());
+                                println!(
+                                    "wrote DEV_TEST_ONLY admin-DA key material to {}",
+                                    out.display()
+                                );
                             }
                             _ => {
                                 eprintln!("Usage: zero admin-da keygen --out <path> --key-id <id> [--index N]");
@@ -327,25 +348,30 @@ async fn main() {
                         }
                     }
                     Some("start") => {
-                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = args
+                            .windows(2)
+                            .find(|w| w[0] == "--config")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero admin-da start --config <path>");
                             std::process::exit(1);
                         };
-                        let config = match dirauth::dev_pg5_process::AdminDaConfig::load(&config_path) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("[admin-da] {e}");
-                                std::process::exit(1);
-                            }
-                        };
-                        let handle = match dirauth::dev_pg5_process::run_admin_da_process(config).await {
-                            Ok(h) => h,
-                            Err(e) => {
-                                eprintln!("[admin-da] {e}");
-                                std::process::exit(1);
-                            }
-                        };
+                        let config =
+                            match dirauth::dev_pg5_process::AdminDaConfig::load(&config_path) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("[admin-da] {e}");
+                                    std::process::exit(1);
+                                }
+                            };
+                        let handle =
+                            match dirauth::dev_pg5_process::run_admin_da_process(config).await {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    eprintln!("[admin-da] {e}");
+                                    std::process::exit(1);
+                                }
+                            };
                         let _ = tokio::signal::ctrl_c().await;
                         eprintln!("[admin-da] shutdown requested");
                         handle.abort();
@@ -371,8 +397,14 @@ async fn main() {
             {
                 match args.get(2).map(String::as_str) {
                     Some("keygen") => {
-                        let out = args.windows(2).find(|w| w[0] == "--out").map(|w| std::path::PathBuf::from(&w[1]));
-                        let key_id = args.windows(2).find(|w| w[0] == "--key-id").map(|w| w[1].clone());
+                        let out = args
+                            .windows(2)
+                            .find(|w| w[0] == "--out")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
+                        let key_id = args
+                            .windows(2)
+                            .find(|w| w[0] == "--key-id")
+                            .map(|w| w[1].clone());
                         let index: Option<u8> = args
                             .windows(2)
                             .find(|w| w[0] == "--index")
@@ -388,7 +420,10 @@ async fn main() {
                                     eprintln!("[trust-anchor keygen] {e}");
                                     std::process::exit(1);
                                 }
-                                println!("wrote DEV_TEST_ONLY trust-anchor key material to {}", out.display());
+                                println!(
+                                    "wrote DEV_TEST_ONLY trust-anchor key material to {}",
+                                    out.display()
+                                );
                             }
                             _ => {
                                 eprintln!("Usage: zero trust-anchor keygen --out <path> --key-id <id> [--index N]");
@@ -397,24 +432,32 @@ async fn main() {
                         }
                     }
                     Some("run-once") => {
-                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = args
+                            .windows(2)
+                            .find(|w| w[0] == "--config")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero trust-anchor run-once --config <path>");
                             std::process::exit(1);
                         };
-                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("[trust-anchor] {e}");
-                                std::process::exit(1);
-                            }
-                        };
+                        let config =
+                            match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("[trust-anchor] {e}");
+                                    std::process::exit(1);
+                                }
+                            };
                         let now_unix = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs();
                         let period = now_unix / 3600;
-                        match dirauth::dev_pg5_process::run_trust_anchor_once(config, period, now_unix).await {
+                        match dirauth::dev_pg5_process::run_trust_anchor_once(
+                            config, period, now_unix,
+                        )
+                        .await
+                        {
                             Ok((addr, doc, handle)) => {
                                 println!(
                                     "[trust-anchor] DEV_TEST_ONLY — published period={} relays={} on {addr}",
@@ -435,7 +478,10 @@ async fn main() {
                         }
                     }
                     Some("start") => {
-                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = args
+                            .windows(2)
+                            .find(|w| w[0] == "--config")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
                         let interval_secs: u64 = args
                             .windows(2)
                             .find(|w| w[0] == "--interval-secs")
@@ -445,13 +491,14 @@ async fn main() {
                             eprintln!("Usage: zero trust-anchor start --config <path> [--interval-secs N]");
                             std::process::exit(1);
                         };
-                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("[trust-anchor] {e}");
-                                std::process::exit(1);
-                            }
-                        };
+                        let config =
+                            match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("[trust-anchor] {e}");
+                                    std::process::exit(1);
+                                }
+                            };
                         tokio::select! {
                             r = dirauth::dev_pg5_process::run_trust_anchor_process(config, interval_secs) => {
                                 if let Err(e) = r {
@@ -465,19 +512,27 @@ async fn main() {
                         }
                     }
                     Some("partial-sign") => {
-                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = args
+                            .windows(2)
+                            .find(|w| w[0] == "--config")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero trust-anchor partial-sign --config <path>");
                             std::process::exit(1);
                         };
-                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("[trust-anchor] {e}");
-                                std::process::exit(1);
-                            }
-                        };
-                        match dirauth::dev_pg5_process::run_trust_anchor_partial_signing_process(config).await {
+                        let config =
+                            match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("[trust-anchor] {e}");
+                                    std::process::exit(1);
+                                }
+                            };
+                        match dirauth::dev_pg5_process::run_trust_anchor_partial_signing_process(
+                            config,
+                        )
+                        .await
+                        {
                             Ok(handle) => {
                                 println!(
                                     "[trust-anchor] DEV_TEST_ONLY — serving GET /partial on {}",
@@ -494,18 +549,24 @@ async fn main() {
                         }
                     }
                     Some("merge-once") => {
-                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = args
+                            .windows(2)
+                            .find(|w| w[0] == "--config")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
                         let Some(config_path) = config_path else {
-                            eprintln!("Usage: zero trust-anchor merge-once --config <path> [--period N]");
+                            eprintln!(
+                                "Usage: zero trust-anchor merge-once --config <path> [--period N]"
+                            );
                             std::process::exit(1);
                         };
-                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("[trust-anchor] {e}");
-                                std::process::exit(1);
-                            }
-                        };
+                        let config =
+                            match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("[trust-anchor] {e}");
+                                    std::process::exit(1);
+                                }
+                            };
                         let now_unix = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -515,7 +576,9 @@ async fn main() {
                             .find(|w| w[0] == "--period")
                             .and_then(|w| w[1].parse().ok())
                             .unwrap_or(now_unix / 3600);
-                        match dirauth::dev_pg5_process::run_trust_anchor_merge_once(config, period).await {
+                        match dirauth::dev_pg5_process::run_trust_anchor_merge_once(config, period)
+                            .await
+                        {
                             Ok((addr, doc, handle)) => {
                                 println!(
                                     "[trust-anchor] DEV_TEST_ONLY — merged and published period={} relays={} on {addr}",
@@ -536,7 +599,10 @@ async fn main() {
                         }
                     }
                     Some("merge-start") => {
-                        let config_path = args.windows(2).find(|w| w[0] == "--config").map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = args
+                            .windows(2)
+                            .find(|w| w[0] == "--config")
+                            .map(|w| std::path::PathBuf::from(&w[1]));
                         let interval_secs: u64 = args
                             .windows(2)
                             .find(|w| w[0] == "--interval-secs")
@@ -546,13 +612,14 @@ async fn main() {
                             eprintln!("Usage: zero trust-anchor merge-start --config <path> [--interval-secs N]");
                             std::process::exit(1);
                         };
-                        let config = match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("[trust-anchor] {e}");
-                                std::process::exit(1);
-                            }
-                        };
+                        let config =
+                            match dirauth::dev_pg5_process::TrustAnchorConfig::load(&config_path) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!("[trust-anchor] {e}");
+                                    std::process::exit(1);
+                                }
+                            };
                         tokio::select! {
                             r = dirauth::dev_pg5_process::run_trust_anchor_merge_process(config, interval_secs) => {
                                 if let Err(e) = r {

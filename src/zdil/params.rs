@@ -37,11 +37,8 @@ use crate::zdil::types::{
 // ── Bounded Constants ────────────────────────────────────────────────────────
 
 /// Canonical fallback transport ordering (Tier 1: Raw UDP -> Tier 2: QUIC -> Tier 3: TLS 1.3).
-pub const DEFAULT_TRANSPORT_RANKING: [TransportId; 3] = [
-    TransportId::RawUdp,
-    TransportId::Quic,
-    TransportId::Tls13,
-];
+pub const DEFAULT_TRANSPORT_RANKING: [TransportId; 3] =
+    [TransportId::RawUdp, TransportId::Quic, TransportId::Tls13];
 
 // ── Parameter Extraction Errors ──────────────────────────────────────────────
 
@@ -56,16 +53,9 @@ pub enum ParameterExtractionError {
         max_stale: u64,
     },
     /// Recomputed Merkle root does not match consensus root.
-    MerkleRootMismatch {
-        expected: String,
-        computed: String,
-    },
+    MerkleRootMismatch { expected: String, computed: String },
     /// Recommended Poisson parameter is strictly outside permitted ADR-0024 bounds [25, 75].
-    PoissonOutOfBounds {
-        value: u64,
-        min: u64,
-        max: u64,
-    },
+    PoissonOutOfBounds { value: u64, min: u64, max: u64 },
     /// Invalid ASN (0).
     InvalidAsn(u32),
     /// Transport ranking list is empty.
@@ -80,19 +70,32 @@ impl fmt::Display for ParameterExtractionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidProtocolVersion(v) => {
-                write!(f, "invalid protocol version '{v}', expected '{ZDIL_PROTOCOL_VERSION}'")
+                write!(
+                    f,
+                    "invalid protocol version '{v}', expected '{ZDIL_PROTOCOL_VERSION}'"
+                )
             }
-            Self::StaleKnowledge { state_epoch, active_consensus_period, max_stale } => {
+            Self::StaleKnowledge {
+                state_epoch,
+                active_consensus_period,
+                max_stale,
+            } => {
                 write!(
                     f,
                     "stale knowledge state: state epoch {state_epoch} is too far behind consensus period {active_consensus_period} (max {max_stale})"
                 )
             }
             Self::MerkleRootMismatch { expected, computed } => {
-                write!(f, "merkle root mismatch: expected '{expected}', computed '{computed}'")
+                write!(
+                    f,
+                    "merkle root mismatch: expected '{expected}', computed '{computed}'"
+                )
             }
             Self::PoissonOutOfBounds { value, min, max } => {
-                write!(f, "poisson parameter {value} ms outside allowed bounds [{min}, {max}] ms")
+                write!(
+                    f,
+                    "poisson parameter {value} ms outside allowed bounds [{min}, {max}] ms"
+                )
             }
             Self::InvalidAsn(asn) => write!(f, "invalid ASN: {asn}"),
             Self::EmptyRanking(asn) => write!(f, "empty transport ranking for ASN {asn}"),
@@ -279,7 +282,8 @@ impl ActiveZdilParameters {
 
         // Staleness verification
         if let Some(consensus_period) = current_consensus_period {
-            if consensus_period > state.epoch && (consensus_period - state.epoch) > MAX_PERIOD_JUMP {
+            if consensus_period > state.epoch && (consensus_period - state.epoch) > MAX_PERIOD_JUMP
+            {
                 return Err(ParameterExtractionError::StaleKnowledge {
                     state_epoch: state.epoch,
                     active_consensus_period: consensus_period,
@@ -295,7 +299,9 @@ impl ActiveZdilParameters {
         // Merkle root verification (if present in state)
         if state.merkle_root.is_some() {
             KnowledgeMerkleTree::verify_state_root(state).map_err(|e| {
-                ParameterExtractionError::ValidationFailed(format!("merkle verification failed: {e}"))
+                ParameterExtractionError::ValidationFailed(format!(
+                    "merkle verification failed: {e}"
+                ))
             })?;
         }
 
@@ -331,9 +337,8 @@ impl ActiveZdilParameters {
             return Self::default_fallback();
         }
 
-        let poisson_lambda = BoundedPoissonLambda::new(
-            state.poisson_parameters.recommended_lambda_inv_ms,
-        );
+        let poisson_lambda =
+            BoundedPoissonLambda::new(state.poisson_parameters.recommended_lambda_inv_ms);
 
         let mut rankings_map = BTreeMap::new();
         for item in &state.transport_rankings {
@@ -447,7 +452,10 @@ impl ZdilParameterManager {
     }
 
     /// Atomically updates active parameters from candidate `MerkleKnowledgeState`.
-    pub fn update_from_knowledge_state(&self, state: &MerkleKnowledgeState) -> Arc<ActiveZdilParameters> {
+    pub fn update_from_knowledge_state(
+        &self,
+        state: &MerkleKnowledgeState,
+    ) -> Arc<ActiveZdilParameters> {
         let new_params = Arc::new(ActiveZdilParameters::from_knowledge_state_safe(state));
         let mut guard = self.current.write().expect("lock poisoned");
         *guard = new_params.clone();
@@ -460,7 +468,8 @@ impl ZdilParameterManager {
         state: &MerkleKnowledgeState,
         current_consensus_period: Option<u64>,
     ) -> Result<Arc<ActiveZdilParameters>, ParameterExtractionError> {
-        let parsed = ActiveZdilParameters::from_knowledge_state_strict(state, current_consensus_period)?;
+        let parsed =
+            ActiveZdilParameters::from_knowledge_state_strict(state, current_consensus_period)?;
         let new_params = Arc::new(parsed);
         let mut guard = self.current.write().expect("lock poisoned");
         *guard = new_params.clone();

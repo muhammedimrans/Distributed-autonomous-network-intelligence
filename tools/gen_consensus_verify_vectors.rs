@@ -334,5 +334,9 @@ fn main() {
     });
 
     std::fs::write(&out, serde_json::to_string_pretty(&vector).unwrap() + "\n").unwrap();
-    eprintln!("wrote {} ({} cases)", out.display(), vector["cases"].as_array().unwrap().len());
+    eprintln!(
+        "wrote {} ({} cases)",
+        out.display(),
+        vector["cases"].as_array().unwrap().len()
+    );
 }

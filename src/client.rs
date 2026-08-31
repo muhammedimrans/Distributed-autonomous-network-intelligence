@@ -590,9 +590,11 @@ mod f033_fetch_circuit_path_tests {
             }
         });
 
-        let result =
-            fetch_circuit_path(&format!("http://127.0.0.1:{port}"), PrivacyLevel::L2MultiHop)
-                .await;
+        let result = fetch_circuit_path(
+            &format!("http://127.0.0.1:{port}"),
+            PrivacyLevel::L2MultiHop,
+        )
+        .await;
 
         let Err(e) = result else {
             panic!(

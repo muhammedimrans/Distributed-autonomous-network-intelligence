@@ -33,9 +33,14 @@ fn read_src(file: &str) -> String {
 /// Slice `src` from `marker` (inclusive) to the next occurrence of `end_pat`
 /// after it, or to end-of-file if `end_pat` never recurs.
 fn slice_from<'a>(src: &'a str, marker: &str, end_pat: &str) -> &'a str {
-    let start = src.find(marker).unwrap_or_else(|| panic!("marker {marker:?} must exist"));
+    let start = src
+        .find(marker)
+        .unwrap_or_else(|| panic!("marker {marker:?} must exist"));
     let rest = &src[start..];
-    let end = rest[marker.len()..].find(end_pat).map(|i| marker.len() + i).unwrap_or(rest.len());
+    let end = rest[marker.len()..]
+        .find(end_pat)
+        .map(|i| marker.len() + i)
+        .unwrap_or(rest.len());
     &rest[..end]
 }
 
@@ -68,8 +73,14 @@ fn v3_relay_forward_uses_reply_forward_not_raw_send_to() {
 fn v3_relay_mixing_reuses_shared_mix_queue_and_policy() {
     let src = read_src("node_loop.rs");
     let body = slice_from(&src, V3_MIX_MARKER, "Err(e) => {");
-    assert!(body.contains("&mut mix_queue"), "must reuse the existing mix_queue variable");
-    assert!(body.contains("&policy"), "must reuse the existing MixPolicy variable");
+    assert!(
+        body.contains("&mut mix_queue"),
+        "must reuse the existing mix_queue variable"
+    );
+    assert!(
+        body.contains("&policy"),
+        "must reuse the existing MixPolicy variable"
+    );
     // No second queue/policy type introduced.
     assert!(
         !src.contains("struct V3MixQueue") && !src.contains("struct V3MixPolicy"),
@@ -90,7 +101,10 @@ fn poisson_delay_formula_produces_varying_non_immediate_samples() {
     let mut rng = rand::thread_rng();
     let samples: Vec<f64> = (0..2000).map(|_| exp.sample(&mut rng)).collect();
     let distinct = samples.iter().filter(|&&s| s > 0.5).count();
-    assert!(distinct > 1900, "an exponential distribution must not degenerate to ~0 delay");
+    assert!(
+        distinct > 1900,
+        "an exponential distribution must not degenerate to ~0 delay"
+    );
     let mean: f64 = samples.iter().sum::<f64>() / samples.len() as f64;
     // Exponential distribution mean = 1/lambda; allow generous statistical tolerance.
     assert!(
@@ -114,9 +128,15 @@ fn poisson_delay_is_bounded_but_not_zero() {
         if capped > 0 {
             saw_nonzero = true;
         }
-        assert!(capped <= cap_ms, "capped delay must never exceed the 1.5x-mean bound");
+        assert!(
+            capped <= cap_ms,
+            "capped delay must never exceed the 1.5x-mean bound"
+        );
     }
-    assert!(saw_nonzero, "delay must be observably non-zero across many samples");
+    assert!(
+        saw_nonzero,
+        "delay must be observably non-zero across many samples"
+    );
 }
 
 // ── Item 5: bounded queue — the cap constant exists and is checked ────────
@@ -204,7 +224,9 @@ fn v3_backward_relay_and_exit_dispatch_are_untouched_by_mixing_change() {
     // immediate send — Part A's task description scoped mixing strictly to
     // "V3 ForwardRelay", and the task's own forbidden list bars touching
     // the TCP/UDP return path, which the backward-relay hop is adjacent to.
-    let bwd_start = src.find("BACKWARD RETURN PATH").expect("backward relay block must exist");
+    let bwd_start = src
+        .find("BACKWARD RETURN PATH")
+        .expect("backward relay block must exist");
     let bwd_end = src[bwd_start..]
         .find("event_backward_relay_reply")
         .map(|i| bwd_start + i)
@@ -241,7 +263,10 @@ fn first_backward_sequence_is_accepted() {
 fn duplicate_backward_sequence_is_rejected() {
     let mut w = SlidingReplayWindow::new();
     assert!(w.check_and_insert(5));
-    assert!(!w.check_and_insert(5), "re-delivery of the same sequence must be rejected");
+    assert!(
+        !w.check_and_insert(5),
+        "re-delivery of the same sequence must be rejected"
+    );
 }
 
 // ── Item 13: old (already-superseded, below the window) sequence rejected ─
@@ -251,7 +276,10 @@ fn old_backward_sequence_is_rejected() {
     assert!(w.check_and_insert(10_000));
     // 10_000 - 8192 (SLIDING_WINDOW_BITS) = 1808; anything <= 1808 is
     // strictly below the lower bound and must be rejected.
-    assert!(!w.check_and_insert(1_807), "a sequence at/below H-W must be rejected as stale");
+    assert!(
+        !w.check_and_insert(1_807),
+        "a sequence at/below H-W must be rejected as stale"
+    );
 }
 
 // ── Item 14: out-of-window sequence rejected (independent scenario) ───────
@@ -270,8 +298,14 @@ fn out_of_window_sequence_is_rejected() {
 fn valid_higher_sequence_is_accepted() {
     let mut w = SlidingReplayWindow::new();
     assert!(w.check_and_insert(5));
-    assert!(w.check_and_insert(6), "the immediate next sequence must be accepted");
-    assert!(w.check_and_insert(5_006), "a much higher sequence must also be accepted (window advances)");
+    assert!(
+        w.check_and_insert(6),
+        "the immediate next sequence must be accepted"
+    );
+    assert!(
+        w.check_and_insert(5_006),
+        "a much higher sequence must also be accepted (window advances)"
+    );
 }
 
 // ── Item 16: concurrent sequence validation is safe ────────────────────────
@@ -285,7 +319,9 @@ async fn concurrent_sequence_validation_is_safe() {
     for seq in 0u64..50 {
         let w = window.clone();
         handles.push(tokio::spawn(async move {
-            w.lock().unwrap_or_else(|e| e.into_inner()).check_and_insert(seq)
+            w.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_insert(seq)
         }));
     }
     let mut accepted = 0;
@@ -294,14 +330,19 @@ async fn concurrent_sequence_validation_is_safe() {
             accepted += 1;
         }
     }
-    assert_eq!(accepted, 50, "every distinct concurrently-inserted sequence must be accepted exactly once");
+    assert_eq!(
+        accepted, 50,
+        "every distinct concurrently-inserted sequence must be accepted exactly once"
+    );
 
     // Now replay all 50 concurrently — every one must now be rejected.
     let mut handles = Vec::new();
     for seq in 0u64..50 {
         let w = window.clone();
         handles.push(tokio::spawn(async move {
-            w.lock().unwrap_or_else(|e| e.into_inner()).check_and_insert(seq)
+            w.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_insert(seq)
         }));
     }
     let mut accepted_again = 0;
@@ -310,15 +351,18 @@ async fn concurrent_sequence_validation_is_safe() {
             accepted_again += 1;
         }
     }
-    assert_eq!(accepted_again, 0, "concurrent replay of already-seen sequences must be uniformly rejected");
+    assert_eq!(
+        accepted_again, 0,
+        "concurrent replay of already-seen sequences must be uniformly rejected"
+    );
 }
 
 // ── Item 17: circuit rotation resets the replay window ─────────────────────
 #[test]
 fn every_circuitcore_construction_site_gets_a_fresh_replay_window() {
     let src = read_src("daemon.rs");
-    let occurrences = src.matches("v3_bwd_replay: ").count()
-        + src.matches("v3_bwd_replay:\n").count();
+    let occurrences =
+        src.matches("v3_bwd_replay: ").count() + src.matches("v3_bwd_replay:\n").count();
     let fresh_inits = src.matches("SlidingReplayWindow::new()").count();
     assert!(
         fresh_inits >= 4,
@@ -337,7 +381,9 @@ fn every_circuitcore_construction_site_gets_a_fresh_replay_window() {
 #[test]
 fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication() {
     let src = read_src("daemon.rs");
-    let start = src.find("Zero Protocol V3 Return WireCell").expect("V3 return block must exist");
+    let start = src
+        .find("Zero Protocol V3 Return WireCell")
+        .expect("V3 return block must exist");
     let body = &src[start..start + 3000];
 
     // Circuit matching (by v3_cid) and header-MAC authentication must both
@@ -345,14 +391,31 @@ fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication()
     // circuit either fails to match at all, or fails verify_header_mac
     // (keyed to the matched circuit's own session), before any replay
     // state is ever consulted.
-    let match_pos = body.find("circ.v3_cid == cell.routing.cid").expect("CID match must exist");
-    let auth_pos = body.find("verify_header_mac(guard_hdr_key").expect("header MAC check must exist");
-    let replay_pos = body.find("check_v3_bwd_replay(cell.routing.sequence)").expect("replay check must exist");
-    let decrypt_pos = body.find("client_peel_and_open_return_cell(v3_sess, &cell)").expect("decrypt call must exist");
+    let match_pos = body
+        .find("circ.v3_cid == cell.routing.cid")
+        .expect("CID match must exist");
+    let auth_pos = body
+        .find("verify_header_mac(guard_hdr_key")
+        .expect("header MAC check must exist");
+    let replay_pos = body
+        .find("check_v3_bwd_replay(cell.routing.sequence)")
+        .expect("replay check must exist");
+    let decrypt_pos = body
+        .find("client_peel_and_open_return_cell(v3_sess, &cell)")
+        .expect("decrypt call must exist");
 
-    assert!(match_pos < auth_pos, "CID matching must happen before authentication");
-    assert!(auth_pos < replay_pos, "authentication must happen before the replay check");
-    assert!(replay_pos < decrypt_pos, "replay check must happen before the expensive AEAD decrypt");
+    assert!(
+        match_pos < auth_pos,
+        "CID matching must happen before authentication"
+    );
+    assert!(
+        auth_pos < replay_pos,
+        "authentication must happen before the replay check"
+    );
+    assert!(
+        replay_pos < decrypt_pos,
+        "replay check must happen before the expensive AEAD decrypt"
+    );
 
     // The replay check itself must be called on `circ` — the specific,
     // already-matched circuit — never on a free-standing/global window.
@@ -447,7 +510,10 @@ fn independent_verification_backward_replay_accept_reject_sequence() {
     assert!(!rejected_dup_n, "seq N replayed must be rejected");
 
     let rejected_stale = w.check_and_insert(stale);
-    assert!(!rejected_stale, "a sequence below the sliding window's lower bound must be rejected");
+    assert!(
+        !rejected_stale,
+        "a sequence below the sliding window's lower bound must be rejected"
+    );
 
     let accepted_next = w.check_and_insert(n + 1);
     assert!(accepted_next, "seq N+1 must be accepted");

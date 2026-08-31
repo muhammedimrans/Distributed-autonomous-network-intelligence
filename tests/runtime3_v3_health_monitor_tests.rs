@@ -45,7 +45,9 @@ fn read_ip_pkt_src() -> String {
 /// now uses (Runtime-2 closure) — robust to harmless growth in either
 /// function.
 fn health_monitor_body(src: &str) -> &str {
-    let start = src.find("fn spawn_health_monitor(").expect("spawn_health_monitor must exist");
+    let start = src
+        .find("fn spawn_health_monitor(")
+        .expect("spawn_health_monitor must exist");
     let end = src[start..]
         .find("\nasync fn build_one_circuit(")
         .map(|i| start + i)
@@ -58,7 +60,9 @@ fn health_monitor_body(src: &str) -> &str {
 /// ... };` block.
 fn health_monitor_send_block(src: &str) -> &str {
     let body = health_monitor_body(src);
-    let start = body.find("let sent = {").expect("the ping-send block must exist");
+    let start = body
+        .find("let sent = {")
+        .expect("the ping-send block must exist");
     let end = body[start..]
         .find("\n                seq = seq.wrapping_add(1);")
         .map(|i| start + i)
@@ -120,7 +124,9 @@ fn require_v3_health_check_emits_no_legacy_sphinx() {
 fn non_v3_ready_circuits_retain_the_original_classical_ping() {
     let src = read_daemon_src();
     let send_block = health_monitor_send_block(&src);
-    let else_start = send_block.find("} else {").expect("the compatibility else-arm must exist");
+    let else_start = send_block
+        .find("} else {")
+        .expect("the compatibility else-arm must exist");
     let else_arm = &send_block[else_start..];
 
     assert!(
@@ -140,7 +146,9 @@ fn require_v3_true_always_yields_v3_ready_circuits_so_legacy_branch_is_unreachab
     let daemon_src = read_daemon_src();
     // build_one_circuit_v3 — the ONLY builder ever used when require_v3=true
     // (C3-5/C3-6/C3-7) — unconditionally sets v3_ready: true.
-    let v3_fn_start = daemon_src.find("pub async fn build_one_circuit_v3").unwrap();
+    let v3_fn_start = daemon_src
+        .find("pub async fn build_one_circuit_v3")
+        .unwrap();
     let v3_fn_end = daemon_src[v3_fn_start..]
         .find("\nasync fn build_one_circuit_tls")
         .map(|i| v3_fn_start + i)
@@ -173,10 +181,16 @@ fn health_probe_cell_is_bound_to_the_correct_session_and_cid() {
     )
     .expect("a well-formed ICMP-shaped payload must build a valid forward cell");
 
-    assert_eq!(cell.routing.cid, cid, "the probe cell must carry the circuit's real CID");
+    assert_eq!(
+        cell.routing.cid, cid,
+        "the probe cell must carry the circuit's real CID"
+    );
     assert_eq!(cell.routing.epoch, epoch);
     assert_eq!(cell.routing.sequence, seq);
-    assert_eq!(cell.transport.packet_type, zero_protocol::wire_cell::WirePacketType::Data);
+    assert_eq!(
+        cell.transport.packet_type,
+        zero_protocol::wire_cell::WirePacketType::Data
+    );
     assert!(
         zero_protocol::wire_cell::verify_header_mac(
             &v3_sess.client_side.hdr,
@@ -195,12 +209,9 @@ fn health_probe_cell_is_bound_to_the_correct_session_and_cid() {
     let mut exit_cell = cell.clone();
     zero_protocol::onion_fwd::peel_forward_layer(&v3_sess.relay_side, 0, &mut exit_cell)
         .expect("the matching relay-side session must peel its own onion layer");
-    let (_hdr, recovered) = zero_protocol::onion_fwd::recover_exit_payload(
-        &v3_sess.relay_side,
-        0,
-        &exit_cell,
-    )
-    .expect("the matching relay-side session must recover the probe payload");
+    let (_hdr, recovered) =
+        zero_protocol::onion_fwd::recover_exit_payload(&v3_sess.relay_side, 0, &exit_cell)
+            .expect("the matching relay-side session must recover the probe payload");
     assert_eq!(recovered, icmp_pkt);
 }
 
@@ -344,7 +355,10 @@ fn health_probe_send_path_introduces_no_new_privacy_sensitive_logging() {
 
     let ip_pkt_src = read_ip_pkt_src();
     let fn_start = ip_pkt_src.find("pub fn build_icmp_echo_request(").unwrap();
-    let fn_end = ip_pkt_src[fn_start..].find("\npub fn build_icmp_echo_reply").unwrap() + fn_start;
+    let fn_end = ip_pkt_src[fn_start..]
+        .find("\npub fn build_icmp_echo_reply")
+        .unwrap()
+        + fn_start;
     let fn_body = &ip_pkt_src[fn_start..fn_end];
     assert!(
         !fn_body.contains("eprintln!") && !fn_body.contains("println!"),
@@ -395,10 +409,19 @@ fn single_hop_session_pair() -> SessionPair {
             let (n, from) = relay_sock.recv_from(&mut buf).await.unwrap();
             let cell = zero_protocol::wire_cell::WireCell::parse(&buf[..n]).unwrap();
             let (resp_cell, relay_keys) = zero_protocol::handshake_runtime::relay_handle_v3_create(
-                &cell, &relay_sk_c, &relay_pk_c, &relay_mlkem_c, &relay_fp_c, network_id, &hash_c,
+                &cell,
+                &relay_sk_c,
+                &relay_pk_c,
+                &relay_mlkem_c,
+                &relay_fp_c,
+                network_id,
+                &hash_c,
             )
             .unwrap();
-            relay_sock.send_to(&resp_cell.serialize(), from).await.unwrap();
+            relay_sock
+                .send_to(&resp_cell.serialize(), from)
+                .await
+                .unwrap();
             relay_keys
         });
 

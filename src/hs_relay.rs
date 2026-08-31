@@ -1,18 +1,17 @@
 //! Hidden-service relay dispatch: HsNodeState, dispatch_hs_message,
 //! and handle_relay_payload.
+use crate::circuit::ReplyRoute;
+use crate::mix_local::QueueEntry;
+use crate::reply::{forward, send_reply};
 use crate::{
     crypto::SessionKeys,
     packet::{HsMessage, RelayCell, RelayPayload},
     privacy::MixPolicy,
 };
-use crate::circuit::ReplyRoute;
-use crate::mix_local::QueueEntry;
-use crate::reply::{forward, send_reply};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
-
 
 // ---------------------------------------------------------------------------
 // Shared hidden-service node state (B3: HsMessage runtime wiring)
@@ -188,7 +187,6 @@ pub(crate) async fn dispatch_hs_message(
         }
     }
 }
-
 
 // Handle decoded RelayPayload
 // ---------------------------------------------------------------------------
@@ -374,5 +372,3 @@ pub(crate) async fn handle_relay_payload(
         }
     }
 }
-
-

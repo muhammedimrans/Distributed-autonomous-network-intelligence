@@ -271,11 +271,9 @@ async fn handle_query(
                         Ok(b) if b.len() >= 12 => {
                             let _ = tx.send(b.to_vec()).await;
                         }
-                        Ok(b) => eprintln!(
-                            "[dns] DoH short response from {}: {} bytes",
-                            url,
-                            b.len()
-                        ),
+                        Ok(b) => {
+                            eprintln!("[dns] DoH short response from {}: {} bytes", url, b.len())
+                        }
                         Err(e) => eprintln!("[dns] DoH read failed ({}): {}", url, e),
                     },
                     Err(e) => eprintln!("[dns] DoH failed ({}): {}", url, e),

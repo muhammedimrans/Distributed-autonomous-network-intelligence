@@ -314,10 +314,8 @@ pub fn aggregate(
     ctx: &AggregateContext,
 ) -> Result<ConsensusDocument, AggregateError> {
     // Period filter.
-    let mut votes: Vec<&ConsensusVote> = votes_in
-        .iter()
-        .filter(|v| v.period == ctx.period)
-        .collect();
+    let mut votes: Vec<&ConsensusVote> =
+        votes_in.iter().filter(|v| v.period == ctx.period).collect();
 
     // Duplicate (period, voter) → drop that authority entirely.
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -375,7 +373,10 @@ pub fn aggregate(
         }
         base.roles = roles.into_iter().collect();
         base.capabilities = caps.into_iter().collect();
-        let adv: Vec<u64> = entries.iter().map(|r| r.bandwidth.advertised_mbps).collect();
+        let adv: Vec<u64> = entries
+            .iter()
+            .map(|r| r.bandwidth.advertised_mbps)
+            .collect();
         let meas: Vec<u64> = entries.iter().map(|r| r.bandwidth.measured_mbps).collect();
         base.bandwidth.advertised_mbps = lower_median(adv);
         base.bandwidth.measured_mbps = lower_median(meas);
@@ -585,7 +586,9 @@ mod tests {
     fn assert_case(case: &Value) {
         let id = case["id"].as_str().unwrap();
         let k = case["k"].as_u64().unwrap() as usize;
-        let prev_mcv = case["previous_min_client_version"].as_str().map(|s| s.to_string());
+        let prev_mcv = case["previous_min_client_version"]
+            .as_str()
+            .map(|s| s.to_string());
         let prev_hash = case["prev_hash"].as_str().unwrap().to_string();
         let period = case["votes"][0]["period"].as_u64().unwrap();
         let votes: Vec<ConsensusVote> = case["votes"]
@@ -832,14 +835,16 @@ mod tests {
         let jcs_shuf = jcs(&shuffled);
 
         assert_eq!(
-            baseline, jcs_rot,
+            baseline,
+            jcs_rot,
             "JCS(consensus) must match after rotate_left(2); \
              baseline_len={} rot_len={}",
             baseline.len(),
             jcs_rot.len()
         );
         assert_eq!(
-            baseline, jcs_shuf,
+            baseline,
+            jcs_shuf,
             "JCS(consensus) must match after seeded shuffle; \
              baseline_len={} shuf_len={}",
             baseline.len(),

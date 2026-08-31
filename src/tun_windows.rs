@@ -80,7 +80,10 @@ pub async fn create_tun(_ip: Ipv4Addr, name_hint: &str) -> Result<TunHandle, Str
         wintun::load_from_path("wintun.dll")
             .map_err(|e| format!("Failed to load wintun.dll: {}. Download from https://wintun.net and place next to zero.exe", e))?
     };
-    eprintln!("[TIMING][create_tun] +{}ms wintun.dll loaded", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms wintun.dll loaded",
+        t_ct.elapsed().as_millis()
+    );
 
     // BETA-6: version gate — warn (non-fatal) if wintun.dll is below 0.14.
     match check_wintun_version() {
@@ -100,7 +103,10 @@ pub async fn create_tun(_ip: Ipv4Addr, name_hint: &str) -> Result<TunHandle, Str
     }
 
     // Create or open the adapter
-    eprintln!("[TIMING][create_tun] +{}ms adapter open/create start", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms adapter open/create start",
+        t_ct.elapsed().as_millis()
+    );
     let adapter = match wintun::Adapter::open(&wintun, &adapter_name) {
         Ok(a) => {
             println!("[wintun] Reusing existing adapter: {}", adapter_name);
@@ -109,13 +115,19 @@ pub async fn create_tun(_ip: Ipv4Addr, name_hint: &str) -> Result<TunHandle, Str
         Err(_) => wintun::Adapter::create(&wintun, &adapter_name, "ZeroProtocol", None)
             .map_err(|e| format!("Failed to create wintun adapter: {}", e))?,
     };
-    eprintln!("[TIMING][create_tun] +{}ms adapter ready", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms adapter ready",
+        t_ct.elapsed().as_millis()
+    );
 
     // Set IP address via PowerShell New-NetIPAddress (works with wintun)
     let ip_str = CLIENT_TUN_IP.to_string();
 
     // Get the interface index for this adapter
-    eprintln!("[TIMING][create_tun] +{}ms PS Get-NetAdapter ifIndex start", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS Get-NetAdapter ifIndex start",
+        t_ct.elapsed().as_millis()
+    );
     let idx_out = std::process::Command::new("powershell")
         .args([
             "-Command",
@@ -127,20 +139,33 @@ pub async fn create_tun(_ip: Ipv4Addr, name_hint: &str) -> Result<TunHandle, Str
         .output()
         .map_err(|e| format!("powershell failed: {}", e))?;
     let if_index = String::from_utf8_lossy(&idx_out.stdout).trim().to_string();
-    eprintln!("[TIMING][create_tun] +{}ms PS ifIndex={}", t_ct.elapsed().as_millis(), if_index);
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS ifIndex={}",
+        t_ct.elapsed().as_millis(),
+        if_index
+    );
     println!("[wintun] Adapter ifIndex: {}", if_index);
 
     // Remove any existing IP first (ignore errors)
-    eprintln!("[TIMING][create_tun] +{}ms PS Remove-NetIPAddress start", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS Remove-NetIPAddress start",
+        t_ct.elapsed().as_millis()
+    );
     let _ = std::process::Command::new("powershell")
         .args(["-Command",
             &format!("Remove-NetIPAddress -InterfaceIndex {} -Confirm:$false -ErrorAction SilentlyContinue",
                 if_index)])
         .output();
 
-    eprintln!("[TIMING][create_tun] +{}ms PS Remove-NetIPAddress finish", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS Remove-NetIPAddress finish",
+        t_ct.elapsed().as_millis()
+    );
     // Set new IP address
-    eprintln!("[TIMING][create_tun] +{}ms PS New-NetIPAddress start", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS New-NetIPAddress start",
+        t_ct.elapsed().as_millis()
+    );
     let set_ip = std::process::Command::new("powershell")
         .args(["-Command",
             &format!("New-NetIPAddress -InterfaceIndex {} -IPAddress {} -PrefixLength 24 -ErrorAction SilentlyContinue",
@@ -154,14 +179,20 @@ pub async fn create_tun(_ip: Ipv4Addr, name_hint: &str) -> Result<TunHandle, Str
             eprintln!("[wintun] IP set warning: {}", err.trim());
         }
     }
-    eprintln!("[TIMING][create_tun] +{}ms PS New-NetIPAddress IPv4 finish", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS New-NetIPAddress IPv4 finish",
+        t_ct.elapsed().as_millis()
+    );
     println!(
         "[wintun] Adapter IP set: {} on {} (index {})",
         ip_str, adapter_name, if_index
     );
 
     let v6_str = crate::ip_pkt::CLIENT_TUN_IPV6.to_string();
-    eprintln!("[TIMING][create_tun] +{}ms PS New-NetIPAddress IPv6 start", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS New-NetIPAddress IPv6 start",
+        t_ct.elapsed().as_millis()
+    );
     let _ = std::process::Command::new("powershell")
         .args([
             "-Command",
@@ -172,20 +203,29 @@ pub async fn create_tun(_ip: Ipv4Addr, name_hint: &str) -> Result<TunHandle, Str
             ),
         ])
         .output();
-    eprintln!("[TIMING][create_tun] +{}ms PS New-NetIPAddress IPv6 finish", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms PS New-NetIPAddress IPv6 finish",
+        t_ct.elapsed().as_millis()
+    );
     println!(
         "[wintun] Adapter IPv6 set: {}/64 on {}",
         v6_str, adapter_name
     );
 
     // Start a wintun session (ring buffer for packet I/O)
-    eprintln!("[TIMING][create_tun] +{}ms start_session start", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms start_session start",
+        t_ct.elapsed().as_millis()
+    );
     let session = Arc::new(
         adapter
             .start_session(wintun::MAX_RING_CAPACITY)
             .map_err(|e| format!("Failed to start wintun session: {}", e))?,
     );
-    eprintln!("[TIMING][create_tun] +{}ms start_session finish — adapter ready", t_ct.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][create_tun] +{}ms start_session finish — adapter ready",
+        t_ct.elapsed().as_millis()
+    );
 
     let (capture_tx, capture_rx) = mpsc::channel::<Vec<u8>>(256);
     let (inject_tx, inject_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -315,13 +355,19 @@ pub fn add_route(iface: &str) {
 /// Returns the TUN interface index on success (needed by the route watchdog).
 pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<u32, String> {
     let t_rt = std::time::Instant::now();
-    eprintln!("[TIMING][routes] +0ms add_full_tunnel_routes start n_bypass={}", node_ips.len());
+    eprintln!(
+        "[TIMING][routes] +0ms add_full_tunnel_routes start n_bypass={}",
+        node_ips.len()
+    );
     use std::os::windows::process::CommandExt;
 
     // Step 0: Resolve TUN adapter interface index so route.exe binds to the
     // correct interface.  Without IF <idx>, Windows may install only one of the
     // two /1 halves on the TUN and silently place the other on the physical NIC.
-    eprintln!("[TIMING][routes] +{}ms PS ifIndex lookup start", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms PS ifIndex lookup start",
+        t_rt.elapsed().as_millis()
+    );
     let tun_ifindex: u32 = {
         let idx_out = std::process::Command::new("powershell")
             .args([
@@ -337,13 +383,24 @@ pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<u32, Str
         s.parse::<u32>()
             .map_err(|_| format!("[route] ifindex '{}' not numeric for iface '{}'", s, iface))?
     };
-    eprintln!("[TIMING][routes] +{}ms PS ifIndex={} finish", t_rt.elapsed().as_millis(), tun_ifindex);
+    eprintln!(
+        "[TIMING][routes] +{}ms PS ifIndex={} finish",
+        t_rt.elapsed().as_millis(),
+        tun_ifindex
+    );
     eprintln!("[route] TUN ifindex={} iface={}", tun_ifindex, iface);
 
     // Detect default gateway for bypass routes
-    eprintln!("[TIMING][routes] +{}ms detect_default_gateway start", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms detect_default_gateway start",
+        t_rt.elapsed().as_millis()
+    );
     let gw = detect_default_gateway();
-    eprintln!("[TIMING][routes] +{}ms detect_default_gateway finish gw={}", t_rt.elapsed().as_millis(), gw);
+    eprintln!(
+        "[TIMING][routes] +{}ms detect_default_gateway finish gw={}",
+        t_rt.elapsed().as_millis(),
+        gw
+    );
 
     // Pre-delete any stale /1 routes from a previous crashed session.
     // Errors here are expected (no stale route) and intentionally ignored.
@@ -357,7 +414,10 @@ pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<u32, Str
     // Roll back any installed route if the other fails so we never leave a
     // half-installed routing state.
     // route.exe reports errors on stdout (not stderr) — check both streams.
-    eprintln!("[TIMING][routes] +{}ms route.exe /1 pair install start", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms route.exe /1 pair install start",
+        t_rt.elapsed().as_millis()
+    );
     let half_routes: &[(&str, &str)] = &[("0.0.0.0", "128.0.0.0"), ("128.0.0.0", "128.0.0.0")];
     let mut installed_routes: Vec<(&str, &str)> = Vec::new();
     let ifidx_str = tun_ifindex.to_string();
@@ -417,9 +477,15 @@ pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<u32, Str
         }
     }
 
-    eprintln!("[TIMING][routes] +{}ms route.exe /1 pair install finish", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms route.exe /1 pair install finish",
+        t_rt.elapsed().as_millis()
+    );
     // Verify BOTH halves are present in the live routing table.
-    eprintln!("[TIMING][routes] +{}ms verify_split_routes start", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms verify_split_routes start",
+        t_rt.elapsed().as_millis()
+    );
     if !verify_split_routes_installed(tun_ifindex) {
         for &(net, mask) in &installed_routes {
             let _ = std::process::Command::new("route")
@@ -430,11 +496,17 @@ pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<u32, Str
              half of IPv4 space will leak. Refusing to mark VPN as connected."
             .to_string());
     }
-    eprintln!("[TIMING][routes] +{}ms verify_split_routes finish OK", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms verify_split_routes finish OK",
+        t_rt.elapsed().as_millis()
+    );
     eprintln!("[route] Both /1 split-tunnel routes installed and VERIFIED in route table");
 
     // IPv6 default routes through TUN (prevents IPv6 leak)
-    eprintln!("[TIMING][routes] +{}ms IPv6 tunnel routes start", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms IPv6 tunnel routes start",
+        t_rt.elapsed().as_millis()
+    );
     {
         for prefix in &["::/1", "8000::/1"] {
             let _ = std::process::Command::new("powershell")
@@ -456,9 +528,16 @@ pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<u32, Str
         }
     }
 
-    eprintln!("[TIMING][routes] +{}ms IPv6 tunnel routes finish", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms IPv6 tunnel routes finish",
+        t_rt.elapsed().as_millis()
+    );
     // Bypass routes for VPN nodes — go directly via real gateway
-    eprintln!("[TIMING][routes] +{}ms bypass routes start n={}", t_rt.elapsed().as_millis(), node_ips.len());
+    eprintln!(
+        "[TIMING][routes] +{}ms bypass routes start n={}",
+        t_rt.elapsed().as_millis(),
+        node_ips.len()
+    );
     for node_ip in node_ips {
         let _ = std::process::Command::new("route")
             .args(["delete", node_ip])
@@ -486,7 +565,10 @@ pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<u32, Str
         }
     }
 
-    eprintln!("[TIMING][routes] +{}ms add_full_tunnel_routes complete", t_rt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][routes] +{}ms add_full_tunnel_routes complete",
+        t_rt.elapsed().as_millis()
+    );
     Ok(tun_ifindex)
 }
 
@@ -554,13 +636,22 @@ pub fn destroy_tun(name: &str) {
     let t_dt = std::time::Instant::now();
     eprintln!("[TIMING][destroy_tun] +0ms start name={}", name);
     // Remove host route first
-    eprintln!("[TIMING][destroy_tun] +{}ms route delete 10.7.0.1", t_dt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][destroy_tun] +{}ms route delete 10.7.0.1",
+        t_dt.elapsed().as_millis()
+    );
     let _ = std::process::Command::new("route")
         .args(["delete", "10.7.0.1"])
         .output();
-    eprintln!("[TIMING][destroy_tun] +{}ms route delete finish", t_dt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][destroy_tun] +{}ms route delete finish",
+        t_dt.elapsed().as_millis()
+    );
     // Disable the adapter via netsh
-    eprintln!("[TIMING][destroy_tun] +{}ms netsh adapter disable start", t_dt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][destroy_tun] +{}ms netsh adapter disable start",
+        t_dt.elapsed().as_millis()
+    );
     let out = std::process::Command::new("netsh")
         .args(["interface", "set", "interface", name, "admin=disable"])
         .output();
@@ -568,7 +659,10 @@ pub fn destroy_tun(name: &str) {
         Ok(o) if o.status.success() => println!("[wintun] Adapter {} disabled", name),
         _ => {} // ignore — adapter may already be gone
     }
-    eprintln!("[TIMING][destroy_tun] +{}ms complete", t_dt.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][destroy_tun] +{}ms complete",
+        t_dt.elapsed().as_millis()
+    );
 }
 
 const ADAPTER_LIST_PATH: &str = r"C:\Windows\Temp\zp_adapters.txt";
@@ -579,7 +673,10 @@ pub fn enable_kill_switch(_iface: &str, _node_ips: &[&str]) {
     use std::os::windows::process::CommandExt;
 
     // Step 1: enumerate active non-VPN adapters by exact name.
-    eprintln!("[TIMING][ks] +{}ms PS adapter enum start", t_ks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][ks] +{}ms PS adapter enum start",
+        t_ks.elapsed().as_millis()
+    );
     let enum_ps = "Get-NetAdapter | \
         Where-Object { \
             $_.Status -eq 'Up' -and \
@@ -615,7 +712,11 @@ pub fn enable_kill_switch(_iface: &str, _node_ips: &[&str]) {
         .filter(|l| !l.is_empty())
         .collect();
 
-    eprintln!("[TIMING][ks] +{}ms PS adapter enum finish found={}", t_ks.elapsed().as_millis(), adapters.len());
+    eprintln!(
+        "[TIMING][ks] +{}ms PS adapter enum finish found={}",
+        t_ks.elapsed().as_millis(),
+        adapters.len()
+    );
     if adapters.is_empty() {
         eprintln!("[killswitch] no active physical adapters found — IPv6 not disabled");
         return;
@@ -631,7 +732,10 @@ pub fn enable_kill_switch(_iface: &str, _node_ips: &[&str]) {
     }
 
     // Step 3: disable IPv6 on each adapter individually.
-    eprintln!("[TIMING][ks] +{}ms PS Disable-NetAdapterBinding IPv6 start", t_ks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][ks] +{}ms PS Disable-NetAdapterBinding IPv6 start",
+        t_ks.elapsed().as_millis()
+    );
     for name in &adapters {
         let cmd = format!(
             "Disable-NetAdapterBinding -Name '{}' -ComponentID ms_tcpip6 \
@@ -669,7 +773,10 @@ pub fn disable_kill_switch(_iface: &str, _node_ips: &[&str]) {
     use std::os::windows::process::CommandExt;
 
     // Step 1: remove every ZP firewall rule any previous version may have set.
-    eprintln!("[TIMING][dks] +{}ms netsh firewall rule delete start", t_dks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dks] +{}ms netsh firewall rule delete start",
+        t_dks.elapsed().as_millis()
+    );
     for rule in &[
         "ZP-Block-All",
         "ZP-Allow-TUN",
@@ -692,9 +799,15 @@ pub fn disable_kill_switch(_iface: &str, _node_ips: &[&str]) {
             .output();
     }
 
-    eprintln!("[TIMING][dks] +{}ms netsh firewall rule delete finish", t_dks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dks] +{}ms netsh firewall rule delete finish",
+        t_dks.elapsed().as_millis()
+    );
     // Step 2: restore outbound policy.
-    eprintln!("[TIMING][dks] +{}ms netsh firewallpolicy restore start", t_dks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dks] +{}ms netsh firewallpolicy restore start",
+        t_dks.elapsed().as_millis()
+    );
     match std::process::Command::new("netsh")
         .args([
             "advfirewall",
@@ -713,9 +826,15 @@ pub fn disable_kill_switch(_iface: &str, _node_ips: &[&str]) {
         Err(e) => eprintln!("[killswitch] ERROR restoring firewall: {}", e),
     }
 
-    eprintln!("[TIMING][dks] +{}ms netsh firewallpolicy restore finish", t_dks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dks] +{}ms netsh firewallpolicy restore finish",
+        t_dks.elapsed().as_millis()
+    );
     // Step 3: re-enable IPv6 on the exact adapters that were disabled on connect.
-    eprintln!("[TIMING][dks] +{}ms PS Enable-NetAdapterBinding IPv6 start", t_dks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dks] +{}ms PS Enable-NetAdapterBinding IPv6 start",
+        t_dks.elapsed().as_millis()
+    );
     match std::fs::read_to_string(ADAPTER_LIST_PATH) {
         Ok(contents) => {
             let adapters: Vec<&str> = contents
@@ -798,7 +917,10 @@ pub fn disable_kill_switch(_iface: &str, _node_ips: &[&str]) {
         }
     }
 
-    eprintln!("[TIMING][dks] +{}ms disable_kill_switch complete", t_dks.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dks] +{}ms disable_kill_switch complete",
+        t_dks.elapsed().as_millis()
+    );
     eprintln!("[killswitch] disconnect cleanup complete");
 }
 
@@ -877,7 +999,10 @@ pub fn snapshot_and_redirect_physical_dns() -> Result<HashMap<String, Vec<String
     use std::os::windows::process::CommandExt;
 
     // Query DNS configuration for every IPv4-capable adapter
-    eprintln!("[TIMING][dns_snap] +{}ms PS Get-DnsClientServerAddress start", t_dns.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dns_snap] +{}ms PS Get-DnsClientServerAddress start",
+        t_dns.elapsed().as_millis()
+    );
     let ps = "Get-DnsClientServerAddress -AddressFamily IPv4 | \
         Where-Object { $_.ServerAddresses } | \
         Select-Object InterfaceAlias, ServerAddresses | \
@@ -889,7 +1014,10 @@ pub fn snapshot_and_redirect_physical_dns() -> Result<HashMap<String, Vec<String
         .output()
         .map_err(|e| format!("snapshot_dns: powershell failed: {}", e))?;
 
-    eprintln!("[TIMING][dns_snap] +{}ms PS Get-DnsClientServerAddress finish", t_dns.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dns_snap] +{}ms PS Get-DnsClientServerAddress finish",
+        t_dns.elapsed().as_millis()
+    );
     let text = String::from_utf8_lossy(&out.stdout);
     let text = text.trim();
     if text.is_empty() {
@@ -964,13 +1092,19 @@ pub fn snapshot_and_redirect_physical_dns() -> Result<HashMap<String, Vec<String
     }
 
     // Flush stale cached entries that were resolved before the strip
-    eprintln!("[TIMING][dns_snap] +{}ms ipconfig /flushdns start", t_dns.elapsed().as_millis());
+    eprintln!(
+        "[TIMING][dns_snap] +{}ms ipconfig /flushdns start",
+        t_dns.elapsed().as_millis()
+    );
     let _ = std::process::Command::new("ipconfig")
         .args(["/flushdns"])
         .creation_flags(0x08000000)
         .output();
-    eprintln!("[TIMING][dns_snap] +{}ms snapshot_and_redirect_physical_dns complete n={}",
-        t_dns.elapsed().as_millis(), snapshot.len());
+    eprintln!(
+        "[TIMING][dns_snap] +{}ms snapshot_and_redirect_physical_dns complete n={}",
+        t_dns.elapsed().as_millis(),
+        snapshot.len()
+    );
     eprintln!("[dns] DNS cache flushed after physical adapter DNS redirect");
 
     eprintln!(

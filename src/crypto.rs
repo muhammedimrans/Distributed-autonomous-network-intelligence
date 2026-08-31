@@ -165,7 +165,9 @@ pub fn ml_dsa65_generate_keypair() -> MlDsa65KeyPair {
 }
 
 /// Reconstruct an ML-DSA-65 signing key from its 32-byte seed.
-pub fn ml_dsa65_signing_key_from_seed(seed: &[u8; MLDSA65_SEED_LEN]) -> ml_dsa::SigningKey<ml_dsa::MlDsa65> {
+pub fn ml_dsa65_signing_key_from_seed(
+    seed: &[u8; MLDSA65_SEED_LEN],
+) -> ml_dsa::SigningKey<ml_dsa::MlDsa65> {
     ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(
         &ml_dsa::B32::try_from(seed.as_slice()).expect("32-byte seed"),
     )
@@ -181,7 +183,9 @@ pub fn ml_dsa65_sign(seed: &[u8; MLDSA65_SEED_LEN], message: &[u8]) -> Option<Ve
 
 /// Verify an ML-DSA-65 signature. Returns `false` on any length or crypto failure.
 pub fn ml_dsa65_verify(verifying_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, Verifier, VerifyingKey};
+    use ml_dsa::{
+        EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, Verifier, VerifyingKey,
+    };
 
     if verifying_key.len() != MLDSA65_PK_LEN || signature.len() != MLDSA65_SIG_LEN {
         return false;
@@ -267,7 +271,10 @@ impl<'de> serde::Deserialize<'de> for DualSignature {
             }
             (0..s.len())
                 .step_by(2)
-                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| format!("invalid hex byte at offset {i}: {e}")))
+                .map(|i| {
+                    u8::from_str_radix(&s[i..i + 2], 16)
+                        .map_err(|e| format!("invalid hex byte at offset {i}: {e}"))
+                })
                 .collect()
         }
         let s = String::deserialize(deserializer)?;
@@ -276,9 +283,9 @@ impl<'de> serde::Deserialize<'de> for DualSignature {
             .ok_or_else(|| serde::de::Error::custom("DualSignature: expected \"<hex>.<hex>\""))?;
         let ml_dsa65 = unhex(ml_hex).map_err(serde::de::Error::custom)?;
         let ed25519_vec = unhex(ed_hex).map_err(serde::de::Error::custom)?;
-        let ed25519: [u8; 64] = ed25519_vec
-            .try_into()
-            .map_err(|v: Vec<u8>| serde::de::Error::custom(format!("ed25519: expected 64 bytes, got {}", v.len())))?;
+        let ed25519: [u8; 64] = ed25519_vec.try_into().map_err(|v: Vec<u8>| {
+            serde::de::Error::custom(format!("ed25519: expected 64 bytes, got {}", v.len()))
+        })?;
         Ok(DualSignature { ml_dsa65, ed25519 })
     }
 }
@@ -721,7 +728,6 @@ impl Drop for RatchetState {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -884,11 +890,7 @@ mod tests {
 
         // One more — triggers ratchet
         assert!(r.advance(), "must ratchet at RATCHET_INTERVAL");
-        assert_ne!(
-            r.current_key(),
-            key_before,
-            "key must change after ratchet"
-        );
+        assert_ne!(r.current_key(), key_before, "key must change after ratchet");
         assert_eq!(r.epoch, 1);
     }
 

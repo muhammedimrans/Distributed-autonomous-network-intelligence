@@ -15,20 +15,24 @@
 use super::denomination::Denomination;
 use super::identity::{self, DualPublicKey};
 use super::version::ProtocolVersion;
+use crate::crypto::DualSignature;
 use blake2::{
     digest::{Update, VariableOutput},
     Blake2bVar,
 };
-use crate::crypto::DualSignature;
 
 /// The Guard's existing long-term relay identity — the same key material
 /// already used for relay descriptor signing. This module does not mint a
 /// new Guard-identity concept.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct GuardId(pub DualPublicKey);
 
 /// A client credential's issuance-bound signing identity.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct ClientCredentialId(pub DualPublicKey);
 
 /// Bilateral spend authorization: both the client and the bound Guard must

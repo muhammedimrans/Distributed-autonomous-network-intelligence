@@ -113,7 +113,10 @@ impl TransportSelector {
     }
 
     /// Instantiate transport instance by ID.
-    pub fn create_transport(id: TransportId, node_secret: Option<[u8; 32]>) -> Box<dyn ZeroTransport> {
+    pub fn create_transport(
+        id: TransportId,
+        node_secret: Option<[u8; 32]>,
+    ) -> Box<dyn ZeroTransport> {
         match id {
             TransportId::RawUdp => Box::new(RawUdpTransport::new()),
             TransportId::Obfs => Box::new(ObfsTransport::new(node_secret.unwrap_or([0u8; 32]))),
@@ -142,7 +145,8 @@ impl TransportSelector {
         sni: Option<&str>,
         node_secret: Option<[u8; 32]>,
     ) -> Result<(Box<dyn TransportConn>, TransportId), TransportError> {
-        self.connect_with_asn(node_id, target_addr, sni, node_secret, None, None).await
+        self.connect_with_asn(node_id, target_addr, sni, node_secret, None, None)
+            .await
     }
 
     /// Connect to a target node with optional ASN and active ZDIL parameters for learned transport ordering.
@@ -158,12 +162,10 @@ impl TransportSelector {
         // 1. Check persistent cache: if a transport worked recently, try it first
         if let Some(cached) = self.cache.nodes.get(node_id) {
             let transport = Self::create_transport(cached.last_working_transport, node_secret);
-            if let Ok(conn) = tokio::time::timeout(
-                self.probe_timeout,
-                transport.connect(target_addr, sni),
-            )
-            .await
-            .unwrap_or(Err(TransportError::Timeout))
+            if let Ok(conn) =
+                tokio::time::timeout(self.probe_timeout, transport.connect(target_addr, sni))
+                    .await
+                    .unwrap_or(Err(TransportError::Timeout))
             {
                 return Ok((conn, cached.last_working_transport));
             }
@@ -178,11 +180,8 @@ impl TransportSelector {
                 }
 
                 let transport = Self::create_transport(transport_id, node_secret);
-                match tokio::time::timeout(
-                    self.probe_timeout,
-                    transport.connect(target_addr, sni),
-                )
-                .await
+                match tokio::time::timeout(self.probe_timeout, transport.connect(target_addr, sni))
+                    .await
                 {
                     Ok(Ok(conn)) => {
                         // Update cache on success
@@ -269,7 +268,11 @@ mod tests {
 
         assert_eq!(loaded.nodes.len(), 1);
         assert_eq!(
-            loaded.nodes.get("node-alpha").unwrap().last_working_transport,
+            loaded
+                .nodes
+                .get("node-alpha")
+                .unwrap()
+                .last_working_transport,
             TransportId::Tls13
         );
     }

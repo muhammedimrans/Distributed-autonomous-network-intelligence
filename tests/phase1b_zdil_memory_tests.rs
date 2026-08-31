@@ -111,7 +111,9 @@ fn test_tier2_rollback_state_machine() {
         epoch: 100,
         timestamp_bucket: 100 * 3600,
         transport_rankings: vec![],
-        poisson_parameters: ConsensusPoissonParams { recommended_lambda_inv_ms: 45 },
+        poisson_parameters: ConsensusPoissonParams {
+            recommended_lambda_inv_ms: 45,
+        },
         merkle_root: Some("01".to_string()),
     };
     let s2 = MerkleKnowledgeState {
@@ -119,7 +121,9 @@ fn test_tier2_rollback_state_machine() {
         epoch: 101,
         timestamp_bucket: 101 * 3600,
         transport_rankings: vec![],
-        poisson_parameters: ConsensusPoissonParams { recommended_lambda_inv_ms: 70 },
+        poisson_parameters: ConsensusPoissonParams {
+            recommended_lambda_inv_ms: 70,
+        },
         merkle_root: Some("02".to_string()),
     };
 
@@ -145,13 +149,16 @@ fn test_tier2_crash_safe_atomic_recovery() {
 
     // Session 1: Commit delta and state
     {
-        let store = MultiTierMemoryStore::load_or_create("relay-node-gamma", db_path.clone(), 100, 30);
+        let store =
+            MultiTierMemoryStore::load_or_create("relay-node-gamma", db_path.clone(), 100, 30);
         let state = MerkleKnowledgeState {
             protocol_version: ZDIL_PROTOCOL_VERSION.to_string(),
             epoch: 200,
             timestamp_bucket: 200 * 3600,
             transport_rankings: vec![],
-            poisson_parameters: ConsensusPoissonParams { recommended_lambda_inv_ms: 50 },
+            poisson_parameters: ConsensusPoissonParams {
+                recommended_lambda_inv_ms: 50,
+            },
             merkle_root: Some("aa".to_string()),
         };
         store.commit_consensus_state(state).unwrap();
@@ -181,7 +188,9 @@ fn test_tier2_crash_safe_atomic_recovery() {
     let reloaded = MultiTierMemoryStore::load_or_create("relay-node-gamma", db_path, 100, 30);
     assert_eq!(reloaded.active_knowledge_state().epoch, 200);
 
-    let delta = reloaded.get_local_delta(200).expect("Local delta must exist");
+    let delta = reloaded
+        .get_local_delta(200)
+        .expect("Local delta must exist");
     assert_eq!(delta.epoch, 200);
     assert_eq!(delta.transport_observations.len(), 1);
 }
@@ -196,7 +205,10 @@ fn test_tier2_corrupt_file_graceful_recovery_and_tier3_fallback() {
     let store = MultiTierMemoryStore::load_or_create("node-fallback", db_path, 100, 30);
     let state = store.active_knowledge_state();
     assert_eq!(state.epoch, 0);
-    assert_eq!(state.poisson_parameters.recommended_lambda_inv_ms, TIER3_DEFAULT_POISSON_LAMBDA_INV_MS);
+    assert_eq!(
+        state.poisson_parameters.recommended_lambda_inv_ms,
+        TIER3_DEFAULT_POISSON_LAMBDA_INV_MS
+    );
 }
 
 #[test]

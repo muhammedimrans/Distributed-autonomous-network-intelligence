@@ -49,11 +49,19 @@ fn test_valid_learned_transport_ranking() {
     let rankings = vec![
         AsnTransportRanking {
             asn: 13335,
-            ranking: vec![ZdilTransportId::Tls13, ZdilTransportId::Quic, ZdilTransportId::RawUdp],
+            ranking: vec![
+                ZdilTransportId::Tls13,
+                ZdilTransportId::Quic,
+                ZdilTransportId::RawUdp,
+            ],
         },
         AsnTransportRanking {
             asn: 15169,
-            ranking: vec![ZdilTransportId::Quic, ZdilTransportId::RawUdp, ZdilTransportId::Tls13],
+            ranking: vec![
+                ZdilTransportId::Quic,
+                ZdilTransportId::RawUdp,
+                ZdilTransportId::Tls13,
+            ],
         },
     ];
     let state = make_test_knowledge_state(100, rankings, 42);
@@ -235,7 +243,8 @@ fn test_missing_knowledge_fallback() {
 fn test_corrupted_knowledge_state_fallback() {
     let mut state = make_test_knowledge_state(105, vec![], 40);
     // Tamper with Merkle root to simulate corruption
-    state.merkle_root = Some("0000000000000000000000000000000000000000000000000000000000000000".to_string());
+    state.merkle_root =
+        Some("0000000000000000000000000000000000000000000000000000000000000000".to_string());
 
     // Strict extraction fails
     let err = ActiveZdilParameters::from_knowledge_state_strict(&state, None)
@@ -416,7 +425,11 @@ fn test_transport_ranking_sanitization_deterministic() {
 fn test_runtime_consumption_transport_selector_and_poisson() {
     let rankings = vec![AsnTransportRanking {
         asn: 7018, // AT&T
-        ranking: vec![ZdilTransportId::Quic, ZdilTransportId::Tls13, ZdilTransportId::RawUdp],
+        ranking: vec![
+            ZdilTransportId::Quic,
+            ZdilTransportId::Tls13,
+            ZdilTransportId::RawUdp,
+        ],
     }];
     let state = make_test_knowledge_state(200, rankings, 50);
     let params = ActiveZdilParameters::from_knowledge_state_safe(&state);
@@ -539,9 +552,24 @@ fn test_independent_parameter_application_vector() {
 
     // 5. Output matches independent calculation exactly
     assert_eq!(runtime_params.epoch(), 777);
-    assert_eq!(runtime_params.merkle_root(), Some(expected_root_hex.as_str()));
-    assert_eq!(runtime_params.poisson_mean_delay_ms(), expected_bounded_poisson_ms);
-    assert_eq!(runtime_params.get_transport_order_for_asn(13335), expected_order_13335);
-    assert_eq!(runtime_params.get_transport_order_for_asn(15169), expected_order_15169);
-    assert_eq!(runtime_params.get_transport_order_for_asn(99999), expected_order_default);
+    assert_eq!(
+        runtime_params.merkle_root(),
+        Some(expected_root_hex.as_str())
+    );
+    assert_eq!(
+        runtime_params.poisson_mean_delay_ms(),
+        expected_bounded_poisson_ms
+    );
+    assert_eq!(
+        runtime_params.get_transport_order_for_asn(13335),
+        expected_order_13335
+    );
+    assert_eq!(
+        runtime_params.get_transport_order_for_asn(15169),
+        expected_order_15169
+    );
+    assert_eq!(
+        runtime_params.get_transport_order_for_asn(99999),
+        expected_order_default
+    );
 }

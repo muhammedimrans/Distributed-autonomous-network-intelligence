@@ -46,10 +46,24 @@ fn test_consensus_document_is_dual_signed_k3() {
     let f1 = write_temp_descriptor(NodeRole::Guard, "203.0.113.30:9001");
     let doc = build_signed_document(&[f1.path().to_path_buf()]).expect("build_signed_document");
 
-    let ml_dsa_sigs = doc.signatures.iter().filter(|s| s.alg == ALG_ML_DSA65).count();
-    let ed25519_sigs = doc.signatures.iter().filter(|s| s.alg == ALG_ED25519).count();
-    assert_eq!(ml_dsa_sigs, 3, "must carry exactly k=3 ML-DSA-65 signatures");
-    assert_eq!(ed25519_sigs, 3, "must carry exactly k=3 Ed25519 signatures (dual-sign, not single)");
+    let ml_dsa_sigs = doc
+        .signatures
+        .iter()
+        .filter(|s| s.alg == ALG_ML_DSA65)
+        .count();
+    let ed25519_sigs = doc
+        .signatures
+        .iter()
+        .filter(|s| s.alg == ALG_ED25519)
+        .count();
+    assert_eq!(
+        ml_dsa_sigs, 3,
+        "must carry exactly k=3 ML-DSA-65 signatures"
+    );
+    assert_eq!(
+        ed25519_sigs, 3,
+        "must carry exactly k=3 Ed25519 signatures (dual-sign, not single)"
+    );
     let key_ids: std::collections::BTreeSet<&str> =
         doc.signatures.iter().map(|s| s.key_id.as_str()).collect();
     assert_eq!(key_ids, ["da-01", "da-02", "da-03"].into_iter().collect());
@@ -154,7 +168,10 @@ fn consensus_hash_is_deterministic() {
 
     let hash_a = hash_of(&doc);
     let hash_b = hash_of(&doc);
-    assert_eq!(hash_a, hash_b, "hashing the same document twice must be deterministic");
+    assert_eq!(
+        hash_a, hash_b,
+        "hashing the same document twice must be deterministic"
+    );
 }
 
 // ── Item 6: live_consensus_tip becomes populated ────────────────────────────

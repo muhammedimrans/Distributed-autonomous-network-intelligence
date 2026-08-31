@@ -163,7 +163,10 @@ async fn cryptographic_verification_failure_classifies_as_verified() {
             &relay_consensus_hash,
         )
         .unwrap();
-        relay_sock.send_to(&resp_cell.serialize(), from).await.unwrap();
+        relay_sock
+            .send_to(&resp_cell.serialize(), from)
+            .await
+            .unwrap();
     });
 
     let result = zero_protocol::handshake_runtime::client_handshake_v3(
@@ -199,10 +202,21 @@ fn transient_class_applies_exactly_the_timeout_delta_and_counter() {
 
     store.record_handshake_err(node, HandshakeFailureClass::Transient);
 
-    let entry = store.entry(node).expect("entry must exist after first event");
-    assert_eq!(entry.score, (SCORE_INITIAL + DELTA_TIMEOUT).clamp(0.0, 100.0));
-    assert_eq!(entry.timeouts, 1, "Transient must increment the same counter record_timeout uses");
-    assert_eq!(entry.failures, 0, "Transient must NOT increment the circuit-failure counter");
+    let entry = store
+        .entry(node)
+        .expect("entry must exist after first event");
+    assert_eq!(
+        entry.score,
+        (SCORE_INITIAL + DELTA_TIMEOUT).clamp(0.0, 100.0)
+    );
+    assert_eq!(
+        entry.timeouts, 1,
+        "Transient must increment the same counter record_timeout uses"
+    );
+    assert_eq!(
+        entry.failures, 0,
+        "Transient must NOT increment the circuit-failure counter"
+    );
 }
 
 #[test]
@@ -212,10 +226,21 @@ fn verified_class_applies_exactly_the_circuit_failure_delta_and_counter() {
 
     store.record_handshake_err(node, HandshakeFailureClass::Verified);
 
-    let entry = store.entry(node).expect("entry must exist after first event");
-    assert_eq!(entry.score, (SCORE_INITIAL + DELTA_CIRCUIT_FAIL).clamp(0.0, 100.0));
-    assert_eq!(entry.failures, 1, "Verified must increment the same counter record_circuit_failure uses");
-    assert_eq!(entry.timeouts, 0, "Verified must NOT increment the timeout counter");
+    let entry = store
+        .entry(node)
+        .expect("entry must exist after first event");
+    assert_eq!(
+        entry.score,
+        (SCORE_INITIAL + DELTA_CIRCUIT_FAIL).clamp(0.0, 100.0)
+    );
+    assert_eq!(
+        entry.failures, 1,
+        "Verified must increment the same counter record_circuit_failure uses"
+    );
+    assert_eq!(
+        entry.timeouts, 0,
+        "Verified must NOT increment the timeout counter"
+    );
 }
 
 // ── Item 6: single transient failure alone must NOT blacklist — this is ───
@@ -232,7 +257,10 @@ fn single_transient_failure_does_not_blacklist() {
         !store.is_blacklisted(node),
         "one induced timeout/transport failure must not alone be sufficient to blacklist a relay"
     );
-    assert!(store.score(node) > SCORE_BLACKLIST, "score must remain above the blacklist threshold");
+    assert!(
+        store.score(node) > SCORE_BLACKLIST,
+        "score must remain above the blacklist threshold"
+    );
 }
 
 // ── Item 7: repeated failures — Verified blacklists strictly faster than ──
@@ -249,14 +277,20 @@ fn repeated_verified_failures_blacklist_faster_than_repeated_transient_failures(
     while !transient_store.is_blacklisted(node) {
         transient_store.record_handshake_err(node, HandshakeFailureClass::Transient);
         transient_calls += 1;
-        assert!(transient_calls <= 20, "must blacklist within a bounded number of calls");
+        assert!(
+            transient_calls <= 20,
+            "must blacklist within a bounded number of calls"
+        );
     }
 
     let mut verified_calls = 0u32;
     while !verified_store.is_blacklisted(node) {
         verified_store.record_handshake_err(node, HandshakeFailureClass::Verified);
         verified_calls += 1;
-        assert!(verified_calls <= 20, "must blacklist within a bounded number of calls");
+        assert!(
+            verified_calls <= 20,
+            "must blacklist within a bounded number of calls"
+        );
     }
 
     assert!(
@@ -322,7 +356,9 @@ async fn concurrent_record_handshake_err_calls_lose_no_updates() {
 fn daemon_call_sites_pass_only_the_pre_existing_hop_identifier_and_a_class_tag() {
     let daemon_src = read_src("daemon.rs");
 
-    let call_count = daemon_src.matches("rep.record_handshake_err(&hop_addr_str, e.class)").count();
+    let call_count = daemon_src
+        .matches("rep.record_handshake_err(&hop_addr_str, e.class)")
+        .count();
     assert_eq!(
         call_count, 2,
         "both V3 handshake failure call sites must pass exactly `&hop_addr_str, e.class` — \
@@ -362,7 +398,8 @@ fn record_handshake_err_adds_no_new_log_line() {
          diagnostic logs are already covered by tests/sec_downgrade_02_privacy_log_tests.rs"
     );
     assert!(
-        body.contains("record_timeout(node_id)") && body.contains("record_circuit_failure(node_id)"),
+        body.contains("record_timeout(node_id)")
+            && body.contains("record_circuit_failure(node_id)"),
         "record_handshake_err must delegate to the two existing, already-audited sibling events"
     );
 }

@@ -123,12 +123,15 @@ impl<T: Zeroize + Clone> EphemeralRingBuffer<T> {
                 old.data.zeroize();
             }
             lock[tail] = Some(entry);
-            self.tail.store((tail + 1) % self.capacity, Ordering::Relaxed);
-            self.head.store((head + 1) % self.capacity, Ordering::Relaxed);
+            self.tail
+                .store((tail + 1) % self.capacity, Ordering::Relaxed);
+            self.head
+                .store((head + 1) % self.capacity, Ordering::Relaxed);
             self.total_evicted_capacity.fetch_add(1, Ordering::Relaxed);
         } else {
             lock[head] = Some(entry);
-            self.head.store((head + 1) % self.capacity, Ordering::Relaxed);
+            self.head
+                .store((head + 1) % self.capacity, Ordering::Relaxed);
             self.count.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -267,13 +270,21 @@ mod tests {
         let ring = EphemeralRingBuffer::<TestTelemetry>::new(3, 30);
         assert_eq!(ring.capacity(), 3);
 
-        ring.push(TestTelemetry { value: vec![1, 1, 1] });
-        ring.push(TestTelemetry { value: vec![2, 2, 2] });
-        ring.push(TestTelemetry { value: vec![3, 3, 3] });
+        ring.push(TestTelemetry {
+            value: vec![1, 1, 1],
+        });
+        ring.push(TestTelemetry {
+            value: vec![2, 2, 2],
+        });
+        ring.push(TestTelemetry {
+            value: vec![3, 3, 3],
+        });
         assert_eq!(ring.len(), 3);
 
         // 4th push overwrites oldest (1)
-        ring.push(TestTelemetry { value: vec![4, 4, 4] });
+        ring.push(TestTelemetry {
+            value: vec![4, 4, 4],
+        });
         assert_eq!(ring.len(), 3);
 
         let items = ring.drain_valid();
@@ -291,7 +302,9 @@ mod tests {
         let ring = EphemeralRingBuffer::<TestTelemetry>::new(10, 5);
         assert_eq!(ring.ttl(), Duration::from_secs(5));
 
-        ring.push(TestTelemetry { value: vec![10, 20] });
+        ring.push(TestTelemetry {
+            value: vec![10, 20],
+        });
         assert_eq!(ring.len(), 1);
 
         // Clamping check

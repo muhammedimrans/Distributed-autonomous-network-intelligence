@@ -2,11 +2,11 @@
 //!
 //! Governed strictly by ADR-0020, ADR-0021, ADR-0022, and ADR-0026.
 
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use rand::rngs::StdRng;
-use rand::SeedableRng;
 use zero_protocol::zdil::memory::MultiTierMemoryStore;
 use zero_protocol::zdil::privacy_filter::*;
 use zero_protocol::zdil::types::*;
@@ -46,7 +46,12 @@ fn test_forbidden_field_rejection_and_zeroization() {
     assert_eq!(metrics.stripped_stream_ids.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.stripped_sni_domains.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.stripped_payloads.load(Ordering::Relaxed), 1);
-    assert_eq!(metrics.total_raw_observations_ingested.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        metrics
+            .total_raw_observations_ingested
+            .load(Ordering::Relaxed),
+        1
+    );
 
     // Verify zeroization on dropped structs
     secret_payload.zeroize();
@@ -146,7 +151,10 @@ fn test_k_anonymity_50_sample_threshold_enforcement() {
 
     // Audit metric check
     assert_eq!(
-        pipeline.metrics().below_k_anonymity_dropped.load(Ordering::Relaxed),
+        pipeline
+            .metrics()
+            .below_k_anonymity_dropped
+            .load(Ordering::Relaxed),
         1
     );
 }
@@ -157,12 +165,7 @@ fn test_differential_privacy_noise_and_bounds() {
 
     // Verify statistical properties of 50,000 perturbed rates
     for _ in 0..50_000 {
-        let rate = DifferentialPrivacyEngine::perturb_success_rate(
-            &mut rng,
-            75,
-            25,
-            ZDIL_DP_SCALE,
-        );
+        let rate = DifferentialPrivacyEngine::perturb_success_rate(&mut rng, 75, 25, ZDIL_DP_SCALE);
         assert!(
             (0.0..=1.0).contains(&rate),
             "Perturbed success rate {rate} must be clamped to [0.0, 1.0]"

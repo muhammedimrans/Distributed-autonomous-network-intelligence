@@ -132,7 +132,9 @@ impl DevAdminDaIdentity {
         };
         let ed25519_pk = {
             use ed25519_dalek::SigningKey;
-            SigningKey::from_bytes(&ed25519_seed).verifying_key().to_bytes()
+            SigningKey::from_bytes(&ed25519_seed)
+                .verifying_key()
+                .to_bytes()
         };
         Self {
             key_id,
@@ -154,13 +156,17 @@ pub enum SubmissionRejection {
     InvalidSignature,
     /// `published` was not strictly newer than the last accepted
     /// descriptor for this fingerprint (relay-replay rule).
-    NotFresher { fingerprint: String },
+    NotFresher {
+        fingerprint: String,
+    },
     /// Per-fingerprint DEV_TEST_ONLY cooldown not yet elapsed. Distinct
     /// from `NotFresher`: a resubmission can be simultaneously "not
     /// fresher" (useless) AND arriving too fast (costly to process) —
     /// rate-limiting exists to bound the SECOND concern even once the
     /// FIRST already makes the resubmission pointless to the submitter.
-    RateLimited { fingerprint: String },
+    RateLimited {
+        fingerprint: String,
+    },
     /// DEV_TEST_ONLY global intake ceiling reached this window —
     /// resource-abuse protection independent of any single fingerprint.
     GlobalRateLimited,
@@ -288,7 +294,9 @@ impl DevAdminDaState {
         measured_mbps: u64,
         duration_ms: u64,
     ) -> Result<u64, crate::dirauth::dev_measure::MeasurementError> {
-        use crate::dirauth::dev_measure::{validate_measurement, MeasurementError, MeasurementRecord};
+        use crate::dirauth::dev_measure::{
+            validate_measurement, MeasurementError, MeasurementRecord,
+        };
 
         if !self.accepted.contains_key(fingerprint) {
             return Err(MeasurementError::WrongRelay {
@@ -323,11 +331,17 @@ impl DevAdminDaState {
         Ok(measured_mbps)
     }
 
-    pub fn measurement_for(&self, fingerprint: &str) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
+    pub fn measurement_for(
+        &self,
+        fingerprint: &str,
+    ) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
         self.measurements.get(fingerprint)
     }
 
-    pub fn measurements_for_period(&self, period: u64) -> Vec<crate::dirauth::dev_measure::MeasurementRecord> {
+    pub fn measurements_for_period(
+        &self,
+        period: u64,
+    ) -> Vec<crate::dirauth::dev_measure::MeasurementRecord> {
         self.measurements
             .values()
             .filter(|m| m.period == period)
@@ -453,7 +467,10 @@ const ADMIN_DURABLE_STATE_FILENAME: &str = "admin_durable_state.json";
 /// crash mid-write can never leave a half-written, corrupt state file —
 /// the previous good file, if any, is left untouched until the rename
 /// succeeds). DEV_TEST_ONLY plain JSON, not a production storage engine.
-pub fn save_admin_durable_state(state_dir: &std::path::Path, durable: &DevAdminDaDurableState) -> std::io::Result<()> {
+pub fn save_admin_durable_state(
+    state_dir: &std::path::Path,
+    durable: &DevAdminDaDurableState,
+) -> std::io::Result<()> {
     let _ = std::fs::create_dir_all(state_dir);
     let final_path = state_dir.join(ADMIN_DURABLE_STATE_FILENAME);
     let tmp_path = state_dir.join(format!("{ADMIN_DURABLE_STATE_FILENAME}.tmp"));
@@ -560,7 +577,10 @@ mod tests {
             &desc_t1,
             t0 + DEV_TEST_ONLY_PER_FINGERPRINT_MIN_INTERVAL_SECS + 1,
         );
-        assert!(matches!(result, Err(SubmissionRejection::NotFresher { .. })));
+        assert!(matches!(
+            result,
+            Err(SubmissionRejection::NotFresher { .. })
+        ));
     }
 
     /// Item 3 — duplicate descriptor rejection (byte-identical resubmission).
@@ -573,7 +593,10 @@ mod tests {
         // Same bytes, later attempt time (past rate-limit window) — still
         // not fresher (published unchanged) — must be rejected.
         let result = admin.submit_descriptor(&desc, now() + 100);
-        assert!(matches!(result, Err(SubmissionRejection::NotFresher { .. })));
+        assert!(matches!(
+            result,
+            Err(SubmissionRejection::NotFresher { .. })
+        ));
     }
 
     /// Item 4 — dev rate limit (per-fingerprint).
@@ -586,7 +609,10 @@ mod tests {
         assert!(admin.submit_descriptor(&desc, t0).is_ok());
         // Immediate resubmission, well inside the cooldown window.
         let result = admin.submit_descriptor(&desc, t0 + 1);
-        assert!(matches!(result, Err(SubmissionRejection::RateLimited { .. })));
+        assert!(matches!(
+            result,
+            Err(SubmissionRejection::RateLimited { .. })
+        ));
     }
 
     /// Item 4b — dev rate limit (global).
@@ -718,7 +744,9 @@ mod tests {
         let desc = build_self_descriptor(&identity).expect("build");
         let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         admin.submit_descriptor(&desc, now()).unwrap();
-        let addr = admin.probe_target_for(&desc.fingerprint).expect("target derived");
+        let addr = admin
+            .probe_target_for(&desc.fingerprint)
+            .expect("target derived");
         assert_eq!(addr.to_string(), "203.0.113.50:9001");
         assert!(admin.probe_target_for("b2:unknown").is_none());
     }
@@ -750,7 +778,13 @@ mod tests {
             vote_after.relays[0].bandwidth.measured_mbps, 123,
             "the Admin DA's own measurement must replace the relay's self-claim"
         );
-        assert_eq!(admin.measurement_for(&desc.fingerprint).unwrap().measured_mbps, 123);
+        assert_eq!(
+            admin
+                .measurement_for(&desc.fingerprint)
+                .unwrap()
+                .measured_mbps,
+            123
+        );
     }
 
     /// `record_measurement` for an unknown fingerprint is rejected and
@@ -771,7 +805,9 @@ mod tests {
         let desc = build_self_descriptor(&identity).expect("build");
         let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         admin.submit_descriptor(&desc, now()).unwrap();
-        admin.record_measurement(&desc.fingerprint, 500, now(), 100, 10).unwrap();
+        admin
+            .record_measurement(&desc.fingerprint, 500, now(), 100, 10)
+            .unwrap();
         assert_eq!(admin.measurements_for_period(500).len(), 1);
         assert_eq!(admin.measurements_for_period(501).len(), 0);
     }

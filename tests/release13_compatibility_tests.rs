@@ -4,10 +4,7 @@ use std::sync::Arc;
 /// Exercises: HsHopSpec.pq_routing default, HsSphinxCircuit.pq default,
 /// use_pq_routing() logic, V1/V2 version detection, PqCircuitData struct,
 /// downgrade detection, and mixed-network fallback semantics.
-use zero_protocol::{
-    hs_circuit::{HsHopSpec, HsSphinxCircuit, PqCircuitData, HS_CIRCUIT_ID_FLAG},
-
-};
+use zero_protocol::hs_circuit::{HsHopSpec, HsSphinxCircuit, PqCircuitData, HS_CIRCUIT_ID_FLAG};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

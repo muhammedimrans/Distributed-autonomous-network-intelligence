@@ -42,21 +42,34 @@ fn test_min_hold_time_rate_ladder_transitions() {
     let mut shaper = LinkShaper::new(RateLadderStep::Step1_200, t0);
 
     // Transition after 10s -> FAIL
-    assert!(shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(10)).is_err());
+    assert!(shaper
+        .try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(10))
+        .is_err());
     assert_eq!(shaper.current_step(), RateLadderStep::Step1_200);
 
     // Transition after 59s -> FAIL
-    assert!(shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(59)).is_err());
+    assert!(shaper
+        .try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(59))
+        .is_err());
 
     // Transition at exactly 60s -> SUCCESS
-    assert!(shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(MIN_RATE_STEP_HOLD_SECS)).is_ok());
+    assert!(shaper
+        .try_step_transition(
+            RateLadderStep::Step2_800,
+            t0 + Duration::from_secs(MIN_RATE_STEP_HOLD_SECS)
+        )
+        .is_ok());
     assert_eq!(shaper.current_step(), RateLadderStep::Step2_800);
 
     // Immediate subsequent transition at t0 + 65s (only 5s after previous transition) -> FAIL
-    assert!(shaper.try_step_transition(RateLadderStep::Step3_3200, t0 + Duration::from_secs(65)).is_err());
+    assert!(shaper
+        .try_step_transition(RateLadderStep::Step3_3200, t0 + Duration::from_secs(65))
+        .is_err());
 
     // Transition at t0 + 125s (65s after previous transition) -> SUCCESS
-    assert!(shaper.try_step_transition(RateLadderStep::Step3_3200, t0 + Duration::from_secs(125)).is_ok());
+    assert!(shaper
+        .try_step_transition(RateLadderStep::Step3_3200, t0 + Duration::from_secs(125))
+        .is_ok());
     assert_eq!(shaper.current_step(), RateLadderStep::Step3_3200);
 }
 
@@ -89,7 +102,7 @@ fn test_loop_scheduler_timing_and_bounds() {
     // Deterministically trigger a loop event
     scheduler.schedule_next_deterministic(t0, 0.5); // -ln(0.5) * 15000ms = ~10.397s
     let expected_offset = Duration::from_secs_f64(10.397);
-    
+
     assert!(!scheduler.check_and_trigger(t0 + Duration::from_secs(5)));
     assert!(scheduler.check_and_trigger(t0 + expected_offset + Duration::from_millis(100)));
 }
@@ -173,7 +186,10 @@ fn test_json_vectors_load_and_validate_phase6() {
     let parsed: serde_json::Value = serde_json::from_slice(json_bytes)
         .expect("Failed to parse phase6_traffic_shaping_vectors.json");
 
-    assert_eq!(parsed["title"], "Phase 6 Traffic Shaping & Rate Ladder Test Vectors");
+    assert_eq!(
+        parsed["title"],
+        "Phase 6 Traffic Shaping & Rate Ladder Test Vectors"
+    );
     assert_eq!(parsed["version"], "3.0.0");
     let test_cases = parsed["test_cases"].as_array().expect("test_cases array");
     assert!(!test_cases.is_empty());

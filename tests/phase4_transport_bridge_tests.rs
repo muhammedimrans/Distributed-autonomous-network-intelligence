@@ -23,7 +23,7 @@ use zero_protocol::transport::{
     derive_obfs_mask_key, ObfsTransport, RawUdpTransport, TransportConn, TransportError,
     TransportId, ZeroTransport, OBFS_MAX_PADDING, OBFS_NONCE_LEN,
 };
-use zero_protocol::transport_selector::{FALLBACK_ORDER, TransportCache, TransportSelector};
+use zero_protocol::transport_selector::{TransportCache, TransportSelector, FALLBACK_ORDER};
 use zero_protocol::wire_cell::CELL_TOTAL_LEN;
 
 #[test]
@@ -41,7 +41,8 @@ fn test_vector_raw_udp_conformance() {
 
 #[test]
 fn test_vector_obfs_conformance() {
-    let node_secret = hex::decode("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
+    let node_secret =
+        hex::decode("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
     let mut secret_arr = [0u8; 32];
     secret_arr.copy_from_slice(&node_secret);
 
@@ -121,24 +122,26 @@ fn test_bridge_descriptor_dual_auth_and_tamper_detection() {
         valid_until: 1800000000,
     };
 
-    let signed_desc = BridgeDescriptor::sign_content(
-        content,
-        "auth-01-berlin".to_string(),
-        &ml_kp.seed,
-        &ed_sk,
-    )
-    .expect("bridge signing failed");
+    let signed_desc =
+        BridgeDescriptor::sign_content(content, "auth-01-berlin".to_string(), &ml_kp.seed, &ed_sk)
+            .expect("bridge signing failed");
 
     // Valid verification
-    assert!(signed_desc.verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000).is_ok());
+    assert!(signed_desc
+        .verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000)
+        .is_ok());
 
     // Expired verification
-    assert!(signed_desc.verify_signature(&ml_kp.verifying_key, &ed_pk, 1900000000).is_err());
+    assert!(signed_desc
+        .verify_signature(&ml_kp.verifying_key, &ed_pk, 1900000000)
+        .is_err());
 
     // Tampered doc_type rejected
     let mut tampered = signed_desc.clone();
     tampered.content.doc_type = "tampered-doc".to_string();
-    assert!(tampered.verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000).is_err());
+    assert!(tampered
+        .verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000)
+        .is_err());
 }
 
 #[test]
@@ -152,7 +155,10 @@ fn test_bridge_partition_slicing() {
 
     assert!(idx1 < 8);
     assert!(idx2 < 8);
-    assert_eq!(idx1, BridgePartition::user_slice_index(token_1, pool_secret, 8));
+    assert_eq!(
+        idx1,
+        BridgePartition::user_slice_index(token_1, pool_secret, 8)
+    );
 }
 
 #[test]
@@ -184,7 +190,9 @@ fn test_load_and_validate_spec_vector_json() {
 #[test]
 fn test_active_probe_decoy_response_format() {
     assert!(ACTIVE_PROBE_DECOY_RESPONSE.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(ACTIVE_PROBE_DECOY_RESPONSE.windows(25).any(|w| w == b"Welcome to our CDN Edge N"));
+    assert!(ACTIVE_PROBE_DECOY_RESPONSE
+        .windows(25)
+        .any(|w| w == b"Welcome to our CDN Edge N"));
 }
 
 #[test]

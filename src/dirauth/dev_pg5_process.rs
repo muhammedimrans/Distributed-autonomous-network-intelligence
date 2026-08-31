@@ -76,6 +76,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::crypto::MLDSA65_SEED_LEN;
 use crate::descriptor::RelayDescriptor;
 use crate::dirauth::consensus::{aggregate, AggregateContext, ConsensusDocument};
 use crate::dirauth::dev_admin_da::{dev_admin_da_seeds, DevAdminDaIdentity, DevAdminDaState};
@@ -83,7 +84,9 @@ use crate::dirauth::dev_measure::{
     probe_capacity_dev_test_only, validate_measurement, MeasurementRecord,
     DEV_TEST_ONLY_PROBE_PAYLOAD_BYTES, DEV_TEST_ONLY_PROBE_TIMEOUT_SECS,
 };
-use crate::dirauth::dev_pg5_config::{derive_threshold, AuthorityPoolConfig, AuthorityPoolConfigError};
+use crate::dirauth::dev_pg5_config::{
+    derive_threshold, AuthorityPoolConfig, AuthorityPoolConfigError,
+};
 use crate::dirauth::dev_pg5_service::{start_publication_server, AdminDaSubmissionServer};
 use crate::dirauth::dev_trust_anchor::{
     dev_trust_anchor_seeds, sign, validate_candidate, DevTrustAnchorIdentity, RawCandidate,
@@ -91,7 +94,6 @@ use crate::dirauth::dev_trust_anchor::{
 };
 use crate::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet};
 use crate::dirauth::vote::ConsensusVote;
-use crate::crypto::MLDSA65_SEED_LEN;
 
 // ---------------------------------------------------------------------------
 // Errors — fail closed, never silently fall back to dev_fixture(i)
@@ -102,22 +104,53 @@ use crate::crypto::MLDSA65_SEED_LEN;
 /// silent substitution of fixture-derived identity/roster/threshold.
 #[derive(Debug)]
 pub enum ProcessError {
-    ConfigMissing { path: PathBuf },
-    ConfigParse { path: PathBuf, detail: String },
-    KeyMissing { path: PathBuf },
-    KeyParse { path: PathBuf, detail: String },
+    ConfigMissing {
+        path: PathBuf,
+    },
+    ConfigParse {
+        path: PathBuf,
+        detail: String,
+    },
+    KeyMissing {
+        path: PathBuf,
+    },
+    KeyParse {
+        path: PathBuf,
+        detail: String,
+    },
     /// The loaded key file's `role` tag does not match what this process
     /// expected — the concrete enforcement of "Trust Anchor MUST NOT
     /// contain Admin DA private keys" (and vice versa).
-    WrongKeyRole { path: PathBuf, expected: String, found: String },
-    InvalidRoster { detail: String },
-    InvalidThreshold { detail: String },
-    PortBind { detail: String },
-    Network { detail: String },
-    InsufficientAdminVotes { got: usize, need: usize },
-    AggregateFailed { detail: String },
-    ValidationFailed { detail: String },
-    SigningError { detail: String },
+    WrongKeyRole {
+        path: PathBuf,
+        expected: String,
+        found: String,
+    },
+    InvalidRoster {
+        detail: String,
+    },
+    InvalidThreshold {
+        detail: String,
+    },
+    PortBind {
+        detail: String,
+    },
+    Network {
+        detail: String,
+    },
+    InsufficientAdminVotes {
+        got: usize,
+        need: usize,
+    },
+    AggregateFailed {
+        detail: String,
+    },
+    ValidationFailed {
+        detail: String,
+    },
+    SigningError {
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for ProcessError {
@@ -131,7 +164,11 @@ impl std::fmt::Display for ProcessError {
             Self::KeyParse { path, detail } => {
                 write!(f, "key file parse error in {}: {detail}", path.display())
             }
-            Self::WrongKeyRole { path, expected, found } => write!(
+            Self::WrongKeyRole {
+                path,
+                expected,
+                found,
+            } => write!(
                 f,
                 "key file {} is tagged role={found:?}, expected role={expected:?} — \
                  refusing to start (Admin DA and Trust Anchor keys must never mix)",
@@ -145,7 +182,9 @@ impl std::fmt::Display for ProcessError {
                 write!(f, "insufficient admin votes: got {got}, need {need}")
             }
             Self::AggregateFailed { detail } => write!(f, "aggregate() failed: {detail}"),
-            Self::ValidationFailed { detail } => write!(f, "trust-anchor validation failed: {detail}"),
+            Self::ValidationFailed { detail } => {
+                write!(f, "trust-anchor validation failed: {detail}")
+            }
             Self::SigningError { detail } => write!(f, "signing failed: {detail}"),
         }
     }
@@ -190,7 +229,9 @@ impl DevKeyMaterial {
             (ROLE_ADMIN_DA, None) | (ROLE_TRUST_ANCHOR, None) => random_seed_pair(),
             (other, _) => {
                 return Err(ProcessError::InvalidRoster {
-                    detail: format!("unknown role '{other}', expected '{ROLE_ADMIN_DA}' or '{ROLE_TRUST_ANCHOR}'"),
+                    detail: format!(
+                    "unknown role '{other}', expected '{ROLE_ADMIN_DA}' or '{ROLE_TRUST_ANCHOR}'"
+                ),
                 })
             }
         };
@@ -220,16 +261,19 @@ impl DevKeyMaterial {
     /// (`WrongKeyRole`) rather than loading a mismatched key silently.
     pub fn load(path: &Path, expected_role: &str) -> Result<Self, ProcessError> {
         if !path.exists() {
-            return Err(ProcessError::KeyMissing { path: path.to_path_buf() });
+            return Err(ProcessError::KeyMissing {
+                path: path.to_path_buf(),
+            });
         }
         let raw = std::fs::read_to_string(path).map_err(|e| ProcessError::KeyParse {
             path: path.to_path_buf(),
             detail: e.to_string(),
         })?;
-        let material: DevKeyMaterial = toml::from_str(&raw).map_err(|e| ProcessError::KeyParse {
-            path: path.to_path_buf(),
-            detail: e.to_string(),
-        })?;
+        let material: DevKeyMaterial =
+            toml::from_str(&raw).map_err(|e| ProcessError::KeyParse {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            })?;
         if material.role != expected_role {
             return Err(ProcessError::WrongKeyRole {
                 path: path.to_path_buf(),
@@ -254,10 +298,12 @@ fn decode_seed<const N: usize>(hex_str: &str, field: &str) -> Result<[u8; N], Pr
         path: PathBuf::new(),
         detail: format!("{field}: {e}"),
     })?;
-    bytes.try_into().map_err(|v: Vec<u8>| ProcessError::KeyParse {
-        path: PathBuf::new(),
-        detail: format!("{field}: expected {N} bytes, got {}", v.len()),
-    })
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| ProcessError::KeyParse {
+            path: PathBuf::new(),
+            detail: format!("{field}: expected {N} bytes, got {}", v.len()),
+        })
 }
 
 fn random_seed_pair() -> ([u8; 32], [u8; 32]) {
@@ -319,7 +365,9 @@ fn default_probe_interval_secs() -> u64 {
 impl AdminDaConfig {
     pub fn load(path: &Path) -> Result<Self, ProcessError> {
         if !path.exists() {
-            return Err(ProcessError::ConfigMissing { path: path.to_path_buf() });
+            return Err(ProcessError::ConfigMissing {
+                path: path.to_path_buf(),
+            });
         }
         let raw = std::fs::read_to_string(path).map_err(|e| ProcessError::ConfigParse {
             path: path.to_path_buf(),
@@ -340,7 +388,11 @@ impl AdminDaConfig {
             });
         }
         AuthorityPoolConfig::new(self.admin_roster.len()).map_err(pool_err_to_process_err)?;
-        if !self.admin_roster.iter().any(|a| a.key_id == self.authority_id) {
+        if !self
+            .admin_roster
+            .iter()
+            .any(|a| a.key_id == self.authority_id)
+        {
             return Err(ProcessError::InvalidRoster {
                 detail: format!(
                     "authority_id '{}' is not a member of its own configured admin_roster",
@@ -362,7 +414,9 @@ impl AdminDaConfig {
 }
 
 fn pool_err_to_process_err(e: AuthorityPoolConfigError) -> ProcessError {
-    ProcessError::InvalidRoster { detail: e.to_string() }
+    ProcessError::InvalidRoster {
+        detail: e.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -428,7 +482,9 @@ pub struct TrustAnchorConfig {
 impl TrustAnchorConfig {
     pub fn load(path: &Path) -> Result<Self, ProcessError> {
         if !path.exists() {
-            return Err(ProcessError::ConfigMissing { path: path.to_path_buf() });
+            return Err(ProcessError::ConfigMissing {
+                path: path.to_path_buf(),
+            });
         }
         let raw = std::fs::read_to_string(path).map_err(|e| ProcessError::ConfigParse {
             path: path.to_path_buf(),
@@ -454,7 +510,9 @@ impl TrustAnchorConfig {
             return Err(ProcessError::InvalidThreshold {
                 detail: format!(
                     "admin_k={} does not match floor(n/2)+1={} for admin n={}",
-                    self.admin_k, expected_admin_k, self.admin_roster.len()
+                    self.admin_k,
+                    expected_admin_k,
+                    self.admin_roster.len()
                 ),
             });
         }
@@ -469,7 +527,9 @@ impl TrustAnchorConfig {
             return Err(ProcessError::InvalidThreshold {
                 detail: format!(
                     "trust_k={} does not match floor(n/2)+1={} for trust n={}",
-                    self.trust_k, expected_trust_k, self.trust_roster.len()
+                    self.trust_k,
+                    expected_trust_k,
+                    self.trust_roster.len()
                 ),
             });
         }
@@ -498,7 +558,11 @@ impl TrustAnchorConfig {
                 ),
             });
         }
-        if !self.trust_roster.iter().any(|a| a.key_id == self.authority_id) {
+        if !self
+            .trust_roster
+            .iter()
+            .any(|a| a.key_id == self.authority_id)
+        {
             return Err(ProcessError::InvalidRoster {
                 detail: format!(
                     "authority_id '{}' is not a member of its own configured trust_roster",
@@ -550,7 +614,11 @@ impl AdminDaProcessHandle {
     /// lifecycle in this codebase). The background probe loop (if any)
     /// runs forever by design and is not awaited here.
     pub async fn wait(self) {
-        let _ = tokio::join!(self.submission_task, self.vote_export_task, self.measurement_export_task);
+        let _ = tokio::join!(
+            self.submission_task,
+            self.vote_export_task,
+            self.measurement_export_task
+        );
     }
 
     pub fn abort(&self) {
@@ -567,7 +635,9 @@ impl AdminDaProcessHandle {
 /// loading (Section 9 — never falls back to `dev_fixture(i)`), then wires
 /// [`AdminDaSubmissionServer::start`] (existing, unmodified) and
 /// [`start_vote_export_server`] (new, additive) into a running process.
-pub async fn run_admin_da_process(config: AdminDaConfig) -> Result<AdminDaProcessHandle, ProcessError> {
+pub async fn run_admin_da_process(
+    config: AdminDaConfig,
+) -> Result<AdminDaProcessHandle, ProcessError> {
     let material = DevKeyMaterial::load(&config.key_path, ROLE_ADMIN_DA)?;
     let identity = DevAdminDaIdentity::from_seeds(
         material.key_id.clone(),
@@ -593,7 +663,9 @@ pub async fn run_admin_da_process(config: AdminDaConfig) -> Result<AdminDaProces
     // closed into "start empty" on a missing/corrupt state file — never
     // a fabricated non-empty state.
     let restored = crate::dirauth::dev_admin_da::load_admin_durable_state(&config.state_dir);
-    let restored_counts = restored.as_ref().map(|d| (d.accepted.len(), d.measurements.len()));
+    let restored_counts = restored
+        .as_ref()
+        .map(|d| (d.accepted.len(), d.measurements.len()));
     if let Some(durable) = restored {
         fresh_state.restore_durable_state(durable);
     }
@@ -612,15 +684,23 @@ pub async fn run_admin_da_process(config: AdminDaConfig) -> Result<AdminDaProces
         Some(config.state_dir.clone()),
     )
     .await
-    .map_err(|e| ProcessError::PortBind { detail: format!("submission bind {}: {e}", config.submission_bind) })?;
-    let (vote_export_addr, vote_export_task) = start_vote_export_server(&config.vote_export_bind, state.clone())
-        .await
-        .map_err(|e| ProcessError::PortBind { detail: format!("vote-export bind {}: {e}", config.vote_export_bind) })?;
+    .map_err(|e| ProcessError::PortBind {
+        detail: format!("submission bind {}: {e}", config.submission_bind),
+    })?;
+    let (vote_export_addr, vote_export_task) =
+        start_vote_export_server(&config.vote_export_bind, state.clone())
+            .await
+            .map_err(|e| ProcessError::PortBind {
+                detail: format!("vote-export bind {}: {e}", config.vote_export_bind),
+            })?;
     let (measurement_export_addr, measurement_export_task) =
         start_measurement_export_server(&config.measurement_export_bind, state.clone())
             .await
             .map_err(|e| ProcessError::PortBind {
-                detail: format!("measurement-export bind {}: {e}", config.measurement_export_bind),
+                detail: format!(
+                    "measurement-export bind {}: {e}",
+                    config.measurement_export_bind
+                ),
             })?;
 
     eprintln!(
@@ -729,7 +809,10 @@ pub async fn probe_and_record(
         if let Some(dir) = state_dir {
             let durable = s.durable_state();
             if let Err(e) = crate::dirauth::dev_admin_da::save_admin_durable_state(dir, &durable) {
-                eprintln!("[admin-da] WARNING: failed to persist durable state to {}: {e}", dir.display());
+                eprintln!(
+                    "[admin-da] WARNING: failed to persist durable state to {}: {e}",
+                    dir.display()
+                );
             }
         }
     }
@@ -760,7 +843,10 @@ pub async fn start_vote_export_server(
     Ok((addr, handle))
 }
 
-async fn handle_vote_export_conn(mut conn: tokio::net::TcpStream, state: Arc<Mutex<DevAdminDaState>>) {
+async fn handle_vote_export_conn(
+    mut conn: tokio::net::TcpStream,
+    state: Arc<Mutex<DevAdminDaState>>,
+) {
     let mut buf = vec![0u8; 4096];
     let n = match conn.read(&mut buf).await {
         Ok(n) if n > 0 => n,
@@ -821,7 +907,10 @@ pub async fn start_measurement_export_server(
     Ok((addr, handle))
 }
 
-async fn handle_measurement_export_conn(mut conn: tokio::net::TcpStream, state: Arc<Mutex<DevAdminDaState>>) {
+async fn handle_measurement_export_conn(
+    mut conn: tokio::net::TcpStream,
+    state: Arc<Mutex<DevAdminDaState>>,
+) {
     let mut buf = vec![0u8; 4096];
     let n = match conn.read(&mut buf).await {
         Ok(n) if n > 0 => n,
@@ -860,36 +949,34 @@ async fn handle_measurement_export_conn(mut conn: tokio::net::TcpStream, state: 
 // ---------------------------------------------------------------------------
 
 async fn fetch_vote(url: &str) -> Result<ConsensusVote, ProcessError> {
-    let resp = reqwest::get(url)
-        .await
-        .map_err(|e| ProcessError::Network { detail: format!("GET {url}: {e}") })?;
+    let resp = reqwest::get(url).await.map_err(|e| ProcessError::Network {
+        detail: format!("GET {url}: {e}"),
+    })?;
     if !resp.status().is_success() {
         return Err(ProcessError::Network {
             detail: format!("GET {url}: HTTP {}", resp.status()),
         });
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| ProcessError::Network { detail: format!("GET {url} body: {e}") })?;
+    let body = resp.bytes().await.map_err(|e| ProcessError::Network {
+        detail: format!("GET {url} body: {e}"),
+    })?;
     serde_json::from_slice(&body).map_err(|e| ProcessError::Network {
         detail: format!("GET {url} parse ConsensusVote: {e}"),
     })
 }
 
 async fn fetch_measurements(url: &str) -> Result<Vec<MeasurementRecord>, ProcessError> {
-    let resp = reqwest::get(url)
-        .await
-        .map_err(|e| ProcessError::Network { detail: format!("GET {url}: {e}") })?;
+    let resp = reqwest::get(url).await.map_err(|e| ProcessError::Network {
+        detail: format!("GET {url}: {e}"),
+    })?;
     if !resp.status().is_success() {
         return Err(ProcessError::Network {
             detail: format!("GET {url}: HTTP {}", resp.status()),
         });
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| ProcessError::Network { detail: format!("GET {url} body: {e}") })?;
+    let body = resp.bytes().await.map_err(|e| ProcessError::Network {
+        detail: format!("GET {url} body: {e}"),
+    })?;
     serde_json::from_slice(&body).map_err(|e| ProcessError::Network {
         detail: format!("GET {url} parse Vec<MeasurementRecord>: {e}"),
     })
@@ -940,25 +1027,42 @@ fn verify_measurement_evidence(
                 .iter()
                 .find(|a| a.key_id == vote.voter)
                 .ok_or_else(|| ProcessError::ValidationFailed {
-                    detail: format!("measurement evidence references unknown admin DA '{}'", vote.voter),
+                    detail: format!(
+                        "measurement evidence references unknown admin DA '{}'",
+                        vote.voter
+                    ),
                 })?;
-            let ml_pk = hex::decode(&authority.ml_dsa65_pk_hex).map_err(|e| ProcessError::ValidationFailed {
-                detail: format!("admin roster '{}' ml_dsa65_pk_hex malformed: {e}", authority.key_id),
+            let ml_pk = hex::decode(&authority.ml_dsa65_pk_hex).map_err(|e| {
+                ProcessError::ValidationFailed {
+                    detail: format!(
+                        "admin roster '{}' ml_dsa65_pk_hex malformed: {e}",
+                        authority.key_id
+                    ),
+                }
             })?;
             let ed_pk: [u8; 32] = hex::decode(&authority.ed25519_pk_hex)
                 .ok()
                 .and_then(|v| v.try_into().ok())
                 .ok_or_else(|| ProcessError::ValidationFailed {
-                    detail: format!("admin roster '{}' ed25519_pk_hex malformed", authority.key_id),
+                    detail: format!(
+                        "admin roster '{}' ed25519_pk_hex malformed",
+                        authority.key_id
+                    ),
                 })?;
 
-            validate_measurement(record, &listing.fingerprint, period, now_unix, &ml_pk, &ed_pk).map_err(|e| {
-                ProcessError::ValidationFailed {
-                    detail: format!(
-                        "measurement evidence for relay '{}' from '{}' failed validation: {e}",
-                        listing.fingerprint, vote.voter
-                    ),
-                }
+            validate_measurement(
+                record,
+                &listing.fingerprint,
+                period,
+                now_unix,
+                &ml_pk,
+                &ed_pk,
+            )
+            .map_err(|e| ProcessError::ValidationFailed {
+                detail: format!(
+                    "measurement evidence for relay '{}' from '{}' failed validation: {e}",
+                    listing.fingerprint, vote.voter
+                ),
             })?;
 
             if record.measurer != vote.voter {
@@ -1015,13 +1119,26 @@ pub async fn run_trust_anchor_round(
             let full_url = format!("{}?period={period}", url.trim_end_matches('/'));
             match fetch_measurements(&full_url).await {
                 Ok(mut recs) => measurements.append(&mut recs),
-                Err(e) => eprintln!("[trust-anchor:{}] measurement fetch warning: {e}", config.authority_id),
+                Err(e) => eprintln!(
+                    "[trust-anchor:{}] measurement fetch warning: {e}",
+                    config.authority_id
+                ),
             }
         }
-        verify_measurement_evidence(&votes, &measurements, &config.admin_roster, period, now_unix)?;
+        verify_measurement_evidence(
+            &votes,
+            &measurements,
+            &config.admin_roster,
+            period,
+            now_unix,
+        )?;
     }
 
-    let trusted_voters: BTreeSet<String> = config.admin_roster.iter().map(|a| a.key_id.clone()).collect();
+    let trusted_voters: BTreeSet<String> = config
+        .admin_roster
+        .iter()
+        .map(|a| a.key_id.clone())
+        .collect();
     let ctx = AggregateContext {
         period,
         k: config.admin_k,
@@ -1032,8 +1149,9 @@ pub async fn run_trust_anchor_round(
         prior_period_commits: BTreeMap::new(),
         previous_revocations: Vec::new(),
     };
-    let unsigned_document =
-        aggregate(&votes, &ctx).map_err(|e| ProcessError::AggregateFailed { detail: e.to_string() })?;
+    let unsigned_document = aggregate(&votes, &ctx).map_err(|e| ProcessError::AggregateFailed {
+        detail: e.to_string(),
+    })?;
 
     let admin_roster = TrustedAuthoritySet {
         authorities: config.admin_roster.clone(),
@@ -1049,7 +1167,10 @@ pub async fn run_trust_anchor_round(
         prior_period_commits: BTreeMap::new(),
         admin_k: config.admin_k,
     };
-    let candidate = RawCandidate { unsigned_document, vote_set: votes };
+    let candidate = RawCandidate {
+        unsigned_document,
+        vote_set: votes,
+    };
     let validated = validate_candidate(candidate, &admin_roster, &held, now_unix, |_| Ok(()))
         .map_err(process_err_from_validation)?;
 
@@ -1059,7 +1180,9 @@ pub async fn run_trust_anchor_round(
 }
 
 fn process_err_from_validation(e: ValidationError) -> ProcessError {
-    ProcessError::ValidationFailed { detail: e.to_string() }
+    ProcessError::ValidationFailed {
+        detail: e.to_string(),
+    }
 }
 
 /// `run-once` CLI arm: one round, then serve the result forever (until
@@ -1070,14 +1193,22 @@ pub async fn run_trust_anchor_once(
     config: TrustAnchorConfig,
     period: u64,
     now_unix: u64,
-) -> Result<(std::net::SocketAddr, ConsensusDocument, tokio::task::JoinHandle<()>), ProcessError> {
+) -> Result<
+    (
+        std::net::SocketAddr,
+        ConsensusDocument,
+        tokio::task::JoinHandle<()>,
+    ),
+    ProcessError,
+> {
     let _ = std::fs::create_dir_all(&config.state_dir);
     let signed_doc = run_trust_anchor_round(&config, period, now_unix).await?;
-    let (addr, _publication_state, handle) = start_publication_server(&config.publication_bind, signed_doc.clone())
-        .await
-        .map_err(|e| ProcessError::PortBind {
-            detail: format!("publication bind {}: {e}", config.publication_bind),
-        })?;
+    let (addr, _publication_state, handle) =
+        start_publication_server(&config.publication_bind, signed_doc.clone())
+            .await
+            .map_err(|e| ProcessError::PortBind {
+                detail: format!("publication bind {}: {e}", config.publication_bind),
+            })?;
     eprintln!(
         "[trust-anchor:{}] DEV_TEST_ONLY — published period={} on {addr}",
         config.authority_id, signed_doc.period
@@ -1098,7 +1229,10 @@ pub async fn run_trust_anchor_once(
 /// unchanged (task §7's "old valid consensus remains available").
 /// `update()` itself refuses any rollback/unsigned candidate, so a buggy
 /// or malicious round result can never regress what is being served.
-pub async fn run_trust_anchor_process(config: TrustAnchorConfig, interval_secs: u64) -> Result<(), ProcessError> {
+pub async fn run_trust_anchor_process(
+    config: TrustAnchorConfig,
+    interval_secs: u64,
+) -> Result<(), ProcessError> {
     let _ = std::fs::create_dir_all(&config.state_dir);
     let (publication_state, mut listener_handle) = loop {
         let now_unix = std::time::SystemTime::now()
@@ -1220,7 +1354,8 @@ pub async fn run_trust_anchor_partial_signing_process(
 ) -> Result<TrustAnchorPartialHandle, ProcessError> {
     if !config.partial_signing {
         return Err(ProcessError::InvalidThreshold {
-            detail: "run_trust_anchor_partial_signing_process requires config.partial_signing=true".to_string(),
+            detail: "run_trust_anchor_partial_signing_process requires config.partial_signing=true"
+                .to_string(),
         });
     }
     let config = Arc::new(config);
@@ -1229,7 +1364,9 @@ pub async fn run_trust_anchor_partial_signing_process(
         .map_err(|e| ProcessError::PortBind {
             detail: format!("partial-signing bind {}: {e}", config.partial_signing_bind),
         })?;
-    let addr = listener.local_addr().map_err(|e| ProcessError::PortBind { detail: e.to_string() })?;
+    let addr = listener.local_addr().map_err(|e| ProcessError::PortBind {
+        detail: e.to_string(),
+    })?;
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -1241,7 +1378,10 @@ pub async fn run_trust_anchor_partial_signing_process(
             }
         }
     });
-    Ok(TrustAnchorPartialHandle { partial_addr: addr, task })
+    Ok(TrustAnchorPartialHandle {
+        partial_addr: addr,
+        task,
+    })
 }
 
 async fn handle_partial_conn(mut conn: tokio::net::TcpStream, config: Arc<TrustAnchorConfig>) {
@@ -1287,18 +1427,17 @@ async fn handle_partial_conn(mut conn: tokio::net::TcpStream, config: Arc<TrustA
 }
 
 async fn fetch_partial(url: &str) -> Result<ConsensusDocument, ProcessError> {
-    let resp = reqwest::get(url)
-        .await
-        .map_err(|e| ProcessError::Network { detail: format!("GET {url}: {e}") })?;
+    let resp = reqwest::get(url).await.map_err(|e| ProcessError::Network {
+        detail: format!("GET {url}: {e}"),
+    })?;
     if !resp.status().is_success() {
         return Err(ProcessError::Network {
             detail: format!("GET {url}: HTTP {}", resp.status()),
         });
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| ProcessError::Network { detail: format!("GET {url} body: {e}") })?;
+    let body = resp.bytes().await.map_err(|e| ProcessError::Network {
+        detail: format!("GET {url} body: {e}"),
+    })?;
     serde_json::from_slice(&body).map_err(|e| ProcessError::Network {
         detail: format!("GET {url} parse ConsensusDocument: {e}"),
     })
@@ -1318,18 +1457,24 @@ pub fn merge_partial_consensus_signatures(
     trust_roster: &TrustedAuthoritySet,
 ) -> Result<ConsensusDocument, ProcessError> {
     let Some(first) = partials.first() else {
-        return Err(ProcessError::ValidationFailed { detail: "no partial signatures to merge".to_string() });
+        return Err(ProcessError::ValidationFailed {
+            detail: "no partial signatures to merge".to_string(),
+        });
     };
     let base_bytes = first
         .canonical_bytes()
-        .map_err(|e| ProcessError::ValidationFailed { detail: format!("canonicalize base partial: {e}") })?;
+        .map_err(|e| ProcessError::ValidationFailed {
+            detail: format!("canonicalize base partial: {e}"),
+        })?;
 
     let mut merged = first.clone();
     merged.signatures.clear();
     for p in partials {
         let bytes = p
             .canonical_bytes()
-            .map_err(|e| ProcessError::ValidationFailed { detail: format!("canonicalize partial: {e}") })?;
+            .map_err(|e| ProcessError::ValidationFailed {
+                detail: format!("canonicalize partial: {e}"),
+            })?;
         if bytes != base_bytes {
             return Err(ProcessError::ValidationFailed {
                 detail: "partials disagree on unsigned candidate bytes — refusing to merge (Byzantine peer or \
@@ -1340,8 +1485,11 @@ pub fn merge_partial_consensus_signatures(
         merged.signatures.extend(p.signatures.iter().cloned());
     }
 
-    let valid = crate::dirauth::verify::count_dual_valid_authorities(&merged, trust_roster, &base_bytes)
-        .map_err(|e| ProcessError::ValidationFailed { detail: format!("count valid signers: {e}") })?;
+    let valid =
+        crate::dirauth::verify::count_dual_valid_authorities(&merged, trust_roster, &base_bytes)
+            .map_err(|e| ProcessError::ValidationFailed {
+                detail: format!("count valid signers: {e}"),
+            })?;
     if valid < trust_roster.k {
         return Err(ProcessError::ValidationFailed {
             detail: format!(
@@ -1360,7 +1508,14 @@ pub fn merge_partial_consensus_signatures(
 pub async fn run_trust_anchor_merge_once(
     config: TrustAnchorConfig,
     period: u64,
-) -> Result<(std::net::SocketAddr, ConsensusDocument, tokio::task::JoinHandle<()>), ProcessError> {
+) -> Result<
+    (
+        std::net::SocketAddr,
+        ConsensusDocument,
+        tokio::task::JoinHandle<()>,
+    ),
+    ProcessError,
+> {
     let _ = std::fs::create_dir_all(&config.state_dir);
     let mut partials = Vec::new();
     for url in &config.partial_endpoints {
@@ -1375,11 +1530,12 @@ pub async fn run_trust_anchor_merge_once(
         k: config.trust_k,
     };
     let merged = merge_partial_consensus_signatures(&partials, &trust_roster)?;
-    let (addr, _publication_state, handle) = start_publication_server(&config.publication_bind, merged.clone())
-        .await
-        .map_err(|e| ProcessError::PortBind {
-            detail: format!("publication bind {}: {e}", config.publication_bind),
-        })?;
+    let (addr, _publication_state, handle) =
+        start_publication_server(&config.publication_bind, merged.clone())
+            .await
+            .map_err(|e| ProcessError::PortBind {
+                detail: format!("publication bind {}: {e}", config.publication_bind),
+            })?;
     eprintln!(
         "[trust-anchor-merge:{}] DEV_TEST_ONLY — merged {} partial(s), published period={} on {addr}",
         config.authority_id,
@@ -1423,7 +1579,10 @@ pub async fn run_trust_anchor_merge_once(
 /// simply "keep trying to collect and publish a threshold" — there is
 /// no coordination protocol, no leader, no quorum handshake between the
 /// merger and the partial signers.
-pub async fn run_trust_anchor_merge_process(config: TrustAnchorConfig, interval_secs: u64) -> Result<(), ProcessError> {
+pub async fn run_trust_anchor_merge_process(
+    config: TrustAnchorConfig,
+    interval_secs: u64,
+) -> Result<(), ProcessError> {
     let _ = std::fs::create_dir_all(&config.state_dir);
     let trust_roster = TrustedAuthoritySet {
         authorities: config.trust_roster.clone(),
@@ -1515,7 +1674,12 @@ pub async fn run_trust_anchor_merge_process(config: TrustAnchorConfig, interval_
 
 /// Shared implementation for `zero admin-da keygen` / `zero trust-anchor
 /// keygen` — generates and writes a [`DevKeyMaterial`] file.
-pub fn keygen(role: &str, key_id: String, index: Option<u8>, out: &Path) -> Result<(), ProcessError> {
+pub fn keygen(
+    role: &str,
+    key_id: String,
+    index: Option<u8>,
+    out: &Path,
+) -> Result<(), ProcessError> {
     let material = DevKeyMaterial::generate(role, key_id, index)?;
     material.save(out)
 }
@@ -1597,7 +1761,10 @@ mod tests {
         };
         let toml_str = toml::to_string(&cfg).unwrap();
         let cfg_path = dir.join("admin-da.toml");
-        std::fs::File::create(&cfg_path).unwrap().write_all(toml_str.as_bytes()).unwrap();
+        std::fs::File::create(&cfg_path)
+            .unwrap()
+            .write_all(toml_str.as_bytes())
+            .unwrap();
         let loaded = AdminDaConfig::load(&cfg_path).expect("valid config loads");
         assert_eq!(loaded.admin_k, 2);
     }
@@ -1629,7 +1796,13 @@ mod tests {
     fn test_admin_key_role_rejected_by_trust_anchor_loader() {
         let dir = tmp_dir("role-mix");
         let admin_key = dir.join("admin.key.toml");
-        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &admin_key).unwrap();
+        keygen(
+            ROLE_ADMIN_DA,
+            "admin-da-01".to_string(),
+            Some(1),
+            &admin_key,
+        )
+        .unwrap();
         let result = DevKeyMaterial::load(&admin_key, ROLE_TRUST_ANCHOR);
         assert!(matches!(result, Err(ProcessError::WrongKeyRole { .. })));
     }
@@ -1643,7 +1816,13 @@ mod tests {
     async fn test_admin_da_process_refuses_trust_anchor_key() {
         let dir = tmp_dir("wrong-admin-key");
         let trust_key = dir.join("trust.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let cfg = AdminDaConfig {
             authority_id: "admin-da-01".to_string(),
             key_path: trust_key, // WRONG role on purpose
@@ -1665,12 +1844,30 @@ mod tests {
         let dir = tmp_dir("key-diff");
         let admin_key = dir.join("admin.key.toml");
         let trust_key = dir.join("trust.key.toml");
-        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &admin_key).unwrap();
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_ADMIN_DA,
+            "admin-da-01".to_string(),
+            Some(1),
+            &admin_key,
+        )
+        .unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let admin_material = DevKeyMaterial::load(&admin_key, ROLE_ADMIN_DA).unwrap();
         let trust_material = DevKeyMaterial::load(&trust_key, ROLE_TRUST_ANCHOR).unwrap();
-        assert_ne!(admin_material.ml_dsa65_seed_hex, trust_material.ml_dsa65_seed_hex);
-        assert_ne!(admin_material.ed25519_seed_hex, trust_material.ed25519_seed_hex);
+        assert_ne!(
+            admin_material.ml_dsa65_seed_hex,
+            trust_material.ml_dsa65_seed_hex
+        );
+        assert_ne!(
+            admin_material.ed25519_seed_hex,
+            trust_material.ed25519_seed_hex
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1693,7 +1890,10 @@ mod tests {
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
-        assert!(matches!(cfg.validate(), Err(ProcessError::InvalidRoster { .. })));
+        assert!(matches!(
+            cfg.validate(),
+            Err(ProcessError::InvalidRoster { .. })
+        ));
     }
 
     // -----------------------------------------------------------------
@@ -1716,7 +1916,10 @@ mod tests {
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
         };
-        assert!(matches!(cfg.validate(), Err(ProcessError::InvalidThreshold { .. })));
+        assert!(matches!(
+            cfg.validate(),
+            Err(ProcessError::InvalidThreshold { .. })
+        ));
     }
 
     // -----------------------------------------------------------------
@@ -1742,7 +1945,10 @@ mod tests {
         let handle = run_admin_da_process(cfg).await.expect("process starts");
         assert_ne!(handle.submission_addr.port(), 0);
         assert_ne!(handle.vote_export_addr.port(), 0);
-        assert_ne!(handle.submission_addr.port(), handle.vote_export_addr.port());
+        assert_ne!(
+            handle.submission_addr.port(),
+            handle.vote_export_addr.port()
+        );
         handle.abort();
     }
 
@@ -1771,7 +1977,9 @@ mod tests {
                 probe_interval_secs: 60,
                 state_dir: dir.join(format!("admin-{i}-state")),
             };
-            let h = run_admin_da_process(cfg).await.expect("admin process starts");
+            let h = run_admin_da_process(cfg)
+                .await
+                .expect("admin process starts");
             admin_addrs.push(h.submission_addr);
             admin_handles.push(h);
         }
@@ -1787,7 +1995,13 @@ mod tests {
         }
 
         let trust_key = dir.join("trust-1.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let vote_endpoints: Vec<String> = admin_handles
             .iter()
             .map(|h| format!("http://{}/vote", h.vote_export_addr))
@@ -1843,7 +2057,13 @@ mod tests {
         let handle = run_admin_da_process(cfg).await.unwrap();
 
         let trust_key = dir.join("trust-1.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let ta_cfg = TrustAnchorConfig {
             authority_id: "trust-anchor-01".to_string(),
             signer_key_paths: vec![trust_key],
@@ -1860,7 +2080,10 @@ mod tests {
             state_dir: dir.join("trust-state"),
         };
         let result = run_trust_anchor_round(&ta_cfg, current_period(), now()).await;
-        assert!(matches!(result, Err(ProcessError::InsufficientAdminVotes { got: 1, need: 2 })));
+        assert!(matches!(
+            result,
+            Err(ProcessError::InsufficientAdminVotes { got: 1, need: 2 })
+        ));
         handle.abort();
     }
 
@@ -1899,13 +2122,22 @@ mod tests {
 
         let identity = generate_identity(NodeRole::Guard, "203.0.140.11:9001".to_string());
         let desc = build_self_descriptor(&identity).expect("build");
-        let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(admin_handle.submission_addr, &desc)
-            .await
-            .unwrap();
+        let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc,
+        )
+        .await
+        .unwrap();
         assert_eq!(status, 200);
 
         let trust_key = dir.join("trust-1.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let ta_cfg = TrustAnchorConfig {
             authority_id: "trust-anchor-01".to_string(),
             signer_key_paths: vec![trust_key],
@@ -1922,16 +2154,25 @@ mod tests {
             state_dir: dir.join("trust-state"),
         };
         let (pub_addr, signed_doc, _pub_handle) =
-            run_trust_anchor_once(ta_cfg.clone(), current_period(), now()).await.expect("run-once");
+            run_trust_anchor_once(ta_cfg.clone(), current_period(), now())
+                .await
+                .expect("run-once");
         assert_eq!(signed_doc.relays.len(), 1);
 
         // Real DirectoryClient, unmodified path, trusting only this
         // trust anchor's own roster.
         let _home_guard = HOME_LOCK.lock().unwrap();
-        let tmp_home = std::env::temp_dir().join(format!("zero-pg5-process-home-{}-{}", std::process::id(), now()));
+        let tmp_home = std::env::temp_dir().join(format!(
+            "zero-pg5-process-home-{}-{}",
+            std::process::id(),
+            now()
+        ));
         let cfg_dir = tmp_home.join(".zero_protocol");
         std::fs::create_dir_all(&cfg_dir).unwrap();
-        let roster = TrustedAuthoritySet { authorities: trust_roster_of(1), k: 1 };
+        let roster = TrustedAuthoritySet {
+            authorities: trust_roster_of(1),
+            k: 1,
+        };
         let toml_str = toml::to_string(&roster).unwrap();
         std::fs::write(cfg_dir.join("dirauth_roots.toml"), toml_str).unwrap();
         let prev_home = std::env::var("HOME").ok();
@@ -1944,7 +2185,10 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp_home);
 
-        let nodes = client.fetch_nodes().await.expect("verified fetch across the process boundary");
+        let nodes = client
+            .fetch_nodes()
+            .await
+            .expect("verified fetch across the process boundary");
         assert_eq!(nodes.guards.len(), 1);
 
         if let Ok(mut t) = crate::dirauth::live_consensus_tip().write() {
@@ -1971,11 +2215,19 @@ mod tests {
         let desc = build_self_descriptor(&identity).expect("build");
         forged_state.submit_descriptor(&desc, now()).unwrap();
         let forged_state = Arc::new(Mutex::new(forged_state));
-        let (forged_addr, _forged_handle) = start_vote_export_server("127.0.0.1:0", forged_state).await.unwrap();
+        let (forged_addr, _forged_handle) = start_vote_export_server("127.0.0.1:0", forged_state)
+            .await
+            .unwrap();
 
         let dir = tmp_dir("forged");
         let trust_key = dir.join("trust-1.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let ta_cfg = TrustAnchorConfig {
             authority_id: "trust-anchor-01".to_string(),
             signer_key_paths: vec![trust_key],
@@ -1999,7 +2251,10 @@ mod tests {
         // surfaced here as ValidationFailed.
         match result {
             Err(ProcessError::ValidationFailed { detail }) => {
-                assert!(detail.contains("unknown") || detail.contains("unauthorized"), "{detail}");
+                assert!(
+                    detail.contains("unknown") || detail.contains("unauthorized"),
+                    "{detail}"
+                );
             }
             other => panic!("expected ValidationFailed(UnknownVoter), got {other:?}"),
         }
@@ -2045,8 +2300,12 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let identity = generate_identity(NodeRole::Guard, "203.0.140.13:9001".to_string());
         let desc = build_self_descriptor(&identity).expect("build");
-        let result = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(addr, &desc).await;
-        assert!(result.is_err(), "stopped server must no longer accept connections");
+        let result =
+            crate::dirauth::dev_pg5_service::submit_descriptor_over_http(addr, &desc).await;
+        assert!(
+            result.is_err(),
+            "stopped server must no longer accept connections"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -2073,7 +2332,8 @@ mod tests {
                 probe_interval_secs: 60,
                 state_dir: dir.join("state"),
             };
-            cfg.validate().unwrap_or_else(|e| panic!("n={n} must validate: {e}"));
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("n={n} must validate: {e}"));
         }
     }
 
@@ -2084,7 +2344,13 @@ mod tests {
     fn test_mixed_population_configs_validate_independently() {
         let dir = tmp_dir("mixed");
         let trust_key = dir.join("trust-1.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let ta_cfg = TrustAnchorConfig {
             authority_id: "trust-anchor-01".to_string(),
             signer_key_paths: vec![trust_key],
@@ -2100,7 +2366,9 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("state"),
         };
-        ta_cfg.validate().expect("admin n=5 / trust n=1 must validate independently");
+        ta_cfg
+            .validate()
+            .expect("admin n=5 / trust n=1 must validate independently");
     }
 
     // -----------------------------------------------------------------
@@ -2163,13 +2431,20 @@ mod tests {
         );
         let admin_cfg_path = dir.join("admin.toml");
         std::fs::write(&admin_cfg_path, admin_toml).unwrap();
-        let loaded = AdminDaConfig::load(&admin_cfg_path).expect("legacy-shaped config still loads");
+        let loaded =
+            AdminDaConfig::load(&admin_cfg_path).expect("legacy-shaped config still loads");
         assert_eq!(loaded.measurement_export_bind, "127.0.0.1:0");
         assert!(loaded.probe_fingerprints.is_empty());
         assert_eq!(loaded.probe_interval_secs, 60);
 
         let trust_key = dir.join("trust-1.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let trust_fixture = DevTrustAnchorIdentity::dev_fixture(1);
         let ta_toml = format!(
             "authority_id = \"trust-anchor-01\"\n\
@@ -2201,7 +2476,8 @@ mod tests {
         );
         let ta_cfg_path = dir.join("trust.toml");
         std::fs::write(&ta_cfg_path, ta_toml).unwrap();
-        let ta_loaded = TrustAnchorConfig::load(&ta_cfg_path).expect("legacy-shaped trust config still loads");
+        let ta_loaded =
+            TrustAnchorConfig::load(&ta_cfg_path).expect("legacy-shaped trust config still loads");
         assert!(ta_loaded.admin_measurement_endpoints.is_empty());
     }
 
@@ -2218,9 +2494,13 @@ mod tests {
         let (desc, fingerprint) = build_relay_at("203.0.140.20:9001");
         state.submit_descriptor(&desc, now()).unwrap();
         let period = current_period();
-        state.record_measurement(&fingerprint, period, now(), 55, 40).unwrap();
+        state
+            .record_measurement(&fingerprint, period, now(), 55, 40)
+            .unwrap();
         let state = Arc::new(Mutex::new(state));
-        let (addr, _handle) = start_measurement_export_server("127.0.0.1:0", state).await.unwrap();
+        let (addr, _handle) = start_measurement_export_server("127.0.0.1:0", state)
+            .await
+            .unwrap();
 
         let records = fetch_measurements(&format!("http://{addr}/measurements?period={period}"))
             .await
@@ -2231,9 +2511,10 @@ mod tests {
         assert_eq!(records[0].measurer, "admin-da-01");
 
         // A different period sees no records — evidence is period-scoped.
-        let other = fetch_measurements(&format!("http://{addr}/measurements?period={}", period + 1))
-            .await
-            .expect("fetch succeeds");
+        let other =
+            fetch_measurements(&format!("http://{addr}/measurements?period={}", period + 1))
+                .await
+                .expect("fetch succeeds");
         assert!(other.is_empty());
     }
 
@@ -2252,12 +2533,21 @@ mod tests {
         let state = Arc::new(Mutex::new(state));
 
         let period = current_period();
-        let measured = probe_and_record(&state, &fingerprint, period, 16_384, Duration::from_secs(5), None)
-            .await
-            .expect("real probe against a live echo server succeeds");
+        let measured = probe_and_record(
+            &state,
+            &fingerprint,
+            period,
+            16_384,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("real probe against a live echo server succeeds");
 
         let s = state.lock().unwrap();
-        let record = s.measurement_for(&fingerprint).expect("measurement recorded");
+        let record = s
+            .measurement_for(&fingerprint)
+            .expect("measurement recorded");
         assert_eq!(record.measured_mbps, measured);
         let vote = s.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
         assert_eq!(vote.relays[0].bandwidth.measured_mbps, measured);
@@ -2285,11 +2575,25 @@ mod tests {
         let state = Arc::new(Mutex::new(state));
 
         let period = current_period();
-        let result = probe_and_record(&state, &fingerprint, period, 16_384, Duration::from_secs(2), None).await;
-        assert!(result.is_err(), "probing a dead endpoint must fail, not fabricate a value");
+        let result = probe_and_record(
+            &state,
+            &fingerprint,
+            period,
+            16_384,
+            Duration::from_secs(2),
+            None,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "probing a dead endpoint must fail, not fabricate a value"
+        );
 
         let s = state.lock().unwrap();
-        assert!(s.measurement_for(&fingerprint).is_none(), "a failed probe must not record anything");
+        assert!(
+            s.measurement_for(&fingerprint).is_none(),
+            "a failed probe must not record anything"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -2321,10 +2625,13 @@ mod tests {
                 probe_interval_secs: 60,
                 state_dir: dir.join(format!("admin-{i}-state")),
             };
-            let h = run_admin_da_process(cfg).await.expect("admin process starts");
+            let h = run_admin_da_process(cfg)
+                .await
+                .expect("admin process starts");
             admin_addrs.push(h.submission_addr);
             vote_endpoints.push(format!("http://{}/vote", h.vote_export_addr));
-            measurement_endpoints.push(format!("http://{}/measurements", h.measurement_export_addr));
+            measurement_endpoints
+                .push(format!("http://{}/measurements", h.measurement_export_addr));
             handles.push(h);
         }
 
@@ -2341,11 +2648,21 @@ mod tests {
         // The task's own worked example: 100 / 97 / 102 Mbps.
         let measured_values = [100u64, 97u64, 102u64];
         for (h, mbps) in handles.iter().zip(measured_values.iter()) {
-            h.state.lock().unwrap().record_measurement(&fingerprint, period, n, *mbps, 100).unwrap();
+            h.state
+                .lock()
+                .unwrap()
+                .record_measurement(&fingerprint, period, n, *mbps, 100)
+                .unwrap();
         }
 
         let trust_key = dir.join("trust-1.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let ta_cfg = TrustAnchorConfig {
             authority_id: "trust-anchor-01".to_string(),
             signer_key_paths: vec![trust_key],
@@ -2388,7 +2705,9 @@ mod tests {
         let mut state = DevAdminDaState::new(identity);
         let (desc, fingerprint) = build_relay_at("203.0.140.40:9001");
         state.submit_descriptor(&desc, now()).unwrap();
-        state.record_measurement(&fingerprint, period, now(), mbps, 10).unwrap();
+        state
+            .record_measurement(&fingerprint, period, now(), mbps, 10)
+            .unwrap();
         let vote = state.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
         let record = state.measurement_for(&fingerprint).cloned().unwrap();
         (vote, record)
@@ -2466,7 +2785,8 @@ mod tests {
         // makes otherwise-valid evidence stale — the freshness check
         // must still apply when evidence is consumed for trust-anchor
         // validation, not just at Admin-DA record time.
-        let far_future = now() + crate::dirauth::dev_measure::DEV_TEST_ONLY_MEASUREMENT_MAX_AGE_SECS + 10;
+        let far_future =
+            now() + crate::dirauth::dev_measure::DEV_TEST_ONLY_MEASUREMENT_MAX_AGE_SECS + 10;
         let result = verify_measurement_evidence(&[vote], &[record], &roster, period, far_future);
         assert!(matches!(result, Err(ProcessError::ValidationFailed { .. })));
     }
@@ -2483,12 +2803,23 @@ mod tests {
         let (desc, fingerprint) = build_relay_at("203.0.140.50:9001");
         state.submit_descriptor(&desc, now()).unwrap();
         let period = current_period();
-        state.record_measurement(&fingerprint, period, now(), 80, 50).unwrap();
-        state.record_measurement(&fingerprint, period, now(), 91, 50).unwrap();
+        state
+            .record_measurement(&fingerprint, period, now(), 80, 50)
+            .unwrap();
+        state
+            .record_measurement(&fingerprint, period, now(), 91, 50)
+            .unwrap();
 
         let all = state.measurements_for_period(period);
-        assert_eq!(all.len(), 1, "a re-measurement replaces, it does not accumulate");
-        assert_eq!(state.measurement_for(&fingerprint).unwrap().measured_mbps, 91);
+        assert_eq!(
+            all.len(),
+            1,
+            "a re-measurement replaces, it does not accumulate"
+        );
+        assert_eq!(
+            state.measurement_for(&fingerprint).unwrap().measured_mbps,
+            91
+        );
         let vote = state.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
         assert_eq!(vote.relays[0].bandwidth.measured_mbps, 91);
     }
@@ -2520,22 +2851,39 @@ mod tests {
             state_dir: dir.join("state"),
         };
         let handle = run_admin_da_process(cfg).await.unwrap();
-        let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(handle.submission_addr, &desc)
-            .await
-            .expect("post");
+        let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            handle.submission_addr,
+            &desc,
+        )
+        .await
+        .expect("post");
         assert_eq!(status, 200);
 
         let got = wait_until(
-            || handle.state.lock().unwrap().measurement_for(&fingerprint).is_some(),
+            || {
+                handle
+                    .state
+                    .lock()
+                    .unwrap()
+                    .measurement_for(&fingerprint)
+                    .is_some()
+            },
             50,
             std::time::Duration::from_millis(100),
         )
         .await;
-        assert!(got, "background probe loop must record a measurement within a few intervals");
+        assert!(
+            got,
+            "background probe loop must record a measurement within a few intervals"
+        );
         handle.abort();
     }
 
-    async fn wait_until(mut check: impl FnMut() -> bool, attempts: u32, interval: std::time::Duration) -> bool {
+    async fn wait_until(
+        mut check: impl FnMut() -> bool,
+        attempts: u32,
+        interval: std::time::Duration,
+    ) -> bool {
         for _ in 0..attempts {
             if check() {
                 return true;
@@ -2560,7 +2908,9 @@ mod tests {
         let mut state = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         let (desc, fingerprint) = build_relay_at("203.0.141.10:9001");
         state.submit_descriptor(&desc, now()).unwrap();
-        state.record_measurement(&fingerprint, current_period(), now(), 77, 20).unwrap();
+        state
+            .record_measurement(&fingerprint, current_period(), now(), 77, 20)
+            .unwrap();
 
         save_admin_durable_state(&dir, &state.durable_state()).unwrap();
         let loaded = load_admin_durable_state(&dir).expect("state file must exist");
@@ -2570,7 +2920,13 @@ mod tests {
         let mut restored = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         restored.restore_durable_state(loaded);
         assert_eq!(restored.accepted_count(), 1);
-        assert_eq!(restored.measurement_for(&fingerprint).unwrap().measured_mbps, 77);
+        assert_eq!(
+            restored
+                .measurement_for(&fingerprint)
+                .unwrap()
+                .measured_mbps,
+            77
+        );
     }
 
     #[test]
@@ -2584,7 +2940,10 @@ mod tests {
         let dir = tmp_dir("durable-corrupt");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("admin_durable_state.json"), b"not valid json {{{").unwrap();
-        assert!(load_admin_durable_state(&dir).is_none(), "corrupt state must fail closed to empty, not panic");
+        assert!(
+            load_admin_durable_state(&dir).is_none(),
+            "corrupt state must fail closed to empty, not panic"
+        );
     }
 
     /// Item 1/3/4 (persistence group) — a real Admin DA OS-process-shaped
@@ -2615,9 +2974,12 @@ mod tests {
 
         let (desc, _fp) = build_relay_at("203.0.141.11:9001");
         let handle1 = run_admin_da_process(cfg()).await.unwrap();
-        let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(handle1.submission_addr, &desc)
-            .await
-            .unwrap();
+        let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            handle1.submission_addr,
+            &desc,
+        )
+        .await
+        .unwrap();
         assert_eq!(status, 200);
         assert_eq!(handle1.state.lock().unwrap().accepted_count(), 1);
         handle1.abort();
@@ -2640,15 +3002,25 @@ mod tests {
             "3.0.0".to_string(),
             None,
         );
-        assert_eq!(vote.relays.len(), 1, "post-restart vote must still include the relay");
+        assert_eq!(
+            vote.relays.len(),
+            1,
+            "post-restart vote must still include the relay"
+        );
 
         // Resubmitting the EXACT same (now stale — `published` not
         // newer) descriptor after restart must still be rejected, proving
         // the restored `published` timestamp is actually load-bearing.
-        let status2 = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(handle2.submission_addr, &desc)
-            .await
-            .unwrap();
-        assert_eq!(status2, 429, "stale resubmission after restart must be rejected");
+        let status2 = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            handle2.submission_addr,
+            &desc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status2, 429,
+            "stale resubmission after restart must be rejected"
+        );
         handle2.abort();
     }
 
@@ -2669,15 +3041,27 @@ mod tests {
     fn test_trust_anchor_restart_key_identity_unchanged() {
         let dir = tmp_dir("ta-restart-key");
         let key_path = dir.join("trust.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &key_path).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &key_path,
+        )
+        .unwrap();
 
         let material_before = DevKeyMaterial::load(&key_path, ROLE_TRUST_ANCHOR).unwrap();
         // Simulate a restart: nothing in the process's memory survives,
         // only the key file on disk — load it again from scratch.
         let material_after = DevKeyMaterial::load(&key_path, ROLE_TRUST_ANCHOR).unwrap();
         assert_eq!(material_before.key_id, material_after.key_id);
-        assert_eq!(material_before.ml_dsa65_seed_hex, material_after.ml_dsa65_seed_hex);
-        assert_eq!(material_before.ed25519_seed_hex, material_after.ed25519_seed_hex);
+        assert_eq!(
+            material_before.ml_dsa65_seed_hex,
+            material_after.ml_dsa65_seed_hex
+        );
+        assert_eq!(
+            material_before.ed25519_seed_hex,
+            material_after.ed25519_seed_hex
+        );
     }
 
     #[tokio::test]
@@ -2699,12 +3083,21 @@ mod tests {
         };
         let (desc, _fp) = build_relay_at("203.0.141.12:9001");
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
-        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(admin_handle.submission_addr, &desc)
-            .await
-            .unwrap();
+        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc,
+        )
+        .await
+        .unwrap();
 
         let trust_key = dir.join("trust.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let ta_cfg = TrustAnchorConfig {
             authority_id: "trust-anchor-01".to_string(),
             signer_key_paths: vec![trust_key],
@@ -2724,13 +3117,20 @@ mod tests {
         // Round 1, round 2 ("restart") — same config, both must succeed
         // and produce byte-identical UNSIGNED content (proving no hidden
         // mutable state affects the outcome).
-        let doc1 = run_trust_anchor_round(&ta_cfg, current_period(), now()).await.unwrap();
-        let doc2 = run_trust_anchor_round(&ta_cfg, current_period(), now()).await.unwrap();
+        let doc1 = run_trust_anchor_round(&ta_cfg, current_period(), now())
+            .await
+            .unwrap();
+        let doc2 = run_trust_anchor_round(&ta_cfg, current_period(), now())
+            .await
+            .unwrap();
         let mut unsigned1 = doc1.clone();
         unsigned1.signatures.clear();
         let mut unsigned2 = doc2.clone();
         unsigned2.signatures.clear();
-        assert_eq!(unsigned1.canonical_bytes().unwrap(), unsigned2.canonical_bytes().unwrap());
+        assert_eq!(
+            unsigned1.canonical_bytes().unwrap(),
+            unsigned2.canonical_bytes().unwrap()
+        );
         admin_handle.abort();
     }
 
@@ -2750,9 +3150,20 @@ mod tests {
         dir: &Path,
         n: u8,
         trust_n: u8,
-    ) -> (Vec<String>, TrustedAuthoritySet, Vec<TrustAnchorPartialHandle>, AdminDaProcessHandle) {
+    ) -> (
+        Vec<String>,
+        TrustedAuthoritySet,
+        Vec<TrustAnchorPartialHandle>,
+        AdminDaProcessHandle,
+    ) {
         let admin_key = dir.join("admin.key.toml");
-        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &admin_key).unwrap();
+        keygen(
+            ROLE_ADMIN_DA,
+            "admin-da-01".to_string(),
+            Some(1),
+            &admin_key,
+        )
+        .unwrap();
         let admin_cfg = AdminDaConfig {
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key,
@@ -2767,9 +3178,12 @@ mod tests {
         };
         let (desc, _fp) = build_relay_at("203.0.141.20:9001");
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
-        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(admin_handle.submission_addr, &desc)
-            .await
-            .unwrap();
+        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc,
+        )
+        .await
+        .unwrap();
 
         let trust_roster = trust_roster_of(trust_n);
         let trust_k = derive_threshold(trust_n as usize);
@@ -2777,7 +3191,13 @@ mod tests {
         let mut partial_urls = Vec::new();
         for i in 1u8..=n {
             let key_path = dir.join(format!("trust-{i}.key.toml"));
-            keygen(ROLE_TRUST_ANCHOR, format!("trust-anchor-0{i}"), Some(i), &key_path).unwrap();
+            keygen(
+                ROLE_TRUST_ANCHOR,
+                format!("trust-anchor-0{i}"),
+                Some(i),
+                &key_path,
+            )
+            .unwrap();
             let cfg = TrustAnchorConfig {
                 authority_id: format!("trust-anchor-0{i}"),
                 signer_key_paths: vec![key_path],
@@ -2785,7 +3205,10 @@ mod tests {
                 admin_k: 1,
                 trust_roster: trust_roster.clone(),
                 trust_k,
-                admin_vote_endpoints: vec![format!("http://{}/vote", admin_handle.vote_export_addr)],
+                admin_vote_endpoints: vec![format!(
+                    "http://{}/vote",
+                    admin_handle.vote_export_addr
+                )],
                 admin_measurement_endpoints: vec![],
                 partial_signing: true,
                 partial_signing_bind: "127.0.0.1:0".to_string(),
@@ -2798,14 +3221,21 @@ mod tests {
             partial_handles.push(handle);
         }
 
-        let roster = TrustedAuthoritySet { authorities: trust_roster, k: trust_k };
+        let roster = TrustedAuthoritySet {
+            authorities: trust_roster,
+            k: trust_k,
+        };
         (partial_urls, roster, partial_handles, admin_handle)
     }
 
     async fn fetch_all_partials(urls: &[String], period: u64) -> Vec<ConsensusDocument> {
         let mut out = Vec::new();
         for url in urls {
-            out.push(fetch_partial(&format!("{url}?period={period}")).await.unwrap());
+            out.push(
+                fetch_partial(&format!("{url}?period={period}"))
+                    .await
+                    .unwrap(),
+            );
         }
         out
     }
@@ -2896,7 +3326,10 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap()
         };
-        let merge_cfg = TrustAnchorConfig { publication_bind: publication_addr.to_string(), ..merge_cfg };
+        let merge_cfg = TrustAnchorConfig {
+            publication_bind: publication_addr.to_string(),
+            ..merge_cfg
+        };
         let merge_task = tokio::spawn(run_trust_anchor_merge_process(merge_cfg, 1));
 
         let consensus_url = format!("http://{publication_addr}/api/v1/consensus");
@@ -2910,8 +3343,16 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        assert!(ok, "continuous merger must publish its first successful merge");
-        let body = reqwest::get(&consensus_url).await.unwrap().bytes().await.unwrap();
+        assert!(
+            ok,
+            "continuous merger must publish its first successful merge"
+        );
+        let body = reqwest::get(&consensus_url)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
         let doc: ConsensusDocument = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc.signatures.len(), 6);
 
@@ -2920,8 +3361,16 @@ mod tests {
         // valid consensus rather than erroring out.
         for _ in 0..5 {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            assert!(!merge_task.is_finished(), "continuous merger must survive repeated re-merge ticks");
-            let body2 = reqwest::get(&consensus_url).await.unwrap().bytes().await.unwrap();
+            assert!(
+                !merge_task.is_finished(),
+                "continuous merger must survive repeated re-merge ticks"
+            );
+            let body2 = reqwest::get(&consensus_url)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
             let doc2: ConsensusDocument = serde_json::from_slice(&body2).unwrap();
             assert_eq!(doc2.period, doc.period);
         }
@@ -3023,7 +3472,10 @@ mod tests {
     #[tokio::test]
     async fn test_merge_with_no_partials_fails_closed() {
         let roster = trust_roster_of(1);
-        let set = TrustedAuthoritySet { authorities: roster, k: 1 };
+        let set = TrustedAuthoritySet {
+            authorities: roster,
+            k: 1,
+        };
         let result = merge_partial_consensus_signatures(&[], &set);
         assert!(matches!(result, Err(ProcessError::ValidationFailed { .. })));
     }
@@ -3035,7 +3487,8 @@ mod tests {
     #[tokio::test]
     async fn test_partial_signing_process_restart_same_identity() {
         let dir = tmp_dir("partial-restart");
-        let (urls, roster, mut handles, admin) = spin_up_admin_and_n_partial_signers(&dir, 2, 2).await;
+        let (urls, roster, mut handles, admin) =
+            spin_up_admin_and_n_partial_signers(&dir, 2, 2).await;
         let period = current_period();
         let before = fetch_all_partials(&urls, period).await;
 
@@ -3067,9 +3520,13 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-1-state"),
         };
-        let restarted_handle = run_trust_anchor_partial_signing_process(restarted_cfg).await.unwrap();
+        let restarted_handle = run_trust_anchor_partial_signing_process(restarted_cfg)
+            .await
+            .unwrap();
         let restarted_url = format!("http://{}/partial", restarted_handle.partial_addr);
-        let after_restart = fetch_partial(&format!("{restarted_url}?period={period}")).await.unwrap();
+        let after_restart = fetch_partial(&format!("{restarted_url}?period={period}"))
+            .await
+            .unwrap();
         assert_eq!(
             after_restart.signatures[0].key_id, before[0].signatures[0].key_id,
             "restarted process must sign under the SAME key_id as before restart"
@@ -3077,8 +3534,11 @@ mod tests {
 
         // Merge the restarted process's partial with the untouched peer
         // (index 1 / "trust-anchor-02") — must still reach trust_k=2.
-        let peer_partial = fetch_partial(&format!("{}?period={period}", urls[1])).await.unwrap();
-        let merged = merge_partial_consensus_signatures(&[after_restart, peer_partial], &roster).unwrap();
+        let peer_partial = fetch_partial(&format!("{}?period={period}", urls[1]))
+            .await
+            .unwrap();
+        let merged =
+            merge_partial_consensus_signatures(&[after_restart, peer_partial], &roster).unwrap();
         assert_eq!(merged.signatures.len(), 4);
 
         restarted_handle.abort();
@@ -3141,8 +3601,15 @@ mod tests {
     fn test_publication_state_older_rollback_rejected() {
         let state = PublicationState::new(minimal_signed_doc(100, true));
         let result = state.update(minimal_signed_doc(99, true));
-        assert!(matches!(result, Err(PublicationUpdateError::NotNewer { .. })));
-        assert_eq!(state.current_period(), 100, "a rejected rollback must not change what is served");
+        assert!(matches!(
+            result,
+            Err(PublicationUpdateError::NotNewer { .. })
+        ));
+        assert_eq!(
+            state.current_period(),
+            100,
+            "a rejected rollback must not change what is served"
+        );
     }
 
     #[test]
@@ -3159,29 +3626,42 @@ mod tests {
         let mut conflicting = minimal_signed_doc(100, true);
         conflicting.min_client_version = "9.9.9".to_string();
         let result = state.update(conflicting);
-        assert!(matches!(result, Err(PublicationUpdateError::NotNewer { .. })));
+        assert!(matches!(
+            result,
+            Err(PublicationUpdateError::NotNewer { .. })
+        ));
     }
 
     #[test]
     fn test_publication_state_same_period_identical_resubmission_is_idempotent() {
         let doc = minimal_signed_doc(100, true);
         let state = PublicationState::new(doc.clone());
-        assert!(state.update(doc).is_ok(), "a byte-identical retry at the same period must not error");
+        assert!(
+            state.update(doc).is_ok(),
+            "a byte-identical retry at the same period must not error"
+        );
     }
 
     #[tokio::test]
     async fn test_publication_server_serves_refreshed_consensus_over_real_http() {
         let (addr, publication_state, _handle) =
-            start_publication_server("127.0.0.1:0", minimal_signed_doc(100, true)).await.unwrap();
+            start_publication_server("127.0.0.1:0", minimal_signed_doc(100, true))
+                .await
+                .unwrap();
         let url = format!("http://{addr}/api/v1/consensus");
         let body1 = reqwest::get(&url).await.unwrap().bytes().await.unwrap();
         let doc1: ConsensusDocument = serde_json::from_slice(&body1).unwrap();
         assert_eq!(doc1.period, 100);
 
-        publication_state.update(minimal_signed_doc(101, true)).unwrap();
+        publication_state
+            .update(minimal_signed_doc(101, true))
+            .unwrap();
         let body2 = reqwest::get(&url).await.unwrap().bytes().await.unwrap();
         let doc2: ConsensusDocument = serde_json::from_slice(&body2).unwrap();
-        assert_eq!(doc2.period, 101, "GET /api/v1/consensus must serve the refreshed document, no restart needed");
+        assert_eq!(
+            doc2.period, 101,
+            "GET /api/v1/consensus must serve the refreshed document, no restart needed"
+        );
     }
 
     /// Item 18 — concurrent GET during update: every concurrent reader
@@ -3198,7 +3678,10 @@ mod tests {
                 for _ in 0..20 {
                     let bytes = s.current_bytes();
                     let parsed: Result<ConsensusDocument, _> = serde_json::from_slice(&bytes);
-                    assert!(parsed.is_ok(), "every concurrent read must be a well-formed document");
+                    assert!(
+                        parsed.is_ok(),
+                        "every concurrent read must be a well-formed document"
+                    );
                 }
             }));
         }
@@ -3222,12 +3705,17 @@ mod tests {
         // Simulate a failed refresh attempt: the round errors out, so
         // the caller (mirroring `run_trust_anchor_process`'s refresh
         // loop) never even calls `update()`.
-        let round_result: Result<ConsensusDocument, ProcessError> =
-            Err(ProcessError::Network { detail: "admin-DA unreachable".to_string() });
+        let round_result: Result<ConsensusDocument, ProcessError> = Err(ProcessError::Network {
+            detail: "admin-DA unreachable".to_string(),
+        });
         if let Ok(doc) = round_result {
             state.update(doc).unwrap();
         }
-        assert_eq!(state.current_period(), 100, "old valid consensus must remain available after a failed refresh");
+        assert_eq!(
+            state.current_period(),
+            100,
+            "old valid consensus must remain available after a failed refresh"
+        );
     }
 
     /// §6's flagship real-process-shaped test: run the actual
@@ -3239,7 +3727,13 @@ mod tests {
     async fn test_run_trust_anchor_process_refreshes_without_restart() {
         let dir = tmp_dir("refresh-e2e");
         let admin_key = dir.join("admin.key.toml");
-        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &admin_key).unwrap();
+        keygen(
+            ROLE_ADMIN_DA,
+            "admin-da-01".to_string(),
+            Some(1),
+            &admin_key,
+        )
+        .unwrap();
         let admin_cfg = AdminDaConfig {
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key,
@@ -3254,9 +3748,12 @@ mod tests {
         };
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
         let (desc1, _fp1) = build_relay_at("203.0.141.30:9001");
-        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(admin_handle.submission_addr, &desc1)
-            .await
-            .unwrap();
+        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc1,
+        )
+        .await
+        .unwrap();
 
         // Reserve a real port ahead of time (bind then drop) so this
         // test can poll `GET /api/v1/consensus` on a KNOWN address even
@@ -3269,7 +3766,13 @@ mod tests {
         };
 
         let trust_key = dir.join("trust.key.toml");
-        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".to_string(), Some(1), &trust_key).unwrap();
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
         let ta_cfg = TrustAnchorConfig {
             authority_id: "trust-anchor-01".to_string(),
             signer_key_paths: vec![trust_key],
@@ -3302,7 +3805,12 @@ mod tests {
             ok
         };
         assert!(first_ok, "first published consensus must appear");
-        let body1 = reqwest::get(&consensus_url).await.unwrap().bytes().await.unwrap();
+        let body1 = reqwest::get(&consensus_url)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
         let doc1: ConsensusDocument = serde_json::from_slice(&body1).unwrap();
         assert_eq!(doc1.relays.len(), 1);
 
@@ -3320,14 +3828,22 @@ mod tests {
         // 1-relay document until a genuinely newer period comes along —
         // never a torn/partial/incorrect body in the meantime.
         let (desc2, _fp2) = build_relay_at("203.0.141.31:9001");
-        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(admin_handle.submission_addr, &desc2)
-            .await
-            .unwrap();
+        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc2,
+        )
+        .await
+        .unwrap();
         assert_eq!(admin_handle.state.lock().unwrap().accepted_count(), 2);
 
         for _ in 0..8 {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let body = reqwest::get(&consensus_url).await.unwrap().bytes().await.unwrap();
+            let body = reqwest::get(&consensus_url)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
             let doc: ConsensusDocument = serde_json::from_slice(&body).unwrap();
             assert_eq!(
                 doc.relays.len(),
@@ -3336,7 +3852,10 @@ mod tests {
                  only a genuinely newer period may (task §8 versioning, exercised here through the real \
                  run_trust_anchor_process refresh loop, not just PublicationState in isolation)"
             );
-            assert!(!process_task.is_finished(), "refused refreshes must not crash the process");
+            assert!(
+                !process_task.is_finished(),
+                "refused refreshes must not crash the process"
+            );
         }
 
         process_task.abort();

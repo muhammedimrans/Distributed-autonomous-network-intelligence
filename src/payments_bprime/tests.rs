@@ -12,8 +12,8 @@ use super::guard_binding::*;
 use super::identity::DualKeyPair;
 use super::increment::*;
 use super::persistence::{
-    CasConflict, CrashSimulatingStore, DurableKey, DurableStore, FileDurableStore, InMemoryDurableStore, LoggingStore,
-    WriteBoundary,
+    CasConflict, CrashSimulatingStore, DurableKey, DurableStore, FileDurableStore,
+    InMemoryDurableStore, LoggingStore, WriteBoundary,
 };
 use super::pipeline::{self, RedemptionOutcome};
 use super::quality::*;
@@ -58,7 +58,9 @@ fn sign_increment(
     nonce: [u8; 16],
     version: ProtocolVersion,
 ) -> GuardBoundIncrement {
-    let msg = super::guard_binding::binding_message(version, guard_id, client_id, value, epoch_id, &nonce);
+    let msg = super::guard_binding::binding_message(
+        version, guard_id, client_id, value, epoch_id, &nonce,
+    );
     GuardBoundIncrement {
         guard: guard_id.clone(),
         client_credential: client_id.clone(),
@@ -230,9 +232,18 @@ fn test_optimistic_window_k_enforced() {
     let (_kp, client_id) = dev_client();
     let (_gkp, guard_id) = dev_guard();
     let mut state = ConcurrencyState::new(client_id, PrivacyLevel::L1Direct, 2, 1);
-    assert_eq!(state.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
-    assert_eq!(state.try_accept_increment(&guard_id), AcceptDecision::Accept);
-    assert_eq!(state.try_accept_increment(&guard_id), AcceptDecision::Accept);
+    assert_eq!(
+        state.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
+    assert_eq!(
+        state.try_accept_increment(&guard_id),
+        AcceptDecision::Accept
+    );
+    assert_eq!(
+        state.try_accept_increment(&guard_id),
+        AcceptDecision::Accept
+    );
     assert_eq!(
         state.try_accept_increment(&guard_id),
         AcceptDecision::RejectOptimisticWindowExhausted
@@ -418,8 +429,15 @@ fn test_p8_3_redeemed_removes_raw_material() {
     store.accept(increment, &policy);
     store.batch_for_redemption(&guard_id, 1);
     let removed = store.mark_redeemed(&n);
-    assert!(removed.is_some(), "redemption returns the raw material once, for crediting");
-    assert_eq!(store.state_of(&n), None, "raw material must not survive redemption");
+    assert!(
+        removed.is_some(),
+        "redemption returns the raw material once, for crediting"
+    );
+    assert_eq!(
+        store.state_of(&n),
+        None,
+        "raw material must not survive redemption"
+    );
     // Idempotent: redeeming again is a safe no-op, not a panic/error.
     assert!(store.mark_redeemed(&n).is_none());
 }
@@ -444,7 +462,10 @@ fn test_p8_4_quarantined_retained_then_removable() {
     store.accept(increment, &policy);
     store.batch_for_redemption(&guard_id, 1);
     assert!(store.quarantine(&n, 1));
-    assert_eq!(store.state_of(&n), Some(RetentionState::Quarantined { since_epoch: 1 }));
+    assert_eq!(
+        store.state_of(&n),
+        Some(RetentionState::Quarantined { since_epoch: 1 })
+    );
     // Still retained (not deleted) immediately after quarantine.
     assert!(store.state_of(&n).is_some());
 }
@@ -509,12 +530,19 @@ fn test_p8_6_retention_expiry_via_sweep() {
     // escalates to QUARANTINED, not yet deleted.
     let deleted = store.sweep(3, n_grace);
     assert!(deleted.is_empty());
-    assert!(matches!(store.state_of(&n), Some(RetentionState::Quarantined { .. })));
+    assert!(matches!(
+        store.state_of(&n),
+        Some(RetentionState::Quarantined { .. })
+    ));
 
     // n_grace epochs after quarantine start (epoch 3) — deleted.
     let deleted = store.sweep(5, n_grace);
     assert_eq!(deleted, vec![n.clone()]);
-    assert_eq!(store.state_of(&n), None, "retention must eventually delete, never grow unbounded");
+    assert_eq!(
+        store.state_of(&n),
+        None,
+        "retention must eventually delete, never grow unbounded"
+    );
 }
 
 #[test]
@@ -573,8 +601,16 @@ fn test_p8_8_epoch_handling_isolates_batches() {
     store.accept(inc_epoch2, &policy);
 
     let (batch1, _) = store.batch_for_redemption(&guard_id, 1);
-    assert_eq!(batch1.len(), 1, "batching epoch 1 must not pull in epoch 2's increment");
-    assert_eq!(store.pending_count(), 1, "epoch 2's increment is still PENDING");
+    assert_eq!(
+        batch1.len(),
+        1,
+        "batching epoch 1 must not pull in epoch 2's increment"
+    );
+    assert_eq!(
+        store.pending_count(),
+        1,
+        "epoch 2's increment is still PENDING"
+    );
 }
 
 // =====================================================================
@@ -764,7 +800,9 @@ fn test_accounting_16_no_duplicate_accounting_or_payout() {
     // Do NOT pre-batch: `pipeline::redeem_batch` performs the P7 batch
     // step itself, from PENDING — pre-batching here would leave nothing
     // for it to find (see the doc comment on `redeem_batch`).
-    seed_pending_increment(&mut store, &guard_kp, &guard_id, &client_kp, &client_id, 1, 40, &policy);
+    seed_pending_increment(
+        &mut store, &guard_kp, &guard_id, &client_kp, &client_id, 1, 40, &policy,
+    );
 
     let mut spent = SpentIncrementRegistry::default();
     let mut balances = GuardBalanceLedger::default();
@@ -773,8 +811,17 @@ fn test_accounting_16_no_duplicate_accounting_or_payout() {
     let shares = RoleShares::DEV_TEST_ONLY;
 
     let outcome1 = pipeline::redeem_batch(
-        &mut store, &mut spent, &mut balances, &mut payouts, &mut interior_pool, &policy,
-        &guard_id, 1, 0.5, Denomination(100), shares,
+        &mut store,
+        &mut spent,
+        &mut balances,
+        &mut payouts,
+        &mut interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        shares,
     );
     assert!(outcome1.is_some());
     let outcome1 = outcome1.unwrap();
@@ -785,10 +832,22 @@ fn test_accounting_16_no_duplicate_accounting_or_payout() {
     // A second call for the same (guard, epoch) — the batch was already
     // fully recorded, so this must be a pure no-op.
     let outcome2 = pipeline::redeem_batch(
-        &mut store, &mut spent, &mut balances, &mut payouts, &mut interior_pool, &policy,
-        &guard_id, 1, 0.5, Denomination(100), shares,
+        &mut store,
+        &mut spent,
+        &mut balances,
+        &mut payouts,
+        &mut interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        shares,
     );
-    assert!(outcome2.is_none(), "an already-recorded batch must not be re-processed");
+    assert!(
+        outcome2.is_none(),
+        "an already-recorded batch must not be re-processed"
+    );
     assert_eq!(
         balances.balance(&guard_id),
         balance_after_first,
@@ -802,7 +861,9 @@ fn test_accounting_18_guard_balance_and_interior_conservation() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut store = GuardPendingIncrementStore::default();
-    seed_pending_increment(&mut store, &guard_kp, &guard_id, &client_kp, &client_id, 1, 41, &policy);
+    seed_pending_increment(
+        &mut store, &guard_kp, &guard_id, &client_kp, &client_id, 1, 41, &policy,
+    );
 
     let mut spent = SpentIncrementRegistry::default();
     let mut balances = GuardBalanceLedger::default();
@@ -813,8 +874,17 @@ fn test_accounting_18_guard_balance_and_interior_conservation() {
     let shares = RoleShares::validated(0.6, 0.4).unwrap();
 
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut spent, &mut balances, &mut payouts, &mut interior_pool, &policy,
-        &guard_id, 1, alpha, p, shares,
+        &mut store,
+        &mut spent,
+        &mut balances,
+        &mut payouts,
+        &mut interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        alpha,
+        p,
+        shares,
     )
     .unwrap();
 
@@ -839,22 +909,32 @@ fn test_accounting_19_20_interior_pool_allocation_never_exceeds_remaining() {
     evidence.insert(
         r1.clone(),
         RelayEvidence {
-            probe: Some(ProbeResult { reachable: true, correct_forwarding: true }),
+            probe: Some(ProbeResult {
+                reachable: true,
+                correct_forwarding: true,
+            }),
             receipt_agreement: Some(1000),
         },
     );
     evidence.insert(
         r2.clone(),
         RelayEvidence {
-            probe: Some(ProbeResult { reachable: true, correct_forwarding: true }),
+            probe: Some(ProbeResult {
+                reachable: true,
+                correct_forwarding: true,
+            }),
             receipt_agreement: Some(1000),
         },
     );
 
     let mut allocation = InteriorEpochAllocation::default();
-    let disbursed = pipeline::allocate_interior_pool(&mut pool, &mut allocation, 1, &evidence, 1000.0);
+    let disbursed =
+        pipeline::allocate_interior_pool(&mut pool, &mut allocation, 1, &evidence, 1000.0);
     let total: u64 = disbursed.values().sum();
-    assert!(total <= 1000, "allocation must never exceed the funded pool");
+    assert!(
+        total <= 1000,
+        "allocation must never exceed the funded pool"
+    );
     assert_eq!(pool.allocated_for_epoch(1), total);
     assert_eq!(pool.remaining_for_epoch(1), 1000 - total);
 
@@ -875,7 +955,9 @@ fn test_accounting_21_full_pipeline_restart_recovery() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut store = GuardPendingIncrementStore::default();
-    seed_pending_increment(&mut store, &guard_kp, &guard_id, &client_kp, &client_id, 1, 42, &policy);
+    seed_pending_increment(
+        &mut store, &guard_kp, &guard_id, &client_kp, &client_id, 1, 42, &policy,
+    );
 
     let mut state = BPrimeAccountingState::default();
     let outcome = pipeline::redeem_batch(
@@ -899,9 +981,18 @@ fn test_accounting_21_full_pipeline_restart_recovery() {
     let restored_state = BPrimeAccountingState::restore(acct_snapshot);
     let restored_store = GuardPendingIncrementStore::restore(store_snapshot);
 
-    assert_eq!(restored_state.guard_balances.balance(&guard_id), outcome.entry_credited);
-    assert_eq!(restored_state.interior_pool.funded_for_epoch(1), outcome.interior_accrued);
-    assert!(restored_store.is_empty(), "the redeemed increment must not reappear after restart");
+    assert_eq!(
+        restored_state.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
+    assert_eq!(
+        restored_state.interior_pool.funded_for_epoch(1),
+        outcome.interior_accrued
+    );
+    assert!(
+        restored_store.is_empty(),
+        "the redeemed increment must not reappear after restart"
+    );
 }
 
 #[test]
@@ -914,8 +1005,14 @@ fn test_accounting_22_idempotency_under_partial_prior_attempt() {
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut store = GuardPendingIncrementStore::default();
     let increment = sign_increment(
-        &guard_kp, &guard_id, &client_kp, &client_id,
-        Denomination::DEV_TEST_ONLY, 1, nonce(43), ProtocolVersion::DEV_TEST_V1,
+        &guard_kp,
+        &guard_id,
+        &client_kp,
+        &client_id,
+        Denomination::DEV_TEST_ONLY,
+        1,
+        nonce(43),
+        ProtocolVersion::DEV_TEST_V1,
     );
     let n = increment.nullifier();
     assert_eq!(store.accept(increment, &policy), AcceptOutcome::Accepted);
@@ -927,13 +1024,26 @@ fn test_accounting_22_idempotency_under_partial_prior_attempt() {
     let mut interior_pool = InteriorPoolLedger::default();
 
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut spent, &mut balances, &mut payouts, &mut interior_pool, &policy,
-        &guard_id, 1, 0.5, Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut spent,
+        &mut balances,
+        &mut payouts,
+        &mut interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(outcome.increments_already_spent, 1);
     assert_eq!(outcome.increments_redeemed, 0);
-    assert_eq!(balances.balance(&guard_id), 0, "an already-spent nullifier must not be credited again");
+    assert_eq!(
+        balances.balance(&guard_id),
+        0,
+        "an already-spent nullifier must not be credited again"
+    );
 }
 
 // =====================================================================
@@ -956,7 +1066,10 @@ fn test_weights_sum_bounded_by_one() {
     low.insert(r2, 0.2);
     let unnormalized = normalized_weights(low);
     let low_sum: f64 = unnormalized.values().sum();
-    assert!((low_sum - 0.4).abs() < 1e-9, "under-evidenced weight must not be inflated to fill the pool");
+    assert!(
+        (low_sum - 0.4).abs() < 1e-9,
+        "under-evidenced weight must not be inflated to fill the pool"
+    );
 }
 
 #[test]
@@ -967,7 +1080,10 @@ fn test_weighted_average_compensation_disqualified() {
     };
     assert_eq!(conjunctive_score(&evidence_no_probe, 1_000_000.0), None);
     let would_be_average = disqualified_weighted_average(0.0, 1.0);
-    assert!(would_be_average > 0.0, "demonstrates the compensation the conjunctive design avoids");
+    assert!(
+        would_be_average > 0.0,
+        "demonstrates the compensation the conjunctive design avoids"
+    );
 }
 
 #[test]
@@ -1052,7 +1168,10 @@ fn test_compute_epoch_weights_end_to_end() {
     evidence.insert(
         r1.clone(),
         RelayEvidence {
-            probe: Some(ProbeResult { reachable: true, correct_forwarding: true }),
+            probe: Some(ProbeResult {
+                reachable: true,
+                correct_forwarding: true,
+            }),
             receipt_agreement: Some(500),
         },
     );
@@ -1065,7 +1184,10 @@ fn test_compute_epoch_weights_end_to_end() {
     );
     let weights = compute_epoch_weights(&evidence, 1000.0);
     assert!(weights.contains_key(&r1));
-    assert!(!weights.contains_key(&r2), "missing probe must exclude the relay entirely, not assign it zero");
+    assert!(
+        !weights.contains_key(&r2),
+        "missing probe must exclude the relay entirely, not assign it zero"
+    );
     let sum: f64 = weights.values().sum();
     assert!(sum <= 1.0 + 1e-9);
 }
@@ -1079,7 +1201,10 @@ fn test_redemption_jitter_deterministic_and_bounded() {
     let cfg = EpochConfig::DEV_TEST_ONLY;
     let d1 = jittered_delay(cfg, 7);
     let d2 = jittered_delay(cfg, 7);
-    assert_eq!(d1, d2, "same seed must produce the same jitter, for testability");
+    assert_eq!(
+        d1, d2,
+        "same seed must produce the same jitter, for testability"
+    );
     assert!(d1 <= cfg.jitter_max);
 }
 
@@ -1177,7 +1302,10 @@ fn test_composed_1_2_3_acceptance_consumes_k_capacity_until_exhausted() {
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 2, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     // K=2: first two distinct increments accepted.
     let inc1 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
@@ -1190,7 +1318,11 @@ fn test_composed_1_2_3_acceptance_consumes_k_capacity_until_exhausted() {
         accept_increment(&mut concurrency, &mut store, &policy, inc2),
         AcceptanceOutcome::Accepted
     );
-    assert_eq!(store.len(), 2, "both accepted increments must have reached PENDING");
+    assert_eq!(
+        store.len(),
+        2,
+        "both accepted increments must have reached PENDING"
+    );
 
     // K+1th (3rd distinct increment) must be rejected by the concurrency layer.
     let inc3 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 3);
@@ -1198,7 +1330,11 @@ fn test_composed_1_2_3_acceptance_consumes_k_capacity_until_exhausted() {
         accept_increment(&mut concurrency, &mut store, &policy, inc3),
         AcceptanceOutcome::RejectedOptimisticWindowExhausted
     );
-    assert_eq!(store.len(), 2, "the rejected 3rd increment must never reach the store");
+    assert_eq!(
+        store.len(),
+        2,
+        "the rejected 3rd increment must never reach the store"
+    );
 }
 
 // --- 4: failed store insertion does not leak K capacity ---
@@ -1211,7 +1347,10 @@ fn test_composed_4_failed_store_insertion_does_not_leak_k_capacity() {
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 1, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     // Deliberately invalid: signed with `other_client_kp` but claiming
     // `client_id`'s identity — `verify_bilateral` must fail.
@@ -1229,7 +1368,10 @@ fn test_composed_4_failed_store_insertion_does_not_leak_k_capacity() {
         accept_increment(&mut concurrency, &mut store, &policy, bad),
         AcceptanceOutcome::RejectedSignatureInvalid
     );
-    assert!(store.is_empty(), "an invalid-signature increment must never reach PENDING");
+    assert!(
+        store.is_empty(),
+        "an invalid-signature increment must never reach PENDING"
+    );
 
     // With K=1, a genuinely valid increment must still succeed — proving
     // the failed attempt above did not permanently consume the one unit
@@ -1251,7 +1393,10 @@ fn test_composed_5_duplicate_does_not_consume_additional_k() {
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 2, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
@@ -1283,11 +1428,18 @@ fn test_composed_6_different_guards_have_independent_capacity() {
     let (guard_a_kp, guard_a_id) = dev_guard();
     let (guard_b_kp, guard_b_id) = dev_guard();
     let (client_kp, client_id) = dev_client();
-    let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L3SelectiveMix, 1, 0);
+    let mut concurrency =
+        ConcurrencyState::new(client_id.clone(), PrivacyLevel::L3SelectiveMix, 1, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_a_id.clone(), false), AcceptDecision::Accept);
-    assert_eq!(concurrency.open_stream(guard_b_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_a_id.clone(), false),
+        AcceptDecision::Accept
+    );
+    assert_eq!(
+        concurrency.open_stream(guard_b_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     let inc_a = fresh_increment(&guard_a_kp, &guard_a_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
@@ -1320,7 +1472,10 @@ fn test_composed_7_concurrent_guards_respect_c() {
 
     let (guard_a_kp, guard_a_id) = dev_guard();
     let (_guard_b_kp, guard_b_id) = dev_guard();
-    assert_eq!(concurrency.open_stream(guard_a_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_a_id.clone(), false),
+        AcceptDecision::Accept
+    );
     assert_eq!(
         concurrency.open_stream(guard_b_id, false),
         AcceptDecision::RejectConcurrencyBoundExceeded,
@@ -1348,8 +1503,15 @@ fn test_composed_8_9_rebuild_introduces_and_bounds_r() {
     let (guard1_kp, guard1_id) = dev_guard();
     let (_guard2_kp, guard2_id) = dev_guard();
     assert_eq!(concurrency.rebuild_count(), 0);
-    assert_eq!(concurrency.open_stream(guard1_id.clone(), true), AcceptDecision::Accept);
-    assert_eq!(concurrency.rebuild_count(), 1, "a rebuild-originated stream must increment R");
+    assert_eq!(
+        concurrency.open_stream(guard1_id.clone(), true),
+        AcceptDecision::Accept
+    );
+    assert_eq!(
+        concurrency.rebuild_count(),
+        1,
+        "a rebuild-originated stream must increment R"
+    );
     assert_eq!(
         concurrency.open_stream(guard2_id, true),
         AcceptDecision::RejectRebuildCapExceeded,
@@ -1375,11 +1537,17 @@ fn test_composed_same_guard_rebuilt_twice_consumes_r_twice() {
     let (client_kp, client_id) = dev_client();
     let mut concurrency = ConcurrencyState::new(client_id, PrivacyLevel::L1Direct, 3, 2);
     let (_guard_kp, guard_id) = dev_guard();
-    assert_eq!(concurrency.open_stream(guard_id.clone(), true), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), true),
+        AcceptDecision::Accept
+    );
     assert_eq!(concurrency.rebuild_count(), 1);
     // Same Guard, rebuilt again (e.g. the health monitor replaced it a
     // second time this window).
-    assert_eq!(concurrency.open_stream(guard_id.clone(), true), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), true),
+        AcceptDecision::Accept
+    );
     assert_eq!(concurrency.rebuild_count(), 2);
     assert_eq!(
         concurrency.open_stream(guard_id, true),
@@ -1397,7 +1565,10 @@ fn test_composed_10_session_reset_clears_state_and_restores_capacity() {
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 1, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     let inc1 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
@@ -1412,13 +1583,24 @@ fn test_composed_10_session_reset_clears_state_and_restores_capacity() {
 
     // Session end resets the window (P10-CUMULATIVE boundary).
     assert!(concurrency.maybe_reset(true, 0, u64::MAX));
-    assert_eq!(concurrency.active_stream_count(), 0, "reset must clear active streams");
-    assert_eq!(concurrency.rebuild_count(), 0, "reset must clear rebuild exposure");
+    assert_eq!(
+        concurrency.active_stream_count(),
+        0,
+        "reset must clear active streams"
+    );
+    assert_eq!(
+        concurrency.rebuild_count(),
+        0,
+        "reset must clear rebuild exposure"
+    );
 
     // The stream must be reopened after a reset (it was cleared) — this
     // is the correct, restored-capacity path, not a stale stream that
     // silently kept its old optimistic_count.
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
     let inc3 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 2, 3);
     assert_eq!(
         accept_increment(&mut concurrency, &mut store, &policy, inc3),
@@ -1434,7 +1616,10 @@ fn test_composed_11_epoch_boundary_reset_clears_state() {
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 1, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
     let inc1 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
         accept_increment(&mut concurrency, &mut store, &policy, inc1),
@@ -1459,7 +1644,10 @@ fn test_composed_12_13_14_p8_transitions_never_free_or_grant_capacity() {
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 1, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
@@ -1494,7 +1682,10 @@ fn test_composed_12_13_14_p8_transitions_never_free_or_grant_capacity() {
     // 14 — QUARANTINED: accept a second increment on a fresh window, then
     // quarantine it; quarantine must not create new acceptance capacity.
     assert!(concurrency.maybe_reset(true, 0, u64::MAX));
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
     let inc2 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 5, 4);
     assert_eq!(
         accept_increment(&mut concurrency, &mut store, &policy, inc2.clone()),
@@ -1518,7 +1709,8 @@ fn test_composed_15_max_loss_never_exceeded_end_to_end() {
     let r = 1u32;
     let denom = Denomination(5);
     // L3SelectiveMix => C = 3 (per `PrivacyLevel::circuit_count`).
-    let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L3SelectiveMix, k, r);
+    let mut concurrency =
+        ConcurrencyState::new(client_id.clone(), PrivacyLevel::L3SelectiveMix, k, r);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let c = concurrency.simultaneous_bound_c() as u32;
@@ -1530,12 +1722,18 @@ fn test_composed_15_max_loss_never_exceeded_end_to_end() {
     let mut guards = Vec::new();
     for _ in 0..c {
         let (kp, id) = dev_guard();
-        assert_eq!(concurrency.open_stream(id.clone(), false), AcceptDecision::Accept);
+        assert_eq!(
+            concurrency.open_stream(id.clone(), false),
+            AcceptDecision::Accept
+        );
         guards.push((kp, id));
     }
     for _ in 0..r {
         let (kp, id) = dev_guard();
-        assert_eq!(concurrency.open_stream(id.clone(), true), AcceptDecision::Accept);
+        assert_eq!(
+            concurrency.open_stream(id.clone(), true),
+            AcceptDecision::Accept
+        );
         guards.push((kp, id));
     }
 
@@ -1547,7 +1745,9 @@ fn test_composed_15_max_loss_never_exceeded_end_to_end() {
         for _ in 0..(k as usize * 5) {
             let inc = fresh_increment(guard_kp, guard_id, &client_kp, &client_id, 1, nonce_byte);
             nonce_byte = nonce_byte.wrapping_add(1).max(1);
-            if accept_increment(&mut concurrency, &mut store, &policy, inc) == AcceptanceOutcome::Accepted {
+            if accept_increment(&mut concurrency, &mut store, &policy, inc)
+                == AcceptanceOutcome::Accepted
+            {
                 accepted += 1;
             }
         }
@@ -1564,7 +1764,10 @@ fn test_composed_15_max_loss_never_exceeded_end_to_end() {
         realized_loss <= expected_max_loss,
         "realized loss {realized_loss} exceeded MAX_LOSS {expected_max_loss}"
     );
-    assert_eq!(realized_loss, expected_max_loss, "the bound must be tight, not merely conservative");
+    assert_eq!(
+        realized_loss, expected_max_loss,
+        "the bound must be tight, not merely conservative"
+    );
 }
 
 // --- 16: adversarial — direct low-level store calls cannot reach a real
@@ -1584,7 +1787,10 @@ fn test_composed_16_adversarial_raw_accept_is_not_the_public_api() {
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 1, 0);
     let mut store = GuardPendingIncrementStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     let inc1 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
@@ -1638,13 +1844,19 @@ fn test_p8_2x_n_grace_worst_case_retention() {
     // At exactly n_grace: escalated to QUARANTINED, not yet deleted.
     let deleted = store.sweep(n_grace, n_grace);
     assert!(deleted.is_empty());
-    assert!(matches!(store.state_of(&n), Some(RetentionState::Quarantined { .. })));
+    assert!(matches!(
+        store.state_of(&n),
+        Some(RetentionState::Quarantined { .. })
+    ));
 
     // Between n_grace and 2*n_grace: still QUARANTINED, not yet deleted —
     // this is the window that makes the total bound 2×n_grace, not n_grace.
     let deleted = store.sweep(2 * n_grace - 1, n_grace);
     assert!(deleted.is_empty());
-    assert!(store.state_of(&n).is_some(), "must still be present just before 2*n_grace");
+    assert!(
+        store.state_of(&n).is_some(),
+        "must still be present just before 2*n_grace"
+    );
 
     // At exactly 2*n_grace since original accrual (n_grace since
     // quarantine began): finally deleted.
@@ -1693,12 +1905,16 @@ fn test_durable_2_restart_recovery_guard_store() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
 
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
 
     // Simulate restart: a fresh in-memory store, reconstructed from
     // durable storage alone.
@@ -1715,10 +1931,14 @@ fn test_durable_3_duplicate_recovery_is_idempotent() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
 
     let recovered1 = recover_guard_pending_store(&pending_store);
     let recovered2 = recover_guard_pending_store(&pending_store);
@@ -1737,12 +1957,20 @@ fn test_durable_4_pending_recovery_via_durable_accept() {
     let (guard_kp, guard_id) = dev_guard();
     let (client_kp, client_id) = dev_client();
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 2, 0);
-    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> = InMemoryDurableStore::default();
+    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> =
+        InMemoryDurableStore::default();
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
-    concurrency_store.put(&DurableKey::new(CONCURRENCY_STATE_KEY), concurrency.snapshot());
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
+    concurrency_store.put(
+        &DurableKey::new(CONCURRENCY_STATE_KEY),
+        concurrency.snapshot(),
+    );
 
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
@@ -1759,7 +1987,10 @@ fn test_durable_4_pending_recovery_via_durable_accept() {
     );
 
     let recovered_pending = recover_guard_pending_store(&pending_store);
-    assert_eq!(recovered_pending.state_of(&n), Some(RetentionState::Pending));
+    assert_eq!(
+        recovered_pending.state_of(&n),
+        Some(RetentionState::Pending)
+    );
 }
 
 // --- 5: batched recovery ---
@@ -1770,12 +2001,16 @@ fn test_durable_5_batched_recovery() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 7, 1);
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
     let _ = pending.batch_for_redemption(&guard_id, 7);
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
 
     let recovered = recover_guard_pending_store(&pending_store);
     assert_eq!(recovered.state_of(&n), Some(RetentionState::Batched));
@@ -1789,7 +2024,8 @@ fn test_durable_6_quarantine_recovery() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
@@ -1810,9 +2046,11 @@ fn test_durable_7_8_redeemed_cleanup_and_balance_recovery() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let mut treasury = BPrimeAccountingState::default();
-    let mut treasury_store: InMemoryDurableStore<RecoverySnapshot> = InMemoryDurableStore::default();
+    let mut treasury_store: InMemoryDurableStore<RecoverySnapshot> =
+        InMemoryDurableStore::default();
     let mut intent_store: InMemoryDurableStore<RedemptionIntent> = InMemoryDurableStore::default();
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
@@ -1846,7 +2084,10 @@ fn test_durable_7_8_redeemed_cleanup_and_balance_recovery() {
         "a REDEEMED increment must durably disappear from the Guard's pending store"
     );
     let recovered_treasury = recover_treasury_state(&treasury_store);
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
 }
 
 // --- 9/17/18: payout idempotency recovery, no double credit, no duplicate payout ---
@@ -1857,9 +2098,11 @@ fn test_durable_9_17_18_payout_idempotency_survives_restart_no_double_credit() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let mut treasury = BPrimeAccountingState::default();
-    let mut treasury_store: InMemoryDurableStore<RecoverySnapshot> = InMemoryDurableStore::default();
+    let mut treasury_store: InMemoryDurableStore<RecoverySnapshot> =
+        InMemoryDurableStore::default();
     let mut intent_store: InMemoryDurableStore<RedemptionIntent> = InMemoryDurableStore::default();
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
@@ -1901,7 +2144,10 @@ fn test_durable_9_17_18_payout_idempotency_survives_restart_no_double_credit() {
         Denomination(10),
         RoleShares::DEV_TEST_ONLY,
     );
-    assert!(retry.is_none(), "PayoutIdempotency must reject the retried batch after restart");
+    assert!(
+        retry.is_none(),
+        "PayoutIdempotency must reject the retried batch after restart"
+    );
     assert_eq!(
         recovered_treasury.guard_balances.balance(&guard_id),
         paid,
@@ -1916,7 +2162,10 @@ fn test_durable_10_spent_registry_recovery() {
     let mut treasury = BPrimeAccountingState::default();
     let mut store: InMemoryDurableStore<RecoverySnapshot> = InMemoryDurableStore::default();
     let n = Nullifier(vec![9, 9, 9]);
-    assert_eq!(treasury.spent_increments.try_spend(n.clone()), SpendOutcome::Accepted);
+    assert_eq!(
+        treasury.spent_increments.try_spend(n.clone()),
+        SpendOutcome::Accepted
+    );
     store.put(&DurableKey::new(TREASURY_STATE_KEY), treasury.snapshot());
 
     let mut recovered = recover_treasury_state(&store);
@@ -1956,7 +2205,10 @@ fn test_durable_12_p9_version_policy_recovery() {
 
     let mut recovered = recover_version_policy(&store).expect("must recover");
     assert_eq!(recovered.active_version(), v2);
-    assert_eq!(recovered.grace_version(), Some(ProtocolVersion::DEV_TEST_V1));
+    assert_eq!(
+        recovered.grace_version(),
+        Some(ProtocolVersion::DEV_TEST_V1)
+    );
 
     // The critical downgrade-prevention property: after restart, `activate`
     // must still refuse to reactivate v1 or re-activate v2 — `highest_ever`
@@ -1965,7 +2217,10 @@ fn test_durable_12_p9_version_policy_recovery() {
         recovered.activate(ProtocolVersion::DEV_TEST_V1, 6),
         Err(VersionError::NotMonotonicallyNewer)
     );
-    assert_eq!(recovered.activate(v2, 6), Err(VersionError::NotMonotonicallyNewer));
+    assert_eq!(
+        recovered.activate(v2, 6),
+        Err(VersionError::NotMonotonicallyNewer)
+    );
 }
 
 // --- 13: P4 K recovery ---
@@ -1975,11 +2230,16 @@ fn test_durable_13_p4_k_recovery() {
     let (guard_kp, guard_id) = dev_guard();
     let (client_kp, client_id) = dev_client();
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, 1, 0);
-    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> = InMemoryDurableStore::default();
+    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> =
+        InMemoryDurableStore::default();
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
         durable_accept_increment(
@@ -1994,11 +2254,17 @@ fn test_durable_13_p4_k_recovery() {
     );
 
     // Simulate restart: reconstruct purely from durable storage.
-    let mut recovered_concurrency = recover_concurrency_state(&concurrency_store).expect("must recover");
+    let mut recovered_concurrency =
+        recover_concurrency_state(&concurrency_store).expect("must recover");
     let mut recovered_pending = recover_guard_pending_store(&pending_store);
     let inc2 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 2);
     assert_eq!(
-        accept_increment(&mut recovered_concurrency, &mut recovered_pending, &policy, inc2),
+        accept_increment(
+            &mut recovered_concurrency,
+            &mut recovered_pending,
+            &policy,
+            inc2
+        ),
         AcceptanceOutcome::RejectedOptimisticWindowExhausted,
         "K=1 must still be exhausted after restart+recovery"
     );
@@ -2010,15 +2276,26 @@ fn test_durable_13_p4_k_recovery() {
 fn test_durable_14_p10_r_recovery() {
     let (client_kp, client_id) = dev_client();
     let mut concurrency = ConcurrencyState::new(client_id, PrivacyLevel::L1Direct, 3, 1);
-    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> = InMemoryDurableStore::default();
+    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> =
+        InMemoryDurableStore::default();
     let (_guard_kp, guard_id) = dev_guard();
-    assert_eq!(concurrency.open_stream(guard_id, true), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id, true),
+        AcceptDecision::Accept
+    );
     assert_eq!(concurrency.rebuild_count(), 1);
-    concurrency_store.put(&DurableKey::new(CONCURRENCY_STATE_KEY), concurrency.snapshot());
+    concurrency_store.put(
+        &DurableKey::new(CONCURRENCY_STATE_KEY),
+        concurrency.snapshot(),
+    );
     let _ = client_kp;
 
     let mut recovered = recover_concurrency_state(&concurrency_store).expect("must recover");
-    assert_eq!(recovered.rebuild_count(), 1, "R must survive restart, not reset to 0");
+    assert_eq!(
+        recovered.rebuild_count(),
+        1,
+        "R must survive restart, not reset to 0"
+    );
     let (_guard2_kp, guard2_id) = dev_guard();
     assert_eq!(
         recovered.open_stream(guard2_id, true),
@@ -2040,14 +2317,25 @@ fn test_durable_15_no_reset_based_bypass() {
     assert_eq!(concurrency.open_stream(g2, true), AcceptDecision::Accept);
     assert_eq!(concurrency.active_stream_count(), 2);
     assert_eq!(concurrency.rebuild_count(), 1);
-    store.put(&DurableKey::new(CONCURRENCY_STATE_KEY), concurrency.snapshot());
+    store.put(
+        &DurableKey::new(CONCURRENCY_STATE_KEY),
+        concurrency.snapshot(),
+    );
     let _ = client_kp;
 
     // "Restart": recover from durable storage alone, with no session-end
     // or epoch-boundary signal ever supplied.
     let recovered = recover_concurrency_state(&store).expect("must recover");
-    assert_eq!(recovered.active_stream_count(), 2, "restart alone must not clear active streams");
-    assert_eq!(recovered.rebuild_count(), 1, "restart alone must not clear rebuild exposure");
+    assert_eq!(
+        recovered.active_stream_count(),
+        2,
+        "restart alone must not clear active streams"
+    );
+    assert_eq!(
+        recovered.rebuild_count(),
+        1,
+        "restart alone must not clear rebuild exposure"
+    );
 }
 
 // --- 16: interior pool recovery ---
@@ -2093,11 +2381,16 @@ fn test_durable_20_max_loss_preserved_across_restart() {
     let (client_kp, client_id) = dev_client();
     let k = 2u32;
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, k, 0);
-    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> = InMemoryDurableStore::default();
+    let mut concurrency_store: InMemoryDurableStore<ConcurrencyStateSnapshot> =
+        InMemoryDurableStore::default();
     let mut pending = GuardPendingIncrementStore::default();
-    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
     // Consume 1 of K=2 before the "restart".
     let inc1 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
@@ -2120,13 +2413,23 @@ fn test_durable_20_max_loss_preserved_across_restart() {
     // The remaining 1 unit of K is still available post-restart...
     let inc2 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 2);
     assert_eq!(
-        accept_increment(&mut recovered_concurrency, &mut recovered_pending, &policy, inc2),
+        accept_increment(
+            &mut recovered_concurrency,
+            &mut recovered_pending,
+            &policy,
+            inc2
+        ),
         AcceptanceOutcome::Accepted
     );
     // ...but K is now fully exhausted, restart or not.
     let inc3 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 3);
     assert_eq!(
-        accept_increment(&mut recovered_concurrency, &mut recovered_pending, &policy, inc3),
+        accept_increment(
+            &mut recovered_concurrency,
+            &mut recovered_pending,
+            &policy,
+            inc3
+        ),
         AcceptanceOutcome::RejectedOptimisticWindowExhausted
     );
     assert_eq!(
@@ -2149,14 +2452,20 @@ fn test_durable_crash_before_persistence_leaves_no_trace() {
     let mut pending = GuardPendingIncrementStore::default();
     let mut store: CrashSimulatingStore<GuardPendingSnapshot> = CrashSimulatingStore::new();
     // Durable baseline: empty, checkpointed.
-    store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     store.checkpoint();
 
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
     // Write staged but never checkpointed — the process crashes first.
-    store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     store.crash();
 
     let recovered = recover_guard_pending_store(&store.recovered_view());
@@ -2177,7 +2486,10 @@ fn test_durable_crash_after_persistence_preserves_state() {
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
-    store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     store.checkpoint();
     // A later, unrelated crash (nothing new pending) must not undo what
     // was already durably checkpointed.
@@ -2226,10 +2538,22 @@ fn redemption_crash_fixture() -> (
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     pending_store.checkpoint();
 
-    (guard_id, n, pending, pending_store, treasury, treasury_store, intent_store, policy)
+    (
+        guard_id,
+        n,
+        pending,
+        pending_store,
+        treasury,
+        treasury_store,
+        intent_store,
+        policy,
+    )
 }
 
 const REDEEM_ALPHA: f64 = 0.5;
@@ -2240,8 +2564,16 @@ const REDEEM_EPOCH: u64 = 1;
 
 #[test]
 fn test_redeem_crash_1_before_any_durable_write() {
-    let (guard_id, _n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        _n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
 
     let _ = durable_redeem_batch(
         &mut pending,
@@ -2270,7 +2602,11 @@ fn test_redeem_crash_1_before_any_durable_write() {
         REDEEM_EPOCH,
     );
     assert_eq!(outcome, RedemptionRecoveryOutcome::NothingToRecover);
-    assert_eq!(recovered_pending.len(), 1, "the increment must remain durably redeemable");
+    assert_eq!(
+        recovered_pending.len(),
+        1,
+        "the increment must remain durably redeemable"
+    );
     let recovered_treasury = recover_treasury_state(&treasury_store.recovered_view());
     assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), 0);
 }
@@ -2279,8 +2615,16 @@ fn test_redeem_crash_1_before_any_durable_write() {
 
 #[test]
 fn test_redeem_crash_2_after_intent_before_treasury() {
-    let (guard_id, n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
 
     // Step 1, landed durably.
     let key = redemption_intent_key(&guard_id, REDEEM_EPOCH);
@@ -2323,12 +2667,18 @@ fn test_redeem_crash_2_after_intent_before_treasury() {
         Some(RetentionState::Pending),
         "increment must still be durably redeemable — nothing was ever committed"
     );
-    assert_eq!(intent_store.get(&key), None, "the aborted intent must be cleared, not left dangling");
+    assert_eq!(
+        intent_store.get(&key),
+        None,
+        "the aborted intent must be cleared, not left dangling"
+    );
 
     // A fresh retry must succeed cleanly, exactly once.
     let mut recovered_treasury = recover_treasury_state(&treasury_store.recovered_view());
-    let mut fresh_intent_store: InMemoryDurableStore<RedemptionIntent> = InMemoryDurableStore::default();
-    let mut fresh_pending_store: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
+    let mut fresh_intent_store: InMemoryDurableStore<RedemptionIntent> =
+        InMemoryDurableStore::default();
+    let mut fresh_pending_store: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
     let outcome2 = durable_redeem_batch(
         &mut recovered_pending,
         &mut fresh_pending_store,
@@ -2354,8 +2704,16 @@ fn test_redeem_crash_2_after_intent_before_treasury() {
 
 #[test]
 fn test_redeem_crash_3_6_7_after_treasury_before_guard_cleanup() {
-    let (guard_id, n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
     let key = redemption_intent_key(&guard_id, REDEEM_EPOCH);
 
     intent_store.put(
@@ -2397,29 +2755,43 @@ fn test_redeem_crash_3_6_7_after_treasury_before_guard_cleanup() {
         &guard_id,
         REDEEM_EPOCH,
     );
-    assert_eq!(recovery_outcome, RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 });
+    assert_eq!(
+        recovery_outcome,
+        RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 }
+    );
     assert_eq!(
         recovered_pending.state_of(&n),
         None,
         "recovery must complete the guard-side cleanup deterministically"
     );
-    assert_eq!(intent_store.get(&key), None, "intent must be cleared once cleanup is completed");
+    assert_eq!(
+        intent_store.get(&key),
+        None,
+        "intent must be cleared once cleanup is completed"
+    );
 
     let mut recovered_treasury = recover_treasury_state(&treasury_store.recovered_view());
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
     assert_eq!(
         recovered_treasury.spent_increments.try_spend(n.clone()),
         SpendOutcome::DoubleSpend,
         "the spent-nullifier record survived the crash as part of the Treasury snapshot"
     );
     assert!(
-        recovered_treasury.payouts.is_recorded(&guard_id, REDEEM_EPOCH),
+        recovered_treasury
+            .payouts
+            .is_recorded(&guard_id, REDEEM_EPOCH),
         "the payout-idempotency record survived the crash as part of the Treasury snapshot"
     );
     // Interior-pool funding (item 11): funded exactly once, matching the
     // original in-memory outcome, not lost and not doubled.
     assert_eq!(
-        recovered_treasury.interior_pool.funded_for_epoch(REDEEM_EPOCH),
+        recovered_treasury
+            .interior_pool
+            .funded_for_epoch(REDEEM_EPOCH),
         outcome.interior_accrued
     );
     let _ = n;
@@ -2429,8 +2801,16 @@ fn test_redeem_crash_3_6_7_after_treasury_before_guard_cleanup() {
 
 #[test]
 fn test_redeem_crash_4_after_guard_before_intent_delete() {
-    let (guard_id, n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
     let key = redemption_intent_key(&guard_id, REDEEM_EPOCH);
 
     intent_store.put(
@@ -2458,7 +2838,10 @@ fn test_redeem_crash_4_after_guard_before_intent_delete() {
     .unwrap();
     treasury_store.put(&DurableKey::new(TREASURY_STATE_KEY), treasury.snapshot());
     treasury_store.checkpoint();
-    pending_store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    pending_store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     pending_store.checkpoint();
     // Only the intent's deletion (step 5) fails to land.
     intent_store.crash();
@@ -2483,8 +2866,16 @@ fn test_redeem_crash_4_after_guard_before_intent_delete() {
 
 #[test]
 fn test_redeem_crash_8_crash_during_retry() {
-    let (guard_id, _n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        _n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
 
     // First attempt: aborts (nothing checkpointed at all).
     let _ = durable_redeem_batch(
@@ -2560,15 +2951,26 @@ fn test_redeem_crash_8_crash_during_retry() {
     intent_store.checkpoint();
     assert_eq!(outcome3.increments_redeemed, 1);
     let recovered_treasury = recover_treasury_state(&treasury_store.recovered_view());
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome3.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome3.entry_credited
+    );
 }
 
 // --- 9: duplicate retry after successful recovery ---
 
 #[test]
 fn test_redeem_crash_9_duplicate_retry_after_recovery() {
-    let (guard_id, _n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        _n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
     let key = redemption_intent_key(&guard_id, REDEEM_EPOCH);
     intent_store.put(
         &key,
@@ -2604,7 +3006,10 @@ fn test_redeem_crash_9_duplicate_retry_after_recovery() {
         &guard_id,
         REDEEM_EPOCH,
     );
-    assert_eq!(recovery_outcome, RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 });
+    assert_eq!(
+        recovery_outcome,
+        RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 }
+    );
     let mut recovered_treasury = recover_treasury_state(&treasury_store.recovered_view());
 
     // A duplicate submission after a fully successful recovery must be a
@@ -2623,15 +3028,26 @@ fn test_redeem_crash_9_duplicate_retry_after_recovery() {
         RoleShares::DEV_TEST_ONLY,
     );
     assert!(retry.is_none());
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
 }
 
 // --- 10: concurrent/duplicate batch submission, no crash involved ---
 
 #[test]
 fn test_redeem_crash_10_duplicate_batch_submission_without_crash() {
-    let (guard_id, _n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        _n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
 
     let outcome1 = durable_redeem_batch(
         &mut pending,
@@ -2660,16 +3076,30 @@ fn test_redeem_crash_10_duplicate_batch_submission_without_crash() {
         REDEEM_P,
         RoleShares::DEV_TEST_ONLY,
     );
-    assert!(outcome2.is_none(), "an immediate duplicate submission must be rejected");
-    assert_eq!(treasury.guard_balances.balance(&guard_id), outcome1.entry_credited);
+    assert!(
+        outcome2.is_none(),
+        "an immediate duplicate submission must be rejected"
+    );
+    assert_eq!(
+        treasury.guard_balances.balance(&guard_id),
+        outcome1.entry_credited
+    );
 }
 
 // --- Adversarial: stale/orphaned intent with no backing durable state ---
 
 #[test]
 fn test_redeem_crash_adversarial_stale_orphaned_intent() {
-    let (guard_id, n, pending, mut pending_store, treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        n,
+        pending,
+        mut pending_store,
+        treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
     let key = redemption_intent_key(&guard_id, REDEEM_EPOCH);
     // A stale intent record with no corresponding Treasury commit at
     // all — e.g. a durably-written intent whose owning process crashed
@@ -2694,7 +3124,10 @@ fn test_redeem_crash_adversarial_stale_orphaned_intent() {
     );
     assert_eq!(outcome, RedemptionRecoveryOutcome::Aborted);
     assert_eq!(intent_store.get(&key), None);
-    assert_eq!(recovered_pending.state_of(&n), Some(RetentionState::Pending));
+    assert_eq!(
+        recovered_pending.state_of(&n),
+        Some(RetentionState::Pending)
+    );
     let _ = pending;
 }
 
@@ -2702,8 +3135,16 @@ fn test_redeem_crash_adversarial_stale_orphaned_intent() {
 
 #[test]
 fn test_redeem_crash_adversarial_reordered_recovery_calls() {
-    let (guard_id, n, mut pending, mut pending_store, mut treasury, mut treasury_store, mut intent_store, policy) =
-        redemption_crash_fixture();
+    let (
+        guard_id,
+        n,
+        mut pending,
+        mut pending_store,
+        mut treasury,
+        mut treasury_store,
+        mut intent_store,
+        policy,
+    ) = redemption_crash_fixture();
     let key = redemption_intent_key(&guard_id, REDEEM_EPOCH);
     intent_store.put(
         &key,
@@ -2740,7 +3181,10 @@ fn test_redeem_crash_adversarial_reordered_recovery_calls() {
         &guard_id,
         REDEEM_EPOCH,
     );
-    assert_eq!(outcome1, RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 });
+    assert_eq!(
+        outcome1,
+        RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 }
+    );
 
     // A second, redundant recovery call for the same (guard, epoch) — as
     // if a supervisor re-ran boot recovery, or two recovery paths raced —
@@ -2755,7 +3199,10 @@ fn test_redeem_crash_adversarial_reordered_recovery_calls() {
     assert_eq!(outcome2, RedemptionRecoveryOutcome::NothingToRecover);
     assert_eq!(recovered_pending2.state_of(&n), None);
     let recovered_treasury = recover_treasury_state(&treasury_store.recovered_view());
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
 }
 
 #[test]
@@ -2768,19 +3215,35 @@ fn test_durable_crash_during_duplicate_detection() {
 
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     let n = inc.nullifier();
-    assert_eq!(pending.accept(inc.clone(), &policy), AcceptOutcome::Accepted);
-    store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    assert_eq!(
+        pending.accept(inc.clone(), &policy),
+        AcceptOutcome::Accepted
+    );
+    store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     store.checkpoint();
 
     // A duplicate submission of the exact same increment is correctly
     // rejected in-memory, then the process crashes before this (no-op)
     // snapshot would have been written.
-    assert_eq!(pending.accept(inc, &policy), AcceptOutcome::RejectedDuplicateNullifier);
-    store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    assert_eq!(
+        pending.accept(inc, &policy),
+        AcceptOutcome::RejectedDuplicateNullifier
+    );
+    store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     store.crash();
 
     let recovered = recover_guard_pending_store(&store.recovered_view());
-    assert_eq!(recovered.len(), 1, "recovery must show exactly one record, never two");
+    assert_eq!(
+        recovered.len(),
+        1,
+        "recovery must show exactly one record, never two"
+    );
     assert_eq!(recovered.state_of(&n), Some(RetentionState::Pending));
 }
 
@@ -2788,13 +3251,19 @@ fn test_durable_crash_during_duplicate_detection() {
 fn test_durable_crash_during_epoch_transition() {
     let mut treasury = BPrimeAccountingState::default();
     let mut store: CrashSimulatingStore<RecoverySnapshot> = CrashSimulatingStore::new();
-    treasury.epoch_states.insert(5, EpochSettlementState::open(5));
+    treasury
+        .epoch_states
+        .insert(5, EpochSettlementState::open(5));
     store.put(&DurableKey::new(TREASURY_STATE_KEY), treasury.snapshot());
     store.checkpoint();
 
     // In-memory: record a redemption and close the epoch, but the process
     // crashes before this new state reaches disk.
-    treasury.epoch_states.get_mut(&5).unwrap().record_redemption(30);
+    treasury
+        .epoch_states
+        .get_mut(&5)
+        .unwrap()
+        .record_redemption(30);
     treasury.epoch_states.get_mut(&5).unwrap().close();
     store.put(&DurableKey::new(TREASURY_STATE_KEY), treasury.snapshot());
     store.crash();
@@ -2819,7 +3288,10 @@ fn test_durable_crash_during_quarantine_sweep() {
     let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 0, 1);
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
-    store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     store.checkpoint();
 
     // Sweep escalates it to QUARANTINED in memory, but the durable write
@@ -2846,12 +3318,25 @@ fn test_durable_crash_during_quarantine_sweep() {
 // =====================================================================
 
 #[allow(clippy::type_complexity)]
-fn redemption_write_order_fixture() -> (GuardId, Nullifier, GuardPendingIncrementStore, BPrimeAccountingState, VersionPolicy) {
+fn redemption_write_order_fixture() -> (
+    GuardId,
+    Nullifier,
+    GuardPendingIncrementStore,
+    BPrimeAccountingState,
+    VersionPolicy,
+) {
     let (guard_kp, guard_id) = dev_guard();
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, REDEEM_EPOCH, 1);
+    let inc = fresh_increment(
+        &guard_kp,
+        &guard_id,
+        &client_kp,
+        &client_id,
+        REDEEM_EPOCH,
+        1,
+    );
     let n = inc.nullifier();
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
     let treasury = BPrimeAccountingState::default();
@@ -2876,20 +3361,40 @@ fn run_durable_redeem_batch_observed(
     Option<RedemptionOutcome>,
 ) {
     let (guard_id, n, mut pending, mut treasury, policy) = redemption_write_order_fixture();
-    let mut underlying_pending: InMemoryDurableStore<GuardPendingSnapshot> = InMemoryDurableStore::default();
-    let mut underlying_treasury: InMemoryDurableStore<RecoverySnapshot> = InMemoryDurableStore::default();
-    let mut underlying_intent: InMemoryDurableStore<RedemptionIntent> = InMemoryDurableStore::default();
+    let mut underlying_pending: InMemoryDurableStore<GuardPendingSnapshot> =
+        InMemoryDurableStore::default();
+    let mut underlying_treasury: InMemoryDurableStore<RecoverySnapshot> =
+        InMemoryDurableStore::default();
+    let mut underlying_intent: InMemoryDurableStore<RedemptionIntent> =
+        InMemoryDurableStore::default();
 
     // Durable baseline established *before* this redemption attempt (a
     // prior, already-completed `durable_accept_increment` call) — written
     // directly, outside the `LoggingStore` wrapping below, since it is
     // not part of `durable_redeem_batch`'s own write sequence.
-    underlying_pending.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    underlying_pending.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
 
-    let mut logging_pending = LoggingStore::new(&mut underlying_pending, boundary.clone(), "guard_put", "guard_delete_unused");
-    let mut logging_treasury =
-        LoggingStore::new(&mut underlying_treasury, boundary.clone(), "treasury_put", "treasury_delete_unused");
-    let mut logging_intent = LoggingStore::new(&mut underlying_intent, boundary.clone(), "intent_put", "intent_delete");
+    let mut logging_pending = LoggingStore::new(
+        &mut underlying_pending,
+        boundary.clone(),
+        "guard_put",
+        "guard_delete_unused",
+    );
+    let mut logging_treasury = LoggingStore::new(
+        &mut underlying_treasury,
+        boundary.clone(),
+        "treasury_put",
+        "treasury_delete_unused",
+    );
+    let mut logging_intent = LoggingStore::new(
+        &mut underlying_intent,
+        boundary.clone(),
+        "intent_put",
+        "intent_delete",
+    );
 
     let outcome = durable_redeem_batch(
         &mut pending,
@@ -2942,8 +3447,15 @@ fn test_redeem_write_order_regression_guard() {
 
 #[test]
 fn test_redeem_boundary_0_before_intent() {
-    let (_boundary, underlying_pending, underlying_treasury, underlying_intent, guard_id, n, _outcome) =
-        run_durable_redeem_batch_observed(WriteBoundary::crash_after(0));
+    let (
+        _boundary,
+        underlying_pending,
+        underlying_treasury,
+        underlying_intent,
+        guard_id,
+        n,
+        _outcome,
+    ) = run_durable_redeem_batch_observed(WriteBoundary::crash_after(0));
 
     let (mut pending_store, mut intent_store) = (underlying_pending, underlying_intent);
     let (recovered_pending, recovery_outcome) = recover_guard_and_resolve_redemption_intent(
@@ -2953,16 +3465,33 @@ fn test_redeem_boundary_0_before_intent() {
         &guard_id,
         REDEEM_EPOCH,
     );
-    assert_eq!(recovery_outcome, RedemptionRecoveryOutcome::NothingToRecover);
-    assert_eq!(recovered_pending.state_of(&n), Some(RetentionState::Pending));
+    assert_eq!(
+        recovery_outcome,
+        RedemptionRecoveryOutcome::NothingToRecover
+    );
+    assert_eq!(
+        recovered_pending.state_of(&n),
+        Some(RetentionState::Pending)
+    );
     let recovered_treasury = recover_treasury_state(&underlying_treasury);
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), 0, "no value must appear from nothing");
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        0,
+        "no value must appear from nothing"
+    );
 }
 
 #[test]
 fn test_redeem_boundary_1_after_intent_before_treasury() {
-    let (_boundary, underlying_pending, underlying_treasury, underlying_intent, guard_id, n, _outcome) =
-        run_durable_redeem_batch_observed(WriteBoundary::crash_after(1));
+    let (
+        _boundary,
+        underlying_pending,
+        underlying_treasury,
+        underlying_intent,
+        guard_id,
+        n,
+        _outcome,
+    ) = run_durable_redeem_batch_observed(WriteBoundary::crash_after(1));
 
     let (mut pending_store, mut intent_store) = (underlying_pending, underlying_intent);
     let (recovered_pending, recovery_outcome) = recover_guard_and_resolve_redemption_intent(
@@ -2973,15 +3502,25 @@ fn test_redeem_boundary_1_after_intent_before_treasury() {
         REDEEM_EPOCH,
     );
     assert_eq!(recovery_outcome, RedemptionRecoveryOutcome::Aborted);
-    assert_eq!(recovered_pending.state_of(&n), Some(RetentionState::Pending));
+    assert_eq!(
+        recovered_pending.state_of(&n),
+        Some(RetentionState::Pending)
+    );
     let recovered_treasury = recover_treasury_state(&underlying_treasury);
     assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), 0);
 }
 
 #[test]
 fn test_redeem_boundary_2_after_treasury_before_guard() {
-    let (_boundary, underlying_pending, underlying_treasury, underlying_intent, guard_id, n, outcome) =
-        run_durable_redeem_batch_observed(WriteBoundary::crash_after(2));
+    let (
+        _boundary,
+        underlying_pending,
+        underlying_treasury,
+        underlying_intent,
+        guard_id,
+        n,
+        outcome,
+    ) = run_durable_redeem_batch_observed(WriteBoundary::crash_after(2));
     let outcome = outcome.unwrap();
 
     let (mut pending_store, mut intent_store) = (underlying_pending, underlying_intent);
@@ -2992,16 +3531,33 @@ fn test_redeem_boundary_2_after_treasury_before_guard() {
         &guard_id,
         REDEEM_EPOCH,
     );
-    assert_eq!(recovery_outcome, RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 });
-    assert_eq!(recovered_pending.state_of(&n), None, "recovery must complete the interrupted guard cleanup");
+    assert_eq!(
+        recovery_outcome,
+        RedemptionRecoveryOutcome::CompletedGuardCleanup { cleaned_up: 1 }
+    );
+    assert_eq!(
+        recovered_pending.state_of(&n),
+        None,
+        "recovery must complete the interrupted guard cleanup"
+    );
     let recovered_treasury = recover_treasury_state(&underlying_treasury);
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
 }
 
 #[test]
 fn test_redeem_boundary_3_after_guard_before_intent_delete() {
-    let (_boundary, underlying_pending, underlying_treasury, underlying_intent, guard_id, n, outcome) =
-        run_durable_redeem_batch_observed(WriteBoundary::crash_after(3));
+    let (
+        _boundary,
+        underlying_pending,
+        underlying_treasury,
+        underlying_intent,
+        guard_id,
+        n,
+        outcome,
+    ) = run_durable_redeem_batch_observed(WriteBoundary::crash_after(3));
     let outcome = outcome.unwrap();
 
     let (mut pending_store, mut intent_store) = (underlying_pending, underlying_intent);
@@ -3019,16 +3575,30 @@ fn test_redeem_boundary_3_after_guard_before_intent_delete() {
     );
     assert_eq!(recovered_pending.state_of(&n), None);
     let recovered_treasury = recover_treasury_state(&underlying_treasury);
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
 }
 
 #[test]
 fn test_redeem_boundary_4_full_completion() {
-    let (boundary, underlying_pending, underlying_treasury, underlying_intent, guard_id, n, outcome) =
-        run_durable_redeem_batch_observed(WriteBoundary::new());
+    let (
+        boundary,
+        underlying_pending,
+        underlying_treasury,
+        underlying_intent,
+        guard_id,
+        n,
+        outcome,
+    ) = run_durable_redeem_batch_observed(WriteBoundary::new());
     let outcome = outcome.unwrap();
 
-    assert_eq!(boundary.sequence().len(), 4, "the fully-completed run must have issued exactly 4 writes");
+    assert_eq!(
+        boundary.sequence().len(),
+        4,
+        "the fully-completed run must have issued exactly 4 writes"
+    );
     let (mut pending_store, mut intent_store) = (underlying_pending, underlying_intent);
     let (recovered_pending, recovery_outcome) = recover_guard_and_resolve_redemption_intent(
         &mut pending_store,
@@ -3044,7 +3614,10 @@ fn test_redeem_boundary_4_full_completion() {
     );
     assert_eq!(recovered_pending.state_of(&n), None);
     let recovered_treasury = recover_treasury_state(&underlying_treasury);
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
 }
 
 // =====================================================================
@@ -3086,8 +3659,17 @@ fn test_p9_redeem_1_active_version_accepts_and_redeems() {
 
     let mut s = RedeemStores::new();
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &policy, &guard_id, 1, 0.5,
-        Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(outcome.increments_redeemed, 1);
@@ -3108,7 +3690,10 @@ fn test_p9_redeem_2_grace_version_rejects_new_but_redeems() {
 
     let v2 = ProtocolVersion(2);
     policy.activate(v2, 5).unwrap();
-    assert!(policy.accepts_redemption(ProtocolVersion::DEV_TEST_V1), "V1 must still be redeemable during grace");
+    assert!(
+        policy.accepts_redemption(ProtocolVersion::DEV_TEST_V1),
+        "V1 must still be redeemable during grace"
+    );
 
     let late = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 62);
     assert_eq!(
@@ -3119,11 +3704,23 @@ fn test_p9_redeem_2_grace_version_rejects_new_but_redeems() {
 
     let mut s = RedeemStores::new();
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &policy, &guard_id, 1, 0.5,
-        Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
-    assert_eq!(outcome.increments_redeemed, 1, "the pre-existing V1 increment must still redeem during grace");
+    assert_eq!(
+        outcome.increments_redeemed, 1,
+        "the pre-existing V1 increment must still redeem during grace"
+    );
     assert_eq!(outcome.increments_version_rejected, 0);
 }
 
@@ -3145,12 +3742,24 @@ fn test_p9_redeem_3_5_6_grace_expiration_rejects_redemption() {
 
     policy.activate(ProtocolVersion(2), 5).unwrap();
     policy.expire_grace(10, 3); // since_epoch=5, n_grace=3 -> expired at epoch 8+
-    assert!(!policy.accepts_redemption(ProtocolVersion::DEV_TEST_V1), "grace must have expired");
+    assert!(
+        !policy.accepts_redemption(ProtocolVersion::DEV_TEST_V1),
+        "grace must have expired"
+    );
 
     let mut s = RedeemStores::new();
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &policy, &guard_id, 1, 0.5,
-        Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(outcome.increments_redeemed, 0);
@@ -3180,17 +3789,36 @@ fn test_p9_redeem_4_future_version_rejected_for_redemption() {
     let accept_policy = VersionPolicy::new(v2);
     let mut store = GuardPendingIncrementStore::default();
     let inc = sign_increment(
-        &guard_kp, &guard_id, &client_kp, &client_id, Denomination::DEV_TEST_ONLY, 1, nonce(64), v2,
+        &guard_kp,
+        &guard_id,
+        &client_kp,
+        &client_id,
+        Denomination::DEV_TEST_ONLY,
+        1,
+        nonce(64),
+        v2,
     );
     assert_eq!(store.accept(inc, &accept_policy), AcceptOutcome::Accepted);
 
     let redeem_policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
-    assert!(!redeem_policy.accepts_redemption(v2), "V2 is neither active nor grace under this policy");
+    assert!(
+        !redeem_policy.accepts_redemption(v2),
+        "V2 is neither active nor grace under this policy"
+    );
 
     let mut s = RedeemStores::new();
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &redeem_policy, &guard_id,
-        1, 0.5, Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &redeem_policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(outcome.increments_redeemed, 0);
@@ -3214,12 +3842,25 @@ fn test_p9_redeem_7_expiry_creates_no_value() {
 
     let mut s = RedeemStores::new();
     let _ = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &policy, &guard_id, 1, 0.5,
-        Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(s.balances.balance(&guard_id), 0, "no Guard balance");
-    assert_eq!(s.interior_pool.funded_for_epoch(1), 0, "no interior-pool funding");
+    assert_eq!(
+        s.interior_pool.funded_for_epoch(1),
+        0,
+        "no interior-pool funding"
+    );
     assert_eq!(
         s.spent.try_spend(n),
         SpendOutcome::Accepted,
@@ -3250,7 +3891,8 @@ fn test_p9_redeem_8_9_restart_preserves_policy_and_cannot_resurrect_rights() {
     assert!(!policy.accepts_redemption(ProtocolVersion::DEV_TEST_V1));
 
     // Persist and "restart": reconstruct purely from the durable snapshot.
-    let mut policy_store: InMemoryDurableStore<VersionPolicySnapshot> = InMemoryDurableStore::default();
+    let mut policy_store: InMemoryDurableStore<VersionPolicySnapshot> =
+        InMemoryDurableStore::default();
     policy_store.put(&DurableKey::new(VERSION_POLICY_KEY), policy.snapshot());
     let recovered_policy = recover_version_policy(&policy_store).expect("must recover");
     assert!(
@@ -3260,8 +3902,17 @@ fn test_p9_redeem_8_9_restart_preserves_policy_and_cannot_resurrect_rights() {
 
     let mut s = RedeemStores::new();
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &recovered_policy,
-        &guard_id, 1, 0.5, Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &recovered_policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(outcome.increments_redeemed, 0);
@@ -3283,8 +3934,17 @@ fn test_p9_redeem_10_11_retry_and_duplicate_cannot_bypass_version_policy() {
 
     let mut s = RedeemStores::new();
     let outcome1 = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &policy, &guard_id, 1, 0.5,
-        Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(outcome1.increments_version_rejected, 1);
@@ -3295,11 +3955,27 @@ fn test_p9_redeem_10_11_retry_and_duplicate_cannot_bypass_version_policy() {
     // whether anything inside was actually redeemed), so a retry is a
     // pure no-op: it cannot bypass the version rejection by trying again.
     let outcome2 = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &policy, &guard_id, 1, 0.5,
-        Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &policy,
+        &guard_id,
+        1,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     );
-    assert!(outcome2.is_none(), "a retried batch must be rejected by PayoutIdempotency, not re-evaluated");
-    assert_eq!(s.balances.balance(&guard_id), 0, "no value must appear from a retry");
+    assert!(
+        outcome2.is_none(),
+        "a retried batch must be rejected by PayoutIdempotency, not re-evaluated"
+    );
+    assert_eq!(
+        s.balances.balance(&guard_id),
+        0,
+        "no value must appear from a retry"
+    );
 }
 
 // --- 12: P8 retention continues independently of the version rejection ---
@@ -3318,8 +3994,17 @@ fn test_p9_redeem_12_p8_retention_continues_independently() {
 
     let mut s = RedeemStores::new();
     let outcome = pipeline::redeem_batch(
-        &mut store, &mut s.spent, &mut s.balances, &mut s.payouts, &mut s.interior_pool, &policy, &guard_id, 0, 0.5,
-        Denomination(100), RoleShares::DEV_TEST_ONLY,
+        &mut store,
+        &mut s.spent,
+        &mut s.balances,
+        &mut s.payouts,
+        &mut s.interior_pool,
+        &policy,
+        &guard_id,
+        0,
+        0.5,
+        Denomination(100),
+        RoleShares::DEV_TEST_ONLY,
     )
     .unwrap();
     assert_eq!(outcome.increments_version_rejected, 1);
@@ -3331,10 +4016,20 @@ fn test_p9_redeem_12_p8_retention_continues_independently() {
     assert!(store.sweep(2, 3).is_empty(), "not yet at n_grace");
     assert!(matches!(store.state_of(&n), Some(RetentionState::Pending)));
     let deleted = store.sweep(3, 3);
-    assert!(deleted.is_empty(), "escalates to QUARANTINED, not deleted, at n_grace");
-    assert!(matches!(store.state_of(&n), Some(RetentionState::Quarantined { .. })));
+    assert!(
+        deleted.is_empty(),
+        "escalates to QUARANTINED, not deleted, at n_grace"
+    );
+    assert!(matches!(
+        store.state_of(&n),
+        Some(RetentionState::Quarantined { .. })
+    ));
     let deleted = store.sweep(6, 3);
-    assert_eq!(deleted, vec![n], "deleted at 2*n_grace, on P8's own schedule, unrelated to version state");
+    assert_eq!(
+        deleted,
+        vec![n],
+        "deleted at 2*n_grace, on P8's own schedule, unrelated to version state"
+    );
 }
 
 // =====================================================================
@@ -3351,7 +4046,10 @@ fn temp_store_dir(label: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("bprime_test_{label}_{}_{nanos}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "bprime_test_{label}_{}_{nanos}",
+        std::process::id()
+    ))
 }
 
 // --- 1: put/get round trip ---
@@ -3391,7 +4089,11 @@ fn test_file_store_3_4_compare_and_swap() {
     let mut store: FileDurableStore<u64> = FileDurableStore::open(&dir).unwrap();
     let key = DurableKey::new("k1");
     assert_eq!(store.compare_and_swap(&key, None, 1), Ok(1));
-    assert_eq!(store.compare_and_swap(&key, None, 2), Err(CasConflict), "wrong expected version must be rejected");
+    assert_eq!(
+        store.compare_and_swap(&key, None, 2),
+        Err(CasConflict),
+        "wrong expected version must be rejected"
+    );
     assert_eq!(store.get(&key), Some((1, 1)));
     assert_eq!(store.compare_and_swap(&key, Some(1), 2), Ok(2));
     assert_eq!(store.get(&key), Some((2, 2)));
@@ -3416,7 +4118,11 @@ fn test_file_store_6_restart_simulation() {
         store.put(&DurableKey::new("k1"), 99);
     } // dropped — releases the lock file, simulating process exit
     let store2: FileDurableStore<u64> = FileDurableStore::open(&dir).unwrap();
-    assert_eq!(store2.get(&DurableKey::new("k1")), Some((99, 1)), "state must survive a full store restart");
+    assert_eq!(
+        store2.get(&DurableKey::new("k1")),
+        Some((99, 1)),
+        "state must survive a full store restart"
+    );
 }
 
 // --- 7: multiple keys ---
@@ -3429,7 +4135,10 @@ fn test_file_store_7_multiple_keys() {
         store.put(&DurableKey::new(&format!("key-{i}")), i * 10);
     }
     for i in 0..10u64 {
-        assert_eq!(store.get(&DurableKey::new(&format!("key-{i}"))), Some((i * 10, 1)));
+        assert_eq!(
+            store.get(&DurableKey::new(&format!("key-{i}"))),
+            Some((i * 10, 1))
+        );
     }
 }
 
@@ -3441,7 +4150,10 @@ fn test_file_store_7_multiple_keys() {
 /// longer than filesystems allow).
 fn file_store_test_key_filename(key: &DurableKey) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(&key.0).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(&key.0)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 // --- 8: malformed file ---
@@ -3495,7 +4207,10 @@ fn test_file_store_10_permission_denied_where_practical() {
             // is not something to assert against either way.
             return;
         }
-        assert!(result.is_err(), "a write that cannot reach disk due to permissions must fail loudly, not silently");
+        assert!(
+            result.is_err(),
+            "a write that cannot reach disk due to permissions must fail loudly, not silently"
+        );
     }
 }
 
@@ -3529,7 +4244,10 @@ fn test_file_store_11_atomic_replacement_no_lingering_temp_file() {
         .unwrap()
         .flatten()
         .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-"));
-    assert!(!leftover_tmp, "no .tmp-* file must remain after a successful atomic replacement");
+    assert!(
+        !leftover_tmp,
+        "no .tmp-* file must remain after a successful atomic replacement"
+    );
 }
 
 // --- 12: stale temp file handling ---
@@ -3538,13 +4256,20 @@ fn test_file_store_11_atomic_replacement_no_lingering_temp_file() {
 fn test_file_store_12_stale_temp_file_swept_on_open() {
     let dir = temp_store_dir("stale_tmp");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(".tmp-leftover-12345-999"), b"garbage from a crashed prior process").unwrap();
+    std::fs::write(
+        dir.join(".tmp-leftover-12345-999"),
+        b"garbage from a crashed prior process",
+    )
+    .unwrap();
     let _store: FileDurableStore<u64> = FileDurableStore::open(&dir).unwrap();
     let still_present = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
         .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-"));
-    assert!(!still_present, "open() must sweep away stale temp files left by a crashed prior process");
+    assert!(
+        !still_present,
+        "open() must sweep away stale temp files left by a crashed prior process"
+    );
 }
 
 // --- lock file: two stores cannot open the same directory concurrently ---
@@ -3554,8 +4279,14 @@ fn test_file_store_lock_prevents_concurrent_open() {
     let dir = temp_store_dir("lock");
     let _store1: FileDurableStore<u64> = FileDurableStore::open(&dir).unwrap();
     let store2_result: Result<FileDurableStore<u64>, _> = FileDurableStore::open(&dir);
-    assert!(store2_result.is_err(), "a second store must not be able to open the same directory while the first is live");
-    assert_eq!(store2_result.err().unwrap().held_by_pid(), Some(std::process::id()));
+    assert!(
+        store2_result.is_err(),
+        "a second store must not be able to open the same directory while the first is live"
+    );
+    assert_eq!(
+        store2_result.err().unwrap().held_by_pid(),
+        Some(std::process::id())
+    );
 }
 
 // =====================================================================
@@ -3580,7 +4311,10 @@ fn test_file_backed_p8_lifecycle() {
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
 
     let mut store: FileDurableStore<GuardPendingSnapshot> = FileDurableStore::open(&dir).unwrap();
-    store.put(&DurableKey::new(GUARD_PENDING_STORE_KEY), pending.snapshot());
+    store.put(
+        &DurableKey::new(GUARD_PENDING_STORE_KEY),
+        pending.snapshot(),
+    );
     drop(store); // simulate restart
 
     let store: FileDurableStore<GuardPendingSnapshot> = FileDurableStore::open(&dir).unwrap();
@@ -3590,9 +4324,16 @@ fn test_file_backed_p8_lifecycle() {
     let (_batched, _total) = recovered.batch_for_redemption(&guard_id, 1);
     assert_eq!(recovered.state_of(&n), Some(RetentionState::Batched));
     assert!(recovered.quarantine(&n, 3));
-    assert!(matches!(recovered.state_of(&n), Some(RetentionState::Quarantined { since_epoch: 3 })));
+    assert!(matches!(
+        recovered.state_of(&n),
+        Some(RetentionState::Quarantined { since_epoch: 3 })
+    ));
     let deleted = recovered.sweep(6, 3);
-    assert_eq!(deleted, vec![n], "P8 lifecycle end-to-end through a real file-backed store");
+    assert_eq!(
+        deleted,
+        vec![n],
+        "P8 lifecycle end-to-end through a real file-backed store"
+    );
 }
 
 #[test]
@@ -3633,38 +4374,67 @@ fn test_file_backed_p4_k_p10_r_max_loss() {
     let k = 2u32;
     let mut concurrency = ConcurrencyState::new(client_id.clone(), PrivacyLevel::L1Direct, k, 0);
     let mut pending = GuardPendingIncrementStore::default();
-    assert_eq!(concurrency.open_stream(guard_id.clone(), false), AcceptDecision::Accept);
+    assert_eq!(
+        concurrency.open_stream(guard_id.clone(), false),
+        AcceptDecision::Accept
+    );
 
-    let mut concurrency_store: FileDurableStore<ConcurrencyStateSnapshot> = FileDurableStore::open(&dir_c).unwrap();
-    let mut pending_store: FileDurableStore<GuardPendingSnapshot> = FileDurableStore::open(&dir_p).unwrap();
+    let mut concurrency_store: FileDurableStore<ConcurrencyStateSnapshot> =
+        FileDurableStore::open(&dir_c).unwrap();
+    let mut pending_store: FileDurableStore<GuardPendingSnapshot> =
+        FileDurableStore::open(&dir_p).unwrap();
 
     let inc1 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 1);
     assert_eq!(
-        durable_accept_increment(&mut concurrency, &mut concurrency_store, &mut pending, &mut pending_store, &policy, inc1),
+        durable_accept_increment(
+            &mut concurrency,
+            &mut concurrency_store,
+            &mut pending,
+            &mut pending_store,
+            &policy,
+            inc1
+        ),
         AcceptanceOutcome::Accepted
     );
     drop(concurrency_store);
     drop(pending_store);
 
     // Restart: reconstruct both parties purely from the real files on disk.
-    let concurrency_store: FileDurableStore<ConcurrencyStateSnapshot> = FileDurableStore::open(&dir_c).unwrap();
-    let pending_store: FileDurableStore<GuardPendingSnapshot> = FileDurableStore::open(&dir_p).unwrap();
-    let mut recovered_concurrency = recover_concurrency_state(&concurrency_store).expect("must recover");
+    let concurrency_store: FileDurableStore<ConcurrencyStateSnapshot> =
+        FileDurableStore::open(&dir_c).unwrap();
+    let pending_store: FileDurableStore<GuardPendingSnapshot> =
+        FileDurableStore::open(&dir_p).unwrap();
+    let mut recovered_concurrency =
+        recover_concurrency_state(&concurrency_store).expect("must recover");
     let mut recovered_pending = recover_guard_pending_store(&pending_store);
 
     // K=2: one more must succeed, then the window is exhausted — MAX_LOSS
     // (= C*K*P here, C=1 for L1Direct) is preserved across the restart.
     let inc2 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 2);
     assert_eq!(
-        accept_increment(&mut recovered_concurrency, &mut recovered_pending, &policy, inc2),
+        accept_increment(
+            &mut recovered_concurrency,
+            &mut recovered_pending,
+            &policy,
+            inc2
+        ),
         AcceptanceOutcome::Accepted
     );
     let inc3 = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, 1, 3);
     assert_eq!(
-        accept_increment(&mut recovered_concurrency, &mut recovered_pending, &policy, inc3),
+        accept_increment(
+            &mut recovered_concurrency,
+            &mut recovered_pending,
+            &policy,
+            inc3
+        ),
         AcceptanceOutcome::RejectedOptimisticWindowExhausted
     );
-    assert_eq!(recovered_pending.len() as u64, k as u64, "exactly K, no more, across a real file-backed restart");
+    assert_eq!(
+        recovered_pending.len() as u64,
+        k as u64,
+        "exactly K, no more, across a real file-backed restart"
+    );
 
     // P10 R: a rebuild-originated stream's cap must also survive.
     assert_eq!(recovered_concurrency.rebuild_count(), 0);
@@ -3679,23 +4449,47 @@ fn test_file_backed_redemption_intent_crash_duplicate_and_payout_idempotency() {
     let (client_kp, client_id) = dev_client();
     let policy = VersionPolicy::new(ProtocolVersion::DEV_TEST_V1);
     let mut pending = GuardPendingIncrementStore::default();
-    let inc = fresh_increment(&guard_kp, &guard_id, &client_kp, &client_id, REDEEM_EPOCH, 1);
+    let inc = fresh_increment(
+        &guard_kp,
+        &guard_id,
+        &client_kp,
+        &client_id,
+        REDEEM_EPOCH,
+        1,
+    );
     assert_eq!(pending.accept(inc, &policy), AcceptOutcome::Accepted);
     let mut treasury = BPrimeAccountingState::default();
 
-    let mut underlying_pending: FileDurableStore<GuardPendingSnapshot> = FileDurableStore::open(&dir_p).unwrap();
-    let mut underlying_treasury: FileDurableStore<RecoverySnapshot> = FileDurableStore::open(&dir_t).unwrap();
-    let mut underlying_intent: FileDurableStore<RedemptionIntent> = FileDurableStore::open(&dir_i).unwrap();
+    let mut underlying_pending: FileDurableStore<GuardPendingSnapshot> =
+        FileDurableStore::open(&dir_p).unwrap();
+    let mut underlying_treasury: FileDurableStore<RecoverySnapshot> =
+        FileDurableStore::open(&dir_t).unwrap();
+    let mut underlying_intent: FileDurableStore<RedemptionIntent> =
+        FileDurableStore::open(&dir_i).unwrap();
 
     // Real write-order proof against the real file backend, using the
     // same generic LoggingStore/WriteBoundary harness used against
     // InMemoryDurableStore above — `durable_redeem_batch` does not know
     // or care which concrete `DurableStore` it is writing through.
     let boundary = WriteBoundary::new();
-    let mut logging_pending = LoggingStore::new(&mut underlying_pending, boundary.clone(), "guard_put", "guard_delete_unused");
-    let mut logging_treasury =
-        LoggingStore::new(&mut underlying_treasury, boundary.clone(), "treasury_put", "treasury_delete_unused");
-    let mut logging_intent = LoggingStore::new(&mut underlying_intent, boundary.clone(), "intent_put", "intent_delete");
+    let mut logging_pending = LoggingStore::new(
+        &mut underlying_pending,
+        boundary.clone(),
+        "guard_put",
+        "guard_delete_unused",
+    );
+    let mut logging_treasury = LoggingStore::new(
+        &mut underlying_treasury,
+        boundary.clone(),
+        "treasury_put",
+        "treasury_delete_unused",
+    );
+    let mut logging_intent = LoggingStore::new(
+        &mut underlying_intent,
+        boundary.clone(),
+        "intent_put",
+        "intent_delete",
+    );
 
     let outcome = durable_redeem_batch(
         &mut pending,
@@ -3724,9 +4518,12 @@ fn test_file_backed_redemption_intent_crash_duplicate_and_payout_idempotency() {
     drop(underlying_intent);
 
     // Restart: recover purely from the files on disk.
-    let mut pending_store: FileDurableStore<GuardPendingSnapshot> = FileDurableStore::open(&dir_p).unwrap();
-    let mut treasury_store: FileDurableStore<RecoverySnapshot> = FileDurableStore::open(&dir_t).unwrap();
-    let mut intent_store: FileDurableStore<RedemptionIntent> = FileDurableStore::open(&dir_i).unwrap();
+    let mut pending_store: FileDurableStore<GuardPendingSnapshot> =
+        FileDurableStore::open(&dir_p).unwrap();
+    let mut treasury_store: FileDurableStore<RecoverySnapshot> =
+        FileDurableStore::open(&dir_t).unwrap();
+    let mut intent_store: FileDurableStore<RedemptionIntent> =
+        FileDurableStore::open(&dir_i).unwrap();
     let (mut recovered_pending, recovery_outcome) = recover_guard_and_resolve_redemption_intent(
         &mut pending_store,
         &treasury_store,
@@ -3740,8 +4537,16 @@ fn test_file_backed_redemption_intent_crash_duplicate_and_payout_idempotency() {
         "a fully completed redemption must leave nothing for file-backed recovery to do"
     );
     let mut recovered_treasury = recover_treasury_state(&treasury_store);
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited);
-    assert!(recovered_treasury.payouts.is_recorded(&guard_id, REDEEM_EPOCH), "payout idempotency must survive the file round trip");
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited
+    );
+    assert!(
+        recovered_treasury
+            .payouts
+            .is_recorded(&guard_id, REDEEM_EPOCH),
+        "payout idempotency must survive the file round trip"
+    );
 
     // Duplicate redemption after restart must be a safe no-op — no
     // double credit, proven against the real file-backed stores.
@@ -3758,8 +4563,15 @@ fn test_file_backed_redemption_intent_crash_duplicate_and_payout_idempotency() {
         REDEEM_P,
         RoleShares::DEV_TEST_ONLY,
     );
-    assert!(retry.is_none(), "PayoutIdempotency must reject a duplicate redemption against the real file backend");
-    assert_eq!(recovered_treasury.guard_balances.balance(&guard_id), outcome.entry_credited, "no double credit");
+    assert!(
+        retry.is_none(),
+        "PayoutIdempotency must reject a duplicate redemption against the real file backend"
+    );
+    assert_eq!(
+        recovered_treasury.guard_balances.balance(&guard_id),
+        outcome.entry_credited,
+        "no double credit"
+    );
 }
 
 #[test]
@@ -3879,16 +4691,31 @@ fn test_bprime_9_same_root_same_guard_is_deterministic() {
     let v = load_bprime_credential_vectors();
     let a = bprime_credential_case(&v, "root_a_guard_x");
     let b = bprime_credential_case(&v, "root_a_guard_x_repeat");
-    let root_a: [u8; 32] = hex::decode(a["root_secret_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let root_a: [u8; 32] = hex::decode(a["root_secret_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
     let fp_a = hex::decode(a["guard_fingerprint_hex"].as_str().unwrap()).unwrap();
-    let root_b: [u8; 32] = hex::decode(b["root_secret_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let root_b: [u8; 32] = hex::decode(b["root_secret_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
     let fp_b = hex::decode(b["guard_fingerprint_hex"].as_str().unwrap()).unwrap();
-    assert_eq!(root_a, root_b, "fixture sanity: repeat case must share the same root_secret");
-    assert_eq!(fp_a, fp_b, "fixture sanity: repeat case must share the same guard_fingerprint");
+    assert_eq!(
+        root_a, root_b,
+        "fixture sanity: repeat case must share the same root_secret"
+    );
+    assert_eq!(
+        fp_a, fp_b,
+        "fixture sanity: repeat case must share the same guard_fingerprint"
+    );
 
     let kp1 = DualKeyPair::derive_guard_scoped(&root_a, &fp_a);
     let kp2 = DualKeyPair::derive_guard_scoped(&root_b, &fp_b);
-    assert_eq!(kp1.public, kp2.public, "same (root, Guard) must always derive the identical credential");
+    assert_eq!(
+        kp1.public, kp2.public,
+        "same (root, Guard) must always derive the identical credential"
+    );
 }
 
 // --- 8: per-Guard credential separation (L3 unlinkability building block) ---
@@ -3897,10 +4724,15 @@ fn test_bprime_8_same_root_different_guard_yields_different_credential() {
     let v = load_bprime_credential_vectors();
     let x = bprime_credential_case(&v, "root_a_guard_x");
     let y = bprime_credential_case(&v, "root_a_guard_y");
-    let root: [u8; 32] = hex::decode(x["root_secret_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let root: [u8; 32] = hex::decode(x["root_secret_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
     assert_eq!(
         root.as_slice(),
-        hex::decode(y["root_secret_hex"].as_str().unwrap()).unwrap().as_slice(),
+        hex::decode(y["root_secret_hex"].as_str().unwrap())
+            .unwrap()
+            .as_slice(),
         "fixture sanity: both cases must share the same root_secret"
     );
     let fp_x = hex::decode(x["guard_fingerprint_hex"].as_str().unwrap()).unwrap();

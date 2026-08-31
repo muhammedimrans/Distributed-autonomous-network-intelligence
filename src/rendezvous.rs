@@ -69,7 +69,8 @@ pub fn splice_content_hash(raw: &[u8]) -> [u8; 24] {
     h.write_all(b"zero-hs-v1-splice-replay").unwrap();
     h.write_all(raw).unwrap();
     let mut out = [0u8; 24];
-    h.finalize_variable(&mut out).expect("output buffer is exactly 24 bytes");
+    h.finalize_variable(&mut out)
+        .expect("output buffer is exactly 24 bytes");
     out
 }
 

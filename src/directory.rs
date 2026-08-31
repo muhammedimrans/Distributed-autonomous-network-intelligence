@@ -172,7 +172,11 @@ fn load_trusted_authorities() -> crate::dirauth::TrustedAuthoritySet {
         Err(e) => {
             #[cfg(feature = "dev-fixtures")]
             {
-                if std::env::var(crate::dirauth::DEV_DIRAUTH_ENV).ok().as_deref() == Some("1") {
+                if std::env::var(crate::dirauth::DEV_DIRAUTH_ENV)
+                    .ok()
+                    .as_deref()
+                    == Some("1")
+                {
                     eprintln!(
                         "[dir] WARNING: {}=1 — using TrustedAuthoritySet::dev_fixture() \
                          (not for production)",
@@ -301,7 +305,11 @@ impl DirectoryClient {
     /// singleton, F-029) — `None` until some `DirectoryClient` anywhere in
     /// the process has completed a verified fetch.
     pub fn consensus_hash(&self) -> Option<[u8; 32]> {
-        self.tip.read().ok().and_then(|g| *g).map(|(_period, hash)| hash)
+        self.tip
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .map(|(_period, hash)| hash)
     }
 
     pub fn observations(
@@ -324,7 +332,11 @@ impl DirectoryClient {
                 hashes: vec![hash],
                 sources: vec!["lock-poisoned".into()],
             })?;
-        g.observe(period, hash, crate::dirauth::ObservationSource::KeepalivePeer)
+        g.observe(
+            period,
+            hash,
+            crate::dirauth::ObservationSource::KeepalivePeer,
+        )
     }
 
     /// Register this node with the directory.
@@ -442,10 +454,7 @@ impl DirectoryClient {
 
         match resp {
             Ok(r) if r.status().is_success() => {
-                let body = r
-                    .bytes()
-                    .await
-                    .map_err(DirectoryFetchError::ReadFailure)?;
+                let body = r.bytes().await.map_err(DirectoryFetchError::ReadFailure)?;
 
                 // current_period and prev_hash MUST come from the same
                 // (period, hash) read — see the `tip` field's doc comment
@@ -498,9 +507,11 @@ impl DirectoryClient {
                         if let Ok(valid_until_unix) =
                             crate::dirauth::verify::parse_rfc3339_z(&doc.valid_until)
                         {
-                            let latest_unix =
-                                valid_until_unix.saturating_add(crate::dirauth::MAX_CLOCK_SKEW_SECS);
-                            if let Ok(mut fresh) = crate::dirauth::live_consensus_freshness().write() {
+                            let latest_unix = valid_until_unix
+                                .saturating_add(crate::dirauth::MAX_CLOCK_SKEW_SECS);
+                            if let Ok(mut fresh) =
+                                crate::dirauth::live_consensus_freshness().write()
+                            {
                                 *fresh = Some((doc.period, out, latest_unix));
                             }
                         }
@@ -597,11 +608,14 @@ fn nodelist_from_consensus(doc: &crate::dirauth::ConsensusDocument) -> NodeList 
     // array (like revocations), not a per-relay RelayListing field, so it
     // needs this same cross-reference-by-fingerprint treatment rather
     // than a direct hand-copy off `r`.
-    let network_attribution_by_fp: std::collections::HashMap<&str, &crate::dirauth::RelayNetworkInfo> =
-        doc.network_attribution
-            .iter()
-            .map(|e| (e.fingerprint.as_str(), e))
-            .collect();
+    let network_attribution_by_fp: std::collections::HashMap<
+        &str,
+        &crate::dirauth::RelayNetworkInfo,
+    > = doc
+        .network_attribution
+        .iter()
+        .map(|e| (e.fingerprint.as_str(), e))
+        .collect();
     for r in &doc.relays {
         let addr = r
             .endpoints
@@ -723,7 +737,12 @@ pub fn select_path(
     let guard_set = if level >= 2 {
         crate::guard::load_set().or_else(|| {
             if !nodes.guards.is_empty() {
-                Some(crate::path_selection::GuardManager::get_or_create_guard_set(&nodes.guards, now_ts))
+                Some(
+                    crate::path_selection::GuardManager::get_or_create_guard_set(
+                        &nodes.guards,
+                        now_ts,
+                    ),
+                )
             } else {
                 None
             }
@@ -774,7 +793,9 @@ impl std::fmt::Display for V3ExclusionReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingCapability => write!(f, "missing ml_kem_768 capability"),
-            Self::MalformedCapability => write!(f, "malformed/invalid-length ml_kem_768 capability"),
+            Self::MalformedCapability => {
+                write!(f, "malformed/invalid-length ml_kem_768 capability")
+            }
         }
     }
 }
@@ -802,9 +823,11 @@ impl V3EligibilityReport {
         if n.is_v3_capable() {
             self.eligible.push(id);
         } else if n.ml_kem_768.is_empty() {
-            self.excluded.push((id, V3ExclusionReason::MissingCapability));
+            self.excluded
+                .push((id, V3ExclusionReason::MissingCapability));
         } else {
-            self.excluded.push((id, V3ExclusionReason::MalformedCapability));
+            self.excluded
+                .push((id, V3ExclusionReason::MalformedCapability));
         }
     }
 }
@@ -908,10 +931,30 @@ pub fn select_path_require_v3(
     )?;
     let now_ts = chrono::Utc::now().timestamp();
 
-    let v3_guards: Vec<RemoteNode> = nodes.guards.iter().filter(|n| n.is_v3_capable()).cloned().collect();
-    let v3_relays: Vec<RemoteNode> = nodes.relays.iter().filter(|n| n.is_v3_capable()).cloned().collect();
-    let v3_mixes: Vec<RemoteNode> = nodes.mix_nodes.iter().filter(|n| n.is_v3_capable()).cloned().collect();
-    let v3_exits: Vec<RemoteNode> = nodes.exits.iter().filter(|n| n.is_v3_capable()).cloned().collect();
+    let v3_guards: Vec<RemoteNode> = nodes
+        .guards
+        .iter()
+        .filter(|n| n.is_v3_capable())
+        .cloned()
+        .collect();
+    let v3_relays: Vec<RemoteNode> = nodes
+        .relays
+        .iter()
+        .filter(|n| n.is_v3_capable())
+        .cloned()
+        .collect();
+    let v3_mixes: Vec<RemoteNode> = nodes
+        .mix_nodes
+        .iter()
+        .filter(|n| n.is_v3_capable())
+        .cloned()
+        .collect();
+    let v3_exits: Vec<RemoteNode> = nodes
+        .exits
+        .iter()
+        .filter(|n| n.is_v3_capable())
+        .cloned()
+        .collect();
 
     // L1 is a 2-hop (guard -> exit) profile and never consults the
     // relay/mix pool at all (see PathSelector::select_path's
@@ -930,15 +973,9 @@ pub fn select_path_require_v3(
     }
 
     let hops = crate::path_selection::PathSelector::select_path(
-        profile,
-        &v3_guards,
-        &v3_relays,
-        &v3_mixes,
-        &v3_exits,
+        profile, &v3_guards, &v3_relays, &v3_mixes, &v3_exits,
         None, // never trust a persisted GuardSet for require_v3 — see doc comment
-        rep,
-        None,
-        now_ts,
+        rep, None, now_ts,
     )
     .map_err(V3PathError::Selection)?;
 
@@ -949,7 +986,9 @@ pub fn select_path_require_v3(
             } else {
                 hop.address.to_string()
             };
-            return Err(V3PathError::NonV3HopSelected { fingerprint_or_address: id });
+            return Err(V3PathError::NonV3HopSelected {
+                fingerprint_or_address: id,
+            });
         }
     }
 
@@ -1222,10 +1261,12 @@ pub(crate) fn narrow_exit_by_guard_country<'a, E: DiversityIdentity, G: Diversit
     exit_pool
         .iter()
         .copied()
-        .filter(|e| match (guard.network_attribution(), e.network_attribution()) {
-            (Some(a), Some(b)) => a.country != b.country,
-            _ => true,
-        })
+        .filter(
+            |e| match (guard.network_attribution(), e.network_attribution()) {
+                (Some(a), Some(b)) => a.country != b.country,
+                _ => true,
+            },
+        )
         .collect()
 }
 
@@ -1366,8 +1407,14 @@ mod f031_revocation_wiring_tests {
                 family: "ipv4".to_string(),
             }],
             capabilities: vec![],
-            exit_policy: ExitPolicy { allow: vec![], deny: vec![] },
-            bandwidth: Bandwidth { advertised_mbps: 100, measured_mbps: 100 },
+            exit_policy: ExitPolicy {
+                allow: vec![],
+                deny: vec![],
+            },
+            bandwidth: Bandwidth {
+                advertised_mbps: 100,
+                measured_mbps: 100,
+            },
             family: vec![],
             contact: String::new(),
             stake: Stake::default(),
@@ -1400,7 +1447,8 @@ mod f031_revocation_wiring_tests {
 
     #[test]
     fn revoked_fingerprint_is_marked_revoked() {
-        const REVOKED_FP: &str = "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const REVOKED_FP: &str =
+            "b2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const CLEAN_FP: &str = "b2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
         let doc = doc_with(
@@ -1410,11 +1458,23 @@ mod f031_revocation_wiring_tests {
 
         let nl = nodelist_from_consensus(&doc);
         let all_guards = &nl.guards;
-        let revoked_node = all_guards.iter().find(|n| n.fingerprint == REVOKED_FP).unwrap();
-        let clean_node = all_guards.iter().find(|n| n.fingerprint == CLEAN_FP).unwrap();
+        let revoked_node = all_guards
+            .iter()
+            .find(|n| n.fingerprint == REVOKED_FP)
+            .unwrap();
+        let clean_node = all_guards
+            .iter()
+            .find(|n| n.fingerprint == CLEAN_FP)
+            .unwrap();
 
-        assert!(revoked_node.revoked, "fingerprint present in doc.revocations must be marked revoked");
-        assert!(!clean_node.revoked, "fingerprint absent from doc.revocations must not be marked revoked");
+        assert!(
+            revoked_node.revoked,
+            "fingerprint present in doc.revocations must be marked revoked"
+        );
+        assert!(
+            !clean_node.revoked,
+            "fingerprint absent from doc.revocations must not be marked revoked"
+        );
     }
 
     #[test]
@@ -1430,7 +1490,10 @@ mod f031_revocation_wiring_tests {
 
         let nl = nodelist_from_consensus(&doc);
         let node = nl.guards.iter().find(|n| n.fingerprint == FP).unwrap();
-        assert!(!node.revoked, "a DirAuth key_id in revocations must not falsely revoke a relay");
+        assert!(
+            !node.revoked,
+            "a DirAuth key_id in revocations must not falsely revoke a relay"
+        );
     }
 
     #[test]
@@ -1474,8 +1537,14 @@ mod network_attribution_wiring_tests {
                 family: "ipv4".to_string(),
             }],
             capabilities: vec![],
-            exit_policy: ExitPolicy { allow: vec![], deny: vec![] },
-            bandwidth: Bandwidth { advertised_mbps: 100, measured_mbps: 100 },
+            exit_policy: ExitPolicy {
+                allow: vec![],
+                deny: vec![],
+            },
+            bandwidth: Bandwidth {
+                advertised_mbps: 100,
+                measured_mbps: 100,
+            },
             family: vec![],
             contact: String::new(),
             stake: Stake::default(),
@@ -1484,7 +1553,10 @@ mod network_attribution_wiring_tests {
         }
     }
 
-    fn doc_with(relays: Vec<RelayListing>, network_attribution: Vec<RelayNetworkInfo>) -> ConsensusDocument {
+    fn doc_with(
+        relays: Vec<RelayListing>,
+        network_attribution: Vec<RelayNetworkInfo>,
+    ) -> ConsensusDocument {
         ConsensusDocument {
             doc_type: "zero-consensus".to_string(),
             schema: 3,
@@ -1578,8 +1650,14 @@ mod f032_ml_kem_768_fingerprint_wiring_tests {
                 family: "ipv4".to_string(),
             }],
             capabilities: vec![],
-            exit_policy: ExitPolicy { allow: vec![], deny: vec![] },
-            bandwidth: Bandwidth { advertised_mbps: 100, measured_mbps: 100 },
+            exit_policy: ExitPolicy {
+                allow: vec![],
+                deny: vec![],
+            },
+            bandwidth: Bandwidth {
+                advertised_mbps: 100,
+                measured_mbps: 100,
+            },
             family: vec![],
             contact: String::new(),
             stake: Stake::default(),
@@ -1926,7 +2004,7 @@ mod consensus_hash_singleton_tests {
     /// `validity_window()` the DirAuths themselves use) genuinely
     /// bracket "now" when `verify_consensus`'s step 6 runs.
     fn signed_bootstrap_document() -> crate::dirauth::ConsensusDocument {
-        use crate::descriptor::{ALG_ED25519, ALG_ML_DSA65, SignatureEntry};
+        use crate::descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2030,7 +2108,11 @@ mod consensus_hash_singleton_tests {
             None,
             "precondition: no fetch has happened yet in this locked section"
         );
-        assert_eq!(client_b.consensus_hash(), None, "same precondition for client_b");
+        assert_eq!(
+            client_b.consensus_hash(),
+            None,
+            "same precondition for client_b"
+        );
 
         let fetch_result = client_a.fetch_nodes().await;
         assert!(
@@ -2066,7 +2148,7 @@ mod consensus_hash_singleton_tests {
     /// that fixture's signature, per this task's "do not modify unrelated
     /// tests" instruction.
     fn signed_document_at_period(period: u64) -> crate::dirauth::ConsensusDocument {
-        use crate::descriptor::{ALG_ED25519, ALG_ML_DSA65, SignatureEntry};
+        use crate::descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
         let (valid_from, valid_until) = crate::dirauth::consensus::validity_window(period);
         let mut doc = crate::dirauth::ConsensusDocument {
             doc_type: "zero-consensus".to_string(),
@@ -2182,12 +2264,18 @@ mod consensus_hash_singleton_tests {
         let body = serde_json::to_vec(&doc).expect("serialize");
         let base_url = spawn_once(body).await;
         let client = DirectoryClient::new(&base_url);
-        assert!(client.fetch_nodes().await.is_ok(), "first fetch must succeed");
+        assert!(
+            client.fetch_nodes().await.is_ok(),
+            "first fetch must succeed"
+        );
 
         let good_hash = client.consensus_hash();
         let good_freshness = live_freshness_snapshot();
         assert!(good_hash.is_some(), "precondition: a real tip is now held");
-        assert!(good_freshness.is_some(), "precondition: a real freshness entry is now held");
+        assert!(
+            good_freshness.is_some(),
+            "precondition: a real freshness entry is now held"
+        );
 
         // Second fetch: nothing listening on this port — Unreachable.
         let unreachable = DirectoryClient::new("http://127.0.0.1:1");
@@ -2225,7 +2313,10 @@ mod consensus_hash_singleton_tests {
         let body = serde_json::to_vec(&doc).expect("serialize");
         let base_url = spawn_once(body).await;
         let client = DirectoryClient::new(&base_url);
-        assert!(client.fetch_nodes().await.is_ok(), "first fetch must succeed");
+        assert!(
+            client.fetch_nodes().await.is_ok(),
+            "first fetch must succeed"
+        );
         let good_hash = client.consensus_hash();
         let good_freshness = live_freshness_snapshot();
 
@@ -2280,7 +2371,10 @@ mod consensus_hash_singleton_tests {
         let body = serde_json::to_vec(&doc).expect("serialize");
         let base_url = spawn_once(body).await;
         let client = DirectoryClient::new(&base_url);
-        assert!(client.fetch_nodes().await.is_ok(), "first fetch must succeed");
+        assert!(
+            client.fetch_nodes().await.is_ok(),
+            "first fetch must succeed"
+        );
         let good_hash = client.consensus_hash();
         let good_freshness = live_freshness_snapshot();
 
@@ -2295,7 +2389,9 @@ mod consensus_hash_singleton_tests {
         assert!(
             matches!(
                 second,
-                Err(DirectoryFetchError::Rejected(crate::dirauth::ConsensusVerifyError::PeriodRollback { .. }))
+                Err(DirectoryFetchError::Rejected(
+                    crate::dirauth::ConsensusVerifyError::PeriodRollback { .. }
+                ))
             ),
             "expected PeriodRollback, got {second:?}"
         );

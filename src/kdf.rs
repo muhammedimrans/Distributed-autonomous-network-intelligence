@@ -48,8 +48,7 @@ pub fn hkdf_expand(prk: &[u8; 64], info: &[u8], length: usize) -> Zeroizing<Vec<
     let mut t_prev = Zeroizing::new(Vec::<u8>::with_capacity(hash_len));
 
     for i in 1..=n {
-        let mut mac =
-            HmacSha512::new_from_slice(prk).expect("HMAC-SHA-512 accepts any key length");
+        let mut mac = HmacSha512::new_from_slice(prk).expect("HMAC-SHA-512 accepts any key length");
         mac.update(t_prev.as_slice());
         mac.update(info);
         mac.update(&[i as u8]);
@@ -85,8 +84,7 @@ pub fn hkdf_expand_raw(prk: &[u8], info: &[u8], length: usize) -> Zeroizing<Vec<
     let mut t_prev = Zeroizing::new(Vec::<u8>::with_capacity(hash_len));
 
     for i in 1..=n {
-        let mut mac =
-            HmacSha512::new_from_slice(prk).expect("HMAC-SHA-512 accepts any key length");
+        let mut mac = HmacSha512::new_from_slice(prk).expect("HMAC-SHA-512 accepts any key length");
         mac.update(t_prev.as_slice());
         mac.update(info);
         mac.update(&[i as u8]);
@@ -145,9 +143,8 @@ mod tests {
     }
 
     fn to_array<const N: usize>(v: Vec<u8>) -> [u8; N] {
-        v.try_into().unwrap_or_else(|v: Vec<u8>| {
-            panic!("expected {} bytes, got {}", N, v.len())
-        })
+        v.try_into()
+            .unwrap_or_else(|v: Vec<u8>| panic!("expected {} bytes, got {}", N, v.len()))
     }
 
     /// Loads spec/vectors/kdf.json and verifies HKDF-Extract (MS), all 10
@@ -163,8 +160,8 @@ mod tests {
     #[test]
     fn test_kdf_against_vectors() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/spec/vectors/kdf.json");
-        let raw = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
         let v: Value = serde_json::from_str(&raw).expect("kdf.json is not valid JSON");
 
         let th: [u8; 32] = to_array(hex_decode(v["TH"].as_str().unwrap()));
@@ -175,20 +172,30 @@ mod tests {
 
         let ms = hkdf_extract(&th, &ikm);
         assert_eq!(
-            *ms, expected_ms,
+            *ms,
+            expected_ms,
             "MS mismatch:\n  got:      {}\n  expected: {}",
             hex::encode(*ms),
             hex::encode(expected_ms),
         );
 
         for label in [
-            "auth", "fwd", "bwd", "hdr", "replay", "keepalive", "e2e", "pad", "loop", "ratchet",
+            "auth",
+            "fwd",
+            "bwd",
+            "hdr",
+            "replay",
+            "keepalive",
+            "e2e",
+            "pad",
+            "loop",
+            "ratchet",
         ] {
-            let expected: [u8; 32] =
-                to_array(hex_decode(v["derived"][label].as_str().unwrap()));
+            let expected: [u8; 32] = to_array(hex_decode(v["derived"][label].as_str().unwrap()));
             let got = derive_key(&*ms, label, hop_index, epoch, &th);
             assert_eq!(
-                *got, expected,
+                *got,
+                expected,
                 "K_{} mismatch:\n  got:      {}\n  expected: {}",
                 label,
                 hex::encode(*got),
@@ -204,7 +211,8 @@ mod tests {
             to_array(hex_decode(cross["fwd@hop_index=1"].as_str().unwrap()));
         let fwd_1 = derive_key(&*ms, "fwd", hop_1, epoch, &th);
         assert_eq!(
-            *fwd_1, expected_fwd_1,
+            *fwd_1,
+            expected_fwd_1,
             "fwd@hop_index=1 mismatch:\n  got:      {}\n  expected: {}",
             hex::encode(*fwd_1),
             hex::encode(expected_fwd_1),

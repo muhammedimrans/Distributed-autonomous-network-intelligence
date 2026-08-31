@@ -141,7 +141,8 @@ impl TransportHeader {
                 expected: TRANSPORT_HEADER_LEN,
             });
         }
-        let packet_type = WirePacketType::from_u8(buf[1]).ok_or(WireError::UnregisteredType(buf[1]))?;
+        let packet_type =
+            WirePacketType::from_u8(buf[1]).ok_or(WireError::UnregisteredType(buf[1]))?;
         let flags = u16::from_be_bytes([buf[2], buf[3]]);
         let reserved = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let mut header_mac = [0u8; HEADER_MAC_LEN];
@@ -452,7 +453,10 @@ pub fn decode_keepalive_payload(payload: &[u8]) -> Option<(u64, [u8; 32])> {
 
 /// Build a full 1320 B KEEPALIVE cell for Part A unauthenticated link advertise
 /// (`cid` / `header_mac` / routing counters all zero — ADR 0006).
-pub fn encode_consensus_keepalive_cell(period: u64, consensus_hash: &[u8; 32]) -> [u8; CELL_TOTAL_LEN] {
+pub fn encode_consensus_keepalive_cell(
+    period: u64,
+    consensus_hash: &[u8; 32],
+) -> [u8; CELL_TOTAL_LEN] {
     let transport = TransportHeader {
         version: PROTOCOL_VERSION,
         packet_type: WirePacketType::Keepalive,
@@ -561,11 +565,7 @@ pub fn fragment_message(
         let mut payload = [0u8; CELL_PAYLOAD_LEN];
         payload[..FRAG_HEADER_LEN].copy_from_slice(&hdr.serialize());
         payload[FRAG_HEADER_LEN..FRAG_HEADER_LEN + chunk.len()].copy_from_slice(chunk);
-        out.push(encode_geometric_cell(
-            packet_type,
-            FLAG_FRAGMENT,
-            payload,
-        ));
+        out.push(encode_geometric_cell(packet_type, FLAG_FRAGMENT, payload));
     }
     Ok(out)
 }
@@ -673,10 +673,7 @@ pub fn decode_consensus_req_payload(payload: &[u8]) -> Option<(u64, [u8; 32])> {
     Some((period, hash))
 }
 
-pub fn encode_consensus_req_cell(
-    held_period: u64,
-    held_hash: &[u8; 32],
-) -> [u8; CELL_TOTAL_LEN] {
+pub fn encode_consensus_req_cell(held_period: u64, held_hash: &[u8; 32]) -> [u8; CELL_TOTAL_LEN] {
     encode_geometric_cell(
         WirePacketType::ConsensusReq,
         0,
@@ -759,11 +756,7 @@ pub fn fragment_message_forced(
         let mut payload = [0u8; CELL_PAYLOAD_LEN];
         payload[..FRAG_HEADER_LEN].copy_from_slice(&hdr.serialize());
         payload[FRAG_HEADER_LEN..FRAG_HEADER_LEN + chunk.len()].copy_from_slice(chunk);
-        out.push(encode_geometric_cell(
-            packet_type,
-            FLAG_FRAGMENT,
-            payload,
-        ));
+        out.push(encode_geometric_cell(packet_type, FLAG_FRAGMENT, payload));
     }
     Ok(out)
 }
@@ -879,13 +872,20 @@ pub fn encode_bprime_increment_close_payload(
 ) -> Result<Vec<u8>, WireError> {
     if let Some((ml_dsa65_pk, _)) = &fields.credential {
         if ml_dsa65_pk.len() != MLDSA65_PK_LEN {
-            return Err(WireError::InvalidLength { got: ml_dsa65_pk.len(), expected: MLDSA65_PK_LEN });
+            return Err(WireError::InvalidLength {
+                got: ml_dsa65_pk.len(),
+                expected: MLDSA65_PK_LEN,
+            });
         }
     }
     if fields.client_sig.0.len() != MLDSA65_SIG_LEN {
-        return Err(WireError::InvalidLength { got: fields.client_sig.0.len(), expected: MLDSA65_SIG_LEN });
+        return Err(WireError::InvalidLength {
+            got: fields.client_sig.0.len(),
+            expected: MLDSA65_SIG_LEN,
+        });
     }
-    let mut out = Vec::with_capacity(1 + 2 + MLDSA65_PK_LEN + 32 + 16 + 8 + 2 + 2 + MLDSA65_SIG_LEN + 64);
+    let mut out =
+        Vec::with_capacity(1 + 2 + MLDSA65_PK_LEN + 32 + 16 + 8 + 2 + 2 + MLDSA65_SIG_LEN + 64);
     match &fields.credential {
         Some((ml_dsa65_pk, ed25519_pk)) => {
             out.push(0x01);
@@ -909,7 +909,9 @@ pub fn encode_bprime_increment_close_payload(
 /// [`MLDSA65_PK_LEN`]/[`MLDSA65_SIG_LEN`], trailing bytes, or an invalid
 /// `credential_present` value — never partially parses, never guesses a
 /// default, never panics (all indexing is bounds-checked before use).
-pub fn decode_bprime_increment_close_payload(msg: &[u8]) -> Result<BPrimeIncrementCloseFields, WireError> {
+pub fn decode_bprime_increment_close_payload(
+    msg: &[u8],
+) -> Result<BPrimeIncrementCloseFields, WireError> {
     let mut pos = 0usize;
     let credential_present = *msg.get(pos).ok_or(WireError::Parse)?;
     pos += 1;
@@ -920,7 +922,10 @@ pub fn decode_bprime_increment_close_payload(msg: &[u8]) -> Result<BPrimeIncreme
             let ml_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
             pos += 2;
             if ml_len != MLDSA65_PK_LEN {
-                return Err(WireError::InvalidLength { got: ml_len, expected: MLDSA65_PK_LEN });
+                return Err(WireError::InvalidLength {
+                    got: ml_len,
+                    expected: MLDSA65_PK_LEN,
+                });
             }
             let ml_dsa65_pk = msg.get(pos..pos + ml_len).ok_or(WireError::Parse)?.to_vec();
             pos += ml_len;
@@ -946,9 +951,15 @@ pub fn decode_bprime_increment_close_payload(msg: &[u8]) -> Result<BPrimeIncreme
     let sig_len = u16::from_be_bytes([sig_len_bytes[0], sig_len_bytes[1]]) as usize;
     pos += 2;
     if sig_len != MLDSA65_SIG_LEN {
-        return Err(WireError::InvalidLength { got: sig_len, expected: MLDSA65_SIG_LEN });
+        return Err(WireError::InvalidLength {
+            got: sig_len,
+            expected: MLDSA65_SIG_LEN,
+        });
     }
-    let ml_dsa65_sig = msg.get(pos..pos + sig_len).ok_or(WireError::Parse)?.to_vec();
+    let ml_dsa65_sig = msg
+        .get(pos..pos + sig_len)
+        .ok_or(WireError::Parse)?
+        .to_vec();
     pos += sig_len;
     let ed_sig_bytes = msg.get(pos..pos + 64).ok_or(WireError::Parse)?;
     let mut ed25519_sig = [0u8; 64];
@@ -961,7 +972,13 @@ pub fn decode_bprime_increment_close_payload(msg: &[u8]) -> Result<BPrimeIncreme
     if pos != msg.len() {
         return Err(WireError::Parse);
     }
-    Ok(BPrimeIncrementCloseFields { credential, nonce, epoch_id, version, client_sig: (ml_dsa65_sig, ed25519_sig) })
+    Ok(BPrimeIncrementCloseFields {
+        credential,
+        nonce,
+        epoch_id,
+        version,
+        client_sig: (ml_dsa65_sig, ed25519_sig),
+    })
 }
 
 /// Fragments an encoded §5.5 payload into cells per §6 — every `CLOSE`
@@ -1028,7 +1045,11 @@ pub const BPRIME_ACK_CONTENT_LEN: usize = 25;
 /// still need to set real `cid`/`header_mac`/`sequence` before send, same
 /// as every other authenticated cell; this mirrors
 /// `encode_consensus_req_cell`'s existing geometric-only scope).
-pub fn encode_bprime_increment_ack_cell(nonce: &[u8; 16], epoch_id: u64, status: BPrimeAckStatus) -> [u8; CELL_TOTAL_LEN] {
+pub fn encode_bprime_increment_ack_cell(
+    nonce: &[u8; 16],
+    epoch_id: u64,
+    status: BPrimeAckStatus,
+) -> [u8; CELL_TOTAL_LEN] {
     let mut payload = [0u8; CELL_PAYLOAD_LEN];
     payload[..16].copy_from_slice(nonce);
     payload[16..24].copy_from_slice(&epoch_id.to_be_bytes());
@@ -1038,9 +1059,14 @@ pub fn encode_bprime_increment_ack_cell(nonce: &[u8; 16], epoch_id: u64, status:
 
 /// Decodes a §5.6 `ACK` payload. Padding (bytes 25..1280) is not checked
 /// per spec. Rejects any `status` byte outside the registered set.
-pub fn decode_bprime_increment_ack_payload(payload: &[u8]) -> Result<([u8; 16], u64, BPrimeAckStatus), WireError> {
+pub fn decode_bprime_increment_ack_payload(
+    payload: &[u8],
+) -> Result<([u8; 16], u64, BPrimeAckStatus), WireError> {
     if payload.len() < BPRIME_ACK_CONTENT_LEN {
-        return Err(WireError::InvalidLength { got: payload.len(), expected: BPRIME_ACK_CONTENT_LEN });
+        return Err(WireError::InvalidLength {
+            got: payload.len(),
+            expected: BPRIME_ACK_CONTENT_LEN,
+        });
     }
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&payload[..16]);
@@ -1051,9 +1077,14 @@ pub fn decode_bprime_increment_ack_payload(payload: &[u8]) -> Result<([u8; 16], 
 
 /// Parses a full single-cell `ACK` wire buffer (version + type check,
 /// then payload decode) — mirrors `try_parse_consensus_req`.
-pub fn try_parse_bprime_increment_ack(buf: &[u8]) -> Result<([u8; 16], u64, BPrimeAckStatus), WireError> {
+pub fn try_parse_bprime_increment_ack(
+    buf: &[u8],
+) -> Result<([u8; 16], u64, BPrimeAckStatus), WireError> {
     if buf.len() != CELL_TOTAL_LEN {
-        return Err(WireError::InvalidLength { got: buf.len(), expected: CELL_TOTAL_LEN });
+        return Err(WireError::InvalidLength {
+            got: buf.len(),
+            expected: CELL_TOTAL_LEN,
+        });
     }
     if buf[0] != PROTOCOL_VERSION {
         return Err(WireError::BadVersion(buf[0]));
@@ -1241,7 +1272,7 @@ mod tests {
         let mut cell = sample_cell(&k);
         cell.transport.version = 0x20;
         seal_header_mac(&k, &mut cell); // re-seal so failure is version, not mac
-        // Actually version is checked before mac — corrupt version without caring about mac
+                                        // Actually version is checked before mac — corrupt version without caring about mac
         let mut bytes = cell.serialize();
         bytes[0] = 0x20;
         let mut rw = SlidingReplayWindow::new();
@@ -1540,7 +1571,10 @@ mod tests {
 
         let payload = encode_bprime_increment_close_payload(&fields).unwrap();
         assert_eq!(hex::encode(&payload), case["payload_hex"].as_str().unwrap());
-        assert_eq!(payload.len(), case["payload_len"].as_u64().unwrap() as usize);
+        assert_eq!(
+            payload.len(),
+            case["payload_len"].as_u64().unwrap() as usize
+        );
 
         let cells = encode_bprime_increment_close_cells(&fields, frag_id).unwrap();
         assert_eq!(cells.len(), case["cell_count"].as_u64().unwrap() as usize);
@@ -1551,7 +1585,10 @@ mod tests {
         }
 
         let decoded = decode_bprime_increment_close_cells(&cells).unwrap();
-        assert_eq!(decoded, fields, "decode(encode(fields)) must round-trip exactly");
+        assert_eq!(
+            decoded, fields,
+            "decode(encode(fields)) must round-trip exactly"
+        );
     }
 
     // --- 11 (part): subsequent CLOSE behavior — credential omitted ---
@@ -1585,7 +1622,10 @@ mod tests {
 
         let decoded = decode_bprime_increment_close_cells(&cells).unwrap();
         assert_eq!(decoded, fields);
-        assert!(decoded.credential.is_none(), "subsequent CLOSE must not carry a credential");
+        assert!(
+            decoded.credential.is_none(),
+            "subsequent CLOSE must not carry a credential"
+        );
     }
 
     // --- 3: malformed CLOSE ---
@@ -1615,10 +1655,22 @@ mod tests {
         let v = load_bprime_ack_vectors();
         let cases = [
             ("ack_accepted", BPrimeAckStatus::Accepted),
-            ("ack_rejected_optimistic_window_exhausted", BPrimeAckStatus::RejectedOptimisticWindowExhausted),
-            ("ack_rejected_version_not_accepted", BPrimeAckStatus::RejectedVersionNotAccepted),
-            ("ack_rejected_signature_invalid", BPrimeAckStatus::RejectedSignatureInvalid),
-            ("ack_rejected_duplicate_nullifier", BPrimeAckStatus::RejectedDuplicateNullifier),
+            (
+                "ack_rejected_optimistic_window_exhausted",
+                BPrimeAckStatus::RejectedOptimisticWindowExhausted,
+            ),
+            (
+                "ack_rejected_version_not_accepted",
+                BPrimeAckStatus::RejectedVersionNotAccepted,
+            ),
+            (
+                "ack_rejected_signature_invalid",
+                BPrimeAckStatus::RejectedSignatureInvalid,
+            ),
+            (
+                "ack_rejected_duplicate_nullifier",
+                BPrimeAckStatus::RejectedDuplicateNullifier,
+            ),
         ];
         for (id, status) in cases {
             let case = case_by_id(&v, id);
@@ -1627,7 +1679,11 @@ mod tests {
             assert_eq!(case["status"].as_u64().unwrap() as u8, status.as_u8());
 
             let cell = encode_bprime_increment_ack_cell(&nonce, epoch_id, status);
-            assert_eq!(hex::encode(cell), case["cell_hex"].as_str().unwrap(), "{id}");
+            assert_eq!(
+                hex::encode(cell),
+                case["cell_hex"].as_str().unwrap(),
+                "{id}"
+            );
 
             let (got_nonce, got_epoch, got_status) = try_parse_bprime_increment_ack(&cell).unwrap();
             assert_eq!(got_nonce, nonce, "{id}");
@@ -1666,14 +1722,23 @@ mod tests {
             version: 1,
             client_sig: (vec![0xDDu8; MLDSA65_SIG_LEN], [0xEEu8; 64]),
         };
-        let payload_len = encode_bprime_increment_close_payload(&fields).unwrap().len();
+        let payload_len = encode_bprime_increment_close_payload(&fields)
+            .unwrap()
+            .len();
         let cells = encode_bprime_increment_close_cells(&fields, 0xF00D).unwrap();
         assert!(cells.len() > 1, "a CLOSE payload must always fragment");
 
         for (i, raw) in cells.iter().enumerate() {
             let cell = WireCell::parse(raw).unwrap();
-            assert_eq!(cell.transport.packet_type, WirePacketType::BPrimeIncrementClose);
-            assert_ne!(cell.transport.flags & FLAG_FRAGMENT, 0, "fragment {i} must set FLAG_FRAGMENT");
+            assert_eq!(
+                cell.transport.packet_type,
+                WirePacketType::BPrimeIncrementClose
+            );
+            assert_ne!(
+                cell.transport.flags & FLAG_FRAGMENT,
+                0,
+                "fragment {i} must set FLAG_FRAGMENT"
+            );
             let fh = FragHeader::parse(&cell.payload[..FRAG_HEADER_LEN]).unwrap();
             assert_eq!(fh.frag_id, 0xF00D);
             assert_eq!(fh.frag_index as usize, i);
@@ -1694,10 +1759,16 @@ mod tests {
             client_sig: (vec![0x02u8; MLDSA65_SIG_LEN], [0x03u8; 64]),
         };
         let mut cells = encode_bprime_increment_close_cells(&fields, 7).unwrap();
-        assert!(cells.len() >= 3, "subsequent CLOSE must still fragment into >=3 cells");
+        assert!(
+            cells.len() >= 3,
+            "subsequent CLOSE must still fragment into >=3 cells"
+        );
         cells.reverse();
         let decoded = decode_bprime_increment_close_cells(&cells).unwrap();
-        assert_eq!(decoded, fields, "reassembly must not depend on cell arrival order");
+        assert_eq!(
+            decoded, fields,
+            "reassembly must not depend on cell arrival order"
+        );
     }
 
     #[test]

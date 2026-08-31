@@ -16,9 +16,9 @@ pub mod sync;
 pub mod types;
 
 pub use aggregation::{
-    compute_20pct_trimmed_mean, compute_median_delay, AggregationError,
-    DirAuthKnowledgeAggregator, KnowledgeMerkleTree, MERKLE_DOMAIN_LEAF0, MERKLE_DOMAIN_LEAF1,
-    MERKLE_DOMAIN_ROOT, ZDIL_MIN_DELTAS_FOR_AGGREGATION, ZDIL_TRIM_FRACTION,
+    compute_20pct_trimmed_mean, compute_median_delay, AggregationError, DirAuthKnowledgeAggregator,
+    KnowledgeMerkleTree, MERKLE_DOMAIN_LEAF0, MERKLE_DOMAIN_LEAF1, MERKLE_DOMAIN_ROOT,
+    ZDIL_MIN_DELTAS_FOR_AGGREGATION, ZDIL_TRIM_FRACTION,
 };
 pub use canary::{
     ActiveCanaryState, CanaryEvaluationDecision, CanaryRolloutController, HealthMetricsSnapshot,
@@ -32,16 +32,12 @@ pub use delta::{
 };
 pub use memory::{
     tier3_default_transport_rankings, tier3_fallback_state, MultiTierMemoryStore,
-    Tier2KnowledgeSnapshot, ZdilMemoryMetrics, MAX_PERSISTED_EPOCHS, TIER3_DEFAULT_POISSON_LAMBDA_INV_MS,
-    ZDIL_DB_FILE, ZDIL_SCHEMA_VERSION,
+    Tier2KnowledgeSnapshot, ZdilMemoryMetrics, MAX_PERSISTED_EPOCHS,
+    TIER3_DEFAULT_POISSON_LAMBDA_INV_MS, ZDIL_DB_FILE, ZDIL_SCHEMA_VERSION,
 };
 pub use params::{
     sanitize_transport_ranking, ActiveZdilParameters, BoundedPoissonLambda,
     ParameterExtractionError, ZdilParameterManager, DEFAULT_TRANSPORT_RANKING,
-};
-pub use sync::{
-    KnowledgeSnapshotVerifier, KnowledgeStateSynchronizer, KnowledgeSyncError,
-    KnowledgeSyncOutcome, MAX_KNOWLEDGE_SNAPSHOT_BYTES,
 };
 pub use privacy_filter::{
     compute_epoch, compute_timestamp_bucket, is_bucket_boundary, ApprovedTelemetryRecord,
@@ -53,6 +49,10 @@ pub use privacy_filter::{
 pub use ring_buffer::{
     EphemeralRingBuffer, RingBufferEntry, RingBufferStats, TIER1_DEFAULT_CAPACITY,
     TIER1_MAX_CAPACITY, TIER1_MAX_TTL_SECS, TIER1_MIN_TTL_SECS,
+};
+pub use sync::{
+    KnowledgeSnapshotVerifier, KnowledgeStateSynchronizer, KnowledgeSyncError,
+    KnowledgeSyncOutcome, MAX_KNOWLEDGE_SNAPSHOT_BYTES,
 };
 pub use types::{
     AsnTransportRanking, CanaryPhase, CanaryState, ConsensusPoissonParams, KnowledgeDelta,

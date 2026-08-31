@@ -138,7 +138,11 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
     let _singleton_guard = SINGLETON_LOCK.lock().unwrap();
     reset_consensus_singletons();
 
-    let dir = std::env::temp_dir().join(format!("zero-pg5-multiproc-{}-{}", std::process::id(), now()));
+    let dir = std::env::temp_dir().join(format!(
+        "zero-pg5-multiproc-{}-{}",
+        std::process::id(),
+        now()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
 
     // --- Admin DA: real key file + real config file, then a REAL
@@ -175,11 +179,18 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
 
     let admin_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()])
+            .args([
+                "admin-da",
+                "start",
+                "--config",
+                admin_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn admin-da process — is the zero binary built with --features dev-fixtures?"),
+            .expect(
+                "spawn admin-da process — is the zero binary built with --features dev-fixtures?",
+            ),
     );
 
     let vote_url = format!("http://127.0.0.1:{admin_vote_port}/vote");
@@ -192,7 +203,9 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
     // over HTTP, from THIS process.
     let identity = generate_identity(NodeRole::Guard, "203.0.150.1:9001".to_string());
     let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
-    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}").parse().unwrap();
+    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
+        .parse()
+        .unwrap();
     let status = submit_descriptor_over_http(submit_addr, &desc)
         .await
         .expect("POST /submit to the real admin-da process");
@@ -202,7 +215,8 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
     // separate OS process via `zero trust-anchor run-once`.
     let trust_identity = DevTrustAnchorIdentity::dev_fixture(1);
     let trust_key_path = dir.join("trust-anchor-01.key.toml");
-    let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
+    let (ml_seed_t, ed_seed_t) =
+        zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
     DevKeyMaterial {
         role: ROLE_TRUST_ANCHOR.to_string(),
         key_id: "trust-anchor-01".to_string(),
@@ -237,7 +251,12 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
 
     let trust_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["trust-anchor", "run-once", "--config", trust_cfg_path.to_str().unwrap()])
+            .args([
+                "trust-anchor",
+                "run-once",
+                "--config",
+                trust_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -255,10 +274,17 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
     // anchor's own roster — the completely unmodified production
     // verify_consensus_raw()/fetch_nodes() path.
     let _home_guard = HOME_LOCK.lock().unwrap();
-    let tmp_home = std::env::temp_dir().join(format!("zero-pg5-multiproc-home-{}-{}", std::process::id(), now()));
+    let tmp_home = std::env::temp_dir().join(format!(
+        "zero-pg5-multiproc-home-{}-{}",
+        std::process::id(),
+        now()
+    ));
     let cfg_dir = tmp_home.join(".zero_protocol");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    let roster = TrustedAuthoritySet { authorities: vec![trust_authority], k: 1 };
+    let roster = TrustedAuthoritySet {
+        authorities: vec![trust_authority],
+        k: 1,
+    };
     write_toml(&cfg_dir.join("dirauth_roots.toml"), &roster);
     let prev_home = std::env::var("HOME").ok();
     std::env::set_var("HOME", &tmp_home);
@@ -274,7 +300,11 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
         .fetch_nodes()
         .await
         .expect("DirectoryClient must verify the two-real-process-produced consensus");
-    assert_eq!(nodes.guards.len(), 1, "the submitted relay must appear, sourced across two real OS processes");
+    assert_eq!(
+        nodes.guards.len(),
+        1,
+        "the submitted relay must appear, sourced across two real OS processes"
+    );
 
     reset_consensus_singletons();
     drop(admin_child);
@@ -291,7 +321,11 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
 /// exit / bind error), not silently share or override the first.
 #[tokio::test]
 async fn test_admin_da_port_collision_fails_closed() {
-    let dir = std::env::temp_dir().join(format!("zero-pg5-portcollision-{}-{}", std::process::id(), now()));
+    let dir = std::env::temp_dir().join(format!(
+        "zero-pg5-portcollision-{}-{}",
+        std::process::id(),
+        now()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
 
     let (admin_authority, ml_seed, ed_seed) = admin_trusted_authority(1, "admin-da-01");
@@ -338,7 +372,10 @@ async fn test_admin_da_port_collision_fails_closed() {
         .await
         .unwrap()
         .expect("wait");
-    assert!(!status.success(), "port-colliding admin-da process must exit non-zero, not silently run");
+    assert!(
+        !status.success(),
+        "port-colliding admin-da process must exit non-zero, not silently run"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -348,12 +385,20 @@ async fn test_admin_da_port_collision_fails_closed() {
 #[tokio::test]
 async fn test_admin_da_missing_config_fails_closed() {
     let mut child = Command::new(zero_bin())
-        .args(["admin-da", "start", "--config", "/nonexistent/path/does-not-exist.toml"])
+        .args([
+            "admin-da",
+            "start",
+            "--config",
+            "/nonexistent/path/does-not-exist.toml",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
-    let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().expect("wait");
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .expect("wait");
     assert!(!status.success());
 }
 
@@ -361,7 +406,11 @@ async fn test_admin_da_missing_config_fails_closed() {
 /// at an Admin-DA-tagged key file must be refused.
 #[tokio::test]
 async fn test_trust_anchor_refuses_admin_da_key() {
-    let dir = std::env::temp_dir().join(format!("zero-pg5-wrongrole-{}-{}", std::process::id(), now()));
+    let dir = std::env::temp_dir().join(format!(
+        "zero-pg5-wrongrole-{}-{}",
+        std::process::id(),
+        now()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let (admin_authority, ml_seed, ed_seed) = admin_trusted_authority(1, "admin-da-01");
     let admin_key_path = dir.join("admin.key.toml");
@@ -383,7 +432,10 @@ async fn test_trust_anchor_refuses_admin_da_key() {
             signer_key_paths: vec![admin_key_path], // WRONG role on purpose
             admin_roster: vec![admin_authority],
             admin_k: 1,
-            trust_roster: vec![TrustedAuthority { key_id: "trust-anchor-01".to_string(), ..trust_authority }],
+            trust_roster: vec![TrustedAuthority {
+                key_id: "trust-anchor-01".to_string(),
+                ..trust_authority
+            }],
             trust_k: 1,
             admin_vote_endpoints: vec![],
             admin_measurement_endpoints: vec![],
@@ -396,13 +448,24 @@ async fn test_trust_anchor_refuses_admin_da_key() {
     );
 
     let mut child = Command::new(zero_bin())
-        .args(["trust-anchor", "run-once", "--config", cfg_path.to_str().unwrap()])
+        .args([
+            "trust-anchor",
+            "run-once",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
-    let status = tokio::task::spawn_blocking(move || child.wait()).await.unwrap().expect("wait");
-    assert!(!status.success(), "trust-anchor given an admin-DA-tagged key must refuse to run");
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .expect("wait");
+    assert!(
+        !status.success(),
+        "trust-anchor given an admin-DA-tagged key must refuse to run"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -426,7 +489,11 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
     let _singleton_guard = SINGLETON_LOCK.lock().unwrap();
     reset_consensus_singletons();
 
-    let dir = std::env::temp_dir().join(format!("zero-pg5-measure-multiproc-{}-{}", std::process::id(), now()));
+    let dir = std::env::temp_dir().join(format!(
+        "zero-pg5-measure-multiproc-{}-{}",
+        std::process::id(),
+        now()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
 
     // A real DEV_TEST_ONLY probe target, running in THIS test process —
@@ -504,15 +571,23 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
     }
 
     for url in &vote_endpoints {
-        assert!(wait_for_http_ok(url).await, "admin-da process did not come up on {url} in time");
+        assert!(
+            wait_for_http_ok(url).await,
+            "admin-da process did not come up on {url} in time"
+        );
     }
 
     // Submit the SAME relay descriptor to all three real Admin DA
     // processes over HTTP, from this test process.
     for addr_str in &submission_addrs {
         let addr: std::net::SocketAddr = addr_str.parse().unwrap();
-        let status = submit_descriptor_over_http(addr, &desc).await.expect("POST /submit");
-        assert_eq!(status, 200, "relay descriptor must be accepted by every admin-da process");
+        let status = submit_descriptor_over_http(addr, &desc)
+            .await
+            .expect("POST /submit");
+        assert_eq!(
+            status, 200,
+            "relay descriptor must be accepted by every admin-da process"
+        );
     }
 
     // Wait for every process's OWN background probe loop to have
@@ -524,8 +599,9 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
         let mut got = false;
         for _ in 0..80 {
             if let Ok(resp) = reqwest::get(&full_url).await {
-                if let Ok(records) =
-                    resp.json::<Vec<zero_protocol::dirauth::dev_measure::MeasurementRecord>>().await
+                if let Ok(records) = resp
+                    .json::<Vec<zero_protocol::dirauth::dev_measure::MeasurementRecord>>()
+                    .await
                 {
                     if !records.is_empty() {
                         got = true;
@@ -535,14 +611,18 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        assert!(got, "admin-da process at {url} never recorded a real measurement via its own probe loop");
+        assert!(
+            got,
+            "admin-da process at {url} never recorded a real measurement via its own probe loop"
+        );
     }
 
     // --- Trust Anchor: real separate OS process, configured to require
     // AND verify measurement evidence from all three Admin DAs.
     let trust_identity = DevTrustAnchorIdentity::dev_fixture(1);
     let trust_key_path = dir.join("trust-anchor-01.key.toml");
-    let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
+    let (ml_seed_t, ed_seed_t) =
+        zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
     DevKeyMaterial {
         role: ROLE_TRUST_ANCHOR.to_string(),
         key_id: "trust-anchor-01".to_string(),
@@ -577,7 +657,12 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
 
     let trust_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["trust-anchor", "run-once", "--config", trust_cfg_path.to_str().unwrap()])
+            .args([
+                "trust-anchor",
+                "run-once",
+                "--config",
+                trust_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -594,11 +679,17 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
     // --- Verify with a real DirectoryClient, exactly as the two-process
     // test above does.
     let _home_guard = HOME_LOCK.lock().unwrap();
-    let tmp_home =
-        std::env::temp_dir().join(format!("zero-pg5-measure-multiproc-home-{}-{}", std::process::id(), now()));
+    let tmp_home = std::env::temp_dir().join(format!(
+        "zero-pg5-measure-multiproc-home-{}-{}",
+        std::process::id(),
+        now()
+    ));
     let cfg_dir = tmp_home.join(".zero_protocol");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    let roster = TrustedAuthoritySet { authorities: vec![trust_authority], k: 1 };
+    let roster = TrustedAuthoritySet {
+        authorities: vec![trust_authority],
+        k: 1,
+    };
     write_toml(&cfg_dir.join("dirauth_roots.toml"), &roster);
     let prev_home = std::env::var("HOME").ok();
     std::env::set_var("HOME", &tmp_home);
@@ -645,7 +736,11 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     let _singleton_guard = SINGLETON_LOCK.lock().unwrap();
     reset_consensus_singletons();
 
-    let dir = std::env::temp_dir().join(format!("zero-pg5-ta-merge-{}-{}", std::process::id(), now()));
+    let dir = std::env::temp_dir().join(format!(
+        "zero-pg5-ta-merge-{}-{}",
+        std::process::id(),
+        now()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
 
     // --- Admin DA: real process, one accepted relay.
@@ -680,19 +775,31 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     );
     let admin_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()])
+            .args([
+                "admin-da",
+                "start",
+                "--config",
+                admin_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn admin-da process"),
     );
     let vote_url = format!("http://127.0.0.1:{admin_vote_port}/vote");
-    assert!(wait_for_http_ok(&vote_url).await, "admin-da process did not come up in time");
+    assert!(
+        wait_for_http_ok(&vote_url).await,
+        "admin-da process did not come up in time"
+    );
 
     let identity = generate_identity(NodeRole::Guard, "203.0.151.1:9001".to_string());
     let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
-    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}").parse().unwrap();
-    let status = submit_descriptor_over_http(submit_addr, &desc).await.expect("POST /submit");
+    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
+        .parse()
+        .unwrap();
+    let status = submit_descriptor_over_http(submit_addr, &desc)
+        .await
+        .expect("POST /submit");
     assert_eq!(status, 200);
 
     // --- Three REAL, independent `zero trust-anchor partial-sign`
@@ -704,7 +811,8 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     let mut partial_endpoints = Vec::new();
     for i in 1u8..=3 {
         let key_path = dir.join(format!("trust-{i}.key.toml"));
-        let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
+        let (ml_seed_t, ed_seed_t) =
+            zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
         zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
             role: ROLE_TRUST_ANCHOR.to_string(),
             key_id: format!("trust-anchor-0{i}"),
@@ -737,7 +845,12 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
         );
         partial_children.push(KillOnDrop(
             Command::new(zero_bin())
-                .args(["trust-anchor", "partial-sign", "--config", cfg_path.to_str().unwrap()])
+                .args([
+                    "trust-anchor",
+                    "partial-sign",
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -745,7 +858,10 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
         ));
     }
     for url in &partial_endpoints {
-        assert!(wait_for_http_ok(url).await, "partial-sign process did not come up on {url} in time");
+        assert!(
+            wait_for_http_ok(url).await,
+            "partial-sign process did not come up on {url} in time"
+        );
     }
 
     // --- A FOURTH real process: `zero trust-anchor merge-once`, which
@@ -780,7 +896,12 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     );
     let merge_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["trust-anchor", "merge-once", "--config", merge_cfg_path.to_str().unwrap()])
+            .args([
+                "trust-anchor",
+                "merge-once",
+                "--config",
+                merge_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -797,10 +918,17 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     // --- Verify with a REAL DirectoryClient trusting the 3-member trust
     // roster, exactly as the other real-process tests in this file do.
     let _home_guard = HOME_LOCK.lock().unwrap();
-    let tmp_home = std::env::temp_dir().join(format!("zero-pg5-ta-merge-home-{}-{}", std::process::id(), now()));
+    let tmp_home = std::env::temp_dir().join(format!(
+        "zero-pg5-ta-merge-home-{}-{}",
+        std::process::id(),
+        now()
+    ));
     let cfg_dir = tmp_home.join(".zero_protocol");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    let roster = TrustedAuthoritySet { authorities: trust_roster, k: trust_k };
+    let roster = TrustedAuthoritySet {
+        authorities: trust_roster,
+        k: trust_k,
+    };
     write_toml(&cfg_dir.join("dirauth_roots.toml"), &roster);
     let prev_home = std::env::var("HOME").ok();
     std::env::set_var("HOME", &tmp_home);
@@ -812,10 +940,9 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     }
     let _ = std::fs::remove_dir_all(&tmp_home);
 
-    let nodes = client
-        .fetch_nodes()
-        .await
-        .expect("DirectoryClient must verify a consensus signed by 3 genuinely independent OS processes");
+    let nodes = client.fetch_nodes().await.expect(
+        "DirectoryClient must verify a consensus signed by 3 genuinely independent OS processes",
+    );
     assert_eq!(nodes.guards.len(), 1);
 
     reset_consensus_singletons();
@@ -831,7 +958,11 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
 /// below-threshold consensus.
 #[tokio::test]
 async fn test_real_merge_once_below_threshold_fails_closed() {
-    let dir = std::env::temp_dir().join(format!("zero-pg5-ta-merge-fail-{}-{}", std::process::id(), now()));
+    let dir = std::env::temp_dir().join(format!(
+        "zero-pg5-ta-merge-fail-{}-{}",
+        std::process::id(),
+        now()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
 
     let (admin_authority, ml_seed, ed_seed) = admin_trusted_authority(1, "admin-da-01");
@@ -864,7 +995,12 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
     );
     let admin_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()])
+            .args([
+                "admin-da",
+                "start",
+                "--config",
+                admin_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -874,13 +1010,18 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
     assert!(wait_for_http_ok(&vote_url).await);
     let identity = generate_identity(NodeRole::Guard, "203.0.151.2:9001".to_string());
     let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
-    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}").parse().unwrap();
-    submit_descriptor_over_http(submit_addr, &desc).await.expect("POST /submit");
+    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
+        .parse()
+        .unwrap();
+    submit_descriptor_over_http(submit_addr, &desc)
+        .await
+        .expect("POST /submit");
 
     let trust_roster: Vec<TrustedAuthority> = (1..=3u8).map(trust_trusted_authority).collect();
     let trust_k = 2usize;
     let key_path = dir.join("trust-1.key.toml");
-    let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
+    let (ml_seed_t, ed_seed_t) =
+        zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(1);
     zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
         role: ROLE_TRUST_ANCHOR.to_string(),
         key_id: "trust-anchor-01".to_string(),
@@ -911,7 +1052,12 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
     );
     let partial_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["trust-anchor", "partial-sign", "--config", partial_cfg_path.to_str().unwrap()])
+            .args([
+                "trust-anchor",
+                "partial-sign",
+                "--config",
+                partial_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -942,13 +1088,24 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
         },
     );
     let mut merge_child = Command::new(zero_bin())
-        .args(["trust-anchor", "merge-once", "--config", merge_cfg_path.to_str().unwrap()])
+        .args([
+            "trust-anchor",
+            "merge-once",
+            "--config",
+            merge_cfg_path.to_str().unwrap(),
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn merge-once process");
-    let status = tokio::task::spawn_blocking(move || merge_child.wait()).await.unwrap().expect("wait");
-    assert!(!status.success(), "merge-once with only 1-of-3 (below trust_k=2) must exit non-zero, never publish");
+    let status = tokio::task::spawn_blocking(move || merge_child.wait())
+        .await
+        .unwrap()
+        .expect("wait");
+    assert!(
+        !status.success(),
+        "merge-once with only 1-of-3 (below trust_k=2) must exit non-zero, never publish"
+    );
 
     drop(admin_child);
     drop(partial_child);
@@ -966,7 +1123,11 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     let _singleton_guard = SINGLETON_LOCK.lock().unwrap();
     reset_consensus_singletons();
 
-    let dir = std::env::temp_dir().join(format!("zero-pg5-merge-continuous-{}-{}", std::process::id(), now()));
+    let dir = std::env::temp_dir().join(format!(
+        "zero-pg5-merge-continuous-{}-{}",
+        std::process::id(),
+        now()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
 
     let (admin_authority, ml_seed, ed_seed) = admin_trusted_authority(1, "admin-da-01");
@@ -999,7 +1160,12 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     );
     let admin_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["admin-da", "start", "--config", admin_cfg_path.to_str().unwrap()])
+            .args([
+                "admin-da",
+                "start",
+                "--config",
+                admin_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1009,8 +1175,12 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     assert!(wait_for_http_ok(&vote_url).await);
     let identity = generate_identity(NodeRole::Guard, "203.0.151.3:9001".to_string());
     let desc: RelayDescriptor = build_self_descriptor(&identity).expect("build descriptor");
-    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}").parse().unwrap();
-    submit_descriptor_over_http(submit_addr, &desc).await.expect("POST /submit");
+    let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
+        .parse()
+        .unwrap();
+    submit_descriptor_over_http(submit_addr, &desc)
+        .await
+        .expect("POST /submit");
 
     let trust_roster: Vec<TrustedAuthority> = (1..=2u8).map(trust_trusted_authority).collect();
     let trust_k = 2usize; // floor(2/2)+1
@@ -1018,7 +1188,8 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     let mut partial_endpoints = Vec::new();
     for i in 1u8..=2 {
         let key_path = dir.join(format!("trust-{i}.key.toml"));
-        let (ml_seed_t, ed_seed_t) = zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
+        let (ml_seed_t, ed_seed_t) =
+            zero_protocol::dirauth::dev_trust_anchor::dev_trust_anchor_seeds(i);
         zero_protocol::dirauth::dev_pg5_process::DevKeyMaterial {
             role: ROLE_TRUST_ANCHOR.to_string(),
             key_id: format!("trust-anchor-0{i}"),
@@ -1050,7 +1221,12 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
         );
         partial_children.push(KillOnDrop(
             Command::new(zero_bin())
-                .args(["trust-anchor", "partial-sign", "--config", cfg_path.to_str().unwrap()])
+                .args([
+                    "trust-anchor",
+                    "partial-sign",
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -1099,16 +1275,30 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     );
 
     let consensus_url = format!("http://127.0.0.1:{publication_port}/api/v1/consensus");
-    assert!(wait_for_http_ok(&consensus_url).await, "continuous merger did not publish in time");
-    let body1 = reqwest::get(&consensus_url).await.unwrap().bytes().await.unwrap();
+    assert!(
+        wait_for_http_ok(&consensus_url).await,
+        "continuous merger did not publish in time"
+    );
+    let body1 = reqwest::get(&consensus_url)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
     let doc1: zero_protocol::dirauth::ConsensusDocument = serde_json::from_slice(&body1).unwrap();
     assert_eq!(doc1.signatures.len(), 4); // 2 signers x 2 alg families
 
     // It is a REAL long-running process: still alive and still serving
     // after multiple re-merge intervals have elapsed.
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    let still_ok = reqwest::get(&consensus_url).await.map(|r| r.status().is_success()).unwrap_or(false);
-    assert!(still_ok, "continuous merger must keep serving across multiple real re-merge ticks");
+    let still_ok = reqwest::get(&consensus_url)
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    assert!(
+        still_ok,
+        "continuous merger must keep serving across multiple real re-merge ticks"
+    );
 
     // Restart: kill it, start a fresh process from the SAME config —
     // must come back up and republish (task Part Q: merger restart).
@@ -1120,21 +1310,36 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     write_toml(&merge_cfg_path, &restarted_cfg);
     let restarted_merge_child = KillOnDrop(
         Command::new(zero_bin())
-            .args(["trust-anchor", "merge-start", "--config", merge_cfg_path.to_str().unwrap()])
+            .args([
+                "trust-anchor",
+                "merge-start",
+                "--config",
+                merge_cfg_path.to_str().unwrap(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn restarted merge-start process"),
     );
     let consensus_url2 = format!("http://127.0.0.1:{merge_publication_port2}/api/v1/consensus");
-    assert!(wait_for_http_ok(&consensus_url2).await, "restarted continuous merger did not republish");
+    assert!(
+        wait_for_http_ok(&consensus_url2).await,
+        "restarted continuous merger did not republish"
+    );
 
     // A real DirectoryClient verifies the restarted merger's output.
     let _home_guard = HOME_LOCK.lock().unwrap();
-    let tmp_home = std::env::temp_dir().join(format!("zero-pg5-merge-continuous-home-{}-{}", std::process::id(), now()));
+    let tmp_home = std::env::temp_dir().join(format!(
+        "zero-pg5-merge-continuous-home-{}-{}",
+        std::process::id(),
+        now()
+    ));
     let cfg_dir = tmp_home.join(".zero_protocol");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    let roster = TrustedAuthoritySet { authorities: trust_roster, k: trust_k };
+    let roster = TrustedAuthoritySet {
+        authorities: trust_roster,
+        k: trust_k,
+    };
     write_toml(&cfg_dir.join("dirauth_roots.toml"), &roster);
     let prev_home = std::env::var("HOME").ok();
     std::env::set_var("HOME", &tmp_home);
@@ -1145,7 +1350,10 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
         None => std::env::remove_var("HOME"),
     }
     let _ = std::fs::remove_dir_all(&tmp_home);
-    let nodes = client.fetch_nodes().await.expect("DirectoryClient must verify the restarted merger's consensus");
+    let nodes = client
+        .fetch_nodes()
+        .await
+        .expect("DirectoryClient must verify the restarted merger's consensus");
     assert_eq!(nodes.guards.len(), 1);
 
     reset_consensus_singletons();

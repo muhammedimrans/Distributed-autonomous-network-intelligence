@@ -6,11 +6,11 @@
 //! Partition slicing uses HMAC-SHA-256 to distribute isolated bridge subsets.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
+use std::net::SocketAddr;
 
 use crate::crypto::{dual_sign, dual_verify, DualSignature, MLDSA65_SEED_LEN};
 use crate::transport::{TransportError, TransportId};
@@ -80,8 +80,12 @@ impl BridgeDescriptor {
         let canonical_bytes = serde_json_canonicalizer::to_vec(&content)
             .map_err(|_| TransportError::BridgeAuthFailed)?;
 
-        let dual_sig = dual_sign(dirauth_ml_dsa65_seed, dirauth_ed25519_seed, &canonical_bytes)
-            .ok_or(TransportError::BridgeAuthFailed)?;
+        let dual_sig = dual_sign(
+            dirauth_ml_dsa65_seed,
+            dirauth_ed25519_seed,
+            &canonical_bytes,
+        )
+        .ok_or(TransportError::BridgeAuthFailed)?;
 
         Ok(Self {
             content,
@@ -123,11 +127,17 @@ impl BridgeDescriptor {
         };
 
         // 3. Re-canonicalize payload
-        let canonical_bytes = self.canonical_bytes()
+        let canonical_bytes = self
+            .canonical_bytes()
             .map_err(|_| TransportError::BridgeAuthFailed)?;
 
         // 4. Perform dual signature verification
-        if !dual_verify(dirauth_ml_dsa65_pk, dirauth_ed25519_pk, &canonical_bytes, &dual_sig) {
+        if !dual_verify(
+            dirauth_ml_dsa65_pk,
+            dirauth_ed25519_pk,
+            &canonical_bytes,
+            &dual_sig,
+        ) {
             return Err(TransportError::BridgeAuthFailed);
         }
 
@@ -136,7 +146,10 @@ impl BridgeDescriptor {
 
     /// Find an endpoint by transport ID.
     pub fn find_transport(&self, transport_id: TransportId) -> Option<&BridgeTransportEntry> {
-        self.content.transports.iter().find(|t| t.id == transport_id.as_u8())
+        self.content
+            .transports
+            .iter()
+            .find(|t| t.id == transport_id.as_u8())
     }
 }
 
@@ -152,11 +165,16 @@ pub struct BridgePartition;
 
 impl BridgePartition {
     /// Compute the slice index `k in 0..num_slices` for a user distributor token.
-    pub fn user_slice_index(distributor_token: &[u8], pool_secret: &[u8], num_slices: usize) -> usize {
+    pub fn user_slice_index(
+        distributor_token: &[u8],
+        pool_secret: &[u8],
+        num_slices: usize,
+    ) -> usize {
         if num_slices == 0 {
             return 0;
         }
-        let mut mac = HmacSha256::new_from_slice(pool_secret).expect("HMAC can take key of any size");
+        let mut mac =
+            HmacSha256::new_from_slice(pool_secret).expect("HMAC can take key of any size");
         mac.update(distributor_token);
         let result = mac.finalize().into_bytes();
         let val = u64::from_be_bytes(result[0..8].try_into().unwrap());
@@ -216,18 +234,25 @@ mod tests {
             "auth-01-berlin".to_string(),
             &ml_kp.seed,
             &ed_sk,
-        ).expect("signing failed");
+        )
+        .expect("signing failed");
 
         // Verify valid signature
-        assert!(signed_desc.verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000).is_ok());
+        assert!(signed_desc
+            .verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000)
+            .is_ok());
 
         // Verify expired fails
-        assert!(signed_desc.verify_signature(&ml_kp.verifying_key, &ed_pk, 2100000000).is_err());
+        assert!(signed_desc
+            .verify_signature(&ml_kp.verifying_key, &ed_pk, 2100000000)
+            .is_err());
 
         // Verify tampered content fails
         let mut tampered = signed_desc.clone();
         tampered.content.bridge_id = "tampered_id".to_string();
-        assert!(tampered.verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000).is_err());
+        assert!(tampered
+            .verify_signature(&ml_kp.verifying_key, &ed_pk, 1700000000)
+            .is_err());
     }
 
     #[test]

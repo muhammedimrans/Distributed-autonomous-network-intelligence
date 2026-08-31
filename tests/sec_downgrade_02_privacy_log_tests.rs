@@ -43,7 +43,14 @@ fn read_src(name: &str) -> String {
 /// that "cidx=", "reply_dest=" and "srtt=" don't false-positive.
 fn forbidden_field_hits(src: &str) -> Vec<String> {
     const LABELS: &[&str] = &[
-        "from", "peer", "dest", "dst", "cid", "circuit_id", "upstream", "downstream",
+        "from",
+        "peer",
+        "dest",
+        "dst",
+        "cid",
+        "circuit_id",
+        "upstream",
+        "downstream",
     ];
     let bytes = src.as_bytes();
     let mut hits = Vec::new();

@@ -20,9 +20,9 @@
 //! 5. Strict Fail-Closed Rule:
 //!    - Paths that cannot satisfy all constraints MUST fail immediately without degradation.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use serde::{Deserialize, Serialize};
 
 use crate::directory::{HopInfo, NetworkAttribution, RemoteNode};
 use crate::guard::{GuardSet, GuardSetMember, GuardSetRole};
@@ -61,11 +61,24 @@ impl PathProfile {
 /// Errors returned during path selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathSelectionError {
-    EmptyPool { role: String },
-    DiversityExhaustion { reason: String },
-    GuardExitCountryCollusion { guard_country: String, exit_country: String },
-    ClientAsnCollusion { role: String, asn: u32 },
-    InsufficientHops { expected: usize, obtained: usize },
+    EmptyPool {
+        role: String,
+    },
+    DiversityExhaustion {
+        reason: String,
+    },
+    GuardExitCountryCollusion {
+        guard_country: String,
+        exit_country: String,
+    },
+    ClientAsnCollusion {
+        role: String,
+        asn: u32,
+    },
+    InsufficientHops {
+        expected: usize,
+        obtained: usize,
+    },
     InvalidGuardSet,
 }
 
@@ -73,17 +86,31 @@ impl std::fmt::Display for PathSelectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptyPool { role } => write!(f, "no candidate nodes available for role '{role}'"),
-            Self::DiversityExhaustion { reason } => write!(f, "path diversity constraint violation: {reason}"),
-            Self::GuardExitCountryCollusion { guard_country, exit_country } => {
-                write!(f, "guard ({guard_country}) and exit ({exit_country}) share the same country")
+            Self::DiversityExhaustion { reason } => {
+                write!(f, "path diversity constraint violation: {reason}")
+            }
+            Self::GuardExitCountryCollusion {
+                guard_country,
+                exit_country,
+            } => {
+                write!(
+                    f,
+                    "guard ({guard_country}) and exit ({exit_country}) share the same country"
+                )
             }
             Self::ClientAsnCollusion { role, asn } => {
                 write!(f, "{role} shares client Autonomous System (AS {asn})")
             }
             Self::InsufficientHops { expected, obtained } => {
-                write!(f, "path length {obtained} is below required length {expected}")
+                write!(
+                    f,
+                    "path length {obtained} is below required length {expected}"
+                )
             }
-            Self::InvalidGuardSet => write!(f, "guard set is empty or contains no eligible primary guard"),
+            Self::InvalidGuardSet => write!(
+                f,
+                "guard set is empty or contains no eligible primary guard"
+            ),
         }
     }
 }
@@ -178,10 +205,9 @@ impl DiversityValidator {
             }
 
             // Rule 4 & 5: AS and Hosting Provider isolation (ADR 0010)
-            if let (Some(cand_attr), Some(prev_attr)) = (
-                candidate.network_attribution(),
-                prev.network_attribution(),
-            ) {
+            if let (Some(cand_attr), Some(prev_attr)) =
+                (candidate.network_attribution(), prev.network_attribution())
+            {
                 if cand_attr.as_number != 0
                     && prev_attr.as_number != 0
                     && cand_attr.as_number == prev_attr.as_number
@@ -210,9 +236,7 @@ impl DiversityValidator {
         let ip_a = a.parse::<SocketAddr>().ok().map(|s| s.ip());
         let ip_b = b.parse::<SocketAddr>().ok().map(|s| s.ip());
         match (ip_a, ip_b) {
-            (Some(IpAddr::V4(a4)), Some(IpAddr::V4(b4))) => {
-                a4.octets()[0..2] == b4.octets()[0..2]
-            }
+            (Some(IpAddr::V4(a4)), Some(IpAddr::V4(b4))) => a4.octets()[0..2] == b4.octets()[0..2],
             (Some(IpAddr::V6(a6)), Some(IpAddr::V6(b6))) => {
                 a6.segments()[0..2] == b6.segments()[0..2]
             }
@@ -231,7 +255,10 @@ impl DiversityValidator {
 
         if let (Some(g), Some(e)) = (guard_attr, exit_attr) {
             // Guard & Exit cannot share country
-            if !g.country.is_empty() && !e.country.is_empty() && g.country.eq_ignore_ascii_case(&e.country) {
+            if !g.country.is_empty()
+                && !e.country.is_empty()
+                && g.country.eq_ignore_ascii_case(&e.country)
+            {
                 return Err(PathSelectionError::GuardExitCountryCollusion {
                     guard_country: g.country.clone(),
                     exit_country: e.country.clone(),
@@ -326,10 +353,7 @@ pub struct GuardManager;
 
 impl GuardManager {
     /// Loads or constructs the persistent guard set from disk, ensuring mutual 5-point diversity.
-    pub fn get_or_create_guard_set(
-        candidates: &[RemoteNode],
-        now_ts: i64,
-    ) -> GuardSet {
+    pub fn get_or_create_guard_set(candidates: &[RemoteNode], now_ts: i64) -> GuardSet {
         if let Some(existing) = crate::guard::load_set() {
             if !existing.members.is_empty() {
                 return existing;
@@ -392,7 +416,10 @@ impl PathSelector {
 
         // 1. Guard Selection
         let guard_node = if let Some(gs) = guard_set {
-            let primary = gs.connection_order(now_ts).into_iter().next()
+            let primary = gs
+                .connection_order(now_ts)
+                .into_iter()
+                .next()
                 .ok_or(PathSelectionError::InvalidGuardSet)?;
             Self::guard_member_to_remote_node(primary)
         } else {
@@ -409,16 +436,22 @@ impl PathSelector {
                     .iter()
                     .filter(|e| !used_addresses.contains(&e.address))
                     .filter(|e| DiversityValidator::check_diversity(*e, &[&chosen[0]]).is_ok())
-                    .filter(|e| DiversityValidator::check_guard_exit_isolation(&chosen[0], *e, client_asn).is_ok())
+                    .filter(|e| {
+                        DiversityValidator::check_guard_exit_isolation(&chosen[0], *e, client_asn)
+                            .is_ok()
+                    })
                     .cloned()
                     .collect();
 
-                let exit_node = Self::pick_candidate_from_pool(&exit_candidates, rep_store, "exit")?;
+                let exit_node =
+                    Self::pick_candidate_from_pool(&exit_candidates, rep_store, "exit")?;
                 chosen.push(exit_node);
             }
             PathProfile::L2Standard => {
                 // L2: 3 hops (Guard -> Relay/Mix -> Exit)
-                let middle_pool: Vec<RemoteNode> = relays.iter().chain(mixes.iter())
+                let middle_pool: Vec<RemoteNode> = relays
+                    .iter()
+                    .chain(mixes.iter())
                     .filter(|m| !used_addresses.contains(&m.address))
                     .filter(|m| DiversityValidator::check_diversity(*m, &[&chosen[0]]).is_ok())
                     .cloned()
@@ -433,17 +466,23 @@ impl PathSelector {
                     .iter()
                     .filter(|e| !used_addresses.contains(&e.address))
                     .filter(|e| DiversityValidator::check_diversity(*e, &chosen_refs).is_ok())
-                    .filter(|e| DiversityValidator::check_guard_exit_isolation(&chosen[0], *e, client_asn).is_ok())
+                    .filter(|e| {
+                        DiversityValidator::check_guard_exit_isolation(&chosen[0], *e, client_asn)
+                            .is_ok()
+                    })
                     .cloned()
                     .collect();
 
-                let exit_node = Self::pick_candidate_from_pool(&exit_candidates, rep_store, "exit")?;
+                let exit_node =
+                    Self::pick_candidate_from_pool(&exit_candidates, rep_store, "exit")?;
                 chosen.push(exit_node);
             }
             PathProfile::L3HighPrivacy => {
                 // L3: 4 hops (Guard -> Mix 1 -> Mix 2 -> Exit)
                 let chosen_guard_ref: Vec<&RemoteNode> = chosen.iter().collect();
-                let middle1_pool: Vec<RemoteNode> = relays.iter().chain(mixes.iter())
+                let middle1_pool: Vec<RemoteNode> = relays
+                    .iter()
+                    .chain(mixes.iter())
                     .filter(|m| !used_addresses.contains(&m.address))
                     .filter(|m| DiversityValidator::check_diversity(*m, &chosen_guard_ref).is_ok())
                     .cloned()
@@ -454,7 +493,9 @@ impl PathSelector {
                 chosen.push(middle1);
 
                 let chosen_2_refs: Vec<&RemoteNode> = chosen.iter().collect();
-                let middle2_pool: Vec<RemoteNode> = mixes.iter().chain(relays.iter())
+                let middle2_pool: Vec<RemoteNode> = mixes
+                    .iter()
+                    .chain(relays.iter())
                     .filter(|m| !used_addresses.contains(&m.address))
                     .filter(|m| DiversityValidator::check_diversity(*m, &chosen_2_refs).is_ok())
                     .cloned()
@@ -469,11 +510,15 @@ impl PathSelector {
                     .iter()
                     .filter(|e| !used_addresses.contains(&e.address))
                     .filter(|e| DiversityValidator::check_diversity(*e, &chosen_3_refs).is_ok())
-                    .filter(|e| DiversityValidator::check_guard_exit_isolation(&chosen[0], *e, client_asn).is_ok())
+                    .filter(|e| {
+                        DiversityValidator::check_guard_exit_isolation(&chosen[0], *e, client_asn)
+                            .is_ok()
+                    })
                     .cloned()
                     .collect();
 
-                let exit_node = Self::pick_candidate_from_pool(&exit_candidates, rep_store, "exit")?;
+                let exit_node =
+                    Self::pick_candidate_from_pool(&exit_candidates, rep_store, "exit")?;
                 chosen.push(exit_node);
             }
         }
@@ -486,7 +531,10 @@ impl PathSelector {
         }
 
         // Convert to HopInfo
-        let hops = chosen.into_iter().filter_map(|n| Self::node_to_hop(&n)).collect::<Vec<_>>();
+        let hops = chosen
+            .into_iter()
+            .filter_map(|n| Self::node_to_hop(&n))
+            .collect::<Vec<_>>();
         if hops.len() < profile.required_hops() {
             return Err(PathSelectionError::InsufficientHops {
                 expected: profile.required_hops(),

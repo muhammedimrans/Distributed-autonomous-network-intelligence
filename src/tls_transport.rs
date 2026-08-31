@@ -12,7 +12,9 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use tokio_rustls::rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::transport::{
@@ -159,12 +161,10 @@ impl tokio_rustls::rustls::client::danger::ServerCertVerifier for TofuVerifier {
     {
         let fp = cert_fingerprint(end_entity.as_ref());
         match self.expected {
-            Some(pinned) if pinned != fp => {
-                Err(tokio_rustls::rustls::Error::General(format!(
-                    "TLS fingerprint mismatch for {} — possible MITM",
-                    self.peer
-                )))
-            }
+            Some(pinned) if pinned != fp => Err(tokio_rustls::rustls::Error::General(format!(
+                "TLS fingerprint mismatch for {} — possible MITM",
+                self.peer
+            ))),
             None => {
                 let _ = std::fs::write(&self.pin_path, fp);
                 Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
@@ -285,7 +285,10 @@ impl ZeroTransport for TlsTransport {
         }))
     }
 
-    async fn listen(&self, bind_addr: SocketAddr) -> Result<Box<dyn TransportListener>, TransportError> {
+    async fn listen(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<Box<dyn TransportListener>, TransportError> {
         let (cert_der, key_der) = if self.cert_der.is_empty() || self.key_der.is_empty() {
             generate_or_load_node_tls_cert(bind_addr.port())
         } else {
@@ -295,12 +298,13 @@ impl ZeroTransport for TlsTransport {
         let certs = vec![CertificateDer::from(cert_der)];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-        let mut server_config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
-            &tokio_rustls::rustls::version::TLS13,
-        ])
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| TransportError::TlsHandshake(e.to_string()))?;
+        let mut server_config =
+            tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
+                &tokio_rustls::rustls::version::TLS13,
+            ])
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| TransportError::TlsHandshake(e.to_string()))?;
 
         server_config.alpn_protocols = vec![TLS_ALPN_H2.to_vec(), TLS_ALPN_HTTP11.to_vec()];
 
@@ -495,7 +499,10 @@ impl GuardTlsListener {
         .with_single_cert(certs, key)?;
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let listener = TcpListener::bind(bind_addr).await?;
-        Ok(Self { inner: listener, acceptor })
+        Ok(Self {
+            inner: listener,
+            acceptor,
+        })
     }
 
     pub async fn accept(

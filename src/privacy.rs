@@ -26,7 +26,9 @@ use crate::traffic_shaping::RateLadderStep;
 /// `Serialize`/`Deserialize` are derived only for the B′ payments
 /// prototype's durable-persistence use (`payments_bprime::persistence`,
 /// feature-gated) — purely additive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum PrivacyLevel {
     /// L1 — Fast / Direct encrypted tunnel (2 hops: Guard -> Exit). No mixing.
     L1Direct = 1,
@@ -327,7 +329,11 @@ impl fmt::Display for LevelDescription {
         writeln!(
             f,
             "│  Cover traffic : {}",
-            if self.level.constant_cover_enabled() { "ON" } else { "OFF" }
+            if self.level.constant_cover_enabled() {
+                "ON"
+            } else {
+                "OFF"
+            }
         )?;
         if self.level.constant_cover_enabled() {
             writeln!(

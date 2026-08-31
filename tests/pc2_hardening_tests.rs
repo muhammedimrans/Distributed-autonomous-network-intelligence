@@ -122,7 +122,8 @@ fn ml_kem_version_is_pinned_prerelease() {
     // The ek size (1184 B) is a property of ml_kem =0.3.0-pre; a different
     // version would produce a compile error or a different field size.
     use zero_protocol::handshake_engine;
-    let (create, _pending) = handshake_engine::client_initiate(0, 0x0300, 0x0001, 0x0000_0003, 0, 0);
+    let (create, _pending) =
+        handshake_engine::client_initiate(0, 0x0300, 0x0001, 0x0000_0003, 0, 0);
     assert_eq!(create.client_mlkem_ek.len(), 1184);
 }
 

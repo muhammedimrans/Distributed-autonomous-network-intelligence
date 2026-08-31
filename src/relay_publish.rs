@@ -52,8 +52,14 @@ pub enum DescriptorPublishError {
 impl std::fmt::Display for DescriptorPublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingMlKem768 => write!(f, "identity has no ml_kem_768_pk — cannot publish a V3 descriptor"),
-            Self::MissingMlDsa65 => write!(f, "identity has no ml_dsa65 keypair — cannot dual-sign descriptor"),
+            Self::MissingMlKem768 => write!(
+                f,
+                "identity has no ml_kem_768_pk — cannot publish a V3 descriptor"
+            ),
+            Self::MissingMlDsa65 => write!(
+                f,
+                "identity has no ml_dsa65 keypair — cannot dual-sign descriptor"
+            ),
             Self::InvalidKeyEncoding(s) => write!(f, "invalid key encoding: {s}"),
             Self::Sign(s) => write!(f, "signing failed: {s}"),
             Self::Io(s) => write!(f, "I/O error: {s}"),
@@ -103,7 +109,9 @@ fn default_capabilities(role: &node_install::NodeRole) -> Vec<String> {
 /// Build and dual-sign this relay's real self-descriptor from its persisted
 /// identity. `onion_keys.ml_kem_768` is `identity.ml_kem_768_pk` verbatim —
 /// the relay's actual, real ML-KEM-768 encapsulation key, not a stand-in.
-pub fn build_self_descriptor(identity: &NodeIdentity) -> Result<RelayDescriptor, DescriptorPublishError> {
+pub fn build_self_descriptor(
+    identity: &NodeIdentity,
+) -> Result<RelayDescriptor, DescriptorPublishError> {
     if identity.ml_kem_768_pk.is_empty() {
         return Err(DescriptorPublishError::MissingMlKem768);
     }

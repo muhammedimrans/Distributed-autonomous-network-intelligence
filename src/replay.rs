@@ -264,6 +264,56 @@ impl SlidingReplayWindow {
 }
 
 // ---------------------------------------------------------------------------
+// BoundedSequenceReplaySet — same bounded-set-with-eviction design as
+// `ReplayWindow` above (HashSet + VecDeque, oldest-insertion evicted first),
+// retargeted from `[u8; 24]` nonces to `u64` sequence numbers. Not a new
+// primitive — a second field width for the identical pattern.
+//
+// ADR 0028: EXTENDED cells transiting one relay link can legitimately arrive
+// from more than one true origin (this hop's own EXTENDED, plus a deeper
+// hop's EXTENDED merely relayed through it), each drawing from its own
+// independent randomized `bwd_sequence` counter with no ordering relation to
+// the other's. `SlidingReplayWindow` anchors to whichever value it sees
+// first and rejects anything far outside that window relative to the
+// anchor — correct for a single continuously-incrementing sender (Data
+// cells, which only ever have one true origin: the real Exit), wrong here,
+// where a second origin's first-ever value would be rejected as if it were
+// an old replay. This type instead remembers up to `capacity` most recently
+// seen raw values and rejects only an exact repeat, which is what actually
+// needs preventing for a low-volume, circuit-build-only exchange (at most
+// `path.hops.len() - 1` EXTENDED cells per circuit).
+#[derive(Clone, Debug)]
+pub struct BoundedSequenceReplaySet {
+    seen: HashSet<u64>,
+    order: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl BoundedSequenceReplaySet {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            seen: HashSet::with_capacity(capacity + capacity / 8),
+            order: VecDeque::with_capacity(capacity + 1),
+            capacity,
+        }
+    }
+
+    pub fn check_and_insert(&mut self, seq: u64) -> bool {
+        if self.seen.contains(&seq) {
+            return false;
+        }
+        self.seen.insert(seq);
+        self.order.push_back(seq);
+        if self.order.len() > self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -413,7 +463,10 @@ mod tests {
             !w.check_and_insert(40),
             "replay of an in-window-accepted seq must be rejected"
         );
-        assert!(!w.check_and_insert(50), "replay of H must still be rejected");
+        assert!(
+            !w.check_and_insert(50),
+            "replay of H must still be rejected"
+        );
     }
 
     #[test]
@@ -426,7 +479,7 @@ mod tests {
         let wbits = SLIDING_WINDOW_BITS as u64;
 
         assert!(w.check_and_insert(50)); // marks slot 50
-        // Also accept a few neighbours so H is established away from 50.
+                                         // Also accept a few neighbours so H is established away from 50.
         assert!(w.check_and_insert(100));
 
         // Jump ≥ W to 100 + W + 10 = 8302. New window: (1110, 8302].
@@ -494,5 +547,70 @@ mod tests {
         let fresh = h - 10;
         assert!(w.check_and_insert(fresh));
         assert!(!w.check_and_insert(fresh));
+    }
+
+    // -----------------------------------------------------------------
+    // BoundedSequenceReplaySet
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn bounded_seq_fresh_value_accepted() {
+        let mut s = BoundedSequenceReplaySet::new(8);
+        assert!(s.check_and_insert(1));
+    }
+
+    #[test]
+    fn bounded_seq_duplicate_rejected() {
+        let mut s = BoundedSequenceReplaySet::new(8);
+        assert!(s.check_and_insert(42));
+        assert!(!s.check_and_insert(42), "exact repeat must be rejected");
+    }
+
+    #[test]
+    fn bounded_seq_no_anchor_distant_values_both_accepted() {
+        // The property SlidingReplayWindow cannot provide: two never-seen
+        // values that are astronomically far apart (independent
+        // randomized-seed origins) must BOTH be accepted — neither is a
+        // replay of the other.
+        let mut s = BoundedSequenceReplaySet::new(8);
+        assert!(s.check_and_insert(1));
+        assert!(
+            s.check_and_insert(u64::MAX - 1),
+            "distant first-seen value must not be rejected as if it were an old replay"
+        );
+        assert!(s.check_and_insert(u64::MAX / 2));
+    }
+
+    #[test]
+    fn bounded_seq_out_of_order_all_accepted() {
+        let mut s = BoundedSequenceReplaySet::new(8);
+        for v in [100u64, 3, 77, 1, 999] {
+            assert!(s.check_and_insert(v), "value {v} must be accepted");
+        }
+    }
+
+    #[test]
+    fn bounded_seq_capacity_evicts_oldest() {
+        let mut s = BoundedSequenceReplaySet::new(4);
+        for v in 0..4u64 {
+            assert!(s.check_and_insert(v));
+        }
+        // Inserting a 5th value evicts the oldest (0), which then must be
+        // acceptable again — bounded memory, not unbounded (CLAUDE.md
+        // hot-path rule).
+        assert!(s.check_and_insert(4));
+        assert!(s.check_and_insert(0), "evicted value must be re-insertable");
+        // The most recently seen values must still be rejected as repeats.
+        assert!(!s.check_and_insert(4));
+    }
+
+    #[test]
+    fn bounded_seq_zero_capacity_never_remembers() {
+        let mut s = BoundedSequenceReplaySet::new(0);
+        assert!(s.check_and_insert(5));
+        // Immediately evicted (capacity 0), so a genuine repeat right after
+        // is indistinguishable from fresh — documents the degenerate case
+        // rather than panicking.
+        assert!(s.check_and_insert(5));
     }
 }

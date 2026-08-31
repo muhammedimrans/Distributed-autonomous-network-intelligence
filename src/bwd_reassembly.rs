@@ -65,7 +65,13 @@ impl BackwardReassembler {
     /// Feed one recovered backward chunk for circuit `slot_key`. `now` is
     /// threaded through (rather than read internally) so tests can drive
     /// the 5-second timeout deterministically.
-    pub fn feed(&mut self, slot_key: u64, hdr: &RedundancyHeader, chunk: Vec<u8>, now: Instant) -> Fed {
+    pub fn feed(
+        &mut self,
+        slot_key: u64,
+        hdr: &RedundancyHeader,
+        chunk: Vec<u8>,
+        now: Instant,
+    ) -> Fed {
         self.prune_expired(now);
 
         let continues = hdr.flags & FLAG_SEGMENT_CONTINUES != 0;
@@ -222,15 +228,29 @@ mod tests {
         // expired slot for circuit 1 (prune runs on every feed()).
         let out = r.feed(2, &hdr(0, 0), b"unrelated".to_vec(), t1);
         assert_eq!(out, Fed::Complete(b"unrelated".to_vec()));
-        assert_eq!(r.active_slots(), 0, "the stale circuit-1 slot must have been pruned");
+        assert_eq!(
+            r.active_slots(),
+            0,
+            "the stale circuit-1 slot must have been pruned"
+        );
     }
 
     #[test]
     fn distinct_circuits_do_not_cross_contaminate() {
         let mut r = BackwardReassembler::new();
         let now = Instant::now();
-        r.feed(1, &hdr(FLAG_SEGMENT_CONTINUES, 0), b"circuit1-".to_vec(), now);
-        r.feed(2, &hdr(FLAG_SEGMENT_CONTINUES, 0), b"circuit2-".to_vec(), now);
+        r.feed(
+            1,
+            &hdr(FLAG_SEGMENT_CONTINUES, 0),
+            b"circuit1-".to_vec(),
+            now,
+        );
+        r.feed(
+            2,
+            &hdr(FLAG_SEGMENT_CONTINUES, 0),
+            b"circuit2-".to_vec(),
+            now,
+        );
         assert_eq!(r.active_slots(), 2);
         let out1 = r.feed(1, &hdr(0, 1), b"end1".to_vec(), now);
         assert_eq!(out1, Fed::Complete(b"circuit1-end1".to_vec()));

@@ -42,7 +42,9 @@ fn test_canonicalization_byte_for_byte_vector() {
         },
     };
 
-    let canonical_bytes = content.to_canonical_bytes().expect("canonicalization failed");
+    let canonical_bytes = content
+        .to_canonical_bytes()
+        .expect("canonicalization failed");
     let canonical_str = String::from_utf8(canonical_bytes.clone()).expect("valid utf-8");
 
     let expected_str = r#"{"epoch":14028,"node_id":"04a1f93b8e72","poisson_observations":{"observed_p50_latency_ms":38,"observed_p95_latency_ms":62,"recommended_lambda_inv_ms":42},"protocol_version":"3.0.0","timestamp_bucket":1786953600,"transport_observations":[{"asn":13335,"sample_count_bucket":"50_to_200","success_rate_dp":0.88,"transport_id":"quic"},{"asn":13335,"sample_count_bucket":"200_plus","success_rate_dp":0.99,"transport_id":"tls13"}]}"#;
@@ -122,8 +124,8 @@ fn test_full_admission_and_verification_pipeline() {
         },
     };
 
-    let delta = KnowledgeDeltaSigner::sign_content(&content, &kp.seed)
-        .expect("signing must succeed");
+    let delta =
+        KnowledgeDeltaSigner::sign_content(&content, &kp.seed).expect("signing must succeed");
 
     let mut registry = InMemoryNodeRegistry::new();
     registry.register_node(node_id, kp.verifying_key.clone());
@@ -135,13 +137,8 @@ fn test_full_admission_and_verification_pipeline() {
         .expect("delta must be admitted");
 
     // Verify replay rejection in same epoch
-    let replay_err = KnowledgeDeltaVerifier::verify_and_admit(
-        &delta,
-        &registry,
-        &mut anti_replay,
-        epoch,
-        1,
-    );
+    let replay_err =
+        KnowledgeDeltaVerifier::verify_and_admit(&delta, &registry, &mut anti_replay, epoch, 1);
     assert_eq!(
         replay_err,
         Err(DeltaError::ReplayedSubmission {
@@ -311,7 +308,9 @@ fn test_unauthorized_node_rejection() {
     let err = KnowledgeDeltaVerifier::verify_and_admit(&delta, &registry, &mut tracker, 1, 1);
     assert_eq!(
         err,
-        Err(DeltaError::UnauthorizedNode("node-unauthorized".to_string()))
+        Err(DeltaError::UnauthorizedNode(
+            "node-unauthorized".to_string()
+        ))
     );
 }
 
@@ -340,13 +339,8 @@ fn test_stale_and_future_epoch_rejection() {
     };
     let stale_delta = KnowledgeDeltaSigner::sign_content(&stale_content, &kp.seed).unwrap();
     let mut tracker = DeltaReplayTracker::new();
-    let stale_err = KnowledgeDeltaVerifier::verify_and_admit(
-        &stale_delta,
-        &registry,
-        &mut tracker,
-        100,
-        1,
-    );
+    let stale_err =
+        KnowledgeDeltaVerifier::verify_and_admit(&stale_delta, &registry, &mut tracker, 100, 1);
     assert_eq!(
         stale_err,
         Err(DeltaError::StaleEpoch {
@@ -370,13 +364,8 @@ fn test_stale_and_future_epoch_rejection() {
         },
     };
     let future_delta = KnowledgeDeltaSigner::sign_content(&future_content, &kp.seed).unwrap();
-    let future_err = KnowledgeDeltaVerifier::verify_and_admit(
-        &future_delta,
-        &registry,
-        &mut tracker,
-        100,
-        1,
-    );
+    let future_err =
+        KnowledgeDeltaVerifier::verify_and_admit(&future_delta, &registry, &mut tracker, 100, 1);
     assert_eq!(
         future_err,
         Err(DeltaError::FutureEpoch {
@@ -439,10 +428,9 @@ fn test_anti_replay_tracker_pruning() {
 fn test_independent_recomputed_vector_verification() {
     // Deterministic fixed seed (32 bytes)
     let fixed_seed: [u8; MLDSA65_SEED_LEN] = [
-        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
-        0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
-        0x55, 0xAA, 0x55, 0xAA, 0x33, 0xCC, 0x33, 0xCC,
-        0x0F, 0xF0, 0x0F, 0xF0, 0xA5, 0x5A, 0xA5, 0x5A,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32,
+        0x10, 0x55, 0xAA, 0x55, 0xAA, 0x33, 0xCC, 0x33, 0xCC, 0x0F, 0xF0, 0x0F, 0xF0, 0xA5, 0x5A,
+        0xA5, 0x5A,
     ];
 
     let sk = ml_dsa65_signing_key_from_seed(&fixed_seed);

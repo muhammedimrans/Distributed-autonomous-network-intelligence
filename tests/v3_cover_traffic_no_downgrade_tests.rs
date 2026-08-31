@@ -143,7 +143,9 @@ fn cover_task_re_evaluates_v3_readiness_every_tick_not_just_at_spawn() {
     let daemon_src = read_daemon_src();
     let block = cover_traffic_block(&daemon_src);
 
-    let loop_pos = block.find("loop {").expect("cover task must have its interval loop");
+    let loop_pos = block
+        .find("loop {")
+        .expect("cover task must have its interval loop");
     let core_read_pos = block
         .find("let c = core.read().await;")
         .expect("cover task must re-read core state");

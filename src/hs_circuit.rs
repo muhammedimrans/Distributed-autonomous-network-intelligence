@@ -426,12 +426,13 @@ pub async fn build_hs_circuit(
         })?;
         pq_hop_secrets.push(pq_ss);
 
-        let classical = crate::crypto::client_session(&pk, &sk, &server_pk_bytes).ok_or_else(|| {
-            HsCircuitBuildError::HandshakeFailed(format!(
-                "hop {} low-order X25519 DH result",
-                i + 1
-            ))
-        })?;
+        let classical =
+            crate::crypto::client_session(&pk, &sk, &server_pk_bytes).ok_or_else(|| {
+                HsCircuitBuildError::HandshakeFailed(format!(
+                    "hop {} low-order X25519 DH result",
+                    i + 1
+                ))
+            })?;
         let sess = crate::crypto::hybrid_derive_keys(
             classical.transport_send,
             classical.transport_recv,
