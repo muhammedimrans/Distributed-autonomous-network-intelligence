@@ -2684,9 +2684,18 @@ pub async fn is_reachable(address: &str) -> bool {
         return false;
     }
     let mut buf = [0u8; 256];
-    tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf))
-        .await
-        .is_ok()
+    // Must check the inner `recv_from` Result, not just whether the timeout
+    // future resolved: on Windows, a UDP send to a closed port can trigger a
+    // fast WSAECONNRESET on the following recv (the OS turning an ICMP Port
+    // Unreachable into a socket error) — that resolves well within the 3s
+    // timeout, so checking only the outer `Result::is_ok()` (true whenever
+    // the future completed, even with an `Err` inside) reports an
+    // unreachable address as reachable. Linux doesn't surface this on an
+    // unconnected socket, so the bug was latent there.
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf)).await,
+        Ok(Ok(_))
+    )
 }
 
 /// Load the saved guard if valid and reachable, otherwise pick a new one
