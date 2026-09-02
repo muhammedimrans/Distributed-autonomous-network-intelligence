@@ -56,17 +56,6 @@ struct BPrimeCloseReassembly {
     started_at: Instant,
 }
 
-/// DEV_TEST_ONLY diagnostic counter — a synthetic, non-secret "test
-/// increment number" for the safe live-wire diagnostics below (allowed
-/// fields only: hop role, control type, state transition, accept/reject,
-/// epoch, test increment number, success/failure — never client IP,
-/// destination, session key, private key, credential contents, payload,
-/// or real user data). Not part of the protocol; purely an observability
-/// aid for manual/local dev testing of the B′ CLOSE/ACK live path.
-#[cfg(feature = "payments_bprime")]
-static BPRIME_TEST_INCREMENT_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 /// ADR 0027 — 1:1 mapping from the composed acceptance path's outcome to
 /// the frozen §5.6 wire status set. `RejectedUnknownStream` has no wire
 /// counterpart: it is structurally unreachable through
@@ -249,15 +238,6 @@ async fn bprime_handle_increment_close(
         }
     };
 
-    // DEV_TEST_ONLY safe diagnostic — see BPRIME_TEST_INCREMENT_COUNTER's
-    // doc for the exact allowed-fields list this stays within.
-    let test_increment_number =
-        BPRIME_TEST_INCREMENT_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    eprintln!(
-        "[bprime][guard] CLOSE received epoch={} test_increment#={} result={:?}",
-        fields.epoch_id, test_increment_number, status
-    );
-
     let mut ack_cell = match crate::wire_cell::WireCell::parse(
         &crate::wire_cell::encode_bprime_increment_ack_cell(&fields.nonce, fields.epoch_id, status),
     ) {
@@ -271,13 +251,7 @@ async fn bprime_handle_increment_close(
         &ack_cell.transport,
         &ack_cell.routing,
     );
-    let send_result = socket.send_to(&ack_cell.serialize(), sess.upstream).await;
-    eprintln!(
-        "[bprime][guard] ACK sent epoch={} test_increment#={} success={}",
-        fields.epoch_id,
-        test_increment_number,
-        send_result.is_ok()
-    );
+    let _ = socket.send_to(&ack_cell.serialize(), sess.upstream).await;
 }
 
 // ---------------------------------------------------------------------------
