@@ -690,6 +690,36 @@ rustc --version   # this repository targets a recent stable toolchain
 cargo --version
 ```
 
+### Can this be run from a pre-built binary, without a repository checkout?
+
+**No, not fully — checked directly against this repository's CI/CD
+configuration as part of this revision.** This matters because
+`document/NODE_INSTALLATION_AND_MIX_CONFIGURATION.md` §0 now documents a
+no-clone binary install path for Guard/Mix/Exit relays; this section
+states precisely why that path does **not** extend to the PG-5 harness:
+
+- `run_pg5_round` — the function that actually ties one admin→trust-anchor
+  round together — is `#[cfg(test)]`-gated in the source itself (Part 2's
+  caveat, above). No binary, however it was built or distributed, can
+  reach code that only exists inside the `cargo test` compilation target.
+  Distributing a binary does not route around this; it is a compile-time
+  boundary, not a packaging one.
+- Today's two automated build pipelines
+  (`.github/workflows/release.yml`'s tagged Releases and `ci.yml`'s
+  `release-artifact` job, both described in
+  `NODE_INSTALLATION_AND_MIX_CONFIGURATION.md` §0.1) build **default
+  Cargo features only** — neither passes `--features dev-fixtures`. So
+  even the separate, real, CLI-wired `dev-consensus-service` subcommand
+  (single-authority, not PG-5-split — see below) is **not present** in
+  any binary either pipeline currently produces; that subcommand requires
+  a `--features dev-fixtures` build, which today means building from
+  source.
+- Exercising anything in this Part therefore still requires repository
+  access and a Rust toolchain, exactly as stated below. `IMPLEMENTED`
+  (the pipelines themselves); `NOT_IMPLEMENTED` (a `dev-fixtures`-enabled
+  build in either pipeline); `NOT_IMPLEMENTED` (any binary-reachable path
+  to the PG-5-split harness specifically, regardless of build flags).
+
 ### Checkout / build
 
 ```bash

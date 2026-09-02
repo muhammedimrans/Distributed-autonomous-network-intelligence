@@ -6,8 +6,16 @@
 
 ---
 
+> **Update note (this revision):** a "Quick Install" section was added at
+> the top of this document so an operator can install a node from a
+> **pre-built release binary** — no `git clone`, no Rust toolchain, no
+> repository code access required. Sections §3 (build from source) and
+> §5.2 (`node.toml` reference) were also corrected against the CLI/config
+> the shipped binary actually implements — see the accuracy notes inline.
+
 ## Table of Contents
 
+0. [Quick Install — No Repository Access Required](#0-quick-install--no-repository-access-required)
 1. [Architecture & Node Roles Overview](#1-architecture--node-roles-overview)
 2. [Hardware, OS & Network Prerequisites](#2-hardware-os--network-prerequisites)
 3. [Building the Binary from Source](#3-building-the-binary-from-source)
@@ -25,6 +33,99 @@
 8. [Observability, Prometheus Monitoring & Health Checks](#8-observability-prometheus-monitoring--health-checks)
 9. [Multi-Node Deployment & Upgrades (`deploy_nodes.sh`)](#9-multi-node-deployment--upgrades-deploy_nodessh)
 10. [Troubleshooting, Diagnostics & Recovery](#10-troubleshooting-diagnostics--recovery)
+
+---
+
+## 0. Quick Install — No Repository Access Required
+
+This is the recommended path for a node operator who only needs to **run**
+a relay — not read or modify its source. It uses a pre-built binary
+published by this repository's own CI/CD pipeline as a public GitHub
+Release asset. You never clone the repository, never install a Rust
+toolchain, and are never granted repository code access.
+
+### 0.1 What CI/CD actually produces (checked against this repository's own workflows)
+
+| Path | Trigger | Produces | Who can get it |
+|---|---|---|---|
+| `.github/workflows/release.yml` | pushing a `v*` git tag, or manual dispatch | `zero-<tag>-linux-x86_64.tar.gz`, `zero-<tag>-linux-aarch64.tar.gz`, `zero-<tag>-windows-x86_64.zip` (bundles `wintun.dll`), plus `SHA256SUMS.txt` — all attached to a public GitHub Release | Anyone with the release page URL, no repository access needed — this is the intended distribution path and what the scripts below use |
+| `.github/workflows/ci.yml`'s `release-artifact` job | every push | a `zero-binary-<commit-sha>` Linux x86_64 build artifact, with `SHA256SUMS.txt` and a `BUILD_INFO.txt` (commit/branch/toolchain/timestamp) | Anyone with **read** access to the repository's Actions tab — narrower audience than a tagged release, useful for testing an unreleased commit |
+
+The Linux Release build targets `x86_64-unknown-linux-musl` /
+`aarch64-unknown-linux-musl` — statically linked, no glibc/OpenSSL runtime
+dependency on the target host. This was independently rebuilt and smoke
+tested (`zero doctor`) against the musl target as part of writing this
+revision.
+
+**Accuracy note**: an earlier revision of `release.yml` packaged a binary
+named `zero-node`/`zero-node.exe`, which does not match the binary this
+crate actually builds (`Cargo.toml`'s `[[bin]] name = "zero"`) — a tagged
+release built with that workflow would have failed at the packaging step.
+This has been corrected in `release.yml` as part of this revision; the
+binary name is `zero` (Linux) / `zero.exe` (Windows) throughout.
+
+### 0.2 One-line install (Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/muhammedimrans/Distributed-autonomous-network-intelligence/main/install.sh \
+  | sudo bash -s -- --role guard --version latest
+# --role: guard | mix | exit      --version: a release tag (e.g. v0.1.0) or "latest"
+```
+
+This script (`install.sh` at the repository root — fixed in this revision,
+see its own header comment) downloads the correct release asset for your
+CPU architecture, **verifies its SHA-256 checksum against the release's
+own `SHA256SUMS.txt` before installing anything**, creates the `zero`
+system user the generated systemd unit requires (the raw `zero node
+install` command does **not** create this user itself — see the accuracy
+note in §4.2), generates a random key-encryption passphrase if you didn't
+supply one via `ZERO_KEY_PASSPHRASE` (so identity keys are never silently
+written in plaintext), runs the real `zero node install --type <role>
+--bind <addr>`, and starts the resulting `zero-<role>.service`. It does
+**not** modify your firewall — open the relay's UDP port yourself
+(`ufw allow 9001/udp`, or your distribution's equivalent).
+
+### 0.3 One-line install (Windows, PowerShell as Administrator)
+
+```powershell
+Invoke-WebRequest -Uri "https://raw.githubusercontent.com/muhammedimrans/Distributed-autonomous-network-intelligence/main/install.ps1" -OutFile install.ps1
+.\install.ps1 -Role guard -Version latest
+```
+
+This script (`install.ps1` at the repository root — fixed in this
+revision) downloads and checksum-verifies the Windows release asset
+(which bundles `wintun.dll` alongside `zero.exe`, since `zero.exe` loads
+it from its own directory), installs to `C:\Program Files\ZeroProtocol`,
+runs `zero.exe node install`, opens the Windows Firewall UDP port, and
+registers a Scheduled Task (`ZeroProtocol-<role>`) so the relay restarts
+on failure and survives reboots — there is no native Windows Service
+wrapper in this codebase, so Task Scheduler is the supported persistence
+mechanism here (see §4.2/§9's Windows note).
+
+### 0.4 Manual install, without either script
+
+If you'd rather not run a script from the internet, download and verify
+the same assets by hand:
+
+```bash
+# Linux example — replace <tag> and <arch> (x86_64 or aarch64):
+curl -fsSLO https://github.com/muhammedimrans/Distributed-autonomous-network-intelligence/releases/download/<tag>/zero-<tag>-linux-<arch>.tar.gz
+curl -fsSLO https://github.com/muhammedimrans/Distributed-autonomous-network-intelligence/releases/download/<tag>/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xzf zero-<tag>-linux-<arch>.tar.gz
+sudo install -m 755 bin/zero /usr/local/bin/zero
+```
+
+Then continue from §4 below (`zero node install --type <role> --bind
+<addr>`), creating the `zero` system user yourself first if you intend to
+use the generated systemd unit as-is (§4.2's accuracy note).
+
+### 0.5 Verifying release integrity
+
+Every release carries `SHA256SUMS.txt` — always verify against it before
+running a downloaded binary (`sha256sum -c` on Linux, `Get-FileHash` on
+Windows, both shown above). Both installer scripts refuse to proceed if
+the checksum doesn't match.
 
 ---
 
@@ -98,6 +199,10 @@ As mandated by Architecture §12 and ADR 0014, Zero Protocol v3.0 defines exactl
 
 ## 3. Building the Binary from Source
 
+**This section is for maintainers who have repository access and want to
+build or modify the binary themselves.** If you only need to run a node,
+use §0 instead — it never requires cloning the repository.
+
 ### 3.1 Install Toolchain & Dependencies
 
 ```bash
@@ -116,8 +221,8 @@ cargo --version
 ### 3.2 Clone & Build Optimized Release Binary
 
 ```bash
-# Clone the repository
-git clone https://github.com/muhammedimrans/Zero_VPN.git zero_protocol
+# Clone the repository (requires repository access)
+git clone https://github.com/muhammedimrans/Distributed-autonomous-network-intelligence.git zero_protocol
 cd zero_protocol
 
 # Compile release binary with full optimizations & native crypto flags
@@ -153,8 +258,18 @@ sudo zero node install --type exit --bind 0.0.0.0:9004
 
 ### 4.2 What the Installer Executes Automatically:
 
-1. **System User Creation:** Creates a dedicated system user `zero` without shell access (`/usr/sbin/nologin`).
-2. **Directory Structure:** Initializes `~/.zero_protocol/` (or `/etc/zero_protocol/`) with `0700` permissions.
+> **Accuracy note**: `zero node install` itself (the compiled binary's own
+> command) does **not** create the `zero` system user — the generated
+> systemd unit hardcodes `User=zero`, but nothing in the binary creates
+> that account. Running `zero node install` directly without first
+> creating this user will produce a service unit that fails to start.
+> The `install.sh`/`install.ps1` scripts in §0 handle this step for you;
+> if you invoke `zero node install` directly instead, create the user
+> yourself first: `sudo useradd --system --home-dir /home/zero
+> --create-home --shell /usr/sbin/nologin zero`.
+
+1. **System User Creation:** performed by the §0 installer scripts before invoking `zero node install` — not by the `zero` binary itself (see accuracy note above). The resulting user has no shell access (`/usr/sbin/nologin`).
+2. **Directory Structure:** `zero node install` writes identity/config to `~/.zero_protocol/` (i.e. the home directory of whichever user runs the command — `$HOME` on Linux, `%USERPROFILE%` on Windows); it does not additionally write to `/etc/zero_protocol/` — that path is used only for the systemd unit's optional `EnvironmentFile` (§5.3), a separate location the operator manages.
 3. **Cryptographic Identity Generation:**
    - Ed25519 Signing Keypair (RFC 8032)
    - ML-DSA-65 Post-Quantum Signing Keypair (FIPS 204)
@@ -207,7 +322,43 @@ Forwarding to Next Hop (Mix 2 / Exit)
 
 ### 5.2 Complete `node.toml` Reference
 
-The configuration file resides at `~/.zero_protocol/node.toml` (or `/home/zero/.zero_protocol/node.toml`):
+The configuration file resides at `~/.zero_protocol/node.toml` (or `/home/zero/.zero_protocol/node.toml`).
+
+> **Accuracy note**: the schema shown below (`[network]`/`[privacy]`/
+> `[security]`/`[monitoring]` sections) describes a **target configuration
+> surface**, not what the shipped binary writes or reads today. The
+> current, real `node.toml` (`src/node_install.rs::NodeConfig`) is
+> considerably simpler:
+> ```toml
+> [identity]
+> signing_pk = "..."          # hex Ed25519 verifying key
+> signing_sk = "..."          # hex Ed25519 signing key (key-protect wrapped)
+> ml_dsa65_pk = "..."         # hex ML-DSA-65 verifying key
+> ml_dsa65_sk = "..."         # hex ML-DSA-65 seed (wrapped)
+> x25519_pk = "..."           # hex X25519 public key
+> x25519_sk = "..."           # hex X25519 secret key (wrapped)
+> ml_kem_768_pk = "..."       # hex ML-KEM-768 encapsulation key
+> ml_kem_768_sk = "..."       # hex ML-KEM-768 decapsulation key (wrapped)
+> role = "mix"                # "guard" | "mix" | "exit"
+> bind_addr = "0.0.0.0:9003"
+> created_at = 1773489120
+>
+> admission_token = "..."     # optional
+> dir_url = "https://dir.zero.network"   # written at install time; overridden
+>                                          # at runtime by `zero node <addr> --dir <url>`
+> log_level = "info"
+> ```
+> There are no `[network]`, `[privacy]`, `[security]`, or `[monitoring]`
+> TOML sections today. The equivalent runtime behavior those sections
+> describe is controlled differently in the current implementation:
+> mixing/privacy level via the `zero node <addr> <level>` positional
+> argument (§5.3, §5.5's `ExecStart`), directory/consensus source via
+> `--dir <url>`, key protection via the `ZERO_KEY_PASSPHRASE` environment
+> variable (§6.2), and metrics via `--monitor-port <port>`. Editing the
+> TOML block below by hand will not currently change node behavior — it
+> is included here as illustrative of the intended future configuration
+> surface, which is why it remains in this document rather than being
+> deleted outright.
 
 ```toml
 # =============================================================================
@@ -285,7 +436,17 @@ log_level = "info"
 
 ### 5.3 Poisson Delay & Traffic Shaping Configuration
 
-To adjust the timing distribution parameters for extreme privacy setups, edit the runtime parameters in `/etc/zero_protocol/env`:
+> **Accuracy note**: `ZERO_MIX_LEVEL`, `ZERO_POISSON_LAMBDA`,
+> `ZERO_MAX_MIX_DELAY_MS`, and `ZERO_MONITOR_PORT` below are **not read by
+> the current binary** (confirmed: none of these names appear anywhere in
+> `src/`). The real, current mechanism for the first two is: mixing/delay
+> behavior is derived from the privacy level passed positionally to `zero
+> node <addr> <level>` (§5.5's `ExecStart` line — `2` = L2, `3` = L3),
+> which selects a per-level Poisson mean delay in `src/privacy.rs`; it is
+> not independently tunable via an environment variable today. The
+> monitor port is a real, working flag, but it's `--monitor-port <port>`
+> on the `zero node` command line (§5.5), not an env var. `ZERO_KEY_PASSPHRASE`
+> below **is** real and does exactly what's described.
 
 ```bash
 # /etc/zero_protocol/env

@@ -48,20 +48,23 @@ jobs:
       - name: Strip Debug Symbols
         run: |
           if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            strip --strip-all target/${{ matrix.target }}/release/zero-node || true
+            strip --strip-all target/${{ matrix.target }}/release/zero || true
           fi
+
+      - name: Verify the binary exists
+        run: test -f target/${{ matrix.target }}/release/zero
 
       - name: Package Tarball
         run: |
-          mkdir -p package/bin package/config
-          cp target/${{ matrix.target }}/release/zero-node package/bin/
-          tar -czvf zero-node-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz -C package .
+          mkdir -p package/bin
+          cp target/${{ matrix.target }}/release/zero package/bin/
+          tar -czvf zero-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz -C package .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
-          path: zero-node-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz
+          path: zero-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz
 
   build-windows:
     name: Build Windows Binary (x86_64)
@@ -82,14 +85,15 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path package\bin
-          Copy-Item target\x86_64-pc-windows-msvc\release\zero-node.exe package\bin\
-          Compress-Archive -Path package\* -DestinationPath zero-node-${{ github.ref_name }}-windows-x86_64.zip
+          Copy-Item target\x86_64-pc-windows-msvc\release\zero.exe package\bin\
+          Copy-Item wintun.dll package\bin\
+          Compress-Archive -Path package\* -DestinationPath zero-${{ github.ref_name }}-windows-x86_64.zip
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
-          path: zero-node-${{ github.ref_name }}-windows-x86_64.zip
+          path: zero-${{ github.ref_name }}-windows-x86_64.zip
 
   publish-release:
     name: Create GitHub Release & Checksums
@@ -112,13 +116,13 @@ jobs:
           name: windows-x86_64
 
       - name: Generate SHA-256 Checksums
-        run: sha256sum zero-node-* > SHA256SUMS.txt
+        run: sha256sum zero-* > SHA256SUMS.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            zero-node-*.tar.gz
-            zero-node-*.zip
+            zero-*.tar.gz
+            zero-*.zip
             SHA256SUMS.txt
           generate_release_notes: true

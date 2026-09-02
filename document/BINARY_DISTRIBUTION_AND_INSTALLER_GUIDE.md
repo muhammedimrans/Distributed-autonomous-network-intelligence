@@ -3,6 +3,29 @@
 **Target Audience:** Repository Maintainers & Core Infrastructure Team  
 **Objective:** Enable node operators and end users to install, configure, and execute Zero Protocol nodes on **Linux (Ubuntu, Debian, RHEL, Arch)** and **Windows (10, 11, Server 2019/2022)** via single-command installers without exposing the private source code repository.
 
+> **Status note (added when the no-clone installer path was actually
+> implemented and fixed):** this document is the design spec this
+> repository's `install.sh`/`install.ps1` were originally intended to
+> match. As of that revision, the scripts contained a real bug — they
+> packaged and looked for a binary named `zero-node`/`zero-node.exe`,
+> which the crate does not build (`Cargo.toml`'s `[[bin]] name = "zero"`)
+> — so a tagged release built with the matching CI workflow would have
+> failed to package at all, and neither script could have installed
+> anything. Both `install.sh`, `install.ps1`, and
+> `.github/workflows/release.yml` have since been corrected to use the
+> real binary name and the real repository
+> (`muhammedimrans/Distributed-autonomous-network-intelligence`), and the
+> corrected end-to-end flow is documented operationally in
+> [`document/NODE_INSTALLATION_AND_MIX_CONFIGURATION.md`](./NODE_INSTALLATION_AND_MIX_CONFIGURATION.md)
+> §0. The architecture and rationale below are still a reasonable
+> description of *why* this approach was taken; treat any exact
+> filename, path, or code snippet below as the original design intent,
+> not as verified-against-source fact the way §0 of the linked document
+> is — where the two disagree on a concrete detail (binary name, repo
+> URL, `node.toml` schema), the linked document and the actual scripts
+> in this repository's root are the ones that were checked against and
+> match the real, running code.
+
 ---
 
 ## 1. Architecture & Security Model
