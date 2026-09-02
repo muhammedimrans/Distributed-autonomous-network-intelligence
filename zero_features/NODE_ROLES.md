@@ -14,7 +14,7 @@ Zero Protocol V3 runs every role from one binary (`zero`, see `zero_features/01-
 
 **Outputs**: forward onion-encrypted cells to its Guard; optionally B′ CLOSE messages; DNS/`.zero` queries.
 
-**Connections**: directly to its Guard (hop 1) and — per the current implementation, not the ADR 0028 design — directly to every other hop in its circuits too (see `zero_features/06-circuit-construction-and-extend.md`'s documented gap).
+**Connections**: directly to its Guard only, for circuit-construction handshake cells — subsequent hops are reached via relay-mediated `EXTEND` (ADR 0028, `daemon.rs:4727-4995`). At privacy level L3, the client's NAT-punch step additionally sends raw UDP packets from its own socket directly to every hop (see `zero_features/06-circuit-construction-and-extend.md`'s "Known Limitations" section) — a separate, real gap distinct from circuit construction itself.
 
 **Trust level**: trusts the consensus document (verified against locally-held authority keys), trusts nothing else by default.
 
@@ -46,7 +46,7 @@ Zero Protocol V3 runs every role from one binary (`zero`, see `zero_features/01-
 
 **Connections**: client (upstream), next hop (downstream).
 
-**Trust level**: the highest-visibility role in the current implementation, since it sees the client's real IP by design *and*, per the documented EXTEND-dispatch gap, every other hop currently does too — meaning the Guard's special trust position is not currently as differentiated from Mix/Exit as the architecture intends.
+**Trust level**: the intended highest-visibility role, and the implementation matches this for circuit-construction handshake traffic — the Guard alone receives `CREATE`/`EXTEND` cells directly from the client. At privacy level L3, the client's NAT-punch step also reaches Mix/Exit hops directly at the transport layer (see "Known Limitations" in `zero_features/06-circuit-construction-and-extend.md`), which narrows the Guard's visibility advantage specifically at that level.
 
 **Cryptographic material**: long-term Ed25519 + ML-DSA-65 + X25519 + ML-KEM-768 identity (from `zero node install --type guard`).
 
@@ -72,7 +72,7 @@ Zero Protocol V3 runs every role from one binary (`zero`, see `zero_features/01-
 
 **Inputs/Outputs**: cells from/to its upstream and downstream neighbors on a circuit.
 
-**Connections**: upstream and downstream hop only (by design — currently undermined by the EXTEND-dispatch gap, see Guard's entry above).
+**Connections**: upstream and downstream hop only, for circuit-construction and forwarding — reached via relay-mediated `EXTEND`, not dialed by the client (see Guard's entry above for the separate, narrower L3 NAT-punch caveat).
 
 **Trust level**: intended to never see the client's real IP nor the final destination.
 
@@ -157,4 +157,4 @@ Not a separate process role — `DirectoryClient` (client-side consumption) is a
 | Admin DA | n/a | n/a | n/a | dev fixture | **yes** |
 | Trust Anchor | n/a | n/a | n/a | dev fixture | **yes** |
 
-**Caveat, repeated deliberately from `zero_features/06-circuit-construction-and-extend.md`**: the "by design" column above reflects the *intended* architecture. As implemented today (client dials every hop directly, since relay-mediated EXTEND dispatch doesn't exist yet), every hop currently sees the client's real IP, not just the Guard. See `SECURITY_MODEL.md` for how this is scoped as a known gap.
+**Caveat, repeated deliberately from `zero_features/06-circuit-construction-and-extend.md`**: the "by design" column above is implemented for circuit-construction handshake traffic — the client dials only the Guard, and relay-mediated `EXTEND` dispatch (ADR 0028) has each relay reach the next hop itself. The one place this table is not yet fully accurate is privacy level L3, where a separate NAT-punch step sends UDP packets from the client's own socket directly to every hop. See `SECURITY_MODEL.md` for how this narrower gap is scoped.

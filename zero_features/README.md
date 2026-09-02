@@ -33,7 +33,7 @@ Zero Protocol V3 is a post-quantum, multi-hop anonymity network: clients build c
 
 ### Wire Protocol, Routing, and Mixing
 - [`05-wire-protocol-and-cells.md`](./05-wire-protocol-and-cells.md) — the frozen 1320-byte cell, full packet-type registry
-- [`06-circuit-construction-and-extend.md`](./06-circuit-construction-and-extend.md) — EXTEND/EXTENDED, **documents the relay-mediated-dispatch gap**
+- [`06-circuit-construction-and-extend.md`](./06-circuit-construction-and-extend.md) — EXTEND/EXTENDED relay-mediated dispatch (implemented), **documents the real L3 NAT-punch IP-exposure gap**
 - [`07-onion-routing-and-layered-encryption.md`](./07-onion-routing-and-layered-encryption.md) — per-hop Adiantum/ChaCha20 layering
 - [`08-mixing-and-relay-forwarding.md`](./08-mixing-and-relay-forwarding.md) — Poisson-batching mix queue
 - [`09-replay-protection.md`](./09-replay-protection.md) — three purpose-built anti-replay structures
@@ -81,12 +81,14 @@ Zero Protocol V3 is a post-quantum, multi-hop anonymity network: clients build c
 | **Implemented, tested, but NOT integrated into any live path** | ZDIL (telemetry/bounded-tuning subsystem) |
 | **Retired (code deleted)** | ADR 0015 anonymous-credential scheme |
 | **Retired (code present, superseded)** | `economics.rs`, `proof_of_relay.rs` |
-| **Designed but not dispatched** | Relay-mediated EXTEND/EXTENDED (client currently dials every hop directly) |
+| **Implemented and dispatched** | Relay-mediated EXTEND/EXTENDED (client dials only the Guard; each relay dials the next hop itself) — see the L3 NAT-punch caveat below |
 | **Designed, not implemented** | ADR 0011 probation/first-seen, ADR 0006 Part B transparency log, ADR 0023 Merkle-knowledge-root wiring |
 
 ## The Most Important Caveat in This Documentation Set
 
-**Relay-mediated circuit extension is not implemented.** The client currently dials every hop of a circuit directly, so — contrary to the intended architecture — every hop of a circuit currently sees the client's real IP address, not just the Guard. This is documented in detail in `06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`, `SECURITY_MODEL.md`, and `NODE_ROLES.md`. Any evaluation of this system's anonymity properties should account for this gap.
+**Correction (2026-09-02): an earlier version of this section was wrong.** It stated that relay-mediated circuit extension was not implemented and that every hop of a circuit saw the client's real IP. That claim was based on ADR 0028's own "not yet implemented" framing at the ADR's own commit, without checking whether a later commit implemented it — one did, the same day (commit `cd3ffaf`). Relay-mediated `EXTEND`/`EXTENDED` dispatch **is implemented**: the client dials only its Guard directly (`daemon.rs::build_one_circuit_v3`, `daemon.rs:4727-4995`), and each relay resolves the next hop from its own verified consensus and dials it itself (`node_loop.rs:1935-2230`). This is confirmed by a live re-run of the real 16-check, real-multi-process test suite `tests/adr0028_extend_fail_closed_tests.rs` (16/16 passing, 58.73s).
+
+**The real caveat that replaces it**: at privacy level L3, `build_one_circuit_v3`'s NAT hole-punching step (`daemon.rs:4765-4776`, `nat.rs:30-42`) sends raw UDP packets from the client's own socket directly to *every* hop in the path — Guard, Mix1, Mix2, and Exit alike — not just the Guard. The receiving relays' packet loop silently drops these packets without processing them, but they still physically reach every hop, so at L3 the client's real IP is currently visible at the transport layer to every hop, independent of the (correctly relay-mediated) handshake-cell path. This is a narrow, real, currently-unfixed issue — documented in detail in `06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`, `SECURITY_MODEL.md`, and `NODE_ROLES.md`. Any evaluation of this system's anonymity properties at L3 should account for this gap; L1/L2 (which do not trigger NAT punching) are not affected by it.
 
 ## Test and Validation Status
 

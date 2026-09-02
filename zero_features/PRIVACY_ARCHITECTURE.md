@@ -20,10 +20,12 @@ Each layer covers a distinct threat; none of them substitutes for another.
 ## What Does Each Hop Know?
 
 - **Guard**: the client's real IP address (by design). Per-circuit routing state (`cid` mappings), but not the destination or plaintext content.
-- **Mix**: only its immediate upstream and downstream neighbors' addresses; not the client's IP nor the destination, nor plaintext content.
+- **Mix**: only its immediate upstream and downstream neighbors' addresses via the relay-mediated `EXTEND`/`EXTENDED` handshake path; not the client's IP nor the destination, nor plaintext content.
 - **Exit**: the destination address and plaintext application content, but never the client's identity (by design).
 
-**Documented gap**: because relay-mediated `EXTEND` dispatch is not implemented (`06-circuit-construction-and-extend.md`), the client currently dials every hop directly — meaning *every* hop, not just the Guard, currently sees the client's real IP. The "by design" claims above describe the intended, ADR-specified architecture; the actual current behavior is weaker on this specific point. Any privacy claim about hop isolation of the client's IP should be read against this gap.
+**Correction (2026-09-02)**: an earlier version of this document stated that relay-mediated `EXTEND` dispatch was not implemented and that every hop therefore saw the client's real IP. That was wrong — re-verified directly against current `HEAD`: `daemon.rs::build_one_circuit_v3` (`daemon.rs:4727-4995`) dials only the Guard directly, and `node_loop.rs`'s EXTEND handler (`node_loop.rs:1935-2230`) has each relay resolve the next hop from its own verified consensus and dial it itself, implemented in commit `cd3ffaf` (landed the same day as ADR 0028) and confirmed by a live 16/16-check re-run of `tests/adr0028_extend_fail_closed_tests.rs` (58.73s, real multi-process topology). See `06-circuit-construction-and-extend.md` for full detail.
+
+**The real, currently-active gap** is different: `daemon.rs::build_one_circuit_v3` (`daemon.rs:4765-4776`) calls `crate::nat::punch_circuit(&socket, &hop_addrs)` with `hop_addrs` covering *every* hop in the path, whenever NAT/STUN punching is needed (privacy level L3, i.e. `needs_stun = level_u8 >= 3`). `punch_circuit` (`nat.rs:30-42`) sends raw `MSG_PUNCH` UDP packets from the client's own socket directly to Mix1, Mix2, and the Exit's real addresses — not just the Guard's. Those packets are silently dropped by the receiving relay's packet loop without processing (`node_loop.rs:1787-1789`), but they still physically arrive, so at L3 every hop's network stack currently observes the client's real IP at the transport layer, independent of the (correctly relay-mediated) handshake-cell path. This is a real, narrow, fixable regression — not a design gap — and is not fixed in this pass; see `06-circuit-construction-and-extend.md`'s "Known Limitations" section.
 
 ## What Does the Client Know?
 
@@ -31,7 +33,7 @@ The client knows its own real IP, the full path it built (which specific relays 
 
 ## What Does the Exit Know?
 
-The destination address and plaintext application content — by design, this is unavoidable for the last hop of any onion-routing scheme that connects to an unmodified destination. It does **not** know the client's real IP (subject to the EXTEND-dispatch gap noted above). Forbidden-telemetry rules (`obs.rs`) prevent the Exit's own operational logging from correlating destination + client-adjacent data even locally.
+The destination address and plaintext application content — by design, this is unavoidable for the last hop of any onion-routing scheme that connects to an unmodified destination. It does **not** learn the client's real IP via the circuit-construction handshake (subject to the NAT-punch gap noted above, which applies at L3 regardless of hop role). Forbidden-telemetry rules (`obs.rs`) prevent the Exit's own operational logging from correlating destination + client-adjacent data even locally.
 
 ## What Does the Directory/Authority Know?
 
@@ -41,7 +43,7 @@ The PG-5 dev/test authority (Admin DA, Trust Anchor — see `AUTHORITY_AND_CONSE
 
 Stated plainly, drawing directly from this documentation set's per-feature "Known Limitations" sections:
 
-- **Full hop-IP-isolation is not currently achieved** — every hop currently sees the client's real IP due to the EXTEND-dispatch gap (`06`).
+- **Full hop-IP-isolation is not currently achieved at privacy level L3** — the relay-mediated `EXTEND` handshake path correctly isolates the client's IP to the Guard, but the L3 NAT-punch path (`daemon.rs:4765-4776`, `nat.rs:30-42`) sends UDP packets from the client's own socket directly to every hop, exposing the client's real IP at the transport layer regardless of hop role (`06`).
 - **Long-term flow watermarking / traffic correlation across a full circuit is not defeated** by the transport-obfuscation layer alone — ADR 0012 states this explicitly.
 - **Sophisticated ML-based website fingerprinting** is not defeated without active cover traffic (only enabled at L3).
 - **Bridge-fleet attrition** by an adversary systematically harvesting invitation tokens is not prevented, only slowed by partition slicing (`16`).
