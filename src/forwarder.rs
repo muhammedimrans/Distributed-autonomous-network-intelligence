@@ -589,7 +589,17 @@ type TcpConnTable =
 /// Classical `TcpConnTable`/`tcp_conns` is untouched by this type.
 #[derive(Clone)]
 struct V3TcpFlow {
-    stream: Arc<tokio::sync::Mutex<tokio::net::TcpStream>>,
+    /// Write half only. The read half is owned exclusively by this flow's
+    /// read loop task (moved in at connect time, never shared) so that an
+    /// in-flight destination read — which can legitimately block for up to
+    /// `TCP_IDLE_TIMEOUT` — never holds a lock a concurrent client-data
+    /// write also needs. A single `Mutex<TcpStream>` guarding both
+    /// directions previously self-deadlocked: the read loop held the lock
+    /// across its `.read().await`, so the write task (which must send the
+    /// client's own request before the destination has anything to reply
+    /// with) could never acquire it to write — a real destination echoing
+    /// input would never be reached by any request/response protocol.
+    write_half: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
     /// Next byte we expect from the client — our ACK number toward the client.
     client_seq: Arc<AtomicU32>,
     /// Next byte we send toward the client — our SEQ number toward the client.
@@ -604,7 +614,13 @@ struct V3TcpFlow {
     cid: [u8; 8],
 }
 
-type V3TcpConnTable = Arc<Mutex<std::collections::HashMap<FlowKey, V3TcpFlow>>>;
+// Keyed by (5-tuple, owning circuit CID), not the 5-tuple alone: a bare
+// `FlowKey` key let a second circuit's SYN on the same reused 5-tuple
+// silently overwrite (orphan) a still-live flow the first circuit owns —
+// defeating the CID-scoped lookup filter below, which only stops a
+// *read* from crossing circuits, not a same-key *insert* from clobbering
+// another circuit's live entry.
+type V3TcpConnTable = Arc<Mutex<std::collections::HashMap<(FlowKey, [u8; 8]), V3TcpFlow>>>;
 
 /// Bound on concurrently tracked V3 TCP flows — mirrors `MAX_FLOWS` for the
 /// classical `ForwardTable`, applied here too so a flood of SYNs cannot
@@ -1025,17 +1041,13 @@ impl ExitForwarder {
                 // destination stream it never opened. See `V3TcpFlow::cid`.
                 let flow_opt = {
                     let tc = self.v3_tcp_conns.lock().unwrap();
-                    tc.get(&flow).filter(|f| f.cid == v3_ctx.cid).cloned()
+                    tc.get(&(flow.clone(), v3_ctx.cid)).cloned()
                 };
 
                 if is_rst || is_fin {
                     let removed = {
                         let mut tc = self.v3_tcp_conns.lock().unwrap();
-                        if tc.get(&flow).map(|f| f.cid) == Some(v3_ctx.cid) {
-                            tc.remove(&flow)
-                        } else {
-                            None
-                        }
+                        tc.remove(&(flow.clone(), v3_ctx.cid))
                     };
                     // Acknowledge the client's own FIN with a real FIN+ACK so
                     // its kernel completes a clean close instead of sitting
@@ -1089,13 +1101,19 @@ impl ExitForwarder {
                                 let client_seq =
                                     Arc::new(AtomicU32::new(client_isn.wrapping_add(1)));
                                 let server_seq = Arc::new(AtomicU32::new(our_isn.wrapping_add(1)));
-                                let stream = Arc::new(tokio::sync::Mutex::new(stream));
+                                // Split so the read loop below (which blocks
+                                // on `.read()` for up to TCP_IDLE_TIMEOUT) and
+                                // a concurrent client-data write never
+                                // contend for the same lock — see the
+                                // `V3TcpFlow::write_half` doc comment.
+                                let (mut read_half, write_half) = stream.into_split();
+                                let write_half = Arc::new(tokio::sync::Mutex::new(write_half));
                                 {
                                     let mut tc = v3_tcp_conns.lock().unwrap();
                                     tc.insert(
-                                        flow_clone.clone(),
+                                        (flow_clone.clone(), flow_cid),
                                         V3TcpFlow {
-                                            stream: stream.clone(),
+                                            write_half: write_half.clone(),
                                             client_seq: client_seq.clone(),
                                             server_seq: server_seq.clone(),
                                             cid: flow_cid,
@@ -1130,11 +1148,11 @@ impl ExitForwarder {
                                     // used instead of outbound-SYN MSS
                                     // clamping (architecture §10.3 item 1).
                                     let mut buf = vec![0u8; crate::onion_bwd::MAX_BWD_IP_LEN - 40];
-                                    let read_result = {
-                                        let mut s = stream.lock().await;
-                                        tokio::time::timeout(TCP_IDLE_TIMEOUT, s.read(&mut buf))
-                                            .await
-                                    };
+                                    let read_result = tokio::time::timeout(
+                                        TCP_IDLE_TIMEOUT,
+                                        read_half.read(&mut buf),
+                                    )
+                                    .await;
                                     let n = match read_result {
                                         Ok(Ok(n)) => n,
                                         Ok(Err(_)) => {
@@ -1144,15 +1162,12 @@ impl ExitForwarder {
                                             // time out silently.
                                             {
                                                 let mut tc = v3_tcp_conns.lock().unwrap();
-                                                // Only remove the entry this task
-                                                // itself owns — a later circuit
-                                                // may already have replaced it
-                                                // under the same 5-tuple.
-                                                if tc.get(&flow_clone).map(|f| f.cid)
-                                                    == Some(flow_cid)
-                                                {
-                                                    tc.remove(&flow_clone);
-                                                }
+                                                // This task's own (flow, cid)
+                                                // entry only — a different
+                                                // circuit reusing this 5-tuple
+                                                // has its own separate key and
+                                                // is untouched.
+                                                tc.remove(&(flow_clone.clone(), flow_cid));
                                             }
                                             let ack = client_seq.load(Ordering::Relaxed);
                                             let seq = server_seq.load(Ordering::Relaxed);
@@ -1174,10 +1189,7 @@ impl ExitForwarder {
                                     if n == 0 {
                                         {
                                             let mut tc = v3_tcp_conns.lock().unwrap();
-                                            if tc.get(&flow_clone).map(|f| f.cid) == Some(flow_cid)
-                                            {
-                                                tc.remove(&flow_clone);
-                                            }
+                                            tc.remove(&(flow_clone.clone(), flow_cid));
                                         }
                                         let ack = client_seq.load(Ordering::Relaxed);
                                         let seq = server_seq.load(Ordering::Relaxed);
@@ -1237,7 +1249,7 @@ impl ExitForwarder {
                             .wrapping_add(payload.len() as u32);
                         let seq = flow_state.server_seq.load(Ordering::Relaxed);
                         let v3_ctx = v3_ctx.clone();
-                        let stream = flow_state.stream.clone();
+                        let write_half = flow_state.write_half.clone();
                         tokio::spawn(async move {
                             use tokio::io::AsyncWriteExt;
                             // Real ACK for the client's data — the exit now
@@ -1256,8 +1268,11 @@ impl ExitForwarder {
                             ) {
                                 send_v3_backward_ip(&v3_ctx, &ack_pkt).await;
                             }
-                            let mut s = stream.lock().await;
-                            let _ = s.write_all(&payload).await;
+                            // Locks only the write half — never contends with
+                            // this flow's read loop, which owns the read half
+                            // exclusively (see `V3TcpFlow::write_half`).
+                            let mut w = write_half.lock().await;
+                            let _ = w.write_all(&payload).await;
                         });
                     }
                 }
@@ -1957,8 +1972,9 @@ mod v3_tcp_bridge_tests {
             }
         });
         let stream = tokio::net::TcpStream::connect(dst).await.unwrap();
+        let (_read_half, write_half) = stream.into_split();
         let filler = V3TcpFlow {
-            stream: std::sync::Arc::new(tokio::sync::Mutex::new(stream)),
+            write_half: std::sync::Arc::new(tokio::sync::Mutex::new(write_half)),
             client_seq: std::sync::Arc::new(AtomicU32::new(0)),
             server_seq: std::sync::Arc::new(AtomicU32::new(0)),
             cid: [0u8; 8],
@@ -1967,13 +1983,16 @@ mod v3_tcp_bridge_tests {
             let mut tc = forwarder.v3_tcp_conns.lock().unwrap();
             for i in 0..MAX_V3_TCP_FLOWS {
                 tc.insert(
-                    FlowKey {
-                        protocol: 6,
-                        src_ip: IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
-                        src_port: 40000u16.wrapping_add(i as u16),
-                        dst_ip: dst.ip(),
-                        dst_port: dst.port(),
-                    },
+                    (
+                        FlowKey {
+                            protocol: 6,
+                            src_ip: IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+                            src_port: 40000u16.wrapping_add(i as u16),
+                            dst_ip: dst.ip(),
+                            dst_port: dst.port(),
+                        },
+                        [0u8; 8],
+                    ),
                     filler.clone(),
                 );
             }

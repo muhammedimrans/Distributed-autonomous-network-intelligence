@@ -12,11 +12,12 @@ use blake2::{
 };
 use serde_json_canonicalizer::to_vec;
 
-use zero_protocol::crypto::{dual_sign, ml_dsa65_generate_keypair, DualSignature};
-use zero_protocol::dirauth::consensus::{ConsensusDocument, SignatureEntry};
-use zero_protocol::dirauth::trust::{AuthorityIdentity, AuthorityPks, TrustedAuthoritySet};
+use zero_protocol::crypto::dual_sign;
+use zero_protocol::descriptor::SignatureEntry;
+use zero_protocol::dirauth::consensus::ConsensusDocument;
+use zero_protocol::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet};
 use zero_protocol::zdil::aggregation::KnowledgeMerkleTree;
-use zero_protocol::zdil::memory::{tier3_fallback_state, MultiTierMemoryStore};
+use zero_protocol::zdil::memory::MultiTierMemoryStore;
 use zero_protocol::zdil::sync::*;
 use zero_protocol::zdil::types::*;
 
@@ -26,7 +27,7 @@ fn setup_test_authorities() -> (
     Vec<([u8; 32], [u8; 32], String)>, // (ml_seed, ed_seed, key_id)
 ) {
     let mut auths = Vec::new();
-    let mut map = std::collections::BTreeMap::new();
+    let mut authorities = Vec::new();
 
     for i in 1..=3 {
         let key_id = format!("da-{i:02}");
@@ -46,24 +47,17 @@ fn setup_test_authorities() -> (
             SigningKey::from_bytes(&ed_seed).verifying_key().to_bytes()
         };
 
-        map.insert(
-            key_id.clone(),
-            AuthorityIdentity {
-                name: format!("DirAuth {i}"),
-                keys: AuthorityPks {
-                    ml_dsa65_pk_hex: hex::encode(ml_pk),
-                    ed25519_pk_hex: hex::encode(ed_pk),
-                },
-            },
-        );
+        authorities.push(TrustedAuthority {
+            key_id: key_id.clone(),
+            ml_dsa65_pk_hex: hex::encode(ml_pk),
+            ed25519_pk_hex: hex::encode(ed_pk),
+            revoked: false,
+        });
 
         auths.push((ml_seed, ed_seed, key_id));
     }
 
-    let trusted = TrustedAuthoritySet {
-        k: 2,
-        authorities: map,
-    };
+    let trusted = TrustedAuthoritySet { k: 2, authorities };
 
     (trusted, auths)
 }
@@ -79,15 +73,18 @@ fn make_signed_consensus(
     let valid_until = "2026-08-16T10:00:00Z".to_string();
 
     let mut doc = ConsensusDocument {
-        doc_type: "consensus".to_string(),
-        version: "3.0.0".to_string(),
-        network: "zero-mainnet".to_string(),
+        doc_type: "zero-consensus".to_string(),
+        schema: 3,
+        protocol_versions: vec!["3.0".to_string()],
+        min_client_version: "3.0.0".to_string(),
         period,
         valid_from,
         valid_until,
         prev_hash: format!("b2:{}", hex::encode(prev_hash)),
+        params: Default::default(),
         relays: vec![],
-        family_groups: vec![],
+        families: vec![],
+        bandwidth_weights: Default::default(),
         shared_random: "sr-fixture".to_string(),
         revocations: vec![],
         network_attribution: vec![],
@@ -143,7 +140,7 @@ fn make_valid_snapshot(
 
 #[test]
 fn test_valid_consensus_and_valid_snapshot_synchronization() {
-    let (trusted, auths) = setup_test_authorities();
+    let (_trusted, auths) = setup_test_authorities();
     let epoch = 100;
     let prev_hash = [0x11u8; 32];
 
@@ -155,7 +152,7 @@ fn test_valid_consensus_and_valid_snapshot_synchronization() {
             ZdilTransportId::RawUdp,
         ],
     }];
-    let (state, root, raw_snapshot) = make_valid_snapshot(epoch, rankings, 42);
+    let (_state, root, raw_snapshot) = make_valid_snapshot(epoch, rankings, 42);
 
     let consensus = make_signed_consensus(epoch, prev_hash, Some(root.clone()), &auths);
     let store = Arc::new(MultiTierMemoryStore::new_in_memory("relay-sync-node"));
@@ -363,7 +360,7 @@ fn test_stale_epoch_rollback_rejected() {
     let synchronizer = KnowledgeStateSynchronizer::new(store.clone());
 
     // 1. Install epoch 100
-    let (state100, root100, raw100) = make_valid_snapshot(100, vec![], 40);
+    let (_state100, root100, raw100) = make_valid_snapshot(100, vec![], 40);
     let consensus100 = make_signed_consensus(100, [0u8; 32], Some(root100), &auths);
     synchronizer
         .synchronize_from_verified_consensus(&consensus100, &raw100)
@@ -402,19 +399,24 @@ fn test_unwarranted_future_epoch_jump_rejected() {
         .synchronize_from_verified_consensus(&consensus10, &raw10)
         .unwrap();
 
-    // 2. Attempt to jump to epoch 100 (diff = 90 > MAX_PERIOD_JUMP = 24)
-    let (_, root100, raw100) = make_valid_snapshot(100, vec![], 40);
-    let consensus100 = make_signed_consensus(100, [0u8; 32], Some(root100), &auths);
+    // 2. Attempt to jump to epoch 1000 (diff = 990 > the real, current
+    // MAX_PERIOD_JUMP = 720 — see dirauth::trust::MAX_PERIOD_JUMP. This test
+    // originally exercised a diff of 90 against an assumed bound of 24; that
+    // bound has since been widened to 720, so the original jump no longer
+    // exceeded it and the test was passing without ever actually reaching
+    // the jump-rejection path it claims to test.
+    let (_, root1000, raw1000) = make_valid_snapshot(1000, vec![], 40);
+    let consensus1000 = make_signed_consensus(1000, [0u8; 32], Some(root1000), &auths);
     let err = synchronizer
-        .synchronize_from_verified_consensus(&consensus100, &raw100)
+        .synchronize_from_verified_consensus(&consensus1000, &raw1000)
         .unwrap_err();
 
     assert_eq!(
         err,
         KnowledgeSyncError::EpochJump {
-            snapshot_epoch: 100,
+            snapshot_epoch: 1000,
             active_epoch: 10,
-            max_jump: 24,
+            max_jump: 720,
         }
     );
     assert_eq!(store.active_knowledge_state().epoch, 10);
@@ -467,38 +469,16 @@ fn test_malformed_json_snapshot_rejected() {
 }
 
 // ── 6. Startup Integrity & Crash Recovery ───────────────────────────────────
-
-#[test]
-fn test_startup_integrity_verification_and_recovery() {
-    let store = Arc::new(MultiTierMemoryStore::new_in_memory("node-startup-test"));
-
-    // 1. Commit valid epoch 1
-    let (state1, _, _) = make_valid_snapshot(1, vec![], 35);
-    store.commit_consensus_state(state1).unwrap();
-
-    // 2. Commit valid epoch 2
-    let (state2, _, _) = make_valid_snapshot(2, vec![], 45);
-    store.commit_consensus_state(state2).unwrap();
-
-    let synchronizer = KnowledgeStateSynchronizer::new(store.clone());
-
-    // Normal startup: active state is valid
-    let active = synchronizer.verify_startup_integrity().unwrap();
-    assert_eq!(active.epoch, 2);
-
-    // Simulate disk/memory corruption of active state root in memory store
-    {
-        let mut snap = store.snapshot.write().unwrap();
-        if let Some(st) = snap.epoch_history.get_mut(&2) {
-            st.merkle_root = Some("corrupted_root_hash".to_string());
-        }
-    }
-
-    // Startup integrity detects corruption and automatically rolls back to epoch 1
-    let recovered = synchronizer.verify_startup_integrity().unwrap();
-    assert_eq!(recovered.epoch, 1);
-    assert_eq!(store.active_knowledge_state().epoch, 1);
-}
+//
+// `test_startup_integrity_verification_and_recovery` used to live here, but
+// simulating memory-store corruption requires writing directly to
+// `MultiTierMemoryStore`'s private `snapshot` field, which an external
+// `tests/*.rs` integration crate cannot reach (Rust privacy is enforced at
+// the crate boundary; this file is a separate crate from `zero_protocol`).
+// It has been moved to `src/zdil/sync.rs`'s own `#[cfg(test)] mod tests`,
+// the correct level for a test that needs same-crate access to private
+// state, per the same reasoning `hs_relay.rs`'s own test placement uses
+// (see `zero_features/FINAL_V3_AUDIT_AND_CLOSURE.md`).
 
 // ── 7. Concurrency Safety ───────────────────────────────────────────────────
 

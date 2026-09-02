@@ -224,6 +224,34 @@ impl MultiTierMemoryStore {
         self.save_to_disk()
     }
 
+    /// Stages a candidate `MerkleKnowledgeState` into Tier 2 epoch history for
+    /// later retrieval and promotion, without activating it (`active_epoch` is
+    /// left untouched). Used by the canary rollout controller (ADR-0025 §3) to
+    /// persist a staged candidate ahead of its evaluation window, so that a
+    /// crash/restart can recover it via `get_epoch_state`/`get_snapshot` and a
+    /// subsequent promotion can commit it via `commit_consensus_state`.
+    pub fn stage_epoch_state(&self, state: MerkleKnowledgeState) -> Result<(), String> {
+        let epoch = state.epoch;
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .map_err(|_| "lock poisoned".to_string())?;
+            snap.epoch_history.insert(epoch, state);
+
+            // Enforce bounded retention: keep maximum MAX_PERSISTED_EPOCHS epochs
+            while snap.epoch_history.len() > MAX_PERSISTED_EPOCHS {
+                if let Some(oldest_key) = snap.epoch_history.keys().next().copied() {
+                    snap.epoch_history.remove(&oldest_key);
+                }
+            }
+
+            snap.last_updated = Self::unix_now();
+        }
+
+        self.save_to_disk()
+    }
+
     /// Store a locally generated Knowledge Delta for the epoch.
     pub fn record_local_delta(&self, epoch: u64, delta: KnowledgeDelta) -> Result<(), String> {
         {
@@ -473,5 +501,72 @@ mod tests {
         let store = MultiTierMemoryStore::load_or_create("node-corrupt-test", path, 100, 30);
         let active = store.active_knowledge_state();
         assert_eq!(active.epoch, 0); // Fallback epoch 0
+    }
+
+    // Moved here (2026-09-02, final V3 closure audit) from the external
+    // `tests/phase1f_zdil_sync_tests.rs` integration-test crate: simulating
+    // memory-store corruption requires writing directly to this struct's
+    // private `snapshot` field, which is reachable from `memory`'s own test
+    // module (same defining module) but not from `zdil::sync` (a sibling
+    // module) nor from any external `tests/*.rs` crate (Rust privacy is
+    // enforced per-module, not merely per-crate). This is the correct test
+    // level for a case that needs direct access to this private field.
+    #[test]
+    fn test_startup_integrity_verification_and_recovery() {
+        use crate::zdil::aggregation::KnowledgeMerkleTree;
+        use crate::zdil::sync::KnowledgeStateSynchronizer;
+        use std::sync::Arc;
+
+        // Real Merkle root, matching `KnowledgeMerkleTree::verify_state_root`'s
+        // own re-derivation exactly — `verify_startup_integrity` genuinely
+        // recomputes and checks this, so a placeholder string root would
+        // already fail verification before the deliberate corruption step
+        // below, defeating the point of the test.
+        fn make_valid_snapshot(epoch: u64, lambda_inv: u64) -> MerkleKnowledgeState {
+            let rankings = vec![];
+            let poisson = ConsensusPoissonParams {
+                recommended_lambda_inv_ms: lambda_inv,
+            };
+            let root = KnowledgeMerkleTree::compute_state_merkle_root(&rankings, &poisson).unwrap();
+            MerkleKnowledgeState {
+                protocol_version: ZDIL_PROTOCOL_VERSION.to_string(),
+                epoch,
+                timestamp_bucket: epoch * 3600,
+                transport_rankings: rankings,
+                poisson_parameters: poisson,
+                merkle_root: Some(root),
+            }
+        }
+
+        let store = Arc::new(MultiTierMemoryStore::new_in_memory("node-startup-test"));
+
+        // 1. Commit valid epoch 1
+        store
+            .commit_consensus_state(make_valid_snapshot(1, 35))
+            .unwrap();
+
+        // 2. Commit valid epoch 2
+        store
+            .commit_consensus_state(make_valid_snapshot(2, 45))
+            .unwrap();
+
+        let synchronizer = KnowledgeStateSynchronizer::new(store.clone());
+
+        // Normal startup: active state is valid
+        let active = synchronizer.verify_startup_integrity().unwrap();
+        assert_eq!(active.epoch, 2);
+
+        // Simulate disk/memory corruption of active state root in memory store
+        {
+            let mut snap = store.snapshot.write().unwrap();
+            if let Some(st) = snap.epoch_history.get_mut(&2) {
+                st.merkle_root = Some("corrupted_root_hash".to_string());
+            }
+        }
+
+        // Startup integrity detects corruption and automatically rolls back to epoch 1
+        let recovered = synchronizer.verify_startup_integrity().unwrap();
+        assert_eq!(recovered.epoch, 1);
+        assert_eq!(store.active_knowledge_state().epoch, 1);
     }
 }

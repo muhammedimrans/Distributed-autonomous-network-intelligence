@@ -340,6 +340,15 @@ impl SublinearWeightCalculator {
             (node.weight as f64 / 100.0).clamp(0.01, 1.0)
         };
 
+        if rep_factor == 0.0 {
+            // Reputation-blacklisted (score < SCORE_BLACKLIST, see
+            // `reputation::rep_weight`): hard-excluded from selection.
+            // Must never fall through to the nonzero floor below, or
+            // blacklisting would be silently defeated whenever a
+            // blacklisted node is the sole remaining candidate.
+            return 0;
+        }
+
         let bw_factor = Self::bandwidth_factor(node.bandwidth);
         let st_factor = Self::stake_factor(&node.stake.amount, &node.node_type);
 
@@ -437,6 +446,7 @@ impl PathSelector {
                 // L1: 2 hops (Guard -> Exit)
                 let exit_candidates: Vec<RemoteNode> = exits
                     .iter()
+                    .filter(|e| e.online && !e.revoked)
                     .filter(|e| !used_addresses.contains(&e.address))
                     .filter(|e| DiversityValidator::check_diversity(*e, &[&chosen[0]]).is_ok())
                     .filter(|e| {
@@ -455,6 +465,7 @@ impl PathSelector {
                 let middle_pool: Vec<RemoteNode> = relays
                     .iter()
                     .chain(mixes.iter())
+                    .filter(|m| m.online && !m.revoked)
                     .filter(|m| !used_addresses.contains(&m.address))
                     .filter(|m| DiversityValidator::check_diversity(*m, &[&chosen[0]]).is_ok())
                     .cloned()
@@ -467,6 +478,7 @@ impl PathSelector {
                 let chosen_refs: Vec<&RemoteNode> = chosen.iter().collect();
                 let exit_candidates: Vec<RemoteNode> = exits
                     .iter()
+                    .filter(|e| e.online && !e.revoked)
                     .filter(|e| !used_addresses.contains(&e.address))
                     .filter(|e| DiversityValidator::check_diversity(*e, &chosen_refs).is_ok())
                     .filter(|e| {
@@ -486,6 +498,7 @@ impl PathSelector {
                 let middle1_pool: Vec<RemoteNode> = relays
                     .iter()
                     .chain(mixes.iter())
+                    .filter(|m| m.online && !m.revoked)
                     .filter(|m| !used_addresses.contains(&m.address))
                     .filter(|m| DiversityValidator::check_diversity(*m, &chosen_guard_ref).is_ok())
                     .cloned()
@@ -499,6 +512,7 @@ impl PathSelector {
                 let middle2_pool: Vec<RemoteNode> = mixes
                     .iter()
                     .chain(relays.iter())
+                    .filter(|m| m.online && !m.revoked)
                     .filter(|m| !used_addresses.contains(&m.address))
                     .filter(|m| DiversityValidator::check_diversity(*m, &chosen_2_refs).is_ok())
                     .cloned()
@@ -511,6 +525,7 @@ impl PathSelector {
                 let chosen_3_refs: Vec<&RemoteNode> = chosen.iter().collect();
                 let exit_candidates: Vec<RemoteNode> = exits
                     .iter()
+                    .filter(|e| e.online && !e.revoked)
                     .filter(|e| !used_addresses.contains(&e.address))
                     .filter(|e| DiversityValidator::check_diversity(*e, &chosen_3_refs).is_ok())
                     .filter(|e| {
@@ -585,7 +600,14 @@ impl PathSelector {
 
         let total_weight: u32 = weights.iter().sum();
         if total_weight == 0 {
-            return Ok(pool[0].clone());
+            // Every remaining candidate is reputation-blacklisted (weight
+            // 0 is otherwise unreachable — see `calculate_weight`'s
+            // nonzero floor). Fail closed rather than silently picking
+            // one anyway, which would defeat blacklisting entirely
+            // whenever it narrows a pool to a single candidate.
+            return Err(PathSelectionError::EmptyPool {
+                role: role.to_string(),
+            });
         }
 
         let mut rnd = rand::random::<u32>() % total_weight;

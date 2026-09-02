@@ -804,4 +804,98 @@ mod tests {
         assert_eq!(hdr.inner_len as usize, original_ip.len());
         assert_eq!(recovered_ip, original_ip);
     }
+
+    /// CLAUDE.md, "Test that proves the protocol works": "Capture two
+    /// consecutive links of one circuit. Payload bytes MUST differ in >99%
+    /// of positions. If they match, onion routing is not implemented,
+    /// regardless of what else passes."
+    ///
+    /// Exercises the real production forward path — `build_client_forward_cell`,
+    /// `peel_forward_layer`, and `wire_cell::compute_header_mac` — the exact
+    /// sequence node_loop.rs's intermediate-hop relay logic uses (its
+    /// "Intermediate hop — forward downstream" arm: peel one layer, rewrite
+    /// the routing CID to the downstream link's own CID — never reuse a
+    /// Circuit ID across links — recompute header_mac under the downstream
+    /// hop's key, retransmit). Not a parallel reimplementation.
+    #[test]
+    fn two_consecutive_links_differ_in_over_99_percent_of_payload_bytes() {
+        use crate::wire_cell::compute_header_mac;
+
+        let keys_hop0 = V3SessionKeys {
+            fwd: [0x50; 32],
+            bwd: [0x51; 32],
+            hdr: [0x52; 32],
+            replay: [0x53; 32],
+            keepalive: [0x54; 32],
+            e2e: [0x55; 32],
+            pad: [0x56; 32],
+            r#loop: [0x57; 32],
+            ratchet: [0x58; 32],
+        };
+        let keys_hop1 = V3SessionKeys {
+            fwd: [0x60; 32],
+            bwd: [0x61; 32],
+            hdr: [0x62; 32],
+            replay: [0x63; 32],
+            keepalive: [0x64; 32],
+            e2e: [0x65; 32],
+            pad: [0x66; 32],
+            r#loop: [0x67; 32],
+            ratchet: [0x68; 32],
+        };
+        let keys_hop2 = V3SessionKeys {
+            fwd: [0x70; 32],
+            bwd: [0x71; 32],
+            hdr: [0x72; 32],
+            replay: [0x73; 32],
+            keepalive: [0x74; 32],
+            e2e: [0x75; 32],
+            pad: [0x76; 32],
+            r#loop: [0x77; 32],
+            ratchet: [0x78; 32],
+        };
+
+        let session_keys = vec![keys_hop0.clone(), keys_hop1.clone(), keys_hop2.clone()];
+        // Distinct CIDs per link — never reuse a Circuit ID across links.
+        let link1_cid: [u8; 8] = [0xA1; 8];
+        let link2_cid: [u8; 8] = [0xB2; 8];
+        let epoch: u16 = 7;
+        let sequence: u64 = 3;
+        let ip_packet = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+        // Link 1: client -> Guard (hop 0).
+        let mut cell =
+            build_client_forward_cell(&session_keys, link1_cid, epoch, sequence, ip_packet)
+                .expect("cell build must succeed");
+        let link1_payload = cell.payload;
+
+        // Link 2: Guard (hop 0) -> Mix1 (hop 1) — real intermediate-hop
+        // forwarding: peel, rewrite CID, re-MAC under the downstream key.
+        peel_forward_layer(&keys_hop0, 0, &mut cell).expect("hop 0 peel must succeed");
+        cell.routing.cid = link2_cid;
+        cell.transport.header_mac =
+            compute_header_mac(&keys_hop1.hdr, &cell.transport, &cell.routing);
+        let link2_payload = cell.payload;
+
+        assert_ne!(
+            link1_payload.to_vec(),
+            link2_payload.to_vec(),
+            "byte-identical payload across two consecutive links means no onion \
+             transformation occurred at all"
+        );
+
+        let differing = link1_payload
+            .iter()
+            .zip(link2_payload.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let differing_pct = 100.0 * differing as f64 / CELL_PAYLOAD_LEN as f64;
+        assert!(
+            differing_pct > 99.0,
+            "CLAUDE.md requirement violated: only {differing_pct:.2}% of payload byte \
+             positions differ between two consecutive links of one circuit (expected \
+             >99%) — onion routing is not genuinely implemented if this fails, \
+             regardless of what else passes"
+        );
+    }
 }
