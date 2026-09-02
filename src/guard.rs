@@ -129,6 +129,19 @@ pub struct GuardSetMember {
     /// "capability unknown" convention already used everywhere else.
     #[serde(default)]
     pub ml_kem_768: String,
+    /// Carried through from the source `RemoteNode`'s `ml_dsa65_pk`/
+    /// `ed25519_pk` fields, same pattern and same backward-compat
+    /// `#[serde(default)]` as `ml_kem_768` above. Without these, a pinned
+    /// guard's `HopInfo` (from `to_hop()`) always had empty identity keys,
+    /// so `bprime_bridge::guard_id_from_hop` could never resolve a
+    /// `GuardId` for hop 1 of any circuit that used the persisted guard
+    /// set (the common case for L2+) — B′ silently never opened a stream
+    /// for that Guard. Found via the real daemon/Guard/client B′ live-wire
+    /// test (not a synthetic direct call).
+    #[serde(default)]
+    pub ml_dsa65_pk: String,
+    #[serde(default)]
+    pub ed25519_pk: String,
     pub chosen_at: i64,
     pub last_seen: i64,
     pub role: GuardSetRole,
@@ -152,8 +165,8 @@ impl GuardSetMember {
             address: addr,
             public_key: self.public_key.clone(),
             node_type: self.node_type.clone(),
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
+            ed25519_pk: self.ed25519_pk.clone(),
+            ml_dsa65_pk: self.ml_dsa65_pk.clone(),
             x25519_pk: String::new(),
             ml_kem_768: self.ml_kem_768.clone(),
             fingerprint: self.fingerprint.clone(),
@@ -362,6 +375,8 @@ pub fn construct_set(
             family: n.family.clone(),
             network_attribution: n.network_attribution.clone(),
             ml_kem_768: n.ml_kem_768.clone(),
+            ml_dsa65_pk: n.ml_dsa65_pk.clone(),
+            ed25519_pk: n.ed25519_pk.clone(),
             chosen_at: now,
             last_seen: now,
             role: if i < GUARD_SET_PRIMARY_COUNT {
@@ -905,6 +920,8 @@ fn refill_warm_slot(
         family: picked.family.clone(),
         network_attribution: picked.network_attribution.clone(),
         ml_kem_768: picked.ml_kem_768.clone(),
+        ml_dsa65_pk: picked.ml_dsa65_pk.clone(),
+        ed25519_pk: picked.ed25519_pk.clone(),
         chosen_at: now,
         last_seen: now,
         role: GuardSetRole::Warm,
@@ -1390,6 +1407,8 @@ mod tests {
             family: Vec::new(),
             network_attribution: None,
             ml_kem_768: String::new(),
+            ml_dsa65_pk: String::new(),
+            ed25519_pk: String::new(),
             chosen_at: last_seen,
             last_seen,
             role,
@@ -1831,6 +1850,8 @@ mod tests {
             family: Vec::new(),
             network_attribution: None,
             ml_kem_768: String::new(),
+            ml_dsa65_pk: String::new(),
+            ed25519_pk: String::new(),
             chosen_at,
             last_seen: now,
             role,
@@ -1903,6 +1924,8 @@ mod tests {
             family: Vec::new(),
             network_attribution: None,
             ml_kem_768: String::new(),
+            ml_dsa65_pk: String::new(),
+            ed25519_pk: String::new(),
             chosen_at,
             last_seen: now,
             role: GuardSetRole::Primary,
@@ -2444,6 +2467,8 @@ mod tests {
             family: Vec::new(),
             network_attribution: None,
             ml_kem_768: String::new(),
+            ml_dsa65_pk: String::new(),
+            ed25519_pk: String::new(),
             chosen_at: now - 1000,
             last_seen: now - 1000,
             role,
@@ -2547,6 +2572,8 @@ mod tests {
             family: Vec::new(),
             network_attribution: None,
             ml_kem_768: String::new(),
+            ml_dsa65_pk: String::new(),
+            ed25519_pk: String::new(),
             chosen_at,
             last_seen: now,
             role,

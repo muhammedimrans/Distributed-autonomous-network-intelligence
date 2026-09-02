@@ -2647,7 +2647,10 @@ async fn start_vpn(
     // module doc for the full production-safety posture.
     #[cfg(feature = "payments_bprime")]
     {
-        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_only();
+        // DEV/TEST ONLY — see `BPrimeConfig::dev_test_from_env`'s own doc:
+        // stays disabled (byte-for-byte the prior `dev_test_only()`
+        // behavior) unless `ZERO_BPRIME_DEV_TEST` is explicitly set.
+        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_from_env();
         if bprime_config.enabled {
             // Paired with the circuit's real `v3_cid` (not just the bare
             // `GuardId` list) so `set_stream_cid` below can give every

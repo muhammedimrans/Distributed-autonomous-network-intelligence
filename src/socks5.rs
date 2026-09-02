@@ -52,6 +52,7 @@ const V3_SOCKS5_PORT_COUNT: u16 = 4000;
 
 /// Signals delivered to a SOCKS5 connection's local flow handler from the
 /// V3 backward-cell consumer (`daemon.rs`).
+#[derive(Debug)]
 enum V3Socks5Event {
     /// A real SYN-ACK arrived from the exit — carries its seq number so we
     /// can ack it correctly on the next segment we send.

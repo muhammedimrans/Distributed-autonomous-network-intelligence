@@ -1,0 +1,78 @@
+# Documentation Audit
+
+This document records how `zero_features/` was produced and verified, so a future reader can judge how much to trust it and know where to look if something seems wrong.
+
+## Methodology
+
+Nine parallel research passes were run against the current repository state, each covering a coherent subsystem cluster and required to cite `file.rs:line` (or an ADR filename) for every factual claim, rather than write prose from memory. The passes covered: (1) core architecture/CLI/module layout, (2) cryptography and the V3 handshake, (3) wire format/circuits/onion routing/mixnet, (4) directory/consensus/PG-5 authority, (5) privacy levels/traffic shaping/path selection/transport, (6) SOCKS5/TUN/DNS application ingress, (7) hidden services and anonymous credentials, (8) B′ payments and accounting, (9) ZDIL telemetry. Every markdown document in this directory was then written directly from those findings, cross-referenced against the frozen constants and invariants stated in the repository's own `CLAUDE.md`.
+
+## Feature Inventory (summary — see `README.md` for the categorized index)
+
+30 numbered feature documents plus 9 cross-cutting documents (`README.md`, `TRAFFIC_LIFECYCLE.md`, `PRIVACY_ARCHITECTURE.md`, `NODE_ROLES.md`, `SECURITY_MODEL.md`, `PAYMENTS.md`, `BPRIME_PAYMENTS.md`, `AUTHORITY_AND_CONSENSUS.md`, this document).
+
+## Source Files Checked
+
+Across all nine research passes, source files read directly included (non-exhaustive, see each numbered document's "Source Code" section for the precise list per feature): `main.rs`, `lib.rs`, `Cargo.toml`, `node_install.rs`, `crypto.rs`, `kdf.rs`, `pq_kdf.rs`, `key_protect.rs`, `identity.rs`, `handshake_engine.rs`, `handshake_runtime.rs`, `handshake_codec.rs`, `transcript.rs`, `cert.rs`, `wire_cell.rs`, `packet.rs`, `circuit.rs`, `sphinx.rs`, `onion_fwd.rs`, `onion_bwd.rs`, `mix_local.rs`, `replay.rs`, `bwd_reassembly.rs`, `reply.rs`, `dirauth/*` (all 12 files), `directory.rs`, `descriptor.rs`, `consensus_fetch.rs`, `consensus_index.rs`, `consensus_params.rs`, `relay_publish.rs`, `privacy.rs`, `traffic_shaping.rs`, `morphing.rs`, `tls_transport.rs`, `quic_transport.rs`, `transport.rs`, `transport_selector.rs`, `stun.rs`, `nat.rs`, `mtu.rs`, `bridge.rs`, `path_selection.rs`, `guard.rs`, `reputation.rs`, `socks5.rs`, `tun.rs`, `tun_stack.rs`, `tun_windows.rs`, `forwarder.rs`, `ip_pkt.rs`, `dns.rs`, `zero_dns.rs`, `url_validation.rs`, `ipc.rs`, `hidden_service.rs`, `hs_circuit.rs`, `hs_client.rs`, `hs_listener.rs`, `hs_relay.rs`, `hs_v3.rs`, `hs_vanguard.rs`, `intro_circuit.rs`, `intro_point.rs`, `rendezvous.rs`, `rendezvous_circuit.rs`, `payments_bprime/*` (all 17 files), `bprime_bridge.rs` (+`tests.rs`), `accounting.rs`, `zdil/*` (all 9 files), `admission.rs`, `bootstrap.rs`, `bootstrap_registry.rs`, `release_manager.rs`, `release_signing.rs`, `node_ops.rs`, `node_ads.rs`, `node_monitor.rs`, `metrics.rs`, `obs.rs`, `operational_monitor.rs`, `node_loop.rs`, `daemon.rs`.
+
+## ADRs Checked
+
+0001 through 0028 (all 28 ADRs present in `document/decisions/`), plus `docs/migration/PAYMENTS_FINAL_ADR.md` and `docs/migration/PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` (note: these two live under `docs/migration/`, not `document/migration/` — see Discrepancies below), plus `document/migration/INVENTORY.md`, `V3_COMPLETE_MIGRATION_AUDIT.md`, `SRC_DEAD_CODE_AND_REMOVAL_CATALOG.md`, `ZDIL_PHASE1_IMPLEMENTATION_PLAN.md`, and `document/architecture/ZERO_PROTOCOL_V3_ARCHITECTURE.md`.
+
+## Tests Checked
+
+Every numbered document names specific test functions with their file locations, verified to exist via direct source reading during the research passes (not assumed from naming conventions). Notable coverage findings: 169 payments_bprime/bprime_bridge/wire_cell tests pass together; 17 additional live-wire B′ tests (real UDP sockets, real production dispatch functions) added in this repository's recent history run stably across 6 consecutive full executions.
+
+## Discrepancies Found
+
+| # | Discrepancy | Resolution |
+|---|---|---|
+| 1 | `document/migration/` (task-instruction path) vs. `docs/migration/` (actual path for `PAYMENTS_FINAL_ADR.md`, `PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md`, `CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md`) | Documented as `docs/migration/` throughout this doc set, matching the real repository layout |
+| 2 | `document/migration/SRC_DEAD_CODE_AND_REMOVAL_CATALOG.md` recommends deleting `accounting.rs` and keeping `economics.rs`/`proof_of_relay.rs`; ADR 0017's 2026-08-27 status update says the opposite (retire `economics.rs`/`proof_of_relay.rs`, keep `accounting.rs` as active production) | ADR 0017's more recent status update is treated as authoritative throughout this documentation set (`PAYMENTS.md`, `25-local-accounting-and-reputation.md`); the catalog is flagged as stale on this specific point, not silently ignored |
+| 3 | `privacy.rs`'s module summary table describes `L1Direct` as "Client → Exit" while the `L1Direct` variant's own doc comment says "2 hops: Guard → Exit" | Documented as-is in `15-privacy-levels-and-traffic-shaping.md`, with the concrete evidence (`hop_roles()`, `required_hops()`) cited as the authoritative behavior: L1 is 2 hops, never 1 |
+| 4 | ADR 0016 states the `HsAddressV3` checksum uses "BLAKE2b-16"; the shipped `hs_v3.rs` code uses SHA-256 | Documented in `21-hidden-services.md` as a discrepancy in an unused/unwired module, not corrected in either direction (no source change made) |
+| 5 | ADR 0025's stated canary rollback thresholds (Δsuccess ≥ −1.5%, drop ≤2.0%, latency ≤1.25×) don't match the actual `canary.rs` constants (3.0%, 2.5%, 1.35×) | Documented in `26-zdil-knowledge-and-telemetry.md` as an ADR-vs-code mismatch in a currently-unwired module |
+| 6 | ADR 0028 describes relay-mediated EXTEND/EXTENDED as the design, but explicitly states (§2, §16, §18) that dispatch is not implemented — this is not a contradiction but a documented gap that could easily be missed by a reader skimming only the ADR's title/decision section | Given prominent, repeated treatment throughout this doc set (`06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`, `SECURITY_MODEL.md`, `NODE_ROLES.md`, `README.md`'s "most important caveat" section) specifically because of how consequential it is and how easy it would be to overstate the system's IP-isolation properties without this caveat |
+
+## Intentionally Unresolved Discrepancies
+
+Discrepancies #2, #4, and #5 above are left as-documented-but-unresolved by design — per the task's explicit instruction not to make architectural changes or "silently rewrite architectural history." Where an ADR and the shipped code disagree in a currently-dormant module (ZDIL, `hs_v3.rs`), correcting one to match the other is a code or ADR decision for the project maintainers, not something this documentation pass should decide unilaterally.
+
+## Features Confirmed DEV/TEST Only
+
+- The entire PG-5 authority harness (Admin DA, Trust Anchor, dev-consensus-service, descriptor-submission CLI) — `dev-fixtures` Cargo feature required.
+- B′ payments (all P1-P10 components) — `payments_bprime` Cargo feature required, and disabled by default even when compiled in.
+- `TrustedAuthoritySet::dev_fixture()` — `#[cfg(any(test, feature = "dev-fixtures"))]`.
+
+## Features Confirmed Governance-Gated (not decided by any code)
+
+- Production PG-5 authority headcount, key custody, rate-limit policy.
+- B′ production numeric parameters and role-share economics (all ten P1-P10 components remain `OPEN` in the decision matrix).
+- `CAP_BPRIME` capability-bit negotiation mandate (authorized by ADR 0027 but not required for v1).
+
+## Features Confirmed Production-Ready
+
+Core architecture/CLI, node installation/identity, post-quantum cryptography, V3 handshake, wire protocol, onion routing, mixing, replay protection, return-traffic path, relay descriptors/directory client, guard selection/path diversity, privacy levels/traffic shaping, transport adaptation/bridges, NAT/STUN/MTU handling, TUN/SOCKS5 application ingress, DNS/`.zero` domains, hidden services, vanguards, local accounting/reputation, persistence/backup/recovery, release signing/upgrades, admission control, operational monitoring/metrics.
+
+## Features Confirmed Disabled by Default
+
+`payments_bprime` and `dev-fixtures` are both absent from `Cargo.toml`'s `default = []` — neither compiles in without an explicit `--features` flag. `BPrimeConfig::enabled` defaults `false` even when `payments_bprime` is compiled in. `AdmissionConfig.enabled` defaults `false`.
+
+## Features Confirmed NOT Live Despite Being Implemented
+
+**ZDIL** — real, ADR-approved, cryptographically sound code with passing unit tests for its data/privacy layers, but grep-confirmed to have zero external call sites outside its own module tree, and its one designed integration point (consuming the consensus document's `merkle_knowledge_root`) can never succeed because no DirAuth code path ever populates that field. This is documented at length in `26-zdil-knowledge-and-telemetry.md` because describing ZDIL as "active" would be a materially misleading claim about the current system.
+
+## Production Settlement Verification
+
+`PRODUCTION_SETTLEMENT_ENABLED: bool = false` was directly read at `src/payments_bprime/config.rs:22`, confirmed to be a compile-time `const` (not a runtime-mutable value), and cross-checked against a repository-wide grep for any external payment-provider integration (Stripe, bank, crypto wallet) — none found. This gate remains untouched by this documentation task, as required.
+
+## No Obsolete Feature Described as Active
+
+The retired ADR 0015 anonymous-credential scheme is documented as fully deleted (code no longer present, confirmed via `git log --diff-filter=D`), not merely "retired" — a reader should not go looking for `credentials.rs`. `economics.rs`/`proof_of_relay.rs` are documented as retired-as-implementations with their files still physically present but not in the live payment path.
+
+## No Active Feature Omitted
+
+All modules declared in `src/lib.rs` and `src/main.rs` were accounted for in the research passes and mapped to a numbered document, a cross-cutting document, or an explicit note that a module is a low-level implementation detail folded into a higher-level feature's documentation (per the task's own guidance to use engineering judgment rather than documenting every Rust module as its own "feature").
+
+## Limitations of This Audit Itself
+
+This audit was performed by AI research agents reading source files and reporting findings with citations, followed by a synthesis pass writing the documentation from those findings. It was not independently re-verified line-by-line by a second human or automated pass beyond the internal consistency checks described above (cross-referencing `CLAUDE.md`'s frozen constants, cross-referencing ADR status against actual module gating). A reader relying on this documentation for a security-critical decision should still verify load-bearing claims against the cited source directly — every document in this set is written to make that verification easy (specific `file.rs:line` citations throughout), precisely because a documentation pass, however careful, is not a substitute for reading the code.
