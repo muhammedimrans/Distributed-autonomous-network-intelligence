@@ -15,6 +15,7 @@ Zero Protocol V3 is a post-quantum, multi-hop anonymity network: clients build c
 | [`TRAFFIC_LIFECYCLE.md`](./TRAFFIC_LIFECYCLE.md) | Application traffic from ingress to teardown, stage by stage, with a full ASCII sequence diagram |
 | [`PRIVACY_ARCHITECTURE.md`](./PRIVACY_ARCHITECTURE.md) | How every privacy mechanism combines; what each hop/authority actually knows; what's NOT guaranteed |
 | [`NODE_ROLES.md`](./NODE_ROLES.md) | Every implemented role (Client, Guard, Mix, Exit, Admin DA, Trust Anchor) — responsibilities, trust level, state, startup/shutdown |
+| [`NODE_INSTALLATION_OPERATIONS_GUIDE.md`](./NODE_INSTALLATION_OPERATIONS_GUIDE.md) | Operator runbook: installing and running Guard/Mix/Exit relays and (dev/test only) Admin DA/Trust Anchor authorities, on Linux and Windows, from a compiled binary |
 | [`SECURITY_MODEL.md`](./SECURITY_MODEL.md) | Trust boundaries, tested attacker scenarios, implemented vs. partial vs. governance-gated protections |
 | [`PAYMENTS.md`](./PAYMENTS.md) | The full payments landscape — B′, local accounting, and what's retired — with the production-settlement gate stated plainly |
 | [`BPRIME_PAYMENTS.md`](./BPRIME_PAYMENTS.md) | Complete B′ (PAY-001 Rev 2) reference, P1-P10 |
