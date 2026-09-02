@@ -76,4 +76,22 @@ impl BPrimeConfig {
             ..Self::default()
         }
     }
+
+    /// DEV/TEST ONLY — identical values to [`Self::dev_test_only`], with
+    /// `enabled` flipped on if (and only if) the `ZERO_BPRIME_DEV_TEST`
+    /// environment variable is set to any non-empty value. This is the
+    /// live-daemon equivalent of `dev_test_enabled()` (which is
+    /// `#[cfg(test)]`-only and therefore unreachable from a real running
+    /// `zero` process): it lets a real daemon/relay process exercise the
+    /// already-implemented B′ CLOSE/ACK bridge for manual/local dev
+    /// testing, without changing the default (env var unset) behavior of
+    /// any build. Does not touch [`PRODUCTION_SETTLEMENT_ENABLED`] (a
+    /// separate compile-time `false`, not readable from the environment at
+    /// all) and never runs unless `--features payments_bprime` is also
+    /// compiled in — every call site is already behind that `#[cfg]`.
+    pub fn dev_test_from_env() -> Self {
+        let mut cfg = Self::dev_test_only();
+        cfg.enabled = std::env::var_os("ZERO_BPRIME_DEV_TEST").is_some();
+        cfg
+    }
 }

@@ -2647,13 +2647,28 @@ async fn start_vpn(
     // module doc for the full production-safety posture.
     #[cfg(feature = "payments_bprime")]
     {
-        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_only();
+        // DEV/TEST ONLY — see `BPrimeConfig::dev_test_from_env`'s own doc:
+        // stays disabled (byte-for-byte the prior `dev_test_only()`
+        // behavior) unless `ZERO_BPRIME_DEV_TEST` is explicitly set.
+        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_from_env();
         if bprime_config.enabled {
             // Paired with the circuit's real `v3_cid` (not just the bare
             // `GuardId` list) so `set_stream_cid` below can give every
             // ADR-0027 CLOSE stream a real cid before any wire traffic
             // — `establish`/`establish_in` run before that pairing would
             // otherwise be available.
+            // DEV_TEST_ONLY safe diagnostic — hop role, state transition
+            // only (no keys/addresses logged).
+            for c in &circuit_cores {
+                if let Some(hop) = c.path.hops.first() {
+                    eprintln!(
+                        "[bprime][client] hop0 diag ml_dsa65_pk_len={} ed25519_pk_len={} v3_ready={}",
+                        hop.ml_dsa65_pk.len(),
+                        hop.ed25519_pk.len(),
+                        c.is_v3_ready()
+                    );
+                }
+            }
             let guard_cids: Vec<(crate::payments_bprime::guard_binding::GuardId, [u8; 8])> =
                 circuit_cores
                     .iter()
@@ -2686,6 +2701,13 @@ async fn start_vpn(
                     b.set_stream_cid(guard_id, *cid);
                 }
             }
+            // DEV_TEST_ONLY safe diagnostic — hop role, state transition,
+            // success/failure only.
+            eprintln!(
+                "[bprime][client] session establish guards={} established={}",
+                guards.len(),
+                bridge.is_some()
+            );
             *state.lock().await.bprime.lock().await = bridge;
         }
     }
@@ -2933,6 +2955,13 @@ async fn start_vpn(
                                                 let mut g = bprime.lock().await;
                                                 if let Some(bridge) = g.as_mut() {
                                                     if let Some(close_cells) = bridge.observe_forward_cell(&guard_id) {
+                                                        // DEV_TEST_ONLY safe diagnostic — hop
+                                                        // role, control type, state
+                                                        // transition only.
+                                                        eprintln!(
+                                                            "[bprime][client] P2 threshold fired, CLOSE built, cells={}",
+                                                            close_cells.len()
+                                                        );
                                                         drop(g);
                                                         for raw in close_cells {
                                                             if let Ok(mut c) = crate::wire_cell::WireCell::parse(&raw) {
@@ -3472,6 +3501,8 @@ async fn start_vpn(
                             let ack_info: Option<(
                                 crate::payments_bprime::guard_binding::GuardId,
                                 [u8; 16],
+                                u64,
+                                crate::wire_cell::BPrimeAckStatus,
                             )> = {
                                 let c = core.read().await;
                                 let matching_circ = c.circuits.iter().find(|circ| {
@@ -3490,7 +3521,7 @@ async fn start_vpn(
                                     if !circ.check_v3_bwd_replay(cell.routing.sequence) {
                                         return None;
                                     }
-                                    let (nonce, _epoch_id, _status) =
+                                    let (nonce, epoch_id, status) =
                                         crate::wire_cell::decode_bprime_increment_ack_payload(
                                             &cell.payload,
                                         )
@@ -3498,14 +3529,22 @@ async fn start_vpn(
                                     let guard_hop = circ.path.hops.first()?;
                                     let guard_id =
                                         crate::bprime_bridge::guard_id_from_hop(guard_hop)?;
-                                    Some((guard_id, nonce))
+                                    Some((guard_id, nonce, epoch_id, status))
                                 })
                             };
-                            if let Some((guard_id, nonce)) = ack_info {
+                            if let Some((guard_id, nonce, epoch_id, status)) = ack_info {
                                 let bprime = state.lock().await.bprime.clone();
                                 let mut g = bprime.lock().await;
                                 if let Some(bridge) = g.as_mut() {
-                                    bridge.on_ack_received(&guard_id, nonce);
+                                    let matched = bridge.on_ack_received(&guard_id, nonce);
+                                    // DEV_TEST_ONLY safe diagnostic — hop
+                                    // role, control type, epoch,
+                                    // accept/reject, success/failure only
+                                    // (no client IP, destination, session
+                                    // key, credential contents, or payload).
+                                    eprintln!(
+                                        "[bprime][client] ACK received epoch={epoch_id} status={status:?} matched_pending={matched}"
+                                    );
                                 }
                             } else {
                                 crate::obs::event_discard(crate::obs::DiscardReason::Auth);
