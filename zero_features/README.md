@@ -20,6 +20,7 @@ Zero Protocol V3 is a post-quantum, multi-hop anonymity network: clients build c
 | [`BPRIME_PAYMENTS.md`](./BPRIME_PAYMENTS.md) | Complete B′ (PAY-001 Rev 2) reference, P1-P10 |
 | [`AUTHORITY_AND_CONSENSUS.md`](./AUTHORITY_AND_CONSENSUS.md) | The PG-5 dev/test directory-authority system, in full, with governance-gap disclosure |
 | [`DOCUMENTATION_AUDIT.md`](./DOCUMENTATION_AUDIT.md) | This documentation's own audit trail — what was checked, what discrepancies were found and how they were resolved |
+| [`FINAL_V3_AUDIT_AND_CLOSURE.md`](./FINAL_V3_AUDIT_AND_CLOSURE.md) | The final repository-wide security/privacy closure audit — test matrix, component status, and the closure verdict |
 
 ## Feature Documents by Category
 

@@ -6105,7 +6105,10 @@ mod nat_punch_scope_tests {
     #[test]
     fn empty_path_yields_no_punch_targets_without_panic() {
         let path = crate::directory::CircuitPath { hops: vec![] };
-        assert_eq!(nat_punch_targets_v3(&path), Vec::<std::net::SocketAddr>::new());
+        assert_eq!(
+            nat_punch_targets_v3(&path),
+            Vec::<std::net::SocketAddr>::new()
+        );
     }
 
     // Items 4-7: real UDP sockets standing in for Guard/Mix1/Mix2/Exit —

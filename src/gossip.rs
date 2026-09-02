@@ -242,11 +242,6 @@ pub async fn handle_gossip(
 ) -> usize {
     // 1. Enforce max message size
     if data.len() > GOSSIP_MAX_MSG_BYTES {
-        eprintln!(
-            "[gossip] Oversized packet from {} ({} bytes) — dropped",
-            from,
-            data.len()
-        );
         return 0;
     }
 
@@ -254,7 +249,6 @@ pub async fn handle_gossip(
     let incoming = match decode_gossip(data) {
         Some(p) => p,
         None => {
-            eprintln!("[gossip] Bad packet from {}", from);
             return 0;
         }
     };
@@ -279,7 +273,6 @@ pub async fn handle_gossip(
         let mut lim = limiter.lock().await;
         lim.expire();
         if !lim.check_and_record(&source_ip, incoming.len()) {
-            eprintln!("[gossip] Rate limited source {} — dropped", source_ip);
             return 0;
         }
     }
@@ -300,7 +293,6 @@ pub async fn handle_gossip(
     let n2 = store.merge(incoming);
     let new_total = n1 + n2;
     if new_total > 0 {
-        println!("[gossip] +{} new peers from {}", new_total, from);
         store.save();
     }
     new_total
@@ -426,4 +418,51 @@ fn byte_to_type(b: u8) -> String {
         _ => "relay",
     }
     .to_string()
+}
+
+// Final-audit invariant: `handle_gossip` (invoked once per received
+// MSG_GOSSIP packet — node_loop.rs's per-datagram dispatch loop) must never
+// log the sender's address — it previously logged `from`/`source_ip` on
+// oversized packets, malformed packets, rate-limited sources, and new-peer
+// merges, a client/peer-IP hot-path leak on CLAUDE.md's forbidden list. Same
+// source-scanning technique as
+// `bprime_bridge::tests::test_bprime_24_close_dispatch_never_logs`.
+#[cfg(test)]
+mod hot_path_no_client_metadata_logging_tests {
+    #[test]
+    fn handle_gossip_never_logs() {
+        let src = include_str!("gossip.rs");
+        let start = src
+            .find("pub async fn handle_gossip")
+            .expect("handle_gossip must exist in gossip.rs");
+        let body = extract_balanced_fn_body(&src[start..]);
+        for forbidden in ["eprintln!", "println!", "log::", "tracing::"] {
+            assert!(
+                !body.contains(forbidden),
+                "the gossip packet-handling hot path must never log — found `{forbidden}` in its body"
+            );
+        }
+    }
+
+    /// Extracts a `{`-delimited function body via real brace counting,
+    /// starting from a slice that begins at the function's `fn`/`async fn`
+    /// keyword.
+    fn extract_balanced_fn_body(from_fn_keyword: &str) -> &str {
+        let brace_start = from_fn_keyword
+            .find('{')
+            .expect("function must have a body");
+        let bytes = from_fn_keyword.as_bytes();
+        let mut depth = 0i32;
+        for (i, &b) in bytes.iter().enumerate().skip(brace_start) {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return &from_fn_keyword[..=i];
+                }
+            }
+        }
+        panic!("unbalanced braces starting at fn keyword");
+    }
 }

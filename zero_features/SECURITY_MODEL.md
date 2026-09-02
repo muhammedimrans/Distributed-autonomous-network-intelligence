@@ -61,6 +61,7 @@ Post-quantum hybrid handshake, dual-signature identity/descriptors/consensus, on
 
 - **ADR 0009 bandwidth measurement** — schema implemented; `aggregate()` doesn't require a probe actually occurred.
 - **ADR 0026 ZDIL threat-model defenses** — statistical/cryptographic defenses implemented and tested; network-level admission-gating and multi-observer cross-verification named in the ADR have no corresponding code (`26`).
+- **Hidden-service vanguard selection** — implemented and wired (`22-vanguards.md`), but fails open (falls back to an ordinary Mix hop, not a hard error) when the L2/L3 candidate pool is too small, rather than fail-closed. Found during the 2026-09 final closure audit; not fixed in this pass (narrow, optional-feature scope — see `PRIVACY_ARCHITECTURE.md`).
 
 ## Governance Requirements (not decided by code)
 

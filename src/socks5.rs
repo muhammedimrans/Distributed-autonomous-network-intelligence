@@ -217,13 +217,13 @@ pub async fn start_socks5_proxy(
             _ = cancel.cancelled() => break,
             result = listener.accept() => {
                 match result {
-                    Ok((stream, from)) => {
+                    Ok((stream, _from)) => {
                         let exit = exit_addr;
                         let dht2 = dht.clone();
                         let v3_2 = v3.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_socks5(stream, exit, dht2, v3_2).await {
-                                eprintln!("[socks5] {} failed: {}", from, e);
+                                eprintln!("[socks5] connection failed: {}", e);
                             }
                         });
                     }

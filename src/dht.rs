@@ -458,12 +458,6 @@ impl DhtNode {
             RPC_PONG => {
                 if let Some((desc, _)) = NodeDescriptor::deserialize(payload) {
                     if desc.verify() {
-                        eprintln!(
-                            "[dht] {} → {} ({})",
-                            from,
-                            desc.node_id.hex4(),
-                            desc.role.name()
-                        );
                         let d2 = desc.clone();
                         self.routing.write().await.insert(desc);
                         self.resolve(msg_id, DhtReply::Pong(d2)).await;
@@ -508,12 +502,6 @@ impl DhtNode {
             RPC_STORE => {
                 if let Some((desc, _)) = NodeDescriptor::deserialize(payload) {
                     if desc.verify() {
-                        eprintln!(
-                            "[dht] STORE from {} — {} ({}) added",
-                            from,
-                            desc.node_id.hex4(),
-                            desc.role.name()
-                        );
                         self.routing.write().await.insert(desc);
                     }
                 }
@@ -945,6 +933,49 @@ fn rand_id() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Final-audit invariant: `handle_packet` (the per-datagram DHT RPC
+    // dispatcher, invoked once per received UDP packet) must never log the
+    // sender's address — it previously logged `from` on every PONG and
+    // STORE, a client/peer-IP hot-path leak on CLAUDE.md's forbidden list.
+    // Same source-scanning technique as
+    // `bprime_bridge::tests::test_bprime_24_close_dispatch_never_logs`.
+    #[test]
+    fn handle_packet_never_logs() {
+        let src = include_str!("dht.rs");
+        let start = src
+            .find("pub async fn handle_packet")
+            .expect("handle_packet must exist in dht.rs");
+        let body = extract_balanced_fn_body(&src[start..]);
+        for forbidden in ["eprintln!", "println!", "log::", "tracing::"] {
+            assert!(
+                !body.contains(forbidden),
+                "the DHT packet-handling hot path must never log — found `{forbidden}` in its body"
+            );
+        }
+    }
+
+    /// Extracts a `{`-delimited function body via real brace counting,
+    /// starting from a slice that begins at the function's `fn`/`async fn`
+    /// keyword.
+    fn extract_balanced_fn_body(from_fn_keyword: &str) -> &str {
+        let brace_start = from_fn_keyword
+            .find('{')
+            .expect("function must have a body");
+        let bytes = from_fn_keyword.as_bytes();
+        let mut depth = 0i32;
+        for (i, &b) in bytes.iter().enumerate().skip(brace_start) {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return &from_fn_keyword[..=i];
+                }
+            }
+        }
+        panic!("unbalanced braces starting at fn keyword");
+    }
 
     #[test]
     fn replication_metrics_initial_state() {

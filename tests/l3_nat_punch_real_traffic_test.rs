@@ -523,7 +523,8 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     let mut response_contains_marker = false;
     if circuit_built && vpn_connected {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-l3-natpunch-test-target\r\nConnection: close\r\n\r\n";
+        let request =
+            b"GET / HTTP/1.1\r\nHost: zero-v3-l3-natpunch-test-target\r\nConnection: close\r\n\r\n";
         match socks5_connect_and_roundtrip([198, 18, 0, 7], target_port, request).await {
             Ok(resp_bytes) => {
                 let resp = String::from_utf8_lossy(&resp_bytes);

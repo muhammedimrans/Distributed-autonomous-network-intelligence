@@ -1638,12 +1638,6 @@ pub async fn run_node_typed_with_monitor(
                     morph_enabled && morphed_peers.contains(&upstream),
                 )
                 .await;
-                println!(
-                    "[{}] ✉  FWD reply {} bytes → circuit {}",
-                    bind,
-                    ip_pkt.len(),
-                    cid
-                );
             }
         }
 
@@ -1705,10 +1699,6 @@ pub async fn run_node_typed_with_monitor(
                 let sh = crate::morphing::build_server_hello(sid.as_deref());
                 let _ = socket.send_to(&sh, from).await;
                 morphed_peers.insert(from);
-                eprintln!(
-                    "[{}] [morph] ClientHello from {} → ServerHello sent",
-                    bind, from
-                );
                 continue; // no real payload in a ClientHello
             } else {
                 // TLS AppData — try morphing record_unwrap first (0x0301 + 4-byte
@@ -1718,10 +1708,6 @@ pub async fn run_node_typed_with_monitor(
                 let is_tls_13 = len >= 3 && buf[1] == 0x03 && buf[2] == 0x03;
                 let inner_opt = crate::morphing::record_unwrap(&buf[..len]).or_else(|| {
                     if is_tls_13 {
-                        eprintln!(
-                            "[{}] [morph] record_unwrap failed, trying tls_unwrap (0x0303) from {}",
-                            bind, from
-                        );
                         crate::transport::tls_unwrap(&buf[..len])
                     } else {
                         None
@@ -2822,12 +2808,6 @@ pub async fn run_node_typed_with_monitor(
                 "server-confirm",
                 &transcript,
             );
-            eprintln!("[HANDSHAKE-PROBE][server][pq] response_bytes = {} (type:1 pk:32 ct:1088 confirm:32)", 1+32+1088+32);
-            eprintln!(
-                "[HANDSHAKE-PROBE][server][pq] confirm occupies bytes [{}..{}] of response",
-                1 + 32 + 1088,
-                1 + 32 + 1088 + 32
-            );
             let mut resp = vec![packet::MSG_HANDSHAKE_PQ];
             resp.extend_from_slice(node_pk.as_ref());
             resp.extend_from_slice(&pq_ct);
@@ -2924,7 +2904,8 @@ pub async fn run_node_typed_with_monitor(
                         continue;
                     }
                     insert_pending(&mut pending, &mut pending_order, from, session);
-                    eprintln!("[{}] 0x31 → 0x30 fallback ({}) for {}", bind, $reason, from);
+                    // $reason intentionally not logged — no client-IP/peer logging in this hot path.
+                    let _reason: &str = $reason;
                     continue;
                 }};
             }
@@ -2937,17 +2918,9 @@ pub async fn run_node_typed_with_monitor(
                     // reason to silently downgrade to an unauthenticated
                     // (0x30-shaped) session. Discard, no response — matches
                     // the expected_node_id-mismatch pattern immediately below.
-                    eprintln!(
-                        "[{}] 0x31 no certificate loaded — discard (no fallback) from {}",
-                        bind, from
-                    );
                     continue;
                 }
                 Some(nid) if *nid != expected_id => {
-                    eprintln!(
-                        "[{}] 0x31 wrong expected_node_id from {} — discard",
-                        bind, from
-                    );
                     continue;
                 }
                 _ => {}
@@ -2969,10 +2942,6 @@ pub async fn run_node_typed_with_monitor(
                 // SEC-DOWNGRADE-01: same rationale as the missing-certificate
                 // branch above — an expired certificate is a hard failure for
                 // an authenticated attempt, never a silent downgrade.
-                eprintln!(
-                    "[{}] 0x31 certificate expired — discard (no fallback) from {}",
-                    bind, from
-                );
                 continue;
             }
 
@@ -3580,6 +3549,152 @@ pub async fn run_node_typed_with_monitor(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Final-audit hot-path logging invariant. Earlier work found and fixed 7
+// call sites inside the 'packet: loop (the per-datagram dispatch loop every
+// relay runs) that logged the sender's socket address, a circuit ID, or a
+// per-circuit byte count — all on CLAUDE.md's forbidden-telemetry list,
+// despite the payload/protocol content itself never being logged. This test
+// asserts the invariant holds going forward: no eprintln!/println! call
+// inside the packet loop may pass the identifier `from`, `cid`, or an
+// `ip_pkt.len()` call as one of its *value* arguments (as opposed to using
+// those words in the human-readable format-string text itself, which is
+// fine — e.g. "(known cid)" is not a leak).
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod hot_path_no_client_metadata_logging_tests {
+    /// Extracts the `{`-delimited block starting at the first occurrence of
+    /// `marker`, via real brace counting — same technique as
+    /// `bprime_bridge::tests::extract_balanced_fn_body`.
+    fn extract_balanced_block<'a>(src: &'a str, marker: &str) -> &'a str {
+        let start = src.find(marker).expect("marker must exist in source");
+        let from_marker = &src[start..];
+        let brace_start = from_marker.find('{').expect("block must have a body");
+        let bytes = from_marker.as_bytes();
+        let mut depth = 0i32;
+        for (i, &b) in bytes.iter().enumerate().skip(brace_start) {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return &from_marker[..=i];
+                }
+            }
+        }
+        panic!("unbalanced braces starting at marker");
+    }
+
+    /// Returns the full argument-list source text of every `eprintln!`/
+    /// `println!` call found in `block`.
+    fn extract_log_call_args(block: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        for macro_name in ["eprintln!", "println!"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = block[search_from..].find(macro_name) {
+                let pos = search_from + rel;
+                let after = &block[pos + macro_name.len()..];
+                let paren_start = after.find('(').expect("macro call must have parens");
+                let bytes = after.as_bytes();
+                let mut depth = 0i32;
+                let mut end = None;
+                for (i, &b) in bytes.iter().enumerate().skip(paren_start) {
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i);
+                            break;
+                        }
+                    }
+                }
+                let end = end.expect("macro call must have balanced parens");
+                out.push(&after[paren_start + 1..end]);
+                search_from = pos + macro_name.len() + end + 1;
+            }
+        }
+        out
+    }
+
+    /// Splits a macro's argument list into (format-string literal, rest of
+    /// the value arguments), tracking `"`-string state (with `\"` escapes)
+    /// so a comma inside the format string itself is never mistaken for the
+    /// argument separator.
+    fn split_format_string_and_value_args(args: &str) -> (&str, &str) {
+        let bytes = args.as_bytes();
+        let mut in_string = false;
+        let mut escaped = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == b',' {
+                return (&args[..i], &args[i + 1..]);
+            }
+        }
+        (args, "")
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    /// True if `needle` appears in `haystack` as a standalone identifier
+    /// (not as part of a longer identifier), or — for the `ip_pkt.len(`
+    /// call-shaped needle — as a plain substring.
+    fn contains_identifier(haystack: &str, needle: &str) -> bool {
+        if needle.ends_with('(') {
+            return haystack.contains(needle);
+        }
+        let bytes = haystack.as_bytes();
+        let mut i = 0usize;
+        while let Some(off) = haystack[i..].find(needle) {
+            let start = i + off;
+            let end = start + needle.len();
+            let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+            let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            i = start + 1;
+        }
+        false
+    }
+
+    #[test]
+    fn packet_dispatch_loop_never_logs_peer_address_circuit_id_or_byte_counts() {
+        let src = include_str!("node_loop.rs");
+        let block = extract_balanced_block(src, "'packet: loop {");
+        let calls = extract_log_call_args(block);
+        assert!(
+            calls.len() > 10,
+            "sanity check: expected the packet loop to still contain a \
+             double-digit number of legitimate (non-forbidden) log calls; \
+             got {} — the extraction logic may be broken",
+            calls.len()
+        );
+        for args in calls {
+            let (_format_string, value_args) = split_format_string_and_value_args(args);
+            for forbidden in ["from", "cid", "ip_pkt.len("] {
+                assert!(
+                    !contains_identifier(value_args, forbidden),
+                    "packet-handling hot path must never log `{forbidden}` as \
+                     a value argument — found in a log call's value \
+                     arguments: `{value_args}` (full call args: `{args}`)"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::proxy_bind_addr;
@@ -3658,6 +3773,7 @@ mod bprime_wire_tests {
     use super::{bprime_handle_increment_close, BPrimeCloseReassembly};
     use crate::bprime_bridge::{ClientBridge, GuardBridge};
     use crate::circuit::V3RelaySession;
+    use crate::handshake_codec::CELL_PAYLOAD_LEN;
     use crate::node_install::{
         generate_identity, load_node_identity_for_bprime_from, LoadedNodeIdentity, NodeConfig,
         NodeRole,
@@ -3668,11 +3784,10 @@ mod bprime_wire_tests {
     use crate::payments_bprime::identity::DualKeyPair;
     use crate::payments_bprime::version::ProtocolVersion;
     use crate::replay::{BoundedSequenceReplaySet, SlidingReplayWindow};
-    use crate::handshake_codec::CELL_PAYLOAD_LEN;
     use crate::wire_cell::{
         compute_header_mac, decode_bprime_increment_ack_payload,
-        encode_bprime_increment_close_cells, BPrimeAckStatus, BPrimeIncrementCloseFields,
-        WireCell, CELL_TOTAL_LEN,
+        encode_bprime_increment_close_cells, BPrimeAckStatus, BPrimeIncrementCloseFields, WireCell,
+        CELL_TOTAL_LEN,
     };
     use std::collections::HashMap;
     use std::net::SocketAddr;
@@ -3779,9 +3894,14 @@ mod bprime_wire_tests {
             let guard_dir = temp_dir(&format!("{label}_guard"));
             let treasury_dir = temp_dir(&format!("{label}_treasury"));
             let intent_dir = temp_dir(&format!("{label}_intent"));
-            let bridge =
-                GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, small_config(k), guard_id.clone())
-                    .expect("GuardBridge::boot_in must succeed against a fresh temp dir");
+            let bridge = GuardBridge::boot_in(
+                &guard_dir,
+                &treasury_dir,
+                &intent_dir,
+                small_config(k),
+                guard_id.clone(),
+            )
+            .expect("GuardBridge::boot_in must succeed against a fresh temp dir");
             let hdr_key = [0x42u8; 32];
             let cid = [0xAAu8; 8];
             let client_addr = client_socket.local_addr().unwrap();
@@ -3817,7 +3937,10 @@ mod bprime_wire_tests {
             self.fwd_seq += 1;
             c.transport.header_mac = compute_header_mac(&self.hdr_key, &c.transport, &c.routing);
             let bytes = c.serialize();
-            self.client_socket.send_to(&bytes, self.guard_addr()).await.unwrap();
+            self.client_socket
+                .send_to(&bytes, self.guard_addr())
+                .await
+                .unwrap();
 
             let mut buf = [0u8; CELL_TOTAL_LEN];
             let (n, _from) = self.guard_socket.recv_from(&mut buf).await.unwrap();
@@ -3840,7 +3963,10 @@ mod bprime_wire_tests {
         /// (same `cid`/`sequence`/`header_mac`/payload) — a transport-level
         /// duplicate, not a fresh client retry — and drives dispatch once.
         async fn resend_verbatim_and_dispatch(&mut self, bytes: &[u8; CELL_TOTAL_LEN]) {
-            self.client_socket.send_to(bytes, self.guard_addr()).await.unwrap();
+            self.client_socket
+                .send_to(bytes, self.guard_addr())
+                .await
+                .unwrap();
             let mut buf = [0u8; CELL_TOTAL_LEN];
             let (n, _from) = self.guard_socket.recv_from(&mut buf).await.unwrap();
             assert_eq!(n, CELL_TOTAL_LEN);
@@ -3897,8 +4023,7 @@ mod bprime_wire_tests {
 
     fn client_bridge(dir_label: &str, guard: &GuardId, k: u32) -> ClientBridge {
         let dir = temp_dir(dir_label);
-        let credential =
-            ClientCredentialId(DualKeyPair::generate_dev_test_only().public);
+        let credential = ClientCredentialId(DualKeyPair::generate_dev_test_only().public);
         ClientBridge::establish_in(
             dir,
             &small_config(k),
@@ -3917,7 +4042,9 @@ mod bprime_wire_tests {
         guard: &GuardId,
     ) -> Vec<[u8; CELL_TOTAL_LEN]> {
         assert!(bridge.observe_forward_cell(guard).is_none());
-        bridge.observe_forward_cell(guard).expect("2nd cell must close")
+        bridge
+            .observe_forward_cell(guard)
+            .expect("2nd cell must close")
     }
 
     // =================================================================
@@ -3983,7 +4110,10 @@ mod bprime_wire_tests {
             c.transport.header_mac = compute_header_mac(&h.hdr_key, &c.transport, &c.routing);
             c.transport.header_mac[0] ^= 0xFF; // corrupt after computing correctly
             let bytes = c.serialize();
-            h.client_socket.send_to(&bytes, h.guard_addr()).await.unwrap();
+            h.client_socket
+                .send_to(&bytes, h.guard_addr())
+                .await
+                .unwrap();
             let mut buf = [0u8; CELL_TOTAL_LEN];
             let (n, _) = h.guard_socket.recv_from(&mut buf).await.unwrap();
             assert_eq!(n, CELL_TOTAL_LEN);
@@ -4027,7 +4157,11 @@ mod bprime_wire_tests {
             reserved: [0u8; 6],
         };
         h.fwd_seq += 1;
-        let mut cell = WireCell { transport, routing, payload };
+        let mut cell = WireCell {
+            transport,
+            routing,
+            payload,
+        };
         cell.transport.header_mac = compute_header_mac(&h.hdr_key, &cell.transport, &cell.routing);
         let raw = cell.serialize();
         h.client_socket.send_to(&raw, h.guard_addr()).await.unwrap();
@@ -4060,7 +4194,9 @@ mod bprime_wire_tests {
         let mut client = client_bridge("n6_client", &guard, 3);
         client.set_stream_cid(&guard, h.cid);
         assert!(client.observe_forward_cell(&guard).is_none());
-        let cells = client.observe_forward_cell(&guard).expect("2nd cell closes");
+        let cells = client
+            .observe_forward_cell(&guard)
+            .expect("2nd cell closes");
         assert!(cells.len() >= 2, "2-cell config must actually fragment");
         h.send_and_dispatch(&cells[0], h.cid).await;
         assert!(
@@ -4093,7 +4229,8 @@ mod bprime_wire_tests {
         };
         let cells = encode_bprime_increment_close_cells(&fields, 0).unwrap();
         let ack = h.deliver(&cells, h.cid).await;
-        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        let (_, _, status) =
+            ack.expect("a structurally complete CLOSE always gets exactly one ACK");
         assert_eq!(status, BPrimeAckStatus::RejectedSignatureInvalid);
     }
 
@@ -4109,7 +4246,8 @@ mod bprime_wire_tests {
         fields.client_sig.1[0] ^= 0xFF;
         let tampered = encode_bprime_increment_close_cells(&fields, 1).unwrap();
         let ack = h.deliver(&tampered, h.cid).await;
-        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        let (_, _, status) =
+            ack.expect("a structurally complete CLOSE always gets exactly one ACK");
         assert_eq!(status, BPrimeAckStatus::RejectedSignatureInvalid);
     }
 
@@ -4131,7 +4269,10 @@ mod bprime_wire_tests {
         let msg = binding_message(version, &guard_id, &declared_cred, value, 9, &nonce);
         let sig = actual_signer.sign(&msg); // signed by the WRONG key
         let fields = BPrimeIncrementCloseFields {
-            credential: Some((declared_kp.public.ml_dsa65.clone(), declared_kp.public.ed25519)),
+            credential: Some((
+                declared_kp.public.ml_dsa65.clone(),
+                declared_kp.public.ed25519,
+            )),
             nonce,
             epoch_id: 9,
             version: version.0,
@@ -4139,7 +4280,8 @@ mod bprime_wire_tests {
         };
         let cells = encode_bprime_increment_close_cells(&fields, 0).unwrap();
         let ack = h.deliver(&cells, h.cid).await;
-        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        let (_, _, status) =
+            ack.expect("a structurally complete CLOSE always gets exactly one ACK");
         assert_eq!(status, BPrimeAckStatus::RejectedSignatureInvalid);
     }
 
@@ -4208,7 +4350,11 @@ mod bprime_wire_tests {
             reserved: [0u8; 6],
         };
         h.fwd_seq += 1;
-        let mut cell = WireCell { transport, routing, payload };
+        let mut cell = WireCell {
+            transport,
+            routing,
+            payload,
+        };
         cell.transport.header_mac = compute_header_mac(&h.hdr_key, &cell.transport, &cell.routing);
         let raw = cell.serialize();
         h.client_socket.send_to(&raw, h.guard_addr()).await.unwrap();
@@ -4248,7 +4394,9 @@ mod bprime_wire_tests {
         let mut client = client_bridge("r1_client", &guard, 3);
         client.set_stream_cid(&guard, h.cid);
         assert!(client.observe_forward_cell(&guard).is_none());
-        let cells = client.observe_forward_cell(&guard).expect("2nd cell closes");
+        let cells = client
+            .observe_forward_cell(&guard)
+            .expect("2nd cell closes");
         assert!(cells.len() >= 2);
 
         // Finish + send fragment 0, capture its exact bytes for a verbatim
@@ -4259,14 +4407,24 @@ mod bprime_wire_tests {
         h.fwd_seq += 1;
         c0.transport.header_mac = compute_header_mac(&h.hdr_key, &c0.transport, &c0.routing);
         let bytes0 = c0.serialize();
-        h.client_socket.send_to(&bytes0, h.guard_addr()).await.unwrap();
+        h.client_socket
+            .send_to(&bytes0, h.guard_addr())
+            .await
+            .unwrap();
         let mut buf = [0u8; CELL_TOTAL_LEN];
         h.guard_socket.recv_from(&mut buf).await.unwrap();
         let parsed0 = WireCell::parse(&buf).unwrap();
         bprime_handle_increment_close(
-            &parsed0, &buf, &mut h.v3_relay_sessions, &mut h.reassembly,
-            &mut h.credential_by_cid, &mut h.guard_bprime, &h.guard_socket, "test",
-        ).await;
+            &parsed0,
+            &buf,
+            &mut h.v3_relay_sessions,
+            &mut h.reassembly,
+            &mut h.credential_by_cid,
+            &mut h.guard_bprime,
+            &h.guard_socket,
+            "test",
+        )
+        .await;
 
         // Replay the exact same fragment-0 bytes (same sequence number) —
         // must be dropped by the replay window, not re-pushed into
@@ -4344,7 +4502,11 @@ mod bprime_wire_tests {
         // what matters, so a fresh GuardBridge boot with the identical
         // identity stands in for "same Guard, memory wiped").
         let restarted_bridge = GuardBridge::boot_in(
-            &guard_dir, &treasury_dir, &intent_dir, small_config(3), guard.clone(),
+            &guard_dir,
+            &treasury_dir,
+            &intent_dir,
+            small_config(3),
+            guard.clone(),
         )
         .unwrap();
         h.guard_bprime = Some((restarted_bridge, identity));
@@ -4360,7 +4522,8 @@ mod bprime_wire_tests {
             "client believes this Guard already confirmed its credential"
         );
         let ack = h.deliver(&second_cells, h.cid).await;
-        let (_, _, status2) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        let (_, _, status2) =
+            ack.expect("a structurally complete CLOSE always gets exactly one ACK");
         assert_eq!(
             status2,
             BPrimeAckStatus::RejectedSignatureInvalid,
@@ -4379,7 +4542,8 @@ mod bprime_wire_tests {
         let mut client = client_bridge("r4_client", &guard, 3);
         client.set_stream_cid(&guard, h.cid);
         let first_cells = close_via_threshold(&mut client, &guard);
-        let first_fields = crate::wire_cell::decode_bprime_increment_close_cells(&first_cells).unwrap();
+        let first_fields =
+            crate::wire_cell::decode_bprime_increment_close_cells(&first_cells).unwrap();
         let (nonce1, _, status1) = h.deliver(&first_cells, h.cid).await.unwrap();
         assert_eq!(status1, BPrimeAckStatus::Accepted);
         assert!(client.on_ack_received(&guard, nonce1));
@@ -4394,7 +4558,8 @@ mod bprime_wire_tests {
         );
 
         let second_cells = close_via_threshold(&mut client, &guard);
-        let second_fields = crate::wire_cell::decode_bprime_increment_close_cells(&second_cells).unwrap();
+        let second_fields =
+            crate::wire_cell::decode_bprime_increment_close_cells(&second_cells).unwrap();
         assert!(
             second_fields.credential.is_some(),
             "a rebuilt circuit must re-announce the credential (new cid ⇒ new Guard-side cache entry)"
@@ -4439,7 +4604,8 @@ mod bprime_wire_tests {
         };
         let cells = encode_bprime_increment_close_cells(&fields, 0).unwrap();
         let ack = h.deliver(&cells, h.cid).await;
-        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        let (_, _, status) =
+            ack.expect("a structurally complete CLOSE always gets exactly one ACK");
         assert_eq!(
             status,
             BPrimeAckStatus::Accepted,
