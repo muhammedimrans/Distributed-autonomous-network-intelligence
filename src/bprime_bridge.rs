@@ -328,7 +328,10 @@ impl ClientBridge {
     /// Directory-parameterized form of [`Self::establish`] — the real entry
     /// point calls this with `client_state_dir()`; `#[cfg(test)]` call
     /// sites pass an isolated temp directory instead of touching `~/.zero`.
-    fn establish_in(
+    /// `pub(crate)` (not `pub`) — only in-crate test modules (this module's
+    /// own `tests.rs`, and `node_loop.rs`'s live-wire CLOSE/ACK dispatch
+    /// tests) need it; never a production call site outside `Self::establish`.
+    pub(crate) fn establish_in(
         dir: PathBuf,
         config: &BPrimeConfig,
         credential: ClientCredentialId,
@@ -672,7 +675,9 @@ impl GuardBridge {
 
     /// Directory-parameterized form of [`Self::boot`] — see
     /// [`ClientBridge::establish_in`]'s doc for why this split exists.
-    fn boot_in(
+    /// `pub(crate)` for the same in-crate-tests-only reason as
+    /// `establish_in`.
+    pub(crate) fn boot_in(
         guard_dir: &std::path::Path,
         treasury_dir: &std::path::Path,
         intent_dir: &std::path::Path,

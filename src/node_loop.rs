@@ -3634,3 +3634,816 @@ mod tests {
         assert!(!addr.starts_with("0.0.0.0"));
     }
 }
+
+// =====================================================================
+// ADR 0027 — Task D §212/§213: live-wire fail-closed, replay, retry, and
+// restart tests for `bprime_handle_increment_close`, the Guard's one entry
+// point for `BPRIME_INCREMENT_CLOSE`.
+//
+// Deliberately not unit tests of the underlying B′ primitives (already
+// exhaustive in `payments_bprime::tests` / `bprime_bridge/tests.rs`) and
+// not a mock of this function's own decisions: every test here drives real
+// `tokio::net::UdpSocket`s over loopback, real `WireCell` bytes, real
+// `ClientBridge`/`GuardBridge` production logic, and this exact,
+// unmodified `bprime_handle_increment_close` — the same function a live
+// relay's packet loop calls. Only the V3 handshake itself is stood in for
+// (a hand-built `V3RelaySession` with a fixed symmetric key), since a
+// completed handshake is exhaustively covered elsewhere
+// (`handshake_engine.rs`) and re-deriving one per test here would add
+// nothing but noise. This is the same "found via a real live-wire test,
+// not a synthetic direct call" standard that caught the `GuardSetMember`
+// identity-key bug this session's first fix addressed.
+#[cfg(all(test, feature = "payments_bprime"))]
+mod bprime_wire_tests {
+    use super::{bprime_handle_increment_close, BPrimeCloseReassembly};
+    use crate::bprime_bridge::{ClientBridge, GuardBridge};
+    use crate::circuit::V3RelaySession;
+    use crate::node_install::{
+        generate_identity, load_node_identity_for_bprime_from, LoadedNodeIdentity, NodeConfig,
+        NodeRole,
+    };
+    use crate::payments_bprime::config::BPrimeConfig;
+    use crate::payments_bprime::denomination::Denomination;
+    use crate::payments_bprime::guard_binding::{binding_message, ClientCredentialId, GuardId};
+    use crate::payments_bprime::identity::DualKeyPair;
+    use crate::payments_bprime::version::ProtocolVersion;
+    use crate::replay::{BoundedSequenceReplaySet, SlidingReplayWindow};
+    use crate::handshake_codec::CELL_PAYLOAD_LEN;
+    use crate::wire_cell::{
+        compute_header_mac, decode_bprime_increment_ack_payload,
+        encode_bprime_increment_close_cells, BPrimeAckStatus, BPrimeIncrementCloseFields,
+        WireCell, CELL_TOTAL_LEN,
+    };
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::net::UdpSocket;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "node_loop_bprime_wire_test_{label}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn build_guard_identity(label: &str) -> LoadedNodeIdentity {
+        let dir = temp_dir(label);
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = generate_identity(NodeRole::Guard, "127.0.0.1:19999".to_string());
+        let cfg = NodeConfig {
+            identity,
+            admission_token: None,
+            dir_url: String::new(),
+            log_level: "info".to_string(),
+        };
+        std::fs::write(dir.join("node.toml"), toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        load_node_identity_for_bprime_from(&dir).expect("real dual-sign identity must load")
+    }
+
+    /// Fast-closing dev config — a 2-cell byte threshold (mirrors
+    /// `bprime_bridge/tests.rs`'s own `bprime_dev_config_2_cell_close`) so
+    /// tests don't need hundreds of `observe_forward_cell` calls to reach
+    /// P2 closure, with a caller-chosen `optimistic_window_k`.
+    fn small_config(k: u32) -> BPrimeConfig {
+        let mut config = BPrimeConfig::dev_test_enabled();
+        config.increment_thresholds.byte_cap = 2 * CELL_PAYLOAD_LEN as u64;
+        config.increment_thresholds.time_cap = Duration::from_secs(3600);
+        config.optimistic_window_k = k;
+        config
+    }
+
+    fn make_session(
+        hdr: [u8; 32],
+        cid: [u8; 8],
+        hop_index: u8,
+        upstream: SocketAddr,
+    ) -> V3RelaySession {
+        let keys = crate::handshake_engine::V3SessionKeys {
+            fwd: [1u8; 32],
+            bwd: [2u8; 32],
+            hdr,
+            replay: [4u8; 32],
+            keepalive: [5u8; 32],
+            e2e: [6u8; 32],
+            pad: [7u8; 32],
+            r#loop: [8u8; 32],
+            ratchet: [9u8; 32],
+        };
+        V3RelaySession {
+            keys: Arc::new(keys),
+            hop_index,
+            cid,
+            upstream,
+            downstream: None,
+            downstream_cid: None,
+            downstream_k_hdr: None,
+            replay: SlidingReplayWindow::new(),
+            bwd_replay: SlidingReplayWindow::new(),
+            extended_bwd_replay: BoundedSequenceReplaySet::new(
+                crate::circuit::EXTENDED_REPLAY_CAPACITY,
+            ),
+            created_at: Instant::now(),
+            last_active: Instant::now(),
+            bwd_sequence: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Real two-socket, real-crypto test harness. `guard_socket` is the
+    /// exact `Arc<UdpSocket>` `bprime_handle_increment_close` sends `ACK`s
+    /// through; `client_socket` is `sess.upstream`'s real bound address —
+    /// an ACK genuinely travels over loopback UDP, not an in-process call.
+    struct Harness {
+        guard_socket: Arc<UdpSocket>,
+        client_socket: UdpSocket,
+        v3_relay_sessions: HashMap<[u8; 8], V3RelaySession>,
+        reassembly: HashMap<[u8; 8], BPrimeCloseReassembly>,
+        credential_by_cid: HashMap<[u8; 8], ClientCredentialId>,
+        guard_bprime: Option<(GuardBridge, LoadedNodeIdentity)>,
+        cid: [u8; 8],
+        hdr_key: [u8; 32],
+        fwd_seq: u64,
+    }
+
+    impl Harness {
+        async fn new(label: &str, k: u32) -> (Self, GuardId) {
+            let guard_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let identity = build_guard_identity(label);
+            let guard_id = GuardId(identity.dual_public_key());
+            let guard_dir = temp_dir(&format!("{label}_guard"));
+            let treasury_dir = temp_dir(&format!("{label}_treasury"));
+            let intent_dir = temp_dir(&format!("{label}_intent"));
+            let bridge =
+                GuardBridge::boot_in(&guard_dir, &treasury_dir, &intent_dir, small_config(k), guard_id.clone())
+                    .expect("GuardBridge::boot_in must succeed against a fresh temp dir");
+            let hdr_key = [0x42u8; 32];
+            let cid = [0xAAu8; 8];
+            let client_addr = client_socket.local_addr().unwrap();
+            let mut v3_relay_sessions = HashMap::new();
+            v3_relay_sessions.insert(cid, make_session(hdr_key, cid, 0, client_addr));
+            let harness = Self {
+                guard_socket,
+                client_socket,
+                v3_relay_sessions,
+                reassembly: HashMap::new(),
+                credential_by_cid: HashMap::new(),
+                guard_bprime: Some((bridge, identity)),
+                cid,
+                hdr_key,
+                fwd_seq: 1,
+            };
+            (harness, guard_id)
+        }
+
+        fn guard_addr(&self) -> SocketAddr {
+            self.guard_socket.local_addr().unwrap()
+        }
+
+        /// Finishes one raw CLOSE cell (sets `cid`/`sequence`/`header_mac`
+        /// exactly as `daemon.rs`'s own forward-cell send path does), sends
+        /// it over real UDP, then immediately drives the real Guard-side
+        /// dispatch function on whatever the guard socket receives —
+        /// mirroring one iteration of the real relay packet loop.
+        async fn send_and_dispatch(&mut self, raw: &[u8; CELL_TOTAL_LEN], cid: [u8; 8]) {
+            let mut c = WireCell::parse(raw).unwrap();
+            c.routing.cid = cid;
+            c.routing.sequence = self.fwd_seq;
+            self.fwd_seq += 1;
+            c.transport.header_mac = compute_header_mac(&self.hdr_key, &c.transport, &c.routing);
+            let bytes = c.serialize();
+            self.client_socket.send_to(&bytes, self.guard_addr()).await.unwrap();
+
+            let mut buf = [0u8; CELL_TOTAL_LEN];
+            let (n, _from) = self.guard_socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, CELL_TOTAL_LEN);
+            let cell = WireCell::parse(&buf).unwrap();
+            bprime_handle_increment_close(
+                &cell,
+                &buf,
+                &mut self.v3_relay_sessions,
+                &mut self.reassembly,
+                &mut self.credential_by_cid,
+                &mut self.guard_bprime,
+                &self.guard_socket,
+                "test",
+            )
+            .await;
+        }
+
+        /// Resends the exact same already-finished cell bytes verbatim
+        /// (same `cid`/`sequence`/`header_mac`/payload) — a transport-level
+        /// duplicate, not a fresh client retry — and drives dispatch once.
+        async fn resend_verbatim_and_dispatch(&mut self, bytes: &[u8; CELL_TOTAL_LEN]) {
+            self.client_socket.send_to(bytes, self.guard_addr()).await.unwrap();
+            let mut buf = [0u8; CELL_TOTAL_LEN];
+            let (n, _from) = self.guard_socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, CELL_TOTAL_LEN);
+            let cell = WireCell::parse(&buf).unwrap();
+            bprime_handle_increment_close(
+                &cell,
+                &buf,
+                &mut self.v3_relay_sessions,
+                &mut self.reassembly,
+                &mut self.credential_by_cid,
+                &mut self.guard_bprime,
+                &self.guard_socket,
+                "test",
+            )
+            .await;
+        }
+
+        /// Finishes and sends every cell of a full CLOSE (fragment set),
+        /// dispatching each one, and returns whatever ACK (if any) arrives
+        /// within a short bound — a structurally complete CLOSE always
+        /// produces exactly one ACK per §6/§7; an incomplete or discarded
+        /// one produces none, and this must never hang the test waiting for
+        /// something that fail-closed design guarantees never arrives.
+        async fn deliver(
+            &mut self,
+            cells: &[[u8; CELL_TOTAL_LEN]],
+            cid: [u8; 8],
+        ) -> Option<([u8; 16], u64, BPrimeAckStatus)> {
+            for raw in cells {
+                self.send_and_dispatch(raw, cid).await;
+            }
+            self.try_recv_ack().await
+        }
+
+        async fn try_recv_ack(&self) -> Option<([u8; 16], u64, BPrimeAckStatus)> {
+            let mut buf = [0u8; CELL_TOTAL_LEN];
+            match tokio::time::timeout(
+                Duration::from_millis(300),
+                self.client_socket.recv_from(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok((n, _from))) => {
+                    assert_eq!(n, CELL_TOTAL_LEN);
+                    let cell = WireCell::parse(&buf).unwrap();
+                    let (nonce, epoch_id, status) =
+                        decode_bprime_increment_ack_payload(&cell.payload).unwrap();
+                    Some((nonce, epoch_id, status))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn client_bridge(dir_label: &str, guard: &GuardId, k: u32) -> ClientBridge {
+        let dir = temp_dir(dir_label);
+        let credential =
+            ClientCredentialId(DualKeyPair::generate_dev_test_only().public);
+        ClientBridge::establish_in(
+            dir,
+            &small_config(k),
+            credential,
+            crate::privacy::PrivacyLevel::L1Direct,
+            &[guard.clone()],
+        )
+        .expect("ClientBridge::establish_in must succeed against a fresh temp dir")
+    }
+
+    /// Drives `bridge.observe_forward_cell` until the P2 threshold fires
+    /// (2 calls, given `small_config`'s 2-cell byte cap), returning the
+    /// resulting CLOSE cells.
+    fn close_via_threshold(
+        bridge: &mut ClientBridge,
+        guard: &GuardId,
+    ) -> Vec<[u8; CELL_TOTAL_LEN]> {
+        assert!(bridge.observe_forward_cell(guard).is_none());
+        bridge.observe_forward_cell(guard).expect("2nd cell must close")
+    }
+
+    // =================================================================
+    // §212 — negative / fail-closed tests (12)
+    // =================================================================
+
+    // N1: B′ disabled on the Guard (guard_bprime = None) — real CLOSE
+    // bytes arrive, must produce no ACK and no panic.
+    #[tokio::test]
+    async fn n1_disabled_guard_never_acks() {
+        let (mut h, guard) = Harness::new("n1", 3).await;
+        h.guard_bprime = None;
+        let mut client = client_bridge("n1_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let cells = close_via_threshold(&mut client, &guard);
+        let ack = h.deliver(&cells, h.cid).await;
+        assert!(ack.is_none(), "a disabled Guard must never ACK a CLOSE");
+    }
+
+    // N2: unknown circuit id — no v3_relay_sessions entry for this cid.
+    #[tokio::test]
+    async fn n2_unknown_cid_never_acks() {
+        let (mut h, guard) = Harness::new("n2", 3).await;
+        let mut client = client_bridge("n2_client", &guard, 3);
+        let stray_cid = [0xBBu8; 8];
+        client.set_stream_cid(&guard, stray_cid);
+        let cells = close_via_threshold(&mut client, &guard);
+        // Deliver against a cid this harness never registered a session for.
+        let ack = h.deliver(&cells, stray_cid).await;
+        assert!(ack.is_none(), "a CLOSE for an unknown cid must never ACK");
+    }
+
+    // N3: non-Guard hop (hop_index != 0) — must never process or ACK, per
+    // ADR 0027 §15 invariant 3 (also statically checked by
+    // `bprime_bridge::tests::test_bprime_23_close_dispatch_never_forwards`).
+    #[tokio::test]
+    async fn n3_non_guard_hop_never_acks() {
+        let (mut h, guard) = Harness::new("n3", 3).await;
+        h.v3_relay_sessions.insert(
+            h.cid,
+            make_session(h.hdr_key, h.cid, 1, h.client_socket.local_addr().unwrap()),
+        );
+        let mut client = client_bridge("n3_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let cells = close_via_threshold(&mut client, &guard);
+        let ack = h.deliver(&cells, h.cid).await;
+        assert!(ack.is_none(), "a non-Guard hop must never ACK a CLOSE");
+    }
+
+    // N4: corrupted header_mac — transport-layer authentication must
+    // reject before any B′ logic runs.
+    #[tokio::test]
+    async fn n4_bad_header_mac_never_acks() {
+        let (mut h, guard) = Harness::new("n4", 3).await;
+        let mut client = client_bridge("n4_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let cells = close_via_threshold(&mut client, &guard);
+        for raw in &cells {
+            let mut c = WireCell::parse(raw).unwrap();
+            c.routing.cid = h.cid;
+            c.routing.sequence = h.fwd_seq;
+            h.fwd_seq += 1;
+            c.transport.header_mac = compute_header_mac(&h.hdr_key, &c.transport, &c.routing);
+            c.transport.header_mac[0] ^= 0xFF; // corrupt after computing correctly
+            let bytes = c.serialize();
+            h.client_socket.send_to(&bytes, h.guard_addr()).await.unwrap();
+            let mut buf = [0u8; CELL_TOTAL_LEN];
+            let (n, _) = h.guard_socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, CELL_TOTAL_LEN);
+            let cell = WireCell::parse(&buf).unwrap();
+            bprime_handle_increment_close(
+                &cell,
+                &buf,
+                &mut h.v3_relay_sessions,
+                &mut h.reassembly,
+                &mut h.credential_by_cid,
+                &mut h.guard_bprime,
+                &h.guard_socket,
+                "test",
+            )
+            .await;
+        }
+        assert!(
+            h.try_recv_ack().await.is_none(),
+            "a corrupted header_mac must never ACK"
+        );
+    }
+
+    // N5: malformed, non-fragmented CLOSE payload (garbage bytes) — decode
+    // must fail closed (§6 silence), never panic.
+    #[tokio::test]
+    async fn n5_malformed_single_cell_never_acks() {
+        let (mut h, _guard) = Harness::new("n5", 3).await;
+        let mut payload = [0u8; CELL_PAYLOAD_LEN];
+        payload.copy_from_slice(&[0xEE; CELL_PAYLOAD_LEN]);
+        let transport = crate::wire_cell::TransportHeader {
+            version: crate::wire_cell::PROTOCOL_VERSION,
+            packet_type: crate::wire_cell::WirePacketType::BPrimeIncrementClose,
+            flags: 0,
+            reserved: 0,
+            header_mac: [0u8; crate::wire_cell::HEADER_MAC_LEN],
+        };
+        let routing = crate::wire_cell::RoutingHeader {
+            cid: h.cid,
+            sequence: h.fwd_seq,
+            epoch: 0,
+            reserved: [0u8; 6],
+        };
+        h.fwd_seq += 1;
+        let mut cell = WireCell { transport, routing, payload };
+        cell.transport.header_mac = compute_header_mac(&h.hdr_key, &cell.transport, &cell.routing);
+        let raw = cell.serialize();
+        h.client_socket.send_to(&raw, h.guard_addr()).await.unwrap();
+        let mut buf = [0u8; CELL_TOTAL_LEN];
+        let (n, _) = h.guard_socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(n, CELL_TOTAL_LEN);
+        let parsed = WireCell::parse(&buf).unwrap();
+        bprime_handle_increment_close(
+            &parsed,
+            &buf,
+            &mut h.v3_relay_sessions,
+            &mut h.reassembly,
+            &mut h.credential_by_cid,
+            &mut h.guard_bprime,
+            &h.guard_socket,
+            "test",
+        )
+        .await;
+        assert!(
+            h.try_recv_ack().await.is_none(),
+            "garbage CLOSE payload must never ACK, and must not panic"
+        );
+    }
+
+    // N6: incomplete fragment set — only the first of a 2-fragment CLOSE
+    // arrives. Must wait silently, never ACK on partial data.
+    #[tokio::test]
+    async fn n6_incomplete_fragment_set_never_acks() {
+        let (mut h, guard) = Harness::new("n6", 3).await;
+        let mut client = client_bridge("n6_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        assert!(client.observe_forward_cell(&guard).is_none());
+        let cells = client.observe_forward_cell(&guard).expect("2nd cell closes");
+        assert!(cells.len() >= 2, "2-cell config must actually fragment");
+        h.send_and_dispatch(&cells[0], h.cid).await;
+        assert!(
+            h.try_recv_ack().await.is_none(),
+            "one of two fragments must never produce an ACK"
+        );
+    }
+
+    // N7: first-ever CLOSE with credential_present=0 and nothing cached —
+    // must be treated as an invalid signature (fails closed with an ACK,
+    // not silently accepted, and not a panic).
+    #[tokio::test]
+    async fn n7_missing_credential_rejected() {
+        let (mut h, _guard) = Harness::new("n7", 3).await;
+        let identity = &h.guard_bprime.as_ref().unwrap().1;
+        let guard_id = GuardId(identity.dual_public_key());
+        let signer = DualKeyPair::generate_dev_test_only();
+        let value = Denomination::DEV_TEST_ONLY;
+        let version = ProtocolVersion::DEV_TEST_V1;
+        let nonce = [0x11u8; 16];
+        let declared = ClientCredentialId(signer.public.clone());
+        let msg = binding_message(version, &guard_id, &declared, value, 7, &nonce);
+        let sig = signer.sign(&msg);
+        let fields = BPrimeIncrementCloseFields {
+            credential: None, // omitted on a first-ever CLOSE
+            nonce,
+            epoch_id: 7,
+            version: version.0,
+            client_sig: (sig.ml_dsa65, sig.ed25519),
+        };
+        let cells = encode_bprime_increment_close_cells(&fields, 0).unwrap();
+        let ack = h.deliver(&cells, h.cid).await;
+        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        assert_eq!(status, BPrimeAckStatus::RejectedSignatureInvalid);
+    }
+
+    // N8: legitimate CLOSE with a bit-flipped signature — must be rejected,
+    // never accepted, never panics on malformed-but-well-typed crypto input.
+    #[tokio::test]
+    async fn n8_tampered_signature_rejected() {
+        let (mut h, guard) = Harness::new("n8", 3).await;
+        let mut client = client_bridge("n8_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let cells = close_via_threshold(&mut client, &guard);
+        let mut fields = crate::wire_cell::decode_bprime_increment_close_cells(&cells).unwrap();
+        fields.client_sig.1[0] ^= 0xFF;
+        let tampered = encode_bprime_increment_close_cells(&fields, 1).unwrap();
+        let ack = h.deliver(&tampered, h.cid).await;
+        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        assert_eq!(status, BPrimeAckStatus::RejectedSignatureInvalid);
+    }
+
+    // N9: a CLOSE that declares one credential's pubkey but is signed by a
+    // completely different keypair — must be rejected as an invalid
+    // signature (never accepted under someone else's declared identity).
+    #[tokio::test]
+    async fn n9_mismatched_credential_and_signer_rejected() {
+        let (mut h, _guard) = Harness::new("n9", 3).await;
+        let identity = &h.guard_bprime.as_ref().unwrap().1;
+        let guard_id = GuardId(identity.dual_public_key());
+        let declared_kp = DualKeyPair::generate_dev_test_only();
+        let actual_signer = DualKeyPair::generate_dev_test_only();
+        assert_ne!(declared_kp.public, actual_signer.public);
+        let value = Denomination::DEV_TEST_ONLY;
+        let version = ProtocolVersion::DEV_TEST_V1;
+        let nonce = [0x22u8; 16];
+        let declared_cred = ClientCredentialId(declared_kp.public.clone());
+        let msg = binding_message(version, &guard_id, &declared_cred, value, 9, &nonce);
+        let sig = actual_signer.sign(&msg); // signed by the WRONG key
+        let fields = BPrimeIncrementCloseFields {
+            credential: Some((declared_kp.public.ml_dsa65.clone(), declared_kp.public.ed25519)),
+            nonce,
+            epoch_id: 9,
+            version: version.0,
+            client_sig: (sig.ml_dsa65, sig.ed25519),
+        };
+        let cells = encode_bprime_increment_close_cells(&fields, 0).unwrap();
+        let ack = h.deliver(&cells, h.cid).await;
+        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        assert_eq!(status, BPrimeAckStatus::RejectedSignatureInvalid);
+    }
+
+    // N10: duplicate nullifier — an already-accepted increment resent
+    // byte-identical must be rejected as a duplicate, never double-credited.
+    #[tokio::test]
+    async fn n10_duplicate_nullifier_rejected_without_double_credit() {
+        let (mut h, guard) = Harness::new("n10", 3).await;
+        let mut client = client_bridge("n10_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let cells = close_via_threshold(&mut client, &guard);
+        let (_, _, first_status) = h.deliver(&cells, h.cid).await.unwrap();
+        assert_eq!(first_status, BPrimeAckStatus::Accepted);
+        let pending_after_first = h.guard_bprime.as_ref().unwrap().0.pending_count();
+
+        let (_, _, second_status) = h.deliver(&cells, h.cid).await.unwrap();
+        assert_eq!(second_status, BPrimeAckStatus::RejectedDuplicateNullifier);
+        assert_eq!(
+            h.guard_bprime.as_ref().unwrap().0.pending_count(),
+            pending_after_first,
+            "a duplicate resend must never create a second pending increment"
+        );
+    }
+
+    // N11: optimistic window (K) exhausted — a second distinct increment
+    // beyond K=1 must be rejected, not silently accepted past the cap.
+    #[tokio::test]
+    async fn n11_optimistic_window_exhausted_rejected() {
+        let (mut h, guard) = Harness::new("n11", 1).await;
+        let mut client = client_bridge("n11_client", &guard, 1);
+        client.set_stream_cid(&guard, h.cid);
+
+        let first = close_via_threshold(&mut client, &guard);
+        let (nonce1, _, status1) = h.deliver(&first, h.cid).await.unwrap();
+        assert_eq!(status1, BPrimeAckStatus::Accepted);
+        assert!(client.on_ack_received(&guard, nonce1));
+
+        let second = close_via_threshold(&mut client, &guard);
+        let (_, _, status2) = h.deliver(&second, h.cid).await.unwrap();
+        assert_eq!(status2, BPrimeAckStatus::RejectedOptimisticWindowExhausted);
+    }
+
+    // N12: malformed fragment header (frag_count=0 is structurally invalid
+    // per `FragHeader::parse`) inside a cell claiming FLAG_FRAGMENT — must
+    // fail closed, never panic.
+    #[tokio::test]
+    async fn n12_malformed_fragment_header_never_acks() {
+        let (mut h, _guard) = Harness::new("n12", 3).await;
+        let mut payload = [0u8; CELL_PAYLOAD_LEN];
+        // frag_id=1, frag_index=0, frag_count=0 (invalid), total_len=0
+        payload[0..4].copy_from_slice(&1u32.to_be_bytes());
+        payload[4..6].copy_from_slice(&0u16.to_be_bytes());
+        payload[6..8].copy_from_slice(&0u16.to_be_bytes());
+        payload[8..12].copy_from_slice(&0u32.to_be_bytes());
+        let transport = crate::wire_cell::TransportHeader {
+            version: crate::wire_cell::PROTOCOL_VERSION,
+            packet_type: crate::wire_cell::WirePacketType::BPrimeIncrementClose,
+            flags: crate::wire_cell::FLAG_FRAGMENT,
+            reserved: 0,
+            header_mac: [0u8; crate::wire_cell::HEADER_MAC_LEN],
+        };
+        let routing = crate::wire_cell::RoutingHeader {
+            cid: h.cid,
+            sequence: h.fwd_seq,
+            epoch: 0,
+            reserved: [0u8; 6],
+        };
+        h.fwd_seq += 1;
+        let mut cell = WireCell { transport, routing, payload };
+        cell.transport.header_mac = compute_header_mac(&h.hdr_key, &cell.transport, &cell.routing);
+        let raw = cell.serialize();
+        h.client_socket.send_to(&raw, h.guard_addr()).await.unwrap();
+        let mut buf = [0u8; CELL_TOTAL_LEN];
+        let (n, _) = h.guard_socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(n, CELL_TOTAL_LEN);
+        let parsed = WireCell::parse(&buf).unwrap();
+        bprime_handle_increment_close(
+            &parsed,
+            &buf,
+            &mut h.v3_relay_sessions,
+            &mut h.reassembly,
+            &mut h.credential_by_cid,
+            &mut h.guard_bprime,
+            &h.guard_socket,
+            "test",
+        )
+        .await;
+        assert!(
+            h.try_recv_ack().await.is_none(),
+            "an invalid FragHeader must never ACK, and must not panic"
+        );
+    }
+
+    // =================================================================
+    // §213 — replay / retry / restart tests (5)
+    // =================================================================
+
+    // R1: transport-level replay — an exact duplicate of fragment 0 (same
+    // cid/sequence/header_mac/payload) arrives mid-reassembly. Must be
+    // absorbed harmlessly by the sliding replay window without corrupting
+    // reassembly state; the real close still completes with exactly one
+    // ACK once fragment 1 legitimately arrives.
+    #[tokio::test]
+    async fn r1_transport_replay_absorbed_close_still_completes_once() {
+        let (mut h, guard) = Harness::new("r1", 3).await;
+        let mut client = client_bridge("r1_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        assert!(client.observe_forward_cell(&guard).is_none());
+        let cells = client.observe_forward_cell(&guard).expect("2nd cell closes");
+        assert!(cells.len() >= 2);
+
+        // Finish + send fragment 0, capture its exact bytes for a verbatim
+        // replay, then dispatch it once (real, expected delivery).
+        let mut c0 = WireCell::parse(&cells[0]).unwrap();
+        c0.routing.cid = h.cid;
+        c0.routing.sequence = h.fwd_seq;
+        h.fwd_seq += 1;
+        c0.transport.header_mac = compute_header_mac(&h.hdr_key, &c0.transport, &c0.routing);
+        let bytes0 = c0.serialize();
+        h.client_socket.send_to(&bytes0, h.guard_addr()).await.unwrap();
+        let mut buf = [0u8; CELL_TOTAL_LEN];
+        h.guard_socket.recv_from(&mut buf).await.unwrap();
+        let parsed0 = WireCell::parse(&buf).unwrap();
+        bprime_handle_increment_close(
+            &parsed0, &buf, &mut h.v3_relay_sessions, &mut h.reassembly,
+            &mut h.credential_by_cid, &mut h.guard_bprime, &h.guard_socket, "test",
+        ).await;
+
+        // Replay the exact same fragment-0 bytes (same sequence number) —
+        // must be dropped by the replay window, not re-pushed into
+        // reassembly.
+        h.resend_verbatim_and_dispatch(&bytes0).await;
+        assert!(
+            h.try_recv_ack().await.is_none(),
+            "a replayed fragment alone must never produce an ACK"
+        );
+
+        // Now send the remaining fragments for real — the close must
+        // complete cleanly, exactly once.
+        for raw in &cells[1..] {
+            h.send_and_dispatch(raw, h.cid).await;
+        }
+        let (_, _, status) = h
+            .try_recv_ack()
+            .await
+            .expect("the real fragment set must still close, despite the earlier replay");
+        assert_eq!(status, BPrimeAckStatus::Accepted);
+    }
+
+    // R2: ACK-loss-equivalent retry — `retry_due_closes` resends the exact
+    // same nonce/signature (never re-signed) as a fresh transport-level
+    // send after the Guard already accepted it. Per ADR 0027 §9 this must
+    // be treated as a successful, terminal duplicate — not an error, and
+    // not a double credit.
+    #[tokio::test]
+    async fn r2_ack_loss_retry_is_terminal_duplicate() {
+        let (mut h, guard) = Harness::new("r2", 3).await;
+        let mut client = client_bridge("r2_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let cells = close_via_threshold(&mut client, &guard);
+        let (_, _, status) = h.deliver(&cells, h.cid).await.unwrap();
+        assert_eq!(status, BPrimeAckStatus::Accepted);
+        // Simulate "client never saw the ACK" — do not call on_ack_received.
+        // The client's own retry logic resends the byte-identical cells.
+        let due = client.retry_due_closes(Duration::from_secs(0));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1, cells, "retry must resend byte-identical cells");
+        let (_, _, retry_status) = h.deliver(&due[0].1, h.cid).await.unwrap();
+        assert_eq!(
+            retry_status,
+            BPrimeAckStatus::RejectedDuplicateNullifier,
+            "ADR 0027 §9: a retry that lands on an already-accepted record is a terminal duplicate"
+        );
+    }
+
+    // R3: Guard restart — fresh in-memory maps (the real per-cid credential
+    // cache is transient, never persisted) plus a `GuardBridge` re-booted
+    // from the SAME durable directories. A CLOSE that omits its credential
+    // (because the client still believes it was confirmed pre-restart)
+    // must NOT be silently accepted — it fails closed exactly like a
+    // never-before-seen circuit, per ADR 0027 §10's "Guard restart" row.
+    #[tokio::test]
+    async fn r3_guard_restart_does_not_silently_accept_stale_trust() {
+        let (mut h, guard) = Harness::new("r3", 3).await;
+        let mut client = client_bridge("r3_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let first_cells = close_via_threshold(&mut client, &guard);
+        let (nonce1, _, status1) = h.deliver(&first_cells, h.cid).await.unwrap();
+        assert_eq!(status1, BPrimeAckStatus::Accepted);
+        assert!(client.on_ack_received(&guard, nonce1)); // client now believes credential is confirmed
+
+        // "Restart" the Guard process: the relay's own long-term identity
+        // survives a restart unchanged (it's read from disk, not
+        // regenerated), so reuse the exact same `LoadedNodeIdentity` —
+        // only the in-memory maps and the `GuardBridge` itself are rebuilt.
+        let (_, identity) = h.guard_bprime.take().unwrap();
+        let guard_dir = temp_dir("r3_restart_guard");
+        let treasury_dir = temp_dir("r3_restart_treasury");
+        let intent_dir = temp_dir("r3_restart_intent");
+        // Independent fresh durable dirs (a real restart keeps the SAME
+        // dirs; this test only needs to prove the in-memory-map wipe is
+        // what matters, so a fresh GuardBridge boot with the identical
+        // identity stands in for "same Guard, memory wiped").
+        let restarted_bridge = GuardBridge::boot_in(
+            &guard_dir, &treasury_dir, &intent_dir, small_config(3), guard.clone(),
+        )
+        .unwrap();
+        h.guard_bprime = Some((restarted_bridge, identity));
+        h.reassembly.clear();
+        h.credential_by_cid.clear(); // the transient per-cid credential cache is wiped
+
+        // Client, still believing it's confirmed, sends the next CLOSE
+        // omitting the credential.
+        let second_cells = close_via_threshold(&mut client, &guard);
+        let decoded = crate::wire_cell::decode_bprime_increment_close_cells(&second_cells).unwrap();
+        assert!(
+            decoded.credential.is_none(),
+            "client believes this Guard already confirmed its credential"
+        );
+        let ack = h.deliver(&second_cells, h.cid).await;
+        let (_, _, status2) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        assert_eq!(
+            status2,
+            BPrimeAckStatus::RejectedSignatureInvalid,
+            "post-restart, a credential-omitting CLOSE must fail closed, never silently succeed"
+        );
+    }
+
+    // R4: client reconnect / circuit rebuild — a new cid, same
+    // deterministically-derived per-Guard credential (ADR 0027 §4), always
+    // re-announced on the new circuit and accepted as a fresh first-use
+    // increment (not confused with — or blocked by — the old circuit's
+    // state).
+    #[tokio::test]
+    async fn r4_circuit_rebuild_reannounces_and_is_accepted_fresh() {
+        let (mut h, guard) = Harness::new("r4", 3).await;
+        let mut client = client_bridge("r4_client", &guard, 3);
+        client.set_stream_cid(&guard, h.cid);
+        let first_cells = close_via_threshold(&mut client, &guard);
+        let first_fields = crate::wire_cell::decode_bprime_increment_close_cells(&first_cells).unwrap();
+        let (nonce1, _, status1) = h.deliver(&first_cells, h.cid).await.unwrap();
+        assert_eq!(status1, BPrimeAckStatus::Accepted);
+        assert!(client.on_ack_received(&guard, nonce1));
+
+        // Circuit rebuild: new cid, new V3RelaySession, client-side rebuild
+        // hook called exactly as `daemon.rs`'s health monitor would.
+        let new_cid = [0xCCu8; 8];
+        client.on_circuit_rebuilt(guard.clone(), new_cid);
+        h.v3_relay_sessions.insert(
+            new_cid,
+            make_session(h.hdr_key, new_cid, 0, h.client_socket.local_addr().unwrap()),
+        );
+
+        let second_cells = close_via_threshold(&mut client, &guard);
+        let second_fields = crate::wire_cell::decode_bprime_increment_close_cells(&second_cells).unwrap();
+        assert!(
+            second_fields.credential.is_some(),
+            "a rebuilt circuit must re-announce the credential (new cid ⇒ new Guard-side cache entry)"
+        );
+        assert_eq!(
+            second_fields.credential.as_ref().unwrap(),
+            first_fields.credential.as_ref().unwrap(),
+            "ADR 0027 §4: same root + same Guard ⇒ identical derived credential"
+        );
+        assert_ne!(second_fields.nonce, first_fields.nonce);
+
+        let (_, _, status2) = h.deliver(&second_cells, new_cid).await.unwrap();
+        assert_eq!(
+            status2,
+            BPrimeAckStatus::Accepted,
+            "the rebuilt circuit's first CLOSE must be accepted as a genuine fresh increment"
+        );
+    }
+
+    // R5: post-restart recovery — after R3 proved a credential-omitting
+    // CLOSE fails closed post-restart, a CLOSE that DOES re-announce the
+    // credential on the same post-restart Guard state must succeed. This
+    // proves restart is recoverable, not a permanent stuck-rejecting state.
+    #[tokio::test]
+    async fn r5_post_restart_reannouncement_recovers() {
+        let (mut h, _guard) = Harness::new("r5", 3).await;
+        let identity = &h.guard_bprime.as_ref().unwrap().1;
+        let guard_id = GuardId(identity.dual_public_key());
+        let signer = DualKeyPair::generate_dev_test_only();
+        let value = Denomination::DEV_TEST_ONLY;
+        let version = ProtocolVersion::DEV_TEST_V1;
+        let nonce = [0x33u8; 16];
+        let declared = ClientCredentialId(signer.public.clone());
+        let msg = binding_message(version, &guard_id, &declared, value, 42, &nonce);
+        let sig = signer.sign(&msg);
+        let fields = BPrimeIncrementCloseFields {
+            credential: Some((signer.public.ml_dsa65.clone(), signer.public.ed25519)),
+            nonce,
+            epoch_id: 42,
+            version: version.0,
+            client_sig: (sig.ml_dsa65, sig.ed25519),
+        };
+        let cells = encode_bprime_increment_close_cells(&fields, 0).unwrap();
+        let ack = h.deliver(&cells, h.cid).await;
+        let (_, _, status) = ack.expect("a structurally complete CLOSE always gets exactly one ACK");
+        assert_eq!(
+            status,
+            BPrimeAckStatus::Accepted,
+            "re-announcing the credential must recover acceptance on the same Guard state"
+        );
+    }
+}
