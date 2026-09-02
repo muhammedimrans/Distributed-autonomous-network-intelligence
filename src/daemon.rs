@@ -4723,6 +4723,19 @@ async fn build_one_circuit(
     })
 }
 
+/// NAT-punch scope for the ADR-0028 telescoping builder: under
+/// relay-mediated EXTEND, the client's own socket is a direct peer of the
+/// Guard ONLY — Mix1/Mix2/Exit are dialed by the relay chain, never by the
+/// client (`build_one_circuit_v3` below sends every hop ≥1 handshake to
+/// `guard_addr`, never directly to a later hop). NAT hole-punching must
+/// therefore target only the address the client actually opens a flow to;
+/// punching the rest is both functionally unnecessary and a privacy leak
+/// (it puts the client's real source IP on every hop's network stack at
+/// L3). See zero_features/06-circuit-construction-and-extend.md.
+fn nat_punch_targets_v3(path: &crate::directory::CircuitPath) -> Vec<std::net::SocketAddr> {
+    path.hops.first().map(|h| h.address).into_iter().collect()
+}
+
 /// Build one circuit explicitly using Zero Protocol V3 CREATE/CREATED handshakes across all hops.
 pub async fn build_one_circuit_v3(
     mut path: crate::directory::CircuitPath,
@@ -4763,11 +4776,13 @@ pub async fn build_one_circuit_v3(
     };
 
     let stun_external: Option<std::net::SocketAddr> = if needs_stun {
-        let hop_addrs: Vec<std::net::SocketAddr> = path
-            .hops
-            .iter()
-            .filter_map(|h| h.address.to_string().parse().ok())
-            .collect();
+        // NAT-punch remediation: only the Guard is a direct peer of the
+        // client under ADR-0028 telescoping — see nat_punch_targets_v3's
+        // doc comment. Previously this collected every hop in `path.hops`,
+        // copied from the legacy direct-dial-every-hop builders, which
+        // exposed the client's real IP to Mix1/Mix2/Exit at the transport
+        // layer even though relays drop MSG_PUNCH unprocessed.
+        let hop_addrs = nat_punch_targets_v3(&path);
         let ext_addr = crate::nat::punch_circuit(&socket, &hop_addrs).await;
         Some(ext_addr)
     } else {
@@ -6024,5 +6039,171 @@ mod f036_stopgap_tests {
     fn empty_and_unrelated_strings_do_not_match() {
         assert!(!is_verification_rejection_stopgap(""));
         assert!(!is_verification_rejection_stopgap("connection refused"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NAT-punch scope remediation — written before `nat_punch_targets_v3` exists
+// (CLAUDE.md rule 3: test vectors before implementation).
+//
+// Root cause under test: `build_one_circuit_v3` (the ADR-0028 telescoping
+// builder) copied its NAT hole-punch target list from the legacy
+// `build_one_circuit`/`build_one_circuit_tls` builders, which really do dial
+// every hop directly and so legitimately punch every hop. Under ADR 0028's
+// telescoping model the client's own socket is a direct peer of the Guard
+// ONLY — Mix1/Mix2/Exit are reached by the relay chain, never dialed by the
+// client — so punching them is both functionally pointless (nothing the
+// client's own NAT state affects) and a real privacy leak: at privacy level
+// L3 it puts the client's real source IP:port on every hop's network stack,
+// even though the relay's packet loop drops MSG_PUNCH unprocessed
+// (node_loop.rs:1787-1789). See zero_features/06-circuit-construction-and-
+// extend.md and PRIVACY_ARCHITECTURE.md for the full writeup.
+#[cfg(test)]
+mod nat_punch_scope_tests {
+    use super::*;
+
+    fn fixture_hop(addr: std::net::SocketAddr) -> crate::directory::HopInfo {
+        crate::directory::HopInfo {
+            address: addr,
+            public_key: String::new(),
+            node_type: "mix".to_string(),
+            ed25519_pk: String::new(),
+            ml_dsa65_pk: String::new(),
+            x25519_pk: String::new(),
+            ml_kem_768: String::new(),
+            fingerprint: String::new(),
+        }
+    }
+
+    fn addr(port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    // Item 3: the L3 punch target list must contain only the Guard, for
+    // circuits of every length this codebase can select (2-4 hops).
+    #[test]
+    fn punch_targets_are_guard_only_for_two_through_four_hop_paths() {
+        for hop_count in 2..=4usize {
+            let hops: Vec<crate::directory::HopInfo> = (0..hop_count)
+                .map(|i| fixture_hop(addr(41000 + i as u16)))
+                .collect();
+            let guard_addr = hops[0].address;
+            let path = crate::directory::CircuitPath { hops };
+            let targets = nat_punch_targets_v3(&path);
+            assert_eq!(
+                targets,
+                vec![guard_addr],
+                "hop_count={hop_count}: NAT punch must target only the Guard, \
+                 never Mix1/Mix2/Exit"
+            );
+        }
+    }
+
+    // Defensive: an empty path (should never occur — build_one_circuit_v3
+    // separately rejects it) must not panic and must yield no targets,
+    // matching the pre-fix code's behavior for this same edge case.
+    #[test]
+    fn empty_path_yields_no_punch_targets_without_panic() {
+        let path = crate::directory::CircuitPath { hops: vec![] };
+        assert_eq!(nat_punch_targets_v3(&path), Vec::<std::net::SocketAddr>::new());
+    }
+
+    // Items 4-7: real UDP sockets standing in for Guard/Mix1/Mix2/Exit —
+    // exercises the actual `nat::punch_circuit` function used by
+    // `build_one_circuit_v3`, not a mock. Proves the client's real send
+    // behavior, independent of what any relay does with what it receives.
+    #[tokio::test]
+    async fn real_udp_punch_reaches_only_guard_never_mix_or_exit() {
+        let guard_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mix1_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mix2_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exit_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let guard_addr = guard_sock.local_addr().unwrap();
+        let path = crate::directory::CircuitPath {
+            hops: vec![
+                fixture_hop(guard_addr),
+                fixture_hop(mix1_sock.local_addr().unwrap()),
+                fixture_hop(mix2_sock.local_addr().unwrap()),
+                fixture_hop(exit_sock.local_addr().unwrap()),
+            ],
+        };
+
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let targets = nat_punch_targets_v3(&path);
+
+        // The exact function build_one_circuit_v3 calls — real UDP sends.
+        let _ext = crate::nat::punch_circuit(&client_sock, &targets).await;
+
+        // Item 7: Guard must receive the real MSG_PUNCH traffic.
+        let mut buf = [0u8; 16];
+        let (n, from) = tokio::time::timeout(
+            std::time::Duration::from_millis(1000),
+            guard_sock.recv_from(&mut buf),
+        )
+        .await
+        .expect("Guard must receive the NAT punch")
+        .expect("recv_from must succeed");
+        assert_eq!(
+            &buf[..n],
+            &[crate::nat::MSG_PUNCH, 0x00, 0x00, 0x00][..],
+            "unexpected punch payload"
+        );
+        assert_eq!(from.ip(), client_addr.ip());
+
+        // Items 4-6: Mix1/Mix2/Exit must receive NOTHING from the client.
+        for (name, sock) in [
+            ("Mix1", &mix1_sock),
+            ("Mix2", &mix2_sock),
+            ("Exit", &exit_sock),
+        ] {
+            let mut b = [0u8; 16];
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                sock.recv_from(&mut b),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "{name} must NOT receive a direct client-originated NAT-punch \
+                 packet, but one arrived: {res:?}"
+            );
+        }
+    }
+
+    // Item 10: fail-closed if the Guard path is unavailable — pre-existing
+    // property of client_handshake_v3, unmodified by this fix; verified
+    // with a real socket and a real (unreachable) address rather than
+    // assumed.
+    #[tokio::test]
+    async fn guard_unreachable_fails_closed_no_silent_fallback() {
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Bind then drop to obtain a real ephemeral port guaranteed to have
+        // nothing listening on it.
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let result = crate::handshake_runtime::client_handshake_v3(
+            &client_sock,
+            dead_addr,
+            0,
+            [0u8; 8],
+            0,
+            1,
+            &[0u8; 32],
+            &[0u8; 32],
+            &[0u8; 1184],
+            &[0u8; 32],
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "handshake to an unreachable Guard must fail closed, never \
+             silently succeed or fall back"
+        );
     }
 }

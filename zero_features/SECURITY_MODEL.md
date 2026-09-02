@@ -18,7 +18,7 @@ Each relay can decrypt only its own onion layer; the Exit's backward-path AEAD (
 
 ### Node Boundary (hop isolation)
 
-**Implemented for the handshake path; one narrow gap remains at L3.** Relay-mediated `EXTEND`/`EXTENDED` dispatch is implemented (commit `cd3ffaf`, `daemon.rs:4727-4995`, `node_loop.rs:1935-2230`): the client dials only its Guard, and each relay resolves and dials the next hop itself from its own verified consensus. This is confirmed by a live re-run of `tests/adr0028_extend_fail_closed_tests.rs` (16/16 checks passing, real multi-process topology, 58.73s). An earlier version of this document stated the opposite based on ADR 0028's own "not yet implemented" framing without checking for a later implementation commit — that was a documentation error, now corrected. The real remaining gap is narrower: at privacy level L3, `daemon.rs::build_one_circuit_v3`'s NAT-punch call (`daemon.rs:4765-4776`, `nat.rs:30-42`) sends UDP packets from the client's own socket directly to every hop in the path, not just the Guard, exposing the client's real IP at the transport layer even though those packets are dropped unprocessed by the receiving relay. See `06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`.
+**Implemented, on both the handshake path and the NAT-punch path.** Relay-mediated `EXTEND`/`EXTENDED` dispatch is implemented (commit `cd3ffaf`, `daemon.rs:4727-4995`, `node_loop.rs:1935-2230`): the client dials only its Guard, and each relay resolves and dials the next hop itself from its own verified consensus. This is confirmed by a live re-run of `tests/adr0028_extend_fail_closed_tests.rs` (16/16 checks passing, real multi-process topology, 58.73s). A separate, narrower gap was found in the same re-verification: at privacy level L3, `daemon.rs::build_one_circuit_v3`'s NAT-punch call previously sent UDP packets from the client's own socket directly to every hop in the path, not just the Guard, exposing the client's real IP at the transport layer even though those packets were dropped unprocessed by the receiving relay. This has since been **fixed** (2026-09-02): the punch target list is now computed by `daemon::nat_punch_targets_v3`, which returns the Guard's address only, verified by real-socket unit tests (`daemon::nat_punch_scope_tests`) and a real 4-hop multi-process L3 test with live traffic (`tests/l3_nat_punch_real_traffic_test.rs`). See `06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`.
 
 ### Replay Boundary
 
@@ -55,11 +55,10 @@ CLAUDE.md's rule "any failure is teardown plus zeroize" is upheld structurally a
 
 ## Implemented Protections
 
-Post-quantum hybrid handshake, dual-signature identity/descriptors/consensus, onion routing with per-hop replay windows, guard persistence + 5-point path diversity, structural forbidden-telemetry enforcement (`obs.rs`), B′ bilateral-signature/nullifier/crash-safe accounting, Trust-Anchor independent re-derivation, equivocation detection (ADR 0006 "Part A").
+Post-quantum hybrid handshake, dual-signature identity/descriptors/consensus, onion routing with per-hop replay windows, guard persistence + 5-point path diversity, structural forbidden-telemetry enforcement (`obs.rs`), B′ bilateral-signature/nullifier/crash-safe accounting, Trust-Anchor independent re-derivation, equivocation detection (ADR 0006 "Part A"), relay-mediated EXTEND/EXTENDED hop isolation including the L3 NAT-punch path (`06`).
 
 ## Partially Implemented Protections
 
-- **Hop-IP-isolation** (Guard-only client-IP visibility) — the relay-mediated `EXTEND` handshake path correctly isolates the client's IP to the Guard; a separate NAT-punch code path exposes it to every hop at L3 (`06`).
 - **ADR 0009 bandwidth measurement** — schema implemented; `aggregate()` doesn't require a probe actually occurred.
 - **ADR 0026 ZDIL threat-model defenses** — statistical/cryptographic defenses implemented and tested; network-level admission-gating and multi-observer cross-verification named in the ADR have no corresponding code (`26`).
 
@@ -71,7 +70,6 @@ Post-quantum hybrid handshake, dual-signature identity/descriptors/consensus, on
 
 ## Future Work (explicitly out of current scope, per the ADRs themselves)
 
-- Scoping `build_one_circuit_v3`'s NAT-punch call to the Guard's address only, instead of every hop (`06`, `daemon.rs:4765-4776`) — a real, currently-active gap; not fixed in this pass, recommended as a dedicated follow-up task.
 - ADR 0006 "Part B" — a public append-only transparency log for equivocation evidence (explicitly deferred to F-020).
 - ADR 0011 probation/first-seen relay exclusion — design-only, no implementation.
 - ADR 0023's Merkle-knowledge-root wiring into the consensus document (currently always `None`).
