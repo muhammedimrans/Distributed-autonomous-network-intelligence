@@ -555,16 +555,51 @@ fn test_13_knowledge_root_mismatch_rejection() {
 
 #[test]
 fn test_14_v3_frozen_core_non_interference() {
-    // Assert WireCell constants, MTU, and crypto invariants remain untouched
-    assert_eq!(zero_protocol::WIRE_CELL_PAYLOAD_SIZE, 1320);
-    assert_eq!(zero_protocol::CELL_ENCRYPTED_HEADER_SIZE, 32);
-    assert_eq!(zero_protocol::TOTAL_WIRE_CELL_SIZE, 1352);
-    assert_eq!(zero_protocol::HANDSHAKE_RECORD_LEN, 256);
+    // Assert the wire constants CLAUDE.md's own frozen table specifies
+    // remain untouched by ZDIL work — checked against their real current
+    // names (this test previously referenced four top-level constant names
+    // — WIRE_CELL_PAYLOAD_SIZE, CELL_ENCRYPTED_HEADER_SIZE,
+    // TOTAL_WIRE_CELL_SIZE, HANDSHAKE_RECORD_LEN — that do not exist
+    // anywhere in the current crate and whose asserted values (1320, 32,
+    // 1352, 256) do not correspond to any entry in CLAUDE.md's actual
+    // frozen table either; rewritten here to check the table's real
+    // entries under their real names instead of reviving stale, untraceable
+    // numbers).
+    assert_eq!(
+        zero_protocol::handshake_codec::CELL_PAYLOAD_LEN,
+        1280,
+        "CLAUDE.md frozen table: Cell payload"
+    );
+    assert_eq!(
+        zero_protocol::wire_cell::TRANSPORT_HEADER_LEN,
+        16,
+        "CLAUDE.md frozen table: Transport header"
+    );
+    assert_eq!(
+        zero_protocol::wire_cell::ROUTING_HEADER_LEN,
+        24,
+        "CLAUDE.md frozen table: Routing header"
+    );
+    assert_eq!(
+        zero_protocol::wire_cell::CELL_TOTAL_LEN,
+        1320,
+        "CLAUDE.md frozen table: Cell total"
+    );
+    assert_eq!(
+        zero_protocol::mtu::INNER_MTU_BYTES,
+        1220,
+        "CLAUDE.md frozen table: Inner MTU"
+    );
+    assert_eq!(
+        zero_protocol::wire_cell::PROTOCOL_VERSION,
+        0x30,
+        "CLAUDE.md frozen table: Protocol version byte"
+    );
 }
 
 // ── 15. Independent State-Machine Verification ──────────────────────────────
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndependentCanaryState {
     Idle,
     Evaluating,

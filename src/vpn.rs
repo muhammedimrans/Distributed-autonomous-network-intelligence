@@ -144,7 +144,6 @@ pub async fn run_vpn(level_str: &str, dir_url: &str) {
     // Use a FIXED circuit_id for this entire VPN session.
     // Every IP packet uses the same cid so the node can find the circuit state.
     let session_circuit_id: u32 = rand::random();
-    println!("Session circuit_id: {}", session_circuit_id);
 
     // ── 4. Outbound: TUN capture → encrypt → send ─────────────────────
     {

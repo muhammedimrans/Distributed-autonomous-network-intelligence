@@ -94,3 +94,5 @@ No numerical data present; the tradeoff is inherent — long-lived fixed hops re
 ## Known Limitations / Gaps
 
 Two parallel vanguard implementations exist (`hs_vanguard.rs`, live; `hs_v3.rs::VanguardManager`, unused, in-memory-only). A reader should confirm which one a given code path uses before relying on any specific behavioral claim about vanguards, and should not assume `hs_v3.rs`'s implementation reflects live behavior.
+
+**Fail-open on a small candidate pool (found during the 2026-09 final closure audit).** In `daemon.rs`'s intro-circuit construction, if `vanguard_mgr.pick_l2()`/`pick_l3()` return `None` (the vanguard set isn't yet populated, or no eligible candidate exists — e.g. at cold start or in a small testnet), the circuit build silently falls back to an ordinary Mix hop instead of failing closed, with no warning logged or surfaced. This narrows the guard-discovery-attack mitigation vanguards exist for, specifically under that condition; it does not affect the core Guard-only client-IP-isolation property, which is independent of vanguards. Not fixed in this pass — see `SECURITY_MODEL.md`'s "Partially Implemented Protections".

@@ -62,11 +62,16 @@ fn test_knowledge_delta_signing_from_approved_telemetry() {
     // Ingest 60 QUIC samples for ASN 13335
     for _ in 0..60 {
         pipeline.ingest_handshake(RawHandshakeObservation {
+            raw_ip: None,
             asn_hint: Some(13335),
+            port: None,
+            circuit_id: None,
+            stream_id: None,
+            sni_or_domain: None,
+            raw_payload: None,
             transport: ZdilTransportId::Quic,
             success: true,
             timestamp_secs: bucket + 10,
-            ..Default::default()
         });
     }
 

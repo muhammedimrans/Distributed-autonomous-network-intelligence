@@ -18,7 +18,7 @@ Each relay can decrypt only its own onion layer; the Exit's backward-path AEAD (
 
 ### Node Boundary (hop isolation)
 
-**Partially implemented.** The architecture specifies each hop should know only its immediate neighbors, and the Guard alone should see the client's real IP. As implemented today, relay-mediated `EXTEND` dispatch doesn't exist, so the client dials every hop directly — every hop currently sees the client's real IP (`06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`). This is the single most significant gap in this security model.
+**Implemented, on both the handshake path and the NAT-punch path.** Relay-mediated `EXTEND`/`EXTENDED` dispatch is implemented (commit `cd3ffaf`, `daemon.rs:4727-4995`, `node_loop.rs:1935-2230`): the client dials only its Guard, and each relay resolves and dials the next hop itself from its own verified consensus. This is confirmed by a live re-run of `tests/adr0028_extend_fail_closed_tests.rs` (16/16 checks passing, real multi-process topology, 58.73s). A separate, narrower gap was found in the same re-verification: at privacy level L3, `daemon.rs::build_one_circuit_v3`'s NAT-punch call previously sent UDP packets from the client's own socket directly to every hop in the path, not just the Guard, exposing the client's real IP at the transport layer even though those packets were dropped unprocessed by the receiving relay. This has since been **fixed** (2026-09-02): the punch target list is now computed by `daemon::nat_punch_targets_v3`, which returns the Guard's address only, verified by real-socket unit tests (`daemon::nat_punch_scope_tests`) and a real 4-hop multi-process L3 test with live traffic (`tests/l3_nat_punch_real_traffic_test.rs`). See `06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`.
 
 ### Replay Boundary
 
@@ -55,13 +55,13 @@ CLAUDE.md's rule "any failure is teardown plus zeroize" is upheld structurally a
 
 ## Implemented Protections
 
-Post-quantum hybrid handshake, dual-signature identity/descriptors/consensus, onion routing with per-hop replay windows, guard persistence + 5-point path diversity, structural forbidden-telemetry enforcement (`obs.rs`), B′ bilateral-signature/nullifier/crash-safe accounting, Trust-Anchor independent re-derivation, equivocation detection (ADR 0006 "Part A").
+Post-quantum hybrid handshake, dual-signature identity/descriptors/consensus, onion routing with per-hop replay windows, guard persistence + 5-point path diversity, structural forbidden-telemetry enforcement (`obs.rs`), B′ bilateral-signature/nullifier/crash-safe accounting, Trust-Anchor independent re-derivation, equivocation detection (ADR 0006 "Part A"), relay-mediated EXTEND/EXTENDED hop isolation including the L3 NAT-punch path (`06`).
 
 ## Partially Implemented Protections
 
-- **Hop-IP-isolation** (Guard-only client-IP visibility) — designed, wire format specified, not dispatched (`06`).
 - **ADR 0009 bandwidth measurement** — schema implemented; `aggregate()` doesn't require a probe actually occurred.
 - **ADR 0026 ZDIL threat-model defenses** — statistical/cryptographic defenses implemented and tested; network-level admission-gating and multi-observer cross-verification named in the ADR have no corresponding code (`26`).
+- **Hidden-service vanguard selection** — implemented and wired (`22-vanguards.md`), but fails open (falls back to an ordinary Mix hop, not a hard error) when the L2/L3 candidate pool is too small, rather than fail-closed. Found during the 2026-09 final closure audit; not fixed in this pass (narrow, optional-feature scope — see `PRIVACY_ARCHITECTURE.md`).
 
 ## Governance Requirements (not decided by code)
 
@@ -71,7 +71,6 @@ Post-quantum hybrid handshake, dual-signature identity/descriptors/consensus, on
 
 ## Future Work (explicitly out of current scope, per the ADRs themselves)
 
-- Relay-mediated `EXTEND`/`EXTENDED` dispatch (`06`, ADR 0028 §18).
 - ADR 0006 "Part B" — a public append-only transparency log for equivocation evidence (explicitly deferred to F-020).
 - ADR 0011 probation/first-seen relay exclusion — design-only, no implementation.
 - ADR 0023's Merkle-knowledge-root wiring into the consensus document (currently always `None`).

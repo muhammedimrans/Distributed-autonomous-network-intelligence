@@ -9,7 +9,6 @@
 //! 6. 3-tier Vanguard topology path selection (Guard -> L2 -> L3 -> Target).
 //! 7. Intro point Proof-of-Work puzzle generation, client solving, and verification.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 use zero_protocol::hs_v3::*;
 use zero_protocol::mtu::*;
@@ -85,7 +84,7 @@ fn test_hs_v3_address_lifecycle_and_tampering() {
     assert_eq!(str_repr.len(), 113); // 108 base32 chars + 5 chars for ".zero"
 
     // Valid decode
-    let decoded = HsAddressV3::from_str(&str_repr).expect("decode failed");
+    let decoded = HsAddressV3::parse_address(&str_repr).expect("decode failed");
     assert_eq!(addr, decoded);
 
     // Tampered checksum rejection
@@ -97,7 +96,7 @@ fn test_hs_v3_address_lifecycle_and_tampering() {
         'a'
     };
     tampered_str.replace_range(last_b32_idx..last_b32_idx + 1, &char_to_swap.to_string());
-    assert!(HsAddressV3::from_str(&tampered_str).is_err());
+    assert!(HsAddressV3::parse_address(&tampered_str).is_err());
 }
 
 #[test]
@@ -106,10 +105,20 @@ fn test_vanguard_3_tier_topology_invariants() {
     let mgr = VanguardManager::new(guard);
     let now = Instant::now();
 
+    // The sampler must honor `exclude` — a real relay-sampling implementation
+    // would never hand back a candidate already in use as the guard or an
+    // existing pool member. This fixture previously ignored `exclude`
+    // entirely, which let its first deterministic candidate ([0x01;32])
+    // collide with the fixed guard sentinel used below ([0x01;32]) purely by
+    // coincidence — a fixture bug, not a VanguardManager defect (the
+    // manager's own exclude list construction, verified above, is correct).
     let mut counter = 0u8;
-    mgr.refresh_pools(now, |_| {
+    mgr.refresh_pools(now, |exclude| loop {
         counter += 1;
-        Some([counter; 32])
+        let candidate = [counter; 32];
+        if !exclude.contains(&candidate) {
+            return Some(candidate);
+        }
     });
 
     let target_intro = [0xFF; 32];

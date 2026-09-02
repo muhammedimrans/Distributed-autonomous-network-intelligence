@@ -14,7 +14,7 @@ Zero Protocol V3 runs every role from one binary (`zero`, see `zero_features/01-
 
 **Outputs**: forward onion-encrypted cells to its Guard; optionally B′ CLOSE messages; DNS/`.zero` queries.
 
-**Connections**: directly to its Guard (hop 1) and — per the current implementation, not the ADR 0028 design — directly to every other hop in its circuits too (see `zero_features/06-circuit-construction-and-extend.md`'s documented gap).
+**Connections**: directly to its Guard only — for both circuit-construction handshake cells (subsequent hops are reached via relay-mediated `EXTEND`, ADR 0028, `daemon.rs:4727-4995`) and, since the 2026-09-02 fix, for the L3 NAT-punch step too (`daemon::nat_punch_targets_v3` — see `zero_features/06-circuit-construction-and-extend.md`'s "Known Limitations" section for the before/after).
 
 **Trust level**: trusts the consensus document (verified against locally-held authority keys), trusts nothing else by default.
 
@@ -46,7 +46,7 @@ Zero Protocol V3 runs every role from one binary (`zero`, see `zero_features/01-
 
 **Connections**: client (upstream), next hop (downstream).
 
-**Trust level**: the highest-visibility role in the current implementation, since it sees the client's real IP by design *and*, per the documented EXTEND-dispatch gap, every other hop currently does too — meaning the Guard's special trust position is not currently as differentiated from Mix/Exit as the architecture intends.
+**Trust level**: the intended highest-visibility role, and the implementation matches this — the Guard alone receives `CREATE`/`EXTEND` cells directly from the client, and (since the NAT-punch-scope fix) the Guard alone receives the client's L3 NAT-punch traffic too.
 
 **Cryptographic material**: long-term Ed25519 + ML-DSA-65 + X25519 + ML-KEM-768 identity (from `zero node install --type guard`).
 
@@ -72,7 +72,7 @@ Zero Protocol V3 runs every role from one binary (`zero`, see `zero_features/01-
 
 **Inputs/Outputs**: cells from/to its upstream and downstream neighbors on a circuit.
 
-**Connections**: upstream and downstream hop only (by design — currently undermined by the EXTEND-dispatch gap, see Guard's entry above).
+**Connections**: upstream and downstream hop only, for circuit-construction and forwarding — reached via relay-mediated `EXTEND`, not dialed by the client (including at L3, since the NAT-punch-scope fix).
 
 **Trust level**: intended to never see the client's real IP nor the final destination.
 
@@ -157,4 +157,4 @@ Not a separate process role — `DirectoryClient` (client-side consumption) is a
 | Admin DA | n/a | n/a | n/a | dev fixture | **yes** |
 | Trust Anchor | n/a | n/a | n/a | dev fixture | **yes** |
 
-**Caveat, repeated deliberately from `zero_features/06-circuit-construction-and-extend.md`**: the "by design" column above reflects the *intended* architecture. As implemented today (client dials every hop directly, since relay-mediated EXTEND dispatch doesn't exist yet), every hop currently sees the client's real IP, not just the Guard. See `SECURITY_MODEL.md` for how this is scoped as a known gap.
+**Note, cross-referenced from `zero_features/06-circuit-construction-and-extend.md`**: the "by design" column above is implemented for both circuit-construction handshake traffic (the client dials only the Guard; relay-mediated `EXTEND` dispatch, ADR 0028, has each relay reach the next hop itself) and, since the 2026-09-02 fix, the L3 NAT-punch step (`daemon::nat_punch_targets_v3` scopes it to the Guard only). See `SECURITY_MODEL.md` and `06-circuit-construction-and-extend.md` for the fix and its test evidence.

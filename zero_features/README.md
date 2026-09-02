@@ -20,6 +20,7 @@ Zero Protocol V3 is a post-quantum, multi-hop anonymity network: clients build c
 | [`BPRIME_PAYMENTS.md`](./BPRIME_PAYMENTS.md) | Complete B′ (PAY-001 Rev 2) reference, P1-P10 |
 | [`AUTHORITY_AND_CONSENSUS.md`](./AUTHORITY_AND_CONSENSUS.md) | The PG-5 dev/test directory-authority system, in full, with governance-gap disclosure |
 | [`DOCUMENTATION_AUDIT.md`](./DOCUMENTATION_AUDIT.md) | This documentation's own audit trail — what was checked, what discrepancies were found and how they were resolved |
+| [`FINAL_V3_AUDIT_AND_CLOSURE.md`](./FINAL_V3_AUDIT_AND_CLOSURE.md) | The final repository-wide security/privacy closure audit — test matrix, component status, and the closure verdict |
 
 ## Feature Documents by Category
 
@@ -33,7 +34,7 @@ Zero Protocol V3 is a post-quantum, multi-hop anonymity network: clients build c
 
 ### Wire Protocol, Routing, and Mixing
 - [`05-wire-protocol-and-cells.md`](./05-wire-protocol-and-cells.md) — the frozen 1320-byte cell, full packet-type registry
-- [`06-circuit-construction-and-extend.md`](./06-circuit-construction-and-extend.md) — EXTEND/EXTENDED, **documents the relay-mediated-dispatch gap**
+- [`06-circuit-construction-and-extend.md`](./06-circuit-construction-and-extend.md) — EXTEND/EXTENDED relay-mediated dispatch (implemented); documents the L3 NAT-punch IP-exposure gap **found and fixed**
 - [`07-onion-routing-and-layered-encryption.md`](./07-onion-routing-and-layered-encryption.md) — per-hop Adiantum/ChaCha20 layering
 - [`08-mixing-and-relay-forwarding.md`](./08-mixing-and-relay-forwarding.md) — Poisson-batching mix queue
 - [`09-replay-protection.md`](./09-replay-protection.md) — three purpose-built anti-replay structures
@@ -81,12 +82,14 @@ Zero Protocol V3 is a post-quantum, multi-hop anonymity network: clients build c
 | **Implemented, tested, but NOT integrated into any live path** | ZDIL (telemetry/bounded-tuning subsystem) |
 | **Retired (code deleted)** | ADR 0015 anonymous-credential scheme |
 | **Retired (code present, superseded)** | `economics.rs`, `proof_of_relay.rs` |
-| **Designed but not dispatched** | Relay-mediated EXTEND/EXTENDED (client currently dials every hop directly) |
+| **Implemented and dispatched** | Relay-mediated EXTEND/EXTENDED (client dials only the Guard; each relay dials the next hop itself) — see the L3 NAT-punch caveat below |
 | **Designed, not implemented** | ADR 0011 probation/first-seen, ADR 0006 Part B transparency log, ADR 0023 Merkle-knowledge-root wiring |
 
 ## The Most Important Caveat in This Documentation Set
 
-**Relay-mediated circuit extension is not implemented.** The client currently dials every hop of a circuit directly, so — contrary to the intended architecture — every hop of a circuit currently sees the client's real IP address, not just the Guard. This is documented in detail in `06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`, `SECURITY_MODEL.md`, and `NODE_ROLES.md`. Any evaluation of this system's anonymity properties should account for this gap.
+**Correction (2026-09-02): an earlier version of this section was wrong.** It stated that relay-mediated circuit extension was not implemented and that every hop of a circuit saw the client's real IP. That claim was based on ADR 0028's own "not yet implemented" framing at the ADR's own commit, without checking whether a later commit implemented it — one did, the same day (commit `cd3ffaf`). Relay-mediated `EXTEND`/`EXTENDED` dispatch **is implemented**: the client dials only its Guard directly (`daemon.rs::build_one_circuit_v3`, `daemon.rs:4727-4995`), and each relay resolves the next hop from its own verified consensus and dials it itself (`node_loop.rs:1935-2230`). This is confirmed by a live re-run of the real 16-check, real-multi-process test suite `tests/adr0028_extend_fail_closed_tests.rs` (16/16 passing, 58.73s).
+
+**The real caveat that replaced it, since fixed**: at privacy level L3, `build_one_circuit_v3`'s NAT hole-punching step used to send raw UDP packets from the client's own socket directly to *every* hop in the path — Guard, Mix1, Mix2, and Exit alike — not just the Guard. As of 2026-09-02 this is fixed: `daemon::nat_punch_targets_v3` scopes the punch target list to the Guard's address only, verified by real-socket unit tests (`daemon::nat_punch_scope_tests`) and a real 4-hop multi-process L3 test with live traffic (`tests/l3_nat_punch_real_traffic_test.rs`). Full before/after detail in `06-circuit-construction-and-extend.md`, `PRIVACY_ARCHITECTURE.md`, `SECURITY_MODEL.md`, and `NODE_ROLES.md`.
 
 ## Test and Validation Status
 

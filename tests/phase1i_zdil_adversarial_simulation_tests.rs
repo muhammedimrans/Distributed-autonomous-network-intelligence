@@ -16,19 +16,13 @@
 //! - ZERO modification to frozen V3 cryptographic, wire, routing, or MTU invariants.
 //! - Deterministic mathematical verification of all failure modes and boundary protections.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use blake2::{
-    digest::{Update, VariableOutput},
-    Blake2bVar,
-};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
-use serde_json_canonicalizer::to_vec;
 
-use zero_protocol::crypto::ml_dsa65_generate_keypair;
+use zero_protocol::crypto::{ml_dsa65_generate_keypair, MLDSA65_SEED_LEN};
 use zero_protocol::transport::TransportId;
 use zero_protocol::zdil::aggregation::*;
 use zero_protocol::zdil::canary::*;
@@ -40,25 +34,24 @@ use zero_protocol::zdil::types::*;
 // ── Test Helpers & Fixture Generators ───────────────────────────────────────
 
 /// Generates an admitted node identity and keypair.
+///
+/// `_asn` is accepted for call-site symmetry with `make_delta` (each transport
+/// observation carries its own ASN); the admission registry itself is
+/// ASN-agnostic (`AdmittedNodeRegistry` maps node_id -> verifying key only).
 fn make_admitted_node(
     registry: &mut InMemoryNodeRegistry,
     node_id: &str,
-    asn: u32,
-) -> (String, Vec<u8>, Vec<u8>) {
+    _asn: u32,
+) -> (String, Vec<u8>, [u8; MLDSA65_SEED_LEN]) {
     let kp = ml_dsa65_generate_keypair();
-    registry.admit_node(
-        node_id.to_string(),
-        kp.verifying_key.clone(),
-        asn,
-        1_000_000,
-    );
+    registry.register_node(node_id.to_string(), kp.verifying_key.clone());
     (node_id.to_string(), kp.verifying_key, kp.seed)
 }
 
 /// Generates a signed KnowledgeDelta for an admitted node.
 fn make_delta(
     node_id: &str,
-    seed: &[u8],
+    seed: &[u8; MLDSA65_SEED_LEN],
     epoch: u64,
     asn: u32,
     quic_rate: f64,
@@ -111,8 +104,6 @@ fn make_delta(
 #[test]
 fn test_a_poisoned_deltas_trimmed_mean_defense() {
     let mut registry = InMemoryNodeRegistry::new();
-    let mut verifier = KnowledgeDeltaVerifier::new(Arc::new(registry.clone()));
-    let aggregator = DirAuthKnowledgeAggregator::new(24);
 
     let epoch = 100;
     let target_asn = 13335;
@@ -135,34 +126,34 @@ fn test_a_poisoned_deltas_trimmed_mean_defense() {
         ));
     }
 
-    // Update verifier with populated registry
-    verifier = KnowledgeDeltaVerifier::new(Arc::new(registry));
+    let mut anti_replay = DeltaReplayTracker::new();
+    let mut deltas = Vec::new();
 
     // Honest nodes report true consensus: QUIC 0.95, TLS 0.90, UDP 0.85, Poisson lambda_inv 40ms
-    let mut deltas = Vec::new();
     for (node_id, _vk, seed) in &honest_nodes {
         let delta = make_delta(node_id, seed, epoch, target_asn, 0.95, 0.90, 0.85, 40);
-        deltas.push(
-            verifier
-                .verify_delta(&delta, epoch * 3600)
-                .expect("honest delta"),
-        );
+        KnowledgeDeltaVerifier::verify_and_admit(&delta, &registry, &mut anti_replay, epoch, 1)
+            .expect("honest delta");
+        deltas.push(delta);
     }
 
     // Malicious nodes inject extreme poisoned values:
     // Try to collapse QUIC (0.00), force UDP (1.00), push Poisson lambda to maximum allowed in schema (75ms)
     for (node_id, _vk, seed) in &malicious_nodes {
         let poisoned_delta = make_delta(node_id, seed, epoch, target_asn, 0.00, 0.10, 1.00, 75);
-        deltas.push(
-            verifier
-                .verify_delta(&poisoned_delta, epoch * 3600)
-                .expect("validly signed malicious delta"),
-        );
+        KnowledgeDeltaVerifier::verify_and_admit(
+            &poisoned_delta,
+            &registry,
+            &mut anti_replay,
+            epoch,
+            1,
+        )
+        .expect("validly signed malicious delta");
+        deltas.push(poisoned_delta);
     }
 
     // Aggregate with 20% trimmed mean
-    let state = aggregator
-        .aggregate_epoch_deltas(epoch, epoch * 3600, &deltas)
+    let state = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None)
         .expect("aggregation");
 
     // Assert trimmed mean neutralized the 20% extreme poisoning:
@@ -198,10 +189,10 @@ fn test_a_poisoned_deltas_trimmed_mean_defense() {
 #[test]
 fn test_b_sybil_flooding_rejected_by_admission() {
     let mut registry = InMemoryNodeRegistry::new();
-    // Only 3 legitimately admitted nodes
+    // Only 1 legitimately admitted node
     let legitimate_node = make_admitted_node(&mut registry, "admitted-node-1", 13335);
 
-    let verifier = KnowledgeDeltaVerifier::new(Arc::new(registry));
+    let mut anti_replay = DeltaReplayTracker::new();
     let epoch = 200;
 
     // Adversary generates 100 Sybil keypairs not in the admission registry
@@ -221,9 +212,10 @@ fn test_b_sybil_flooding_rejected_by_admission() {
             75,
         );
 
-        let res = verifier.verify_delta(&delta, epoch * 3600);
+        let res =
+            KnowledgeDeltaVerifier::verify_and_admit(&delta, &registry, &mut anti_replay, epoch, 1);
         assert!(res.is_err());
-        if matches!(res, Err(DeltaError::NodeNotAdmitted(_))) {
+        if matches!(res, Err(DeltaError::UnauthorizedNode(_))) {
             rejected_count += 1;
         }
     }
@@ -241,7 +233,14 @@ fn test_b_sybil_flooding_rejected_by_admission() {
         0.80,
         40,
     );
-    assert!(verifier.verify_delta(&legit_delta, epoch * 3600).is_ok());
+    assert!(KnowledgeDeltaVerifier::verify_and_admit(
+        &legit_delta,
+        &registry,
+        &mut anti_replay,
+        epoch,
+        1
+    )
+    .is_ok());
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -251,11 +250,11 @@ fn test_b_sybil_flooding_rejected_by_admission() {
 #[test]
 fn test_c_threshold_attacks_exact_boundaries() {
     // 1. Poisson bounds [25ms, 75ms]
-    assert_eq!(BoundedPoissonLambda::new(24).value(), 25); // Clamped low
-    assert_eq!(BoundedPoissonLambda::new(25).value(), 25); // Exact low bound
-    assert_eq!(BoundedPoissonLambda::new(50).value(), 50); // Midpoint
-    assert_eq!(BoundedPoissonLambda::new(75).value(), 75); // Exact high bound
-    assert_eq!(BoundedPoissonLambda::new(76).value(), 75); // Clamped high
+    assert_eq!(BoundedPoissonLambda::new(24).as_u64(), 25); // Clamped low
+    assert_eq!(BoundedPoissonLambda::new(25).as_u64(), 25); // Exact low bound
+    assert_eq!(BoundedPoissonLambda::new(50).as_u64(), 50); // Midpoint
+    assert_eq!(BoundedPoissonLambda::new(75).as_u64(), 75); // Exact high bound
+    assert_eq!(BoundedPoissonLambda::new(76).as_u64(), 75); // Clamped high
 
     assert!(BoundedPoissonLambda::try_new(24).is_err());
     assert!(BoundedPoissonLambda::try_new(25).is_ok());
@@ -332,7 +331,7 @@ fn test_d_false_censorship_ranking_sanitization() {
     // Test that corrupt or partial rankings returned from malicious aggregation
     // are deterministically sanitized to valid V3 transports only.
     let malicious_ranking = vec![
-        TransportId::Tls13, // Missing Quic and RawUdp
+        ZdilTransportId::Tls13, // Missing Quic and RawUdp
     ];
     let sanitized = sanitize_transport_ranking(&malicious_ranking);
     assert_eq!(
@@ -341,7 +340,7 @@ fn test_d_false_censorship_ranking_sanitization() {
     );
 
     // Empty ranking falls back to default [RawUdp, Quic, Tls13]
-    let empty_ranking = vec![];
+    let empty_ranking: Vec<ZdilTransportId> = vec![];
     assert_eq!(
         sanitize_transport_ranking(&empty_ranking),
         vec![TransportId::RawUdp, TransportId::Quic, TransportId::Tls13]
@@ -356,8 +355,8 @@ fn test_d_false_censorship_ranking_sanitization() {
 fn test_e_knowledge_state_attacks() {
     let mut registry = InMemoryNodeRegistry::new();
     let legit_node = make_admitted_node(&mut registry, "legit-node", 13335);
-    let verifier = KnowledgeDeltaVerifier::new(Arc::new(registry));
-    let mut replay_tracker = DeltaReplayTracker::new(24);
+    let mut replay_tracker = DeltaReplayTracker::new();
+    let max_epoch_drift = 1;
 
     let epoch = 300;
     let delta = make_delta(
@@ -371,28 +370,40 @@ fn test_e_knowledge_state_attacks() {
         40,
     );
 
-    // 1. Signature forgery attack: Tamper with content signature
+    // 1. Signature forgery attack: Tamper with content signature (bit flip in hex signature)
+    let mut sig_chars: Vec<char> = delta.signature.chars().collect();
+    sig_chars[0] = if sig_chars[0] == 'a' { 'b' } else { 'a' };
     let mut forged_delta = delta.clone();
-    forged_delta.signature[0] ^= 0xFF;
+    forged_delta.signature = sig_chars.into_iter().collect();
     assert!(matches!(
-        verifier.verify_delta(&forged_delta, epoch * 3600),
-        Err(DeltaError::SignatureVerificationFailed)
+        KnowledgeDeltaVerifier::verify_and_admit(
+            &forged_delta,
+            &registry,
+            &mut replay_tracker,
+            epoch,
+            max_epoch_drift,
+        ),
+        Err(DeltaError::InvalidSignature)
     ));
 
     // 2. Delta replay attack
-    assert!(replay_tracker.check_and_record(&legit_node.0, epoch));
-    assert!(!replay_tracker.check_and_record(&legit_node.0, epoch)); // Duplicate rejected
+    assert!(replay_tracker
+        .check_and_record(&legit_node.0, epoch)
+        .is_ok());
+    assert!(replay_tracker
+        .check_and_record(&legit_node.0, epoch)
+        .is_err()); // Duplicate rejected
 
-    // 3. Stale epoch attack
+    // 3. Stale epoch attack: delta from `epoch` verified against a current epoch far ahead
     assert!(matches!(
-        verifier.verify_delta(&delta, (epoch + 2) * 3600),
+        KnowledgeDeltaVerifier::check_epoch_freshness(epoch, epoch + 2, max_epoch_drift),
         Err(DeltaError::StaleEpoch { .. })
     ));
 
-    // 4. Future epoch drift attack
+    // 4. Future epoch drift attack: delta from `epoch` verified against a current epoch far behind
     assert!(matches!(
-        verifier.verify_delta(&delta, (epoch - 5) * 3600),
-        Err(DeltaError::FutureEpochDrift { .. })
+        KnowledgeDeltaVerifier::check_epoch_freshness(epoch, epoch - 5, max_epoch_drift),
+        Err(DeltaError::FutureEpoch { .. })
     ));
 }
 
@@ -471,8 +482,7 @@ fn test_g_long_horizon_24_epoch_simulation() {
         ));
     }
 
-    let verifier = KnowledgeDeltaVerifier::new(Arc::new(registry));
-    let aggregator = DirAuthKnowledgeAggregator::new(24);
+    let mut anti_replay = DeltaReplayTracker::new();
     let memory_store = Arc::new(MultiTierMemoryStore::new_in_memory("node-long-horizon"));
     let param_mgr = Arc::new(ZdilParameterManager::new());
     let canary = CanaryRolloutController::new(Arc::clone(&param_mgr), Arc::clone(&memory_store));
@@ -482,7 +492,6 @@ fn test_g_long_horizon_24_epoch_simulation() {
     // Simulate 24 consecutive epochs with varying conditions
     for epoch in 1..=24 {
         current_time += 3600; // 1 hour steps
-        let bucket = epoch * 3600;
 
         // Collect deltas
         let mut verified_deltas = Vec::new();
@@ -495,15 +504,23 @@ fn test_g_long_horizon_24_epoch_simulation() {
             };
 
             let delta = make_delta(node_id, seed, epoch, 13335, q_rate, 0.90, 0.80, l_inv);
-            if let Ok(v) = verifier.verify_delta(&delta, bucket) {
-                verified_deltas.push(v);
+            if KnowledgeDeltaVerifier::verify_and_admit(
+                &delta,
+                &registry,
+                &mut anti_replay,
+                epoch,
+                1,
+            )
+            .is_ok()
+            {
+                verified_deltas.push(delta);
             }
         }
 
         // Aggregate
-        let state = aggregator
-            .aggregate_epoch_deltas(epoch, bucket, &verified_deltas)
-            .expect("aggregation");
+        let state =
+            DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &verified_deltas, None)
+                .expect("aggregation");
 
         // Canary evaluate
         let baseline = HealthMetricsSnapshot {
@@ -562,15 +579,19 @@ fn test_g_long_horizon_24_epoch_simulation() {
 
 #[test]
 fn test_h_resource_exhaustion_bounds() {
-    let aggregator = DirAuthKnowledgeAggregator::new(24);
     let epoch = 500;
     let bucket = epoch * 3600;
 
-    // Simulate 500 verified deltas across 50 different ASNs
+    // Simulate 500 already-admitted deltas across 50 different ASNs.
+    // `aggregate_admitted_deltas` operates on deltas that have already passed
+    // `KnowledgeDeltaVerifier::verify_and_admit`, so the signature field is
+    // irrelevant here — this test exercises the aggregation math/allocation
+    // bounds only, not the admission pipeline (covered by tests A/B/E).
     let mut deltas = Vec::new();
     for i in 0..500 {
         let asn = 1000 + (i % 50);
-        deltas.push(VerifiedKnowledgeDelta {
+        deltas.push(KnowledgeDelta {
+            protocol_version: ZDIL_PROTOCOL_VERSION.to_string(),
             node_id: format!("node-{i}"),
             epoch,
             timestamp_bucket: bucket,
@@ -585,12 +606,12 @@ fn test_h_resource_exhaustion_bounds() {
                 observed_p95_latency_ms: 60,
                 recommended_lambda_inv_ms: 40,
             },
+            signature: String::new(),
         });
     }
 
     // Benchmark aggregation completion and memory stability
-    let state = aggregator
-        .aggregate_epoch_deltas(epoch, bucket, &deltas)
+    let state = DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None)
         .expect("high-load aggregation");
 
     assert!(state.merkle_root.is_some());
@@ -632,13 +653,15 @@ fn test_i_privacy_safeguard_verification() {
 
 #[test]
 fn test_j_determinism_across_delta_order_permutations() {
-    let aggregator = DirAuthKnowledgeAggregator::new(24);
     let epoch = 700;
     let bucket = epoch * 3600;
 
+    // As in test H, these are already-admitted deltas fed straight into
+    // aggregation, so the signature field is irrelevant here.
     let mut deltas = Vec::new();
     for i in 0..15 {
-        deltas.push(VerifiedKnowledgeDelta {
+        deltas.push(KnowledgeDelta {
+            protocol_version: ZDIL_PROTOCOL_VERSION.to_string(),
             node_id: format!("node-{i}"),
             epoch,
             timestamp_bucket: bucket,
@@ -653,20 +676,19 @@ fn test_j_determinism_across_delta_order_permutations() {
                 observed_p95_latency_ms: 60,
                 recommended_lambda_inv_ms: 35 + (i % 10) as u64,
             },
+            signature: String::new(),
         });
     }
 
-    let state1 = aggregator
-        .aggregate_epoch_deltas(epoch, bucket, &deltas)
-        .unwrap();
+    let state1 =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
 
     // Shuffle delta order with deterministic seed
     let mut rng = StdRng::seed_from_u64(0xDEADBEEF);
     deltas.shuffle(&mut rng);
 
-    let state2 = aggregator
-        .aggregate_epoch_deltas(epoch, bucket, &deltas)
-        .unwrap();
+    let state2 =
+        DirAuthKnowledgeAggregator::aggregate_admitted_deltas(epoch, &deltas, None).unwrap();
 
     assert_eq!(state1.merkle_root, state2.merkle_root);
     assert_eq!(

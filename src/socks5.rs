@@ -217,13 +217,13 @@ pub async fn start_socks5_proxy(
             _ = cancel.cancelled() => break,
             result = listener.accept() => {
                 match result {
-                    Ok((stream, from)) => {
+                    Ok((stream, _from)) => {
                         let exit = exit_addr;
                         let dht2 = dht.clone();
                         let v3_2 = v3.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_socks5(stream, exit, dht2, v3_2).await {
-                                eprintln!("[socks5] {} failed: {}", from, e);
+                                eprintln!("[socks5] connection failed: {}", e);
                             }
                         });
                     }
@@ -1233,12 +1233,16 @@ fn icmp_checksum(data: &[u8]) -> u16 {
 mod v3_socks5_bridge_tests {
     use super::*;
 
+    /// A backward-direction packet as it actually arrives at
+    /// `try_deliver_backward_packet`: FROM the real destination TO the
+    /// client's synthetic `CLIENT_TUN_IP:dst_port` — the reverse of an
+    /// outbound client packet.
     fn syn_ack_pkt(dst_port: u16, seq: u32) -> Vec<u8> {
         crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
-            dst_port,
             IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
             80,
+            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
+            dst_port,
             seq,
             1,
             0x12,
@@ -1268,13 +1272,38 @@ mod v3_socks5_bridge_tests {
 
     #[test]
     fn deregister_frees_a_port_for_reuse() {
+        // Allocation is round-robin over the reserved range (see
+        // `register`'s `next_port` counter), not a LIFO free-list —
+        // deliberately, so a port isn't handed to a brand-new flow right
+        // after its previous owner closes, which would make a
+        // still-in-flight late packet for the OLD flow ambiguous with the
+        // NEW one (see packet_for_a_deregistered_port_is_still_claimed_
+        // not_leaked_to_tun). So the observable invariant is "a freed port
+        // becomes available again" — not "the very next register() call
+        // returns that exact port" — proven by exhausting the range, then
+        // showing exactly one more registration succeeds after freeing
+        // exactly one port.
         let table = V3SocksFlowTable::new();
-        let (tx, _rx) = mpsc::channel(1);
-        let p = table.register(tx).unwrap();
-        table.deregister(p);
+        let mut rxs = Vec::with_capacity(V3_SOCKS5_PORT_COUNT as usize);
+        let mut first_port = None;
+        for _ in 0..V3_SOCKS5_PORT_COUNT {
+            let (tx, rx) = mpsc::channel(1);
+            let p = table.register(tx).expect("must succeed under the cap");
+            first_port.get_or_insert(p);
+            rxs.push(rx);
+        }
+        let (tx_over, _rx_over) = mpsc::channel(1);
+        assert!(
+            table.register(tx_over).is_none(),
+            "table must be at capacity"
+        );
+
+        table.deregister(first_port.unwrap());
         let (tx2, _rx2) = mpsc::channel(1);
-        let p2 = table.register(tx2).unwrap();
-        assert_eq!(p, p2, "a freed port must become available again");
+        assert!(
+            table.register(tx2).is_some(),
+            "a freed port must become available again"
+        );
     }
 
     // ── Item 18 (SOCKS5-side): concurrent flows stay isolated — a backward ─
@@ -1331,10 +1360,10 @@ mod v3_socks5_bridge_tests {
         let (tx, mut rx) = mpsc::channel(4);
         let port = table.register(tx).unwrap();
         let rst = crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
-            port,
             IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
             80,
+            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
+            port,
             0,
             0,
             0x04,

@@ -54,6 +54,16 @@ pub const MAX_HANDSHAKE_LATENCY_REGRESSION: f64 = 1.35; // +35%
 /// Failure if Replay Violation Surge > 5.0x normal baseline rate.
 pub const MAX_REPLAY_SURGE_RATIO: f64 = 5.0; // 5x
 
+/// Floating-point comparison tolerance for the four threshold checks in
+/// `check_metric_failure`. A value exactly AT a threshold (e.g. a 3.0% drop
+/// computed as `1.0 - 970.0/1000.0`) is not always bit-exact in `f64` —
+/// `970.0/1000.0` alone carries ~2.7e-17 of representation error — which
+/// without this tolerance could tip an intentionally-passing boundary case
+/// into a spurious rollback. Far smaller than any real regression this
+/// mechanism is meant to catch (parts-per-quadrillion vs. percentage
+/// points), so it does not loosen the actual ADR-0025 §3.1 thresholds.
+const THRESHOLD_EPSILON: f64 = 1e-9;
+
 /// Anti-flapping suppression cooldown window in epochs (ADR-0025 / ADR-0026).
 /// Suppressed candidates cannot be re-evaluated within this cooldown.
 pub const CANARY_FLAPPING_SUPPRESSION_EPOCHS: u64 = 3;
@@ -391,11 +401,8 @@ impl CanaryRolloutController {
             cell_drop_ratio: state.baseline_metrics.cell_drop_ratio(),
             handshake_latency_regression: 1.0,
         };
-        let mut snap = self.memory_store.get_snapshot();
-        snap.canary_state = canary_record;
-        snap.epoch_history
-            .insert(candidate_state.epoch, candidate_state.clone());
-        let _ = self.memory_store.save_to_disk();
+        let _ = self.memory_store.update_canary_state(canary_record);
+        let _ = self.memory_store.stage_epoch_state(candidate_state.clone());
 
         Ok(())
     }
@@ -535,7 +542,7 @@ impl CanaryRolloutController {
         // Only test circuit drop if we actually had attempts in canary
         if canary.circuit_build_attempts > 0 {
             let drop = baseline_success - canary_success;
-            if drop > MAX_CIRCUIT_SUCCESS_DROP_RATIO {
+            if drop > MAX_CIRCUIT_SUCCESS_DROP_RATIO + THRESHOLD_EPSILON {
                 return Some(RollbackReason::CircuitSuccessDropExceeded {
                     baseline_rate: (baseline_success * 10000.0) as u32,
                     canary_rate: (canary_success * 10000.0) as u32,
@@ -547,7 +554,7 @@ impl CanaryRolloutController {
         // WireCell drop ratio > 2.5%
         if canary.total_cells_received > 0 {
             let cell_drop = canary.cell_drop_ratio();
-            if cell_drop > MAX_CELL_DROP_RATIO {
+            if cell_drop > MAX_CELL_DROP_RATIO + THRESHOLD_EPSILON {
                 return Some(RollbackReason::CellDropRatioExceeded {
                     observed_ratio_bp: (cell_drop * 10000.0) as u32,
                     threshold_bp: (MAX_CELL_DROP_RATIO * 10000.0) as u32,
@@ -558,7 +565,7 @@ impl CanaryRolloutController {
         // Handshake latency regression > +35% (1.35x)
         if baseline.p95_handshake_latency_ms > 0.0 && canary.p95_handshake_latency_ms > 0.0 {
             let ratio = canary.p95_handshake_latency_ms / baseline.p95_handshake_latency_ms;
-            if ratio > MAX_HANDSHAKE_LATENCY_REGRESSION {
+            if ratio > MAX_HANDSHAKE_LATENCY_REGRESSION + THRESHOLD_EPSILON {
                 return Some(RollbackReason::LatencyRegressionExceeded {
                     baseline_p95_ms: baseline.p95_handshake_latency_ms as u32,
                     canary_p95_ms: canary.p95_handshake_latency_ms as u32,

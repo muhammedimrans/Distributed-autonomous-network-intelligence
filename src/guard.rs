@@ -348,7 +348,7 @@ pub fn construct_set(
 ) -> Option<GuardSet> {
     let online: Vec<&crate::directory::RemoteNode> = candidates
         .iter()
-        .filter(|n| n.online && !(!n.fingerprint.is_empty() && excluded.contains(&n.fingerprint)))
+        .filter(|n| n.online && (n.fingerprint.is_empty() || !excluded.contains(&n.fingerprint)))
         .collect();
 
     let mut chosen: Vec<&crate::directory::RemoteNode> = Vec::new();
@@ -904,7 +904,7 @@ fn refill_warm_slot(
         .filter(|n| {
             n.online
                 && !existing.contains(n.address.as_str())
-                && !(!n.fingerprint.is_empty() && excluded.contains(&n.fingerprint))
+                && (n.fingerprint.is_empty() || !excluded.contains(&n.fingerprint))
         })
         .collect();
     let chosen: Vec<&GuardSetMember> = set.members.iter().collect();

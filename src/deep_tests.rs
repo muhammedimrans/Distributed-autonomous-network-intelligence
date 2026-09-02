@@ -798,6 +798,31 @@ mod directory_tests {
         n
     }
 
+    // `select_path()` for level >= 2 consults `crate::guard::load_set()`,
+    // a real file at $HOME/.zero/guard_set.json — guard.rs's own tests use
+    // this identical HOME_MUTEX + tempdir pattern for the same reason: a
+    // guard set persisted by an earlier test (or a prior real run) would
+    // silently override the `NodeList` a test constructs here, defeating
+    // exactly the diversity invariant being tested. Only needed by tests
+    // whose assertion depends on *which* guard was actually used.
+    static HOME_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Runs `f` with `HOME` pointed at a fresh, empty temp directory, so
+    /// `select_path()`'s guard-set persistence starts from nothing and is
+    /// built strictly from the `NodeList` `f` constructs.
+    fn with_isolated_guard_state<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = HOME_MUTEX.lock().unwrap();
+        let tmpdir = tempfile::tempdir().unwrap();
+        let prior_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmpdir.path());
+        let result = f();
+        match prior_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        result
+    }
+
     fn full_nodelist() -> NodeList {
         NodeList {
             // Distinct /16 per node (F-034/Phase 3 Part 1 subnet-diversity
@@ -812,21 +837,39 @@ mod directory_tests {
         }
     }
 
+    // L1 is documented and implemented as a 2-hop Guard -> Exit profile,
+    // not a single-hop direct-to-exit path — see
+    // `PathProfile::L1LowLatency` / `required_hops()` in path_selection.rs
+    // ("L1: 2 hops (Guard -> Exit)") and `select_path_require_v3`'s own
+    // doc comment in directory.rs ("L1 is a 2-hop (guard -> exit)
+    // profile"). These two tests predate that Guard-required hardening
+    // and asserted the old single-hop shape; updated to match the current,
+    // real, documented L1 architecture rather than resurrecting the
+    // retired single-hop path.
     #[test]
-    fn l1_path_has_one_hop() {
+    fn l1_path_has_two_hops() {
         let nl = full_nodelist();
         let path = select_path(&nl, 1, true, None).expect("L1 path failed");
-        assert_eq!(path.hops.len(), 1, "L1 must produce exactly 1 hop");
+        assert_eq!(
+            path.hops.len(),
+            2,
+            "L1 must produce exactly 2 hops (Guard -> Exit)"
+        );
     }
 
     #[test]
-    fn l1_single_hop_is_exit() {
+    fn l1_first_hop_is_guard_second_hop_is_exit() {
         let nl = full_nodelist();
         let path = select_path(&nl, 1, true, None).unwrap();
         assert_eq!(
             path.hops[0].address.to_string(),
+            "1.0.0.1:9001",
+            "L1 first hop must be the guard node"
+        );
+        assert_eq!(
+            path.hops[1].address.to_string(),
             "5.0.0.5:9005",
-            "L1 sole hop must be the exit node"
+            "L1 second (last) hop must be the exit node"
         );
     }
 
@@ -980,18 +1023,20 @@ mod directory_tests {
     fn family_exhausted_pool_fails_closed() {
         // The only relay candidate declares itself family with the guard —
         // must fail closed (None), not silently combine them or loop.
-        let nl = NodeList {
-            guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])],
-            relays: vec![node_with_identity("2.0.0.2:9002", "relay", "R1", &["G1"])],
-            mix_nodes: vec![],
-            exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_none(),
-            "L2 must fail closed when the only relay candidate declares family with the guard"
-        );
+        with_isolated_guard_state(|| {
+            let nl = NodeList {
+                guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])],
+                relays: vec![node_with_identity("2.0.0.2:9002", "relay", "R1", &["G1"])],
+                mix_nodes: vec![],
+                exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
+                online_nodes: 3,
+                total_nodes: 3,
+            };
+            assert!(
+                select_path(&nl, 2, true, None).is_none(),
+                "L2 must fail closed when the only relay candidate declares family with the guard"
+            );
+        });
     }
 
     #[test]
@@ -1014,18 +1059,20 @@ mod directory_tests {
     fn subnet_collision_fails_closed() {
         // Guard and the only relay candidate share a /16, distinct
         // fingerprints, no family relation — must still fail closed.
-        let nl = NodeList {
-            guards: vec![node_with_identity("9.0.0.1:9001", "guard", "G1", &[])],
-            relays: vec![node_with_identity("9.0.0.2:9002", "relay", "R1", &[])],
-            mix_nodes: vec![],
-            exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_none(),
-            "L2 must fail closed when the only relay candidate shares a /16 with the guard"
-        );
+        with_isolated_guard_state(|| {
+            let nl = NodeList {
+                guards: vec![node_with_identity("9.0.0.1:9001", "guard", "G1", &[])],
+                relays: vec![node_with_identity("9.0.0.2:9002", "relay", "R1", &[])],
+                mix_nodes: vec![],
+                exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
+                online_nodes: 3,
+                total_nodes: 3,
+            };
+            assert!(
+                select_path(&nl, 2, true, None).is_none(),
+                "L2 must fail closed when the only relay candidate shares a /16 with the guard"
+            );
+        });
     }
 
     #[test]
@@ -1033,18 +1080,20 @@ mod directory_tests {
         // Same fingerprint at two different addresses/subnets (e.g. a
         // relay advertising two endpoints) — rule 1, "same fingerprint",
         // must catch this independent of the subnet check.
-        let nl = NodeList {
-            guards: vec![node_with_identity("1.0.0.1:9001", "guard", "SAME", &[])],
-            relays: vec![node_with_identity("2.0.0.2:9002", "relay", "SAME", &[])],
-            mix_nodes: vec![],
-            exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_none(),
-            "L2 must fail closed when guard and relay share a fingerprint at different addresses"
-        );
+        with_isolated_guard_state(|| {
+            let nl = NodeList {
+                guards: vec![node_with_identity("1.0.0.1:9001", "guard", "SAME", &[])],
+                relays: vec![node_with_identity("2.0.0.2:9002", "relay", "SAME", &[])],
+                mix_nodes: vec![],
+                exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
+                online_nodes: 3,
+                total_nodes: 3,
+            };
+            assert!(
+                select_path(&nl, 2, true, None).is_none(),
+                "L2 must fail closed when guard and relay share a fingerprint at different addresses"
+            );
+        });
     }
 
     #[test]
@@ -1079,78 +1128,82 @@ mod directory_tests {
         // is relied on for a positional (guard-vs-exit specifically)
         // claim rather than just a no-two-hops rule. Distinct providers
         // and countries so only the AS axis can cause the exclusion.
-        let nl = NodeList {
-            guards: vec![node_with_na(
-                "1.0.0.1:9001",
-                "guard",
-                "G1",
-                64512,
-                "host-a",
-                "DE",
-            )],
-            relays: vec![node_with_na(
-                "2.0.0.2:9002",
-                "relay",
-                "R1",
-                1111,
-                "host-c",
-                "IT",
-            )],
-            mix_nodes: vec![],
-            exits: vec![node_with_na(
-                "5.0.0.5:9005",
-                "exit",
-                "E1",
-                64512,
-                "host-b",
-                "FR",
-            )],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_none(),
-            "L2 must fail closed when the only exit candidate shares an AS \
-             with the guard, even with different providers and countries"
-        );
+        with_isolated_guard_state(|| {
+            let nl = NodeList {
+                guards: vec![node_with_na(
+                    "1.0.0.1:9001",
+                    "guard",
+                    "G1",
+                    64512,
+                    "host-a",
+                    "DE",
+                )],
+                relays: vec![node_with_na(
+                    "2.0.0.2:9002",
+                    "relay",
+                    "R1",
+                    1111,
+                    "host-c",
+                    "IT",
+                )],
+                mix_nodes: vec![],
+                exits: vec![node_with_na(
+                    "5.0.0.5:9005",
+                    "exit",
+                    "E1",
+                    64512,
+                    "host-b",
+                    "FR",
+                )],
+                online_nodes: 3,
+                total_nodes: 3,
+            };
+            assert!(
+                select_path(&nl, 2, true, None).is_none(),
+                "L2 must fail closed when the only exit candidate shares an AS \
+                 with the guard, even with different providers and countries"
+            );
+        });
     }
 
     #[test]
     fn guard_exit_same_country_excludes_at_select_path_level() {
-        let nl = NodeList {
-            guards: vec![node_with_na(
-                "1.0.0.1:9001",
-                "guard",
-                "G1",
-                111,
-                "host-a",
-                "DE",
-            )],
-            relays: vec![node_with_na(
-                "2.0.0.2:9002",
-                "relay",
-                "R1",
-                222,
-                "host-c",
-                "IT",
-            )],
-            mix_nodes: vec![],
-            exits: vec![node_with_na(
-                "5.0.0.5:9005",
-                "exit",
-                "E1",
-                333,
-                "host-b",
-                "DE",
-            )],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_none(),
-            "L2 must fail closed when the only exit candidate shares a \
-             country with the guard, even with distinct AS/provider/subnet/fingerprint"
-        );
+        with_isolated_guard_state(|| {
+            let nl = NodeList {
+                guards: vec![node_with_na(
+                    "1.0.0.1:9001",
+                    "guard",
+                    "G1",
+                    111,
+                    "host-a",
+                    "DE",
+                )],
+                relays: vec![node_with_na(
+                    "2.0.0.2:9002",
+                    "relay",
+                    "R1",
+                    222,
+                    "host-c",
+                    "IT",
+                )],
+                mix_nodes: vec![],
+                exits: vec![node_with_na(
+                    "5.0.0.5:9005",
+                    "exit",
+                    "E1",
+                    333,
+                    "host-b",
+                    "DE",
+                )],
+                online_nodes: 3,
+                total_nodes: 3,
+            };
+            assert!(
+                select_path(&nl, 2, true, None).is_none(),
+                "L2 must fail closed when the only exit candidate shares a \
+                 country with the guard, even with distinct AS/provider/subnet/fingerprint"
+            );
+        });
     }
 
     #[test]

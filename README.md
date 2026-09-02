@@ -32,7 +32,7 @@ It also includes: a decentralized `.zero` DNS namespace over a Kademlia DHT, a h
 
 Full detail: [`zero_features/NODE_ROLES.md`](./zero_features/NODE_ROLES.md).
 
-**Important, documented gap**: relay-mediated circuit extension (`EXTEND`/`EXTENDED` dispatch) is not implemented yet — the client currently dials every hop of a circuit directly rather than each hop being reached only via the previous hop relaying the handshake. This means every hop currently sees the client's real IP, not just the Guard, contrary to the intended design. See [`zero_features/06-circuit-construction-and-extend.md`](./zero_features/06-circuit-construction-and-extend.md) and [`zero_features/SECURITY_MODEL.md`](./zero_features/SECURITY_MODEL.md).
+**Correction (2026-09-02)**: this section previously stated that relay-mediated circuit extension was not implemented. That was wrong — verified against current source, `EXTEND`/`EXTENDED` dispatch is implemented (commit `cd3ffaf`): the client dials only its Guard directly, and each relay resolves and dials the next hop itself from its own verified consensus, confirmed by a live 16/16-check re-run of the real multi-process test suite `tests/adr0028_extend_fail_closed_tests.rs`. A separate, narrower gap was found in the same re-verification: at privacy level L3, the NAT hole-punching step used to send UDP packets from the client's own socket directly to every hop, not just the Guard. **This has since been fixed**: the punch target list is now scoped to the Guard only, verified by real-socket tests and a real 4-hop multi-process L3 traffic test. See [`zero_features/06-circuit-construction-and-extend.md`](./zero_features/06-circuit-construction-and-extend.md) and [`zero_features/SECURITY_MODEL.md`](./zero_features/SECURITY_MODEL.md).
 
 ### Privacy Levels
 
@@ -111,7 +111,7 @@ Every claim of "tested" anywhere in [`zero_features/`](./zero_features/) names t
 | **DEV/TEST only** | The entire PG-5 directory-authority harness (`dev-fixtures` feature) |
 | **DEV/TEST prototype, disabled by default** | B′ payments (`payments_bprime` feature) |
 | **Implemented but not wired into any live path** | ZDIL telemetry/bounded-tuning subsystem |
-| **Designed, not dispatched** | Relay-mediated EXTEND/EXTENDED (client dials every hop directly today) |
+| **Implemented and dispatched** | Relay-mediated EXTEND/EXTENDED (client dials only the Guard, including the L3 NAT-punch step) |
 
 Full detail and the complete feature-by-feature breakdown: [`zero_features/README.md`](./zero_features/README.md).
 
@@ -209,7 +209,7 @@ All subcommands are dispatched from `src/main.rs`. Full descriptions and source 
 
 This section states, plainly, what does not yet work as the architecture intends:
 
-1. **Relay-mediated EXTEND/EXTENDED dispatch is not implemented.** Every hop of a circuit currently sees the client's real IP, not just the Guard. See [`zero_features/06-circuit-construction-and-extend.md`](./zero_features/06-circuit-construction-and-extend.md).
+1. **Fixed (2026-09-02): a narrower gap at privacy level L3 where NAT hole-punching exposed the client's real IP to every hop.** Relay-mediated EXTEND/EXTENDED dispatch itself is implemented and correctly isolates the client's IP to the Guard on the handshake path. `daemon.rs::build_one_circuit_v3`'s NAT-punch step used to send UDP packets from the client's own socket directly to every hop in the path (not just the Guard); this has been fixed so the punch target list is the Guard only, verified by real-socket tests and a real 4-hop multi-process L3 traffic test. See [`zero_features/06-circuit-construction-and-extend.md`](./zero_features/06-circuit-construction-and-extend.md).
 2. **No production directory-authority deployment path exists.** The PG-5 harness is dev/test-only; there is no in-repo network channel from a relay's descriptor to a production authority.
 3. **ZDIL is dormant.** Implemented and unit-tested for its data/privacy layers, but not called from any live code path, and its one designed integration point (the consensus document's Merkle knowledge root) is never populated.
 4. **B′ is a non-revenue-bearing prototype.** All ten of its design parameters remain undecided production values; no settlement integration exists.

@@ -40,7 +40,7 @@ fn l1_valid() {
     use zero_protocol::path_selection::PathProfile;
     use zero_protocol::privacy::PrivacyLevel;
 
-    let l1 = PrivacyLevel::from_str("1").expect("L1 must still parse");
+    let l1 = PrivacyLevel::parse_level("1").expect("L1 must still parse");
     assert_eq!(l1, PrivacyLevel::L1Direct);
     assert_eq!(PrivacyLevel::from_u8(1), Some(PrivacyLevel::L1Direct));
     assert_eq!(l1.to_path_profile(), PathProfile::L1LowLatency);
@@ -53,7 +53,7 @@ fn l2_valid() {
     use zero_protocol::path_selection::PathProfile;
     use zero_protocol::privacy::PrivacyLevel;
 
-    let l2 = PrivacyLevel::from_str("2").expect("L2 must still parse");
+    let l2 = PrivacyLevel::parse_level("2").expect("L2 must still parse");
     assert_eq!(l2, PrivacyLevel::L2MultiHop);
     assert_eq!(PrivacyLevel::from_u8(2), Some(PrivacyLevel::L2MultiHop));
     assert_eq!(l2.to_path_profile(), PathProfile::L2Standard);
@@ -66,7 +66,7 @@ fn l3_valid() {
     use zero_protocol::path_selection::PathProfile;
     use zero_protocol::privacy::PrivacyLevel;
 
-    let l3 = PrivacyLevel::from_str("3").expect("L3 must still parse");
+    let l3 = PrivacyLevel::parse_level("3").expect("L3 must still parse");
     assert_eq!(l3, PrivacyLevel::L3SelectiveMix);
     assert_eq!(PrivacyLevel::from_u8(3), Some(PrivacyLevel::L3SelectiveMix));
     assert_eq!(l3.to_path_profile(), PathProfile::L3HighPrivacy);
@@ -107,10 +107,10 @@ fn l4_cannot_be_selected() {
     use zero_protocol::privacy::PrivacyLevel;
 
     assert_eq!(PrivacyLevel::from_u8(4), None);
-    assert_eq!(PrivacyLevel::from_str("4"), None);
-    assert_eq!(PrivacyLevel::from_str("l4"), None);
-    assert_eq!(PrivacyLevel::from_str("full"), None);
-    assert_eq!(PrivacyLevel::from_str("L4"), None); // case-insensitivity, same path
+    assert_eq!(PrivacyLevel::parse_level("4"), None);
+    assert_eq!(PrivacyLevel::parse_level("l4"), None);
+    assert_eq!(PrivacyLevel::parse_level("full"), None);
+    assert_eq!(PrivacyLevel::parse_level("L4"), None); // case-insensitivity, same path
 }
 
 /// `cover_ratio` (the field/method this task's audit found was exclusively
@@ -218,19 +218,19 @@ fn l4_exclusive_runtime_blocks_are_removed_not_orphaned() {
 fn old_l4_config_still_fails_safely_via_preexisting_fallbacks() {
     let client = read_src("client.rs");
     assert!(
-        client.contains("PrivacyLevel::from_str(level_str).unwrap_or_else(|| {"),
+        client.contains("PrivacyLevel::parse_level(level_str).unwrap_or_else(|| {"),
         "client.rs's from_str fallback (to L2, with a warning) must be unchanged"
     );
 
     let main = read_src("main.rs");
     assert!(
-        main.contains("PrivacyLevel::from_str(s).unwrap_or(PrivacyLevel::L2MultiHop)"),
+        main.contains("PrivacyLevel::parse_level(s).unwrap_or(PrivacyLevel::L2MultiHop)"),
         "main.rs::parse_level's fallback (to L2) must be unchanged"
     );
 
     let vpn = read_src("vpn.rs");
     assert!(
-        vpn.contains("PrivacyLevel::from_str(level_str).unwrap_or(PrivacyLevel::L2MultiHop)"),
+        vpn.contains("PrivacyLevel::parse_level(level_str).unwrap_or(PrivacyLevel::L2MultiHop)"),
         "vpn.rs's from_str fallback (to L2) must be unchanged"
     );
 
