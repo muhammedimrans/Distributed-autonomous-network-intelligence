@@ -5,9 +5,13 @@
 > **This README was rewritten to match the current V3 implementation.** An earlier
 > version of this document described a prior architecture generation (a Sphinx-packet
 > design in `sphinx.rs`/`pq_sphinx.rs`, a monolithic `node.rs`, `mixnet.rs`, `relay.rs`,
-> `router.rs`) that has since been superseded — those files no longer exist in this
-> repository. Everything below reflects the code as it stands today. For full
-> engineering-level detail behind every claim here, see **[`zero_features/README.md`](./zero_features/README.md)**.
+> `router.rs`). `pq_sphinx.rs`, `node.rs`, `mixnet.rs`, `relay.rs`, and `router.rs` no
+> longer exist in this repository. **`sphinx.rs` does still exist, however, and remains
+> load-bearing** — it is called directly from the live relay and client paths
+> (`node_loop.rs`, `daemon.rs`, `client.rs`, `hs_relay.rs`, `forwarder.rs`), not merely
+> retained as a legacy self-test. Everything below reflects the code as it stands today.
+> For full engineering-level detail behind every claim here, see
+> **[`zero_features/README.md`](./zero_features/README.md)**.
 
 ---
 
@@ -220,7 +224,7 @@ For the full, per-feature limitations list, see each document under [`zero_featu
 
 ## 14. Historical Development Notes
 
-This repository has gone through multiple architecture generations. An earlier iteration (referred to in prior development history as the "Sphinx v1/v2" design, using a fixed 1600-byte Sphinx packet format in `sphinx.rs`/`pq_sphinx.rs`, a monolithic `node.rs`, and separate `mixnet.rs`/`relay.rs`/`router.rs` modules) has been superseded by the current V3 design described throughout this document (`wire_cell.rs`'s 1320-byte cells, `handshake_engine.rs`'s hybrid handshake, `node_loop.rs`'s relay loop). None of the superseded files exist in the current source tree. Historical release notes, security-finding closure logs, and the earlier test-file inventory from that generation are not reproduced here, since they describe a codebase that no longer exists in this form — consult git history if that historical detail is needed. The ADRs under `document/decisions/` remain the authoritative, append-only record of *why* specific decisions were made across both generations and are preserved unchanged.
+This repository has gone through multiple architecture generations. An earlier iteration (referred to in prior development history as the "Sphinx v1/v2" design, using a fixed 1600-byte Sphinx packet format in `sphinx.rs`/`pq_sphinx.rs`, a monolithic `node.rs`, and separate `mixnet.rs`/`relay.rs`/`router.rs` modules) was followed by the current V3 design described throughout this document (`wire_cell.rs`'s 1320-byte cells, `handshake_engine.rs`'s hybrid handshake, `node_loop.rs`'s relay loop). `pq_sphinx.rs`, `node.rs`, `mixnet.rs`, `relay.rs`, and `router.rs` do not exist in the current source tree. **`sphinx.rs` does, however, and should not be assumed retired** — it is still called from the live relay and client paths (`node_loop.rs`, `daemon.rs`, `client.rs`, `hs_relay.rs`, `forwarder.rs`). Historical release notes, security-finding closure logs, and the earlier test-file inventory from that generation are not reproduced here for the files that are gone, since they describe code that no longer exists in this form — consult git history if that historical detail is needed. The ADRs under `document/decisions/` remain the authoritative, append-only record of *why* specific decisions were made across both generations and are preserved unchanged.
 
 ---
 
