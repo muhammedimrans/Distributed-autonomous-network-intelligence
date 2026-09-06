@@ -1308,3 +1308,25 @@ crypto, B′, PG-5, or DHT behavior changed.
   again this pass), release-artifact job (`target/release/zero` builds,
   checksum self-verifies, `BUILD_INFO.txt` written, uploaded — never
   committed to git, never auto-deployed).
+
+---
+
+## 2026-09-06 — Strix removed from CI
+
+The `security` job (Strix Security Scan) documented in the 2026-08-31 entry
+above has been removed from `.github/workflows/ci.yml` — the job, its
+install/run/completion-check/report/upload steps, the `STRIX_LLM`/
+`LLM_API_KEY` env vars (both were Strix-only in this workflow), and the
+Strix-specific mention in the top-level `permissions:` comment are all gone.
+This is a deliberate removal, not a replacement — no other scanner was
+substituted. The 2026-08-31 entries above are left unchanged as an accurate
+record of what was integrated and why, at the time.
+
+Remaining CI security/quality gates, unchanged: `fmt` (rustfmt), `clippy`
+(`--lib -- -D warnings` + `--bin zero`), `build` (`cargo check` across
+lib/bin × default/dev-fixtures), `test-linux`, `test-windows`,
+`privacy-log-scan` (`scripts/check_privacy_log_fields.sh`), `audit`
+(`cargo audit` + dependency-report artifact), `deny` (`cargo-deny`), and
+`release-artifact`. No `needs:` relationship referenced the `security` job,
+so nothing else in the workflow required updating. No Rust source,
+`Cargo.toml`/`Cargo.lock`, or runtime behavior changed.
