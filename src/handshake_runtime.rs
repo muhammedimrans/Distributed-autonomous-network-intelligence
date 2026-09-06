@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn test_derive_link_hdr_key_differs_per_pair() {
-        let (a_pk, a_sk) = crate::crypto::generate_keypair();
+        let (_a_pk, a_sk) = crate::crypto::generate_keypair();
         let (b_pk, _b_sk) = crate::crypto::generate_keypair();
         let (c_pk, _c_sk) = crate::crypto::generate_keypair();
         let fp_a = [0x11u8; 32];
@@ -541,7 +541,7 @@ mod tests {
         let relay_fingerprint = [0u8; 32];
         let consensus_hash = [0u8; 32];
 
-        let mut cell = WireCell {
+        let cell = WireCell {
             transport: TransportHeader {
                 version: 0x20, // invalid version (not 0x30)
                 packet_type: WirePacketType::Create,

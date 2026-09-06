@@ -2254,7 +2254,7 @@ mod tests {
     // locally-reachable addresses on four distinct /16s — confirmed
     // bindable in this environment before relying on it here.
 
-    static HOME_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static HOME_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Bind a UDP responder that answers ANY datagram with one byte —
     /// matches is_reachable()'s only requirement (some reply within its
@@ -2329,7 +2329,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_or_construct_set_builds_saves_and_reuses_the_persisted_set() {
-        let _guard = HOME_MUTEX.lock().unwrap();
+        let _guard = HOME_MUTEX.lock().await;
         let tmpdir = tempfile::tempdir().unwrap();
         let prior_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", tmpdir.path());
@@ -2375,7 +2375,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_or_construct_set_returns_none_when_nothing_reachable_and_nothing_persisted() {
-        let _guard = HOME_MUTEX.lock().unwrap();
+        let _guard = HOME_MUTEX.lock().await;
         let tmpdir = tempfile::tempdir().unwrap();
         let prior_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", tmpdir.path());
@@ -2403,7 +2403,7 @@ mod tests {
     /// real-world case: a brand-new node with no guard_set.json yet.
     #[tokio::test]
     async fn load_or_construct_set_cold_start_builds_fresh_set_when_none_persisted() {
-        let _guard = HOME_MUTEX.lock().unwrap();
+        let _guard = HOME_MUTEX.lock().await;
         let tmpdir = tempfile::tempdir().unwrap();
         let prior_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", tmpdir.path());
@@ -2448,7 +2448,7 @@ mod tests {
     /// reachable candidates to prove the fallback actually triggers.
     #[tokio::test]
     async fn load_or_construct_set_rebuilds_when_persisted_primary_is_unreachable() {
-        let _guard = HOME_MUTEX.lock().unwrap();
+        let _guard = HOME_MUTEX.lock().await;
         let tmpdir = tempfile::tempdir().unwrap();
         let prior_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", tmpdir.path());
@@ -2553,7 +2553,7 @@ mod tests {
     #[tokio::test]
     async fn probe_and_rotate_persists_both_guard_set_and_excluded_files_after_exclusion_worthy_rotation(
     ) {
-        let _guard = HOME_MUTEX.lock().unwrap();
+        let _guard = HOME_MUTEX.lock().await;
         let tmpdir = tempfile::tempdir().unwrap();
         let prior_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", tmpdir.path());

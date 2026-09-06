@@ -819,7 +819,7 @@ mod tests {
 
         // Permutation 2: fixed-seed Fisher–Yates shuffle.
         let mut shuffled = original.clone();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0xA11CE_D07u64);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xA11C_ED07_u64);
         shuffled.shuffle(&mut rng);
         assert_ne!(
             shuffled

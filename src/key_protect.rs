@@ -538,8 +538,8 @@ mod tests {
             assert_eq!(ptr::read_volatile(p), 0x5A);
             ptr::drop_in_place(slot.as_mut_ptr());
             let mut after = [0xFFu8; 32];
-            for i in 0..32 {
-                after[i] = ptr::read_volatile(p.add(i));
+            for (i, byte) in after.iter_mut().enumerate() {
+                *byte = ptr::read_volatile(p.add(i));
             }
             assert_eq!(
                 after, [0u8; 32],

@@ -97,7 +97,7 @@ mod tests {
     use super::*;
     use crate::wire_cell::{
         encode_consensus_resp_unchanged_cell, reassemble_consensus_resp, serve_consensus_req,
-        ConsensusServeCache, CELL_TOTAL_LEN,
+        ConsensusServeCache,
     };
     use serde_json::Value;
 
@@ -228,10 +228,7 @@ mod tests {
         };
         let cells =
             serve_consensus_req(Some(&cache), tip_period, &held_hash, frag_id).expect("RESP");
-        let body = reassemble_consensus_resp(
-            &cells.iter().copied().collect::<Vec<[u8; CELL_TOTAL_LEN]>>(),
-        )
-        .unwrap();
+        let body = reassemble_consensus_resp(&cells.to_vec()).unwrap();
 
         let current = baseline["current_period"].as_u64().unwrap();
         let now = baseline["now_unix"].as_u64().unwrap();

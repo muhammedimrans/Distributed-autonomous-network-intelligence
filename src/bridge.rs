@@ -224,7 +224,7 @@ mod tests {
                 params,
             }],
             identity_ml_dsa65: hex::encode(&ml_kp.verifying_key),
-            identity_ed25519: hex::encode(&ed_pk),
+            identity_ed25519: hex::encode(ed_pk),
             valid_until: 2000000000,
         };
 

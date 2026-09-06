@@ -692,7 +692,6 @@ mod tests {
 
     #[test]
     fn test_inner_segmenter_and_reassembler_roundtrip() {
-        let mut segmenter = InnerSegmenter;
         let mut reassembler = InnerReassembler::new();
         let now = Instant::now();
 

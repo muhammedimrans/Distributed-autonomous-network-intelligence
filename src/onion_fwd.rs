@@ -482,7 +482,7 @@ mod tests {
         // Extends the raw-crate sanity check (adiantum_reference.json) to the
         // protocol-level wrapper: each §9.2 tweak field independently changes output.
         let pt = test_plaintext();
-        let mut enc = |direction, hop_index, epoch, sequence| {
+        let enc = |direction, hop_index, epoch, sequence| {
             let tweak = build_tweak(direction, hop_index, epoch, sequence);
             let mut buf = pt.clone();
             encrypt(&TEST_KEY, &tweak, &mut buf).unwrap();

@@ -192,7 +192,7 @@ mod tests {
             "ratchet",
         ] {
             let expected: [u8; 32] = to_array(hex_decode(v["derived"][label].as_str().unwrap()));
-            let got = derive_key(&*ms, label, hop_index, epoch, &th);
+            let got = derive_key(&ms, label, hop_index, epoch, &th);
             assert_eq!(
                 *got,
                 expected,
@@ -209,7 +209,7 @@ mod tests {
         let hop_1 = cross["hop_index"].as_u64().unwrap() as u8;
         let expected_fwd_1: [u8; 32] =
             to_array(hex_decode(cross["fwd@hop_index=1"].as_str().unwrap()));
-        let fwd_1 = derive_key(&*ms, "fwd", hop_1, epoch, &th);
+        let fwd_1 = derive_key(&ms, "fwd", hop_1, epoch, &th);
         assert_eq!(
             *fwd_1,
             expected_fwd_1,
@@ -218,7 +218,7 @@ mod tests {
             hex::encode(expected_fwd_1),
         );
 
-        let fwd_0 = derive_key(&*ms, "fwd", hop_index, epoch, &th);
+        let fwd_0 = derive_key(&ms, "fwd", hop_index, epoch, &th);
         assert_ne!(
             *fwd_0, *fwd_1,
             "fwd@hop_index=0 and fwd@hop_index=1 must differ (spec §6 no-collision guarantee)"
