@@ -477,6 +477,18 @@ impl DirectoryClient {
                 )
                 .map_err(DirectoryFetchError::Rejected)?;
 
+                // Observability: verify_consensus_raw() returning Ok(doc) is
+                // the ONLY way to reach this line — it means the dual
+                // (ML-DSA-65 + Ed25519) signature check already found >= k
+                // distinct trusted authorities valid (dirauth/verify.rs
+                // count_dual_valid_authorities), plus period/prev_hash/
+                // validity-window checks all passed. Purely an observability
+                // line; does not alter verification behavior.
+                println!(
+                    "[directory] ✓ consensus verified & accepted: period={} valid_until={} trust_k={} (ML-DSA-65 + Ed25519 dual-verified against >= k distinct trust anchors)",
+                    doc.period, doc.valid_until, self.trusted.k
+                );
+
                 // Update chain state after successful verify (step 8 "load").
                 if let Ok(hash_bytes) = doc.canonical_bytes() {
                     use blake2::{

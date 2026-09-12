@@ -151,6 +151,10 @@ async fn main() {
         }
 
         Some("node") if args.get(2).map(String::as_str) == Some("install") => {
+            if args[3..].iter().any(|a| a == "--help" || a == "-h") {
+                print_node_usage();
+                return;
+            }
             let role_str = args
                 .windows(2)
                 .find(|w| w[0] == "--type")
@@ -253,6 +257,10 @@ async fn main() {
                 );
                 std::process::exit(1);
             }
+        }
+
+        Some("node") if matches!(args.get(2).map(String::as_str), Some("--help") | Some("-h")) => {
+            print_node_usage();
         }
 
         Some("node") => {
@@ -1605,6 +1613,17 @@ async fn node_upgrade(args: &[String]) {
 
 fn parse_level(s: &str) -> PrivacyLevel {
     PrivacyLevel::parse_level(s).unwrap_or(PrivacyLevel::L2MultiHop)
+}
+
+fn print_node_usage() {
+    eprintln!("\nUsage:");
+    eprintln!("  zero node <bind_addr> [level] [--type guard|mix|exit] [--dir <url>] [--monitor-port <port>]");
+    eprintln!("  zero node install --type <guard|mix|exit> --bind <ip:port>");
+    eprintln!("  zero node upgrade [--check | --rollback]");
+    eprintln!("  zero node register");
+    eprintln!(
+        "  zero node submit-descriptor --admin-da <url>   (requires --features dev-fixtures)\n"
+    );
 }
 
 fn print_dns_usage() {
