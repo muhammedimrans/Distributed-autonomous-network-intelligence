@@ -477,6 +477,19 @@ pub struct TrustAnchorConfig {
     #[serde(default)]
     pub partial_endpoints: Vec<String>,
     pub state_dir: PathBuf,
+    /// Restart continuity (task §6): a `GET /api/v1/consensus`-shaped URL
+    /// (the already-existing publication endpoint — this process's own
+    /// prior instance, the merger, or any already-published mirror) this
+    /// process fetches from ONCE at startup to reconstruct the last
+    /// published document's chain hash, before running its first round.
+    /// Without this, a restarted process would default to `prev_hash=""`
+    /// even though every client that bootstrapped before the restart
+    /// already holds a non-empty tip, reproducing the exact
+    /// `PrevHashMismatch` deadlock this field exists to avoid. `None`
+    /// (the default) preserves the pre-existing genesis-only behavior for
+    /// every config/test that predates this field.
+    #[serde(default)]
+    pub reconstruct_from_url: Option<String>,
 }
 
 impl TrustAnchorConfig {
@@ -1093,11 +1106,26 @@ fn verify_measurement_evidence(
 /// internally), and sign with `config`'s loaded signer identities.
 /// Called identically by [`run_trust_anchor_process`]/`run-once` CLI
 /// paths and by this module's own tests — no duplicated logic.
+///
+/// `previous`: the last document THIS caller independently knows was
+/// successfully produced/published (bootstrapped from the caller's own
+/// prior round output, or reconstructed at startup — never accepted from
+/// an untrusted remote party as a bare hash). `None` means genesis (no
+/// prior document this process is aware of): `prev_hash` is then the
+/// empty string, exactly matching `verify_consensus_raw`'s own
+/// `bootstrapping` exception (`current_period==0 && prev_hash.is_none()`).
+/// When `Some`, `prev_hash` is `previous.chain_hash_string()` — the same
+/// computation a verifying client performs, so a correctly-continuous
+/// caller produces a document every honest client's chain check accepts.
 pub async fn run_trust_anchor_round(
     config: &TrustAnchorConfig,
     period: u64,
     now_unix: u64,
+    previous: Option<&ConsensusDocument>,
 ) -> Result<ConsensusDocument, ProcessError> {
+    let prev_hash = previous
+        .and_then(|d| d.chain_hash_string())
+        .unwrap_or_default();
     let mut votes = Vec::new();
     for url in &config.admin_vote_endpoints {
         let full_url = format!("{}?period={period}", url.trim_end_matches('/'));
@@ -1143,7 +1171,7 @@ pub async fn run_trust_anchor_round(
         period,
         k: config.admin_k,
         previous_min_client_version: None,
-        prev_hash: String::new(),
+        prev_hash: prev_hash.clone(),
         previous_shared_random: None,
         trusted_voters: trusted_voters.clone(),
         prior_period_commits: BTreeMap::new(),
@@ -1159,7 +1187,7 @@ pub async fn run_trust_anchor_round(
     };
     let held = TrustAnchorHeldState {
         period,
-        prev_hash: String::new(),
+        prev_hash,
         previous_min_client_version: None,
         previous_shared_random: None,
         previous_revocations: Vec::new(),
@@ -1202,7 +1230,7 @@ pub async fn run_trust_anchor_once(
     ProcessError,
 > {
     let _ = std::fs::create_dir_all(&config.state_dir);
-    let signed_doc = run_trust_anchor_round(&config, period, now_unix).await?;
+    let signed_doc = run_trust_anchor_round(&config, period, now_unix, None).await?;
     let (addr, _publication_state, handle) =
         start_publication_server(&config.publication_bind, signed_doc.clone())
             .await
@@ -1234,14 +1262,37 @@ pub async fn run_trust_anchor_process(
     interval_secs: u64,
 ) -> Result<(), ProcessError> {
     let _ = std::fs::create_dir_all(&config.state_dir);
+
+    // Restart continuity (task §6, option A): a freshly-started process has
+    // no in-memory record of what it (or a prior instance of it) last
+    // published. Rather than silently bootstrapping with an empty
+    // `prev_hash` — which every client that already holds a tip from
+    // BEFORE this restart would reject with `PrevHashMismatch` — attempt
+    // to fetch whatever is currently published and chain from it. Only a
+    // process with no reachable prior document at all (e.g. the network's
+    // true genesis) falls back to `None` (empty `prev_hash`), matching
+    // `verify_consensus_raw`'s own bootstrapping exception.
+    //
+    // `ChainState` (not a bare `Option<ConsensusDocument>`) is required
+    // here too, even though this loop is single-threaded: if
+    // `interval_secs` is short relative to the 3600s period width, a
+    // refresh tick can fire again before the wall-clock period has
+    // actually advanced. A naive "feed forward whatever I last published"
+    // design would then compute `prev_hash` from that SAME period's own
+    // just-published document — a self-reference — instead of leaving
+    // `prev_hash` exactly as it was for that still-current period.
+    let mut chain_state = ChainState::seeded(reconstruct_previous_document(&config).await);
+
     let (publication_state, mut listener_handle) = loop {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let period = now_unix / 3600;
-        match run_trust_anchor_round(&config, period, now_unix).await {
+        let chain_input = chain_state.chain_input(period).cloned();
+        match run_trust_anchor_round(&config, period, now_unix, chain_input.as_ref()).await {
             Ok(signed_doc) => {
+                chain_state.record(signed_doc.clone());
                 let (addr, publication_state, handle) =
                     start_publication_server(&config.publication_bind, signed_doc.clone())
                         .await
@@ -1273,12 +1324,16 @@ pub async fn run_trust_anchor_process(
                     .unwrap_or_default()
                     .as_secs();
                 let period = now_unix / 3600;
-                match run_trust_anchor_round(&config, period, now_unix).await {
+                let chain_input = chain_state.chain_input(period).cloned();
+                match run_trust_anchor_round(&config, period, now_unix, chain_input.as_ref()).await {
                     Ok(signed_doc) => match publication_state.update(signed_doc.clone()) {
-                        Ok(()) => eprintln!(
-                            "[trust-anchor:{}] DEV_TEST_ONLY — refreshed published consensus to period={}",
-                            config.authority_id, signed_doc.period
-                        ),
+                        Ok(()) => {
+                            chain_state.record(signed_doc.clone());
+                            eprintln!(
+                                "[trust-anchor:{}] DEV_TEST_ONLY — refreshed published consensus to period={}",
+                                config.authority_id, signed_doc.period
+                            );
+                        }
                         Err(e) => eprintln!(
                             "[trust-anchor:{}] refresh round produced period={} but publish was refused: {e}",
                             config.authority_id, signed_doc.period
@@ -1334,6 +1389,68 @@ pub async fn run_trust_anchor_process(
 // ---------------------------------------------------------------------------
 
 /// Handle for a running `GET /partial` listener.
+/// Minimal in-memory chain-continuity state for a long-lived trust-anchor
+/// process (task §3/§5). Deliberately tracks two documents, not one:
+/// `current` (the last document this process instance successfully
+/// produced) AND `previous` (the chain input that was used to produce
+/// it). This is required, not just tidy — a naive "just remember the
+/// last document and feed it forward as `prev_hash` input" design
+/// self-references on a resubmission: if the SAME period is requested
+/// twice (a retry, or a duplicate poll), the second call would compute
+/// `prev_hash` from the FIRST call's own output — even though both calls
+/// are for the identical period and must produce byte-identical unsigned
+/// content for [`merge_partial_consensus_signatures`]'s byte-equality
+/// gate to ever succeed. `chain_input`/`record` together ensure the
+/// chain only advances on genuine forward period progress, never on a
+/// repeat request for a period already held.
+#[derive(Clone, Default)]
+struct ChainState {
+    previous: Option<ConsensusDocument>,
+    current: Option<ConsensusDocument>,
+}
+
+impl ChainState {
+    /// Seed from restart-reconstruction (task §6): `previous_published`
+    /// is a document this process itself never produced, fetched from an
+    /// already-published source, and becomes this process's chain input
+    /// for whatever round it produces first — never `current`, since
+    /// this process has not yet produced anything of its own.
+    fn seeded(previous_published: Option<ConsensusDocument>) -> Self {
+        Self {
+            previous: previous_published,
+            current: None,
+        }
+    }
+
+    /// The document to pass as `run_trust_anchor_round`'s `previous`
+    /// argument for a round targeting `period`.
+    fn chain_input(&self, period: u64) -> Option<&ConsensusDocument> {
+        match &self.current {
+            Some(cur) if period > cur.period => Some(cur),
+            _ => self.previous.as_ref(),
+        }
+    }
+
+    /// Record a successfully produced document (task §5: called only
+    /// after a round has fully aggregated, validated, and signed).
+    /// Rotates the chain forward only if `doc` represents genuine
+    /// forward progress (a strictly later period than whatever is
+    /// currently held); a resubmission for the same (or an out-of-order
+    /// older) period leaves the held state untouched, so a later repeat
+    /// request for that same period still reproduces byte-identical
+    /// unsigned content.
+    fn record(&mut self, doc: ConsensusDocument) {
+        match &self.current {
+            None => self.current = Some(doc),
+            Some(cur) if doc.period > cur.period => {
+                self.previous = self.current.take();
+                self.current = Some(doc);
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 pub struct TrustAnchorPartialHandle {
     pub partial_addr: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
@@ -1358,6 +1475,18 @@ pub async fn run_trust_anchor_partial_signing_process(
                 .to_string(),
         });
     }
+    // Task §3/§6: this process lives for as long as the listener does, so
+    // the minimal in-memory state required for chain continuity across
+    // rounds — "the last document THIS process successfully signed" — can
+    // simply be a shared slot updated once per successful round, with no
+    // new persisted file (task §3's explicit preference). Restart
+    // continuity: seed the slot from `reconstruct_previous_document`
+    // before the listener starts accepting, exactly mirroring
+    // `run_trust_anchor_process`'s own bootstrap-time reconstruction.
+    let chain_state: Arc<Mutex<ChainState>> = Arc::new(Mutex::new(ChainState::seeded(
+        reconstruct_previous_document(&config).await,
+    )));
+
     let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind(&config.partial_signing_bind)
         .await
@@ -1372,7 +1501,8 @@ pub async fn run_trust_anchor_partial_signing_process(
             match listener.accept().await {
                 Ok((conn, _)) => {
                     let cfg = config.clone();
-                    tokio::spawn(handle_partial_conn(conn, cfg));
+                    let state = chain_state.clone();
+                    tokio::spawn(handle_partial_conn(conn, cfg, state));
                 }
                 Err(_) => break,
             }
@@ -1384,7 +1514,11 @@ pub async fn run_trust_anchor_partial_signing_process(
     })
 }
 
-async fn handle_partial_conn(mut conn: tokio::net::TcpStream, config: Arc<TrustAnchorConfig>) {
+async fn handle_partial_conn(
+    mut conn: tokio::net::TcpStream,
+    config: Arc<TrustAnchorConfig>,
+    chain_state: Arc<Mutex<ChainState>>,
+) {
     let mut buf = vec![0u8; 4096];
     let n = match conn.read(&mut buf).await {
         Ok(n) if n > 0 => n,
@@ -1404,8 +1538,29 @@ async fn handle_partial_conn(mut conn: tokio::net::TcpStream, config: Arc<TrustA
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(now_unix / 3600);
 
-    match run_trust_anchor_round(&config, period, now_unix).await {
+    // Compute the chain input for THIS period without holding the lock
+    // across the (async) round below — a std Mutex must never be held
+    // across an .await point.
+    let chain_input = chain_state
+        .lock()
+        .expect("chain_state lock poisoned")
+        .chain_input(period)
+        .cloned();
+
+    match run_trust_anchor_round(&config, period, now_unix, chain_input.as_ref()).await {
         Ok(doc) => {
+            // Task §5: only a fully aggregated + validated + signed
+            // candidate updates the held state — a failed round below
+            // this line never runs, so the previous state is retained
+            // automatically (nothing to roll back). `record()` itself
+            // only advances the chain on genuine forward period
+            // progress, so a resubmission for the same period reproduces
+            // byte-identical output on every retry.
+            chain_state
+                .lock()
+                .expect("chain_state lock poisoned")
+                .record(doc.clone());
+
             let body = serde_json::to_vec(&doc).expect("ConsensusDocument serializes");
             let resp = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -1422,6 +1577,41 @@ async fn handle_partial_conn(mut conn: tokio::net::TcpStream, config: Arc<TrustA
             );
             let _ = conn.write_all(resp.as_bytes()).await;
             let _ = conn.write_all(body.as_bytes()).await;
+        }
+    }
+}
+
+/// Restart continuity (task §6, option A): fetch whatever consensus
+/// document is currently published at `config.reconstruct_from_url` (a
+/// plain `GET`, same shape as [`fetch_partial`] — reused here rather than
+/// duplicated, since "GET a URL, parse a `ConsensusDocument` body" is
+/// exactly the same operation regardless of which endpoint serves it) so
+/// a freshly-started process can chain its first round's `prev_hash` from
+/// the real, already-agreed-upon prior document instead of defaulting to
+/// genesis. Returns `None` (never an error) when `reconstruct_from_url`
+/// is unset, or when the fetch/parse fails — in both cases the caller
+/// falls back to treating this as a genesis start, exactly today's
+/// pre-existing behavior; a failure to reconstruct is logged, never
+/// panicked on, per this module's existing "never fatal on a transient
+/// admin-DA outage" pattern.
+async fn reconstruct_previous_document(config: &TrustAnchorConfig) -> Option<ConsensusDocument> {
+    let url = config.reconstruct_from_url.as_ref()?;
+    match fetch_partial(url).await {
+        Ok(doc) => {
+            eprintln!(
+                "[trust-anchor:{}] restart continuity — reconstructed previous consensus \
+                 period={} from {url}",
+                config.authority_id, doc.period
+            );
+            Some(doc)
+        }
+        Err(e) => {
+            eprintln!(
+                "[trust-anchor:{}] restart continuity — could not reconstruct previous \
+                 consensus from {url}: {e} — starting from genesis (prev_hash empty)",
+                config.authority_id
+            );
+            None
         }
     }
 }
@@ -2020,9 +2210,10 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         };
 
-        let signed = run_trust_anchor_round(&ta_cfg, current_period(), now())
+        let signed = run_trust_anchor_round(&ta_cfg, current_period(), now(), None)
             .await
             .expect("round succeeds");
         assert_eq!(signed.relays.len(), 1);
@@ -2078,8 +2269,9 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         };
-        let result = run_trust_anchor_round(&ta_cfg, current_period(), now()).await;
+        let result = run_trust_anchor_round(&ta_cfg, current_period(), now(), None).await;
         assert!(matches!(
             result,
             Err(ProcessError::InsufficientAdminVotes { got: 1, need: 2 })
@@ -2152,6 +2344,7 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         };
         let (pub_addr, signed_doc, _pub_handle) =
             run_trust_anchor_once(ta_cfg.clone(), current_period(), now())
@@ -2242,8 +2435,9 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         };
-        let result = run_trust_anchor_round(&ta_cfg, current_period(), now()).await;
+        let result = run_trust_anchor_round(&ta_cfg, current_period(), now(), None).await;
         // One vote was fetched (so the count-based InsufficientAdminVotes
         // gate doesn't fire), but its voter ("admin-da-200") is not a
         // member of the trusted admin_roster — validate_candidate's own
@@ -2365,6 +2559,7 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("state"),
+            reconstruct_from_url: None,
         };
         ta_cfg
             .validate()
@@ -2677,9 +2872,10 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         };
 
-        let signed = run_trust_anchor_round(&ta_cfg, period, n)
+        let signed = run_trust_anchor_round(&ta_cfg, period, n, None)
             .await
             .expect("round succeeds with full measurement evidence");
         assert_eq!(signed.relays.len(), 1);
@@ -3112,15 +3308,16 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         };
 
         // Round 1, round 2 ("restart") — same config, both must succeed
         // and produce byte-identical UNSIGNED content (proving no hidden
         // mutable state affects the outcome).
-        let doc1 = run_trust_anchor_round(&ta_cfg, current_period(), now())
+        let doc1 = run_trust_anchor_round(&ta_cfg, current_period(), now(), None)
             .await
             .unwrap();
-        let doc2 = run_trust_anchor_round(&ta_cfg, current_period(), now())
+        let doc2 = run_trust_anchor_round(&ta_cfg, current_period(), now(), None)
             .await
             .unwrap();
         let mut unsigned1 = doc1.clone();
@@ -3131,6 +3328,381 @@ mod tests {
             unsigned1.canonical_bytes().unwrap(),
             unsigned2.canonical_bytes().unwrap()
         );
+        admin_handle.abort();
+    }
+
+    // -----------------------------------------------------------------
+    // prev_hash chain fix — task §8/§10/§11 coverage. Builds a real
+    // Admin DA + single-signer Trust Anchor exactly like the restart
+    // tests above, then drives 2-3 real rounds through `run_trust_anchor_round`
+    // and feeds every resulting document through the REAL, unmodified
+    // client-side verifier (`verify_consensus_raw`) — the same function
+    // Guard/Mix/Exit actually call. Periods are synthetic (not real
+    // wall-clock) so three "hours" can be simulated instantly; `now_unix`
+    // is advanced in lockstep with each synthetic period so the
+    // `valid_from`/`valid_until` window (itself a pure function of
+    // `period`) is never spuriously rejected as not-yet-valid/expired.
+    // -----------------------------------------------------------------
+
+    /// Shared setup for the chain-fix test group below: one real Admin DA
+    /// (with one already-accepted relay) and one single-signer Trust
+    /// Anchor config (`trust_k=1`), ready to run consecutive rounds.
+    async fn setup_single_signer_round_fixture(
+        label: &str,
+    ) -> (PathBuf, AdminDaProcessHandle, TrustAnchorConfig) {
+        let dir = tmp_dir(label);
+        let key_path = dir.join("admin.key.toml");
+        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
+        let admin_cfg = AdminDaConfig {
+            authority_id: "admin-da-01".to_string(),
+            key_path,
+            admin_roster: admin_roster_of(1),
+            admin_k: 1,
+            submission_bind: "127.0.0.1:0".to_string(),
+            vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
+            state_dir: dir.join("admin-state"),
+        };
+        let (desc, _fp) = build_relay_at("203.0.141.20:9001");
+        let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
+        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc,
+        )
+        .await
+        .unwrap();
+
+        let trust_key = dir.join("trust.key.toml");
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &trust_key,
+        )
+        .unwrap();
+        let ta_cfg = TrustAnchorConfig {
+            authority_id: "trust-anchor-01".to_string(),
+            signer_key_paths: vec![trust_key],
+            admin_roster: admin_roster_of(1),
+            admin_k: 1,
+            trust_roster: trust_roster_of(1),
+            trust_k: 1,
+            admin_vote_endpoints: vec![format!("http://{}/vote", admin_handle.vote_export_addr)],
+            admin_measurement_endpoints: vec![],
+            partial_signing: false,
+            partial_signing_bind: "127.0.0.1:0".to_string(),
+            partial_endpoints: vec![],
+            publication_bind: "127.0.0.1:0".to_string(),
+            state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
+        };
+        (dir, admin_handle, ta_cfg)
+    }
+
+    /// §8.B/C/D + §10 — genesis round has empty `prev_hash`; round 2's
+    /// `prev_hash` is exactly round 1's `chain_hash_string()`; round 3's is
+    /// exactly round 2's. Every one of the three documents is then fed
+    /// through the real `verify_consensus_raw` — the unmodified client
+    /// path — with the verifier's own held `(current_period, prev_hash)`
+    /// advancing the same way `directory.rs` advances it after each real
+    /// successful fetch. All three must ACCEPT.
+    #[tokio::test]
+    async fn test_three_round_chain_is_produced_and_accepted_by_real_verifier() {
+        let (_dir, admin_handle, ta_cfg) = setup_single_signer_round_fixture("chain-3round").await;
+        let trusted = TrustedAuthoritySet {
+            authorities: trust_roster_of(1),
+            k: 1,
+        };
+
+        let base_period = current_period().max(10); // headroom below any period arithmetic edge
+        let t = |p: u64| p * 3600 + 10;
+
+        // Round 1 — genesis.
+        let doc1 = run_trust_anchor_round(&ta_cfg, base_period, t(base_period), None)
+            .await
+            .expect("round 1 succeeds");
+        assert_eq!(
+            doc1.prev_hash, "",
+            "genesis round must have empty prev_hash"
+        );
+        let raw1 = serde_json::to_vec(&doc1).unwrap();
+        let verified1 =
+            crate::dirauth::verify::verify_consensus_raw(&raw1, &trusted, 0, None, t(base_period))
+                .expect("round 1 (bootstrap) must verify");
+        let hash1 = verified1.chain_hash_bytes().expect("hash must compute");
+
+        // Round 2 — chains from round 1.
+        let doc2 =
+            run_trust_anchor_round(&ta_cfg, base_period + 1, t(base_period + 1), Some(&doc1))
+                .await
+                .expect("round 2 succeeds");
+        assert_eq!(
+            doc2.prev_hash,
+            doc1.chain_hash_string().unwrap(),
+            "round 2's prev_hash must equal round 1's chain hash"
+        );
+        let raw2 = serde_json::to_vec(&doc2).unwrap();
+        let verified2 = crate::dirauth::verify::verify_consensus_raw(
+            &raw2,
+            &trusted,
+            verified1.period,
+            Some(&hash1),
+            t(base_period + 1),
+        )
+        .expect("round 2 must verify against round 1's held chain hash");
+        let hash2 = verified2.chain_hash_bytes().expect("hash must compute");
+
+        // Round 3 — chains from round 2.
+        let doc3 =
+            run_trust_anchor_round(&ta_cfg, base_period + 2, t(base_period + 2), Some(&doc2))
+                .await
+                .expect("round 3 succeeds");
+        assert_eq!(
+            doc3.prev_hash,
+            doc2.chain_hash_string().unwrap(),
+            "round 3's prev_hash must equal round 2's chain hash"
+        );
+        let raw3 = serde_json::to_vec(&doc3).unwrap();
+        let verified3 = crate::dirauth::verify::verify_consensus_raw(
+            &raw3,
+            &trusted,
+            verified2.period,
+            Some(&hash2),
+            t(base_period + 2),
+        )
+        .expect("round 3 must verify against round 2's held chain hash");
+        assert_eq!(verified3.period, base_period + 2);
+
+        admin_handle.abort();
+    }
+
+    /// §8.E/F/K — a document whose `prev_hash` does not match what the
+    /// verifying client actually holds must be rejected with
+    /// `PrevHashMismatch`, not silently accepted. This is exactly the
+    /// real-world failure mode the Authority-side bug produced (the
+    /// Authority's chain state and the client's held chain state
+    /// disagreeing) — reproduced here deliberately, from the client side,
+    /// against a real, otherwise-validly-signed round 2 document.
+    #[tokio::test]
+    async fn test_wrong_prev_hash_is_rejected_not_silently_accepted() {
+        let (_dir, admin_handle, ta_cfg) =
+            setup_single_signer_round_fixture("chain-wrong-prevhash").await;
+        let trusted = TrustedAuthoritySet {
+            authorities: trust_roster_of(1),
+            k: 1,
+        };
+        let base_period = current_period().max(10);
+        let t = |p: u64| p * 3600 + 10;
+
+        let doc1 = run_trust_anchor_round(&ta_cfg, base_period, t(base_period), None)
+            .await
+            .expect("round 1 succeeds");
+        let doc2 =
+            run_trust_anchor_round(&ta_cfg, base_period + 1, t(base_period + 1), Some(&doc1))
+                .await
+                .expect("round 2 succeeds — correctly chained from round 1");
+        let raw2 = serde_json::to_vec(&doc2).unwrap();
+
+        // A verifying client that (correctly) bootstrapped on round 1 but
+        // is somehow told a WRONG prev_hash (any 32 bytes other than
+        // round 1's real hash) must reject round 2 — never accept a
+        // validly-signed document whose chain doesn't match what this
+        // client actually holds.
+        let wrong_hash = [0x42u8; 32];
+        let result = crate::dirauth::verify::verify_consensus_raw(
+            &raw2,
+            &trusted,
+            base_period, // this client's held period == round 1's
+            Some(&wrong_hash),
+            t(base_period + 1),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(crate::dirauth::verify::ConsensusVerifyError::PrevHashMismatch)
+            ),
+            "expected PrevHashMismatch, got {result:?}"
+        );
+
+        admin_handle.abort();
+    }
+
+    /// §8.G — TA1 and TA2 independently constructing a round from the
+    /// SAME previous document must produce byte-identical `prev_hash`
+    /// (and, since `prev_hash` is the only thing that could differ
+    /// between two configs signing over the same vote set, byte-identical
+    /// unsigned content overall) — exactly what
+    /// `merge_partial_consensus_signatures`'s byte-equality gate requires.
+    /// Uses two independently-keyed `TrustAnchorConfig`s (distinct
+    /// authority_id + distinct signer key, standing in for TA1/TA2)
+    /// against the same admin data.
+    #[tokio::test]
+    async fn test_ta1_ta2_independently_compute_identical_prev_hash() {
+        let dir = tmp_dir("chain-ta1-ta2-agree");
+        let key_path = dir.join("admin.key.toml");
+        keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
+        let admin_cfg = AdminDaConfig {
+            authority_id: "admin-da-01".to_string(),
+            key_path,
+            admin_roster: admin_roster_of(1),
+            admin_k: 1,
+            submission_bind: "127.0.0.1:0".to_string(),
+            vote_export_bind: "127.0.0.1:0".to_string(),
+            measurement_export_bind: "127.0.0.1:0".to_string(),
+            probe_fingerprints: vec![],
+            probe_interval_secs: 60,
+            state_dir: dir.join("admin-state"),
+        };
+        let (desc, _fp) = build_relay_at("203.0.141.21:9001");
+        let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
+        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc,
+        )
+        .await
+        .unwrap();
+
+        let ta1_key = dir.join("ta1.key.toml");
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-01".to_string(),
+            Some(1),
+            &ta1_key,
+        )
+        .unwrap();
+        let ta2_key = dir.join("ta2.key.toml");
+        keygen(
+            ROLE_TRUST_ANCHOR,
+            "trust-anchor-02".to_string(),
+            Some(2),
+            &ta2_key,
+        )
+        .unwrap();
+
+        let base = |authority_id: &str, signer_key: PathBuf| TrustAnchorConfig {
+            authority_id: authority_id.to_string(),
+            signer_key_paths: vec![signer_key],
+            admin_roster: admin_roster_of(1),
+            admin_k: 1,
+            trust_roster: trust_roster_of(2),
+            trust_k: 2,
+            admin_vote_endpoints: vec![format!("http://{}/vote", admin_handle.vote_export_addr)],
+            admin_measurement_endpoints: vec![],
+            partial_signing: true,
+            partial_signing_bind: "127.0.0.1:0".to_string(),
+            partial_endpoints: vec![],
+            publication_bind: "127.0.0.1:0".to_string(),
+            state_dir: dir.join("ta-state"),
+            reconstruct_from_url: None,
+        };
+        let ta1_cfg = base("trust-anchor-01", ta1_key);
+        let ta2_cfg = base("trust-anchor-02", ta2_key);
+
+        let base_period = current_period().max(10);
+        let t = |p: u64| p * 3600 + 10;
+
+        // Round 1 (genesis) on each — independently, no coordination.
+        let ta1_doc1 = run_trust_anchor_round(&ta1_cfg, base_period, t(base_period), None)
+            .await
+            .unwrap();
+        let ta2_doc1 = run_trust_anchor_round(&ta2_cfg, base_period, t(base_period), None)
+            .await
+            .unwrap();
+        assert_eq!(ta1_doc1.prev_hash, ta2_doc1.prev_hash);
+
+        // Round 2 — both independently chain from the SAME previous
+        // document (as they would in production: both fetch/hold the
+        // same already-published prior consensus) — must still agree.
+        let ta1_doc2 = run_trust_anchor_round(
+            &ta1_cfg,
+            base_period + 1,
+            t(base_period + 1),
+            Some(&ta1_doc1),
+        )
+        .await
+        .unwrap();
+        let ta2_doc2 = run_trust_anchor_round(
+            &ta2_cfg,
+            base_period + 1,
+            t(base_period + 1),
+            Some(&ta2_doc1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ta1_doc2.prev_hash, ta2_doc2.prev_hash,
+            "TA1 and TA2 must independently compute identical prev_hash"
+        );
+        let mut u1 = ta1_doc2.clone();
+        u1.signatures.clear();
+        let mut u2 = ta2_doc2.clone();
+        u2.signatures.clear();
+        assert_eq!(
+            u1.canonical_bytes().unwrap(),
+            u2.canonical_bytes().unwrap(),
+            "unsigned content must be byte-identical — required by the merge byte-equality gate"
+        );
+
+        admin_handle.abort();
+    }
+
+    /// §8.I / §11 — restart continuity: a process with no in-memory state
+    /// (simulating a fresh restart) reconstructs the previous document via
+    /// `reconstruct_from_url` pointed at an already-published endpoint,
+    /// then produces a round that correctly chains from THAT reconstructed
+    /// document — not from an empty genesis `prev_hash`, even though this
+    /// process instance never itself produced the earlier document.
+    #[tokio::test]
+    async fn test_restart_reconstructs_chain_from_published_endpoint() {
+        let (_dir, admin_handle, mut ta_cfg) =
+            setup_single_signer_round_fixture("chain-restart-reconstruct").await;
+        let base_period = current_period().max(10);
+        let t = |p: u64| p * 3600 + 10;
+
+        // "Before restart": produce and publish round 1 for real.
+        let doc1 = run_trust_anchor_round(&ta_cfg, base_period, t(base_period), None)
+            .await
+            .expect("round 1 succeeds");
+        let (_addr, _pub_state, publish_handle) =
+            crate::dirauth::dev_pg5_service::start_publication_server("127.0.0.1:0", doc1.clone())
+                .await
+                .expect("publication server binds");
+        let published_url = format!("http://{_addr}/api/v1/consensus");
+
+        // "After restart": a fresh process (no in-memory state at all) is
+        // configured to reconstruct from that published endpoint.
+        ta_cfg.reconstruct_from_url = Some(published_url);
+        let reconstructed = reconstruct_previous_document(&ta_cfg).await;
+        assert_eq!(
+            reconstructed.as_ref().map(|d| d.period),
+            Some(doc1.period),
+            "restart reconstruction must recover round 1's period"
+        );
+        assert_eq!(
+            reconstructed.as_ref().and_then(|d| d.chain_hash_string()),
+            doc1.chain_hash_string(),
+            "reconstructed document must hash identically to the real round 1 document"
+        );
+
+        // The "restarted" process's next round must chain from the
+        // reconstructed document, not from an empty genesis prev_hash.
+        let doc2 = run_trust_anchor_round(
+            &ta_cfg,
+            base_period + 1,
+            t(base_period + 1),
+            reconstructed.as_ref(),
+        )
+        .await
+        .expect("post-restart round succeeds");
+        assert_eq!(
+            doc2.prev_hash,
+            doc1.chain_hash_string().unwrap(),
+            "post-restart round must chain from the reconstructed previous document, not genesis"
+        );
+
+        publish_handle.abort();
         admin_handle.abort();
     }
 
@@ -3215,6 +3787,7 @@ mod tests {
                 partial_endpoints: vec![],
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: dir.join(format!("trust-{i}-state")),
+                reconstruct_from_url: None,
             };
             let handle = run_trust_anchor_partial_signing_process(cfg).await.unwrap();
             partial_urls.push(format!("http://{}/partial", handle.partial_addr));
@@ -3318,6 +3891,7 @@ mod tests {
             partial_endpoints: urls.clone(),
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("merge-state"),
+            reconstruct_from_url: None,
         };
         // `run_trust_anchor_merge_process` never returns its bound
         // address, so reserve a fixed port ahead of time the same way
@@ -3519,6 +4093,7 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-1-state"),
+            reconstruct_from_url: None,
         };
         let restarted_handle = run_trust_anchor_partial_signing_process(restarted_cfg)
             .await
@@ -3787,6 +4362,7 @@ mod tests {
             partial_endpoints: vec![],
             publication_bind: publication_addr.to_string(),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         };
         let process_task = tokio::spawn(run_trust_anchor_process(ta_cfg, 1));
 

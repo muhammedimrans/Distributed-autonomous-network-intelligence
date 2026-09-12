@@ -1648,9 +1648,142 @@ a few hours old before proceeding to live L1/L2/L3 testing (Stage 2).
 
 ---
 
+## 26. Authority-Side `prev_hash` Chain Fix (implemented locally — NOT deployed to any live node)
+
+### Root cause (confirmed during live Stage 2 investigation, before this fix)
+
+Guard's HTTP consensus fetch verified successfully exactly once (right after gaining a `--dir`
+flag), then silently failed every subsequent 60-second fetch for 3+ hours, despite the Authority
+actively publishing fresh, valid documents the entire time. Root cause, traced to source:
+`src/dirauth/dev_pg5_process.rs::run_trust_anchor_round()` (the function TA1/TA2's `partial-sign`
+processes call every round) hardcoded `prev_hash: String::new()` on every single call — it never
+carried the previous round's real chain hash forward. `src/dirauth/verify.rs`'s Step 5 (`prev_hash`
+continuity check) is, and remains, correctly implemented and untouched — the disconnect was
+entirely on the Authority-generation side, which never populated the field the verifier correctly
+requires once a client holds any prior state.
+
+### OLD BEHAVIOR (before this fix)
+
+- Every `run_trust_anchor_round()` call — genesis or not — set `prev_hash = ""`.
+- A verifying client's SECOND-and-later fetch (once it holds a tip from its own first successful
+  fetch) always computed a non-empty `expected = "b2:<hex>"` and rejected every subsequent document
+  with `PrevHashMismatch` — permanently, until that client process restarted.
+- This failure was completely silent: `node_loop.rs`'s periodic fetch loop swallows `Err` with no
+  log line at all.
+- A TA process (single-key or partial-signing) that restarted, or that received two requests for
+  the same period, had no way to reconstruct or correctly reproduce chain state.
+
+### NEW LOCAL BEHAVIOR (implemented, tested, NOT yet deployed)
+
+- `ConsensusDocument::chain_hash_bytes()` / `chain_hash_string()` (`src/dirauth/consensus.rs`) are
+  the single, shared source of truth for the chain hash: `canonical_bytes()` → BLAKE2b-256 → hex →
+  `"b2:<hex>"`. `directory.rs`'s client-side tip computation now calls `chain_hash_bytes()`
+  directly instead of re-implementing the same BLAKE2b sequence inline — behavior is byte-for-byte
+  identical, confirmed by the full `directory::` test suite still passing unchanged.
+- `run_trust_anchor_round()` takes a new `previous: Option<&ConsensusDocument>` parameter. Genesis
+  (`None`) still produces `prev_hash = ""`, exactly matching `verify_consensus_raw`'s own
+  bootstrapping exception. A real previous document produces `prev_hash =
+  previous.chain_hash_string()`.
+- A new `ChainState` type (`previous`/`current` pair, not just a single "last document") tracks
+  chain continuity for both the single-key continuous process (`run_trust_anchor_process`) and each
+  independent partial-signing process (`run_trust_anchor_partial_signing_process` /
+  `handle_partial_conn`, via an `Arc<Mutex<ChainState>>`). It only advances the chain on genuine
+  forward period progress — a resubmission/retry for the SAME period reproduces byte-identical
+  output instead of self-referencing its own just-produced document (a real bug caught during this
+  implementation by the existing `test_partial_signing_process_restart_same_identity` test, which
+  failed until this distinction was added — see below).
+- State is updated ONLY after a round has fully aggregated, independently re-derivation-validated,
+  and signed successfully — a failed round leaves the previously-held chain state untouched.
+- Restart continuity: a new `reconstruct_from_url: Option<String>` config field
+  (`TrustAnchorConfig`, `#[serde(default)]` — fully backward compatible) lets a freshly-started
+  process fetch whatever is currently published at that URL and chain from it, instead of
+  defaulting to an empty-`prev_hash` genesis that every already-bootstrapped client would reject.
+  Fetch failure (URL unset, unreachable, unparseable) falls back to genesis behavior — logged, never
+  fatal, matching this module's existing "never panic on a transient outage" pattern.
+
+### Exact commands run for validation
+
+```bash
+cargo fmt --check                                   # clean
+cargo clippy --lib -- -D warnings                   # clean (CI's exact gate)
+cargo clippy --bin zero                              # clean, CI's exact non-strict gate — 1 new
+                                                      # "never used" warning for chain_hash_string
+                                                      # under default features only (expected: its
+                                                      # only non-test caller is the dev-fixtures-only
+                                                      # Authority code — same pre-existing dead-code
+                                                      # category ci.yml's own comment already
+                                                      # documents and tolerates for this exact step)
+cargo test --lib                                     # 624/624 (+4 new chain-hash unit tests)
+cargo test --lib --features payments_bprime          # 785/785 (+4)
+cargo test --bin zero                                # 827/827 (+4)
+cargo test --lib --features dev-fixtures             # 773 passed, 5 failed
+cargo test --lib --features dev-fixtures -- --test-threads=1   # same: 773 passed, 5 failed
+```
+
+The 5 `directory::consensus_hash_singleton_tests::*` failures are **pre-existing and confirmed
+unrelated to this fix** — reproduced identically (`git stash` to the pre-fix tree, same 5 tests,
+same failure messages, single-threaded) before any of this work began. Root cause is a real-time-
+dependent edge case in one test (`conflicting_documents_still_trigger_equivocation`, which uses the
+actual current wall-clock period rather than a synthetic one) that cascades into `PoisonError`s on
+the other four via a shared test-only `Mutex` — unrelated to `prev_hash`/chain-continuity work and
+out of this task's scope.
+
+### New tests (`src/dirauth/consensus.rs`, `src/dirauth/dev_pg5_process.rs`)
+
+| Test | Proves |
+|---|---|
+| `chain_hash_tests::chain_hash_is_deterministic` | Same document → same hash, every time |
+| `chain_hash_tests::chain_hash_string_matches_bytes_hex_with_prefix` | `"b2:"` + 64 hex chars, exactly |
+| `chain_hash_tests::chain_hash_differs_for_different_documents` | Different content → different hash |
+| `chain_hash_tests::chain_hash_ignores_signatures` | Hash covers `canonical_bytes()` only, as designed |
+| `test_three_round_chain_is_produced_and_accepted_by_real_verifier` | 3 sequential rounds, each fed through the REAL `verify_consensus_raw` — all 3 ACCEPT |
+| `test_wrong_prev_hash_is_rejected_not_silently_accepted` | A validly-signed document is still rejected (`PrevHashMismatch`) if the verifying client's held chain doesn't match |
+| `test_ta1_ta2_independently_compute_identical_prev_hash` | Two independently-keyed TAs, same previous document → byte-identical `prev_hash` and unsigned content (satisfies the merge byte-equality gate) |
+| `test_restart_reconstructs_chain_from_published_endpoint` | A "restarted" process with zero in-memory state reconstructs the real previous document via `reconstruct_from_url` and correctly chains its next round from it |
+| `test_partial_signing_process_restart_same_identity` (pre-existing) | Still passes — this test caught a real self-reference bug in this fix's first draft (fixed via `ChainState`'s previous/current distinction) |
+
+### Concrete example (from a real passing test run)
+
+```
+Round 1:  period=497009  prev_hash=""
+Round 2:  period=497010  prev_hash="b2:c760548fe463c470ada54363ac771b4041df32ea9cc6a8d8c02f1fd710773f88"
+Round 3:  period=497011  prev_hash="b2:78eff12a10214d13fb8d76caf83d73f1f81a2e27b4da4edea56fd2ffba3973c7"
+```
+All three verified `Ok(...)` against the real, unmodified `verify_consensus_raw`, with the
+verifying side's held `(current_period, prev_hash)` advancing exactly the way `directory.rs`
+advances it after each real successful fetch. A fourth check (round 2's document verified against
+a deliberately wrong 32-byte hash) confirmed `Err(PrevHashMismatch)` — the check still correctly
+rejects a real mismatch; nothing was weakened.
+
+### Rollback
+
+Nothing was committed — `git diff --stat` shows the three touched files
+(`src/dirauth/consensus.rs`, `src/dirauth/dev_pg5_process.rs`, `src/directory.rs`). To discard
+entirely: `git checkout -- src/dirauth/consensus.rs src/dirauth/dev_pg5_process.rs src/directory.rs`
+(note: `src/directory.rs` also carries the earlier, separately-approved observability-log line from
+this session's first task — that line is NOT part of this fix and would need re-adding if this
+specific rollback command is used verbatim; `git diff` the file first if that distinction matters).
+No live node, Authority process, trust root, or identity was touched — there is nothing to roll
+back outside this local working tree.
+
+### What is explicitly NOT done yet
+
+- Not deployed to the Authority VM (never contacted this session).
+- Not deployed to any of the four live relay nodes.
+- No live process restarted.
+- Not committed, not pushed.
+- `run_trust_anchor_once` (the `run-once` CLI arm) intentionally still passes `None` always — by
+  its own doc comment it is a single bootstrap-and-serve-forever operation, not part of a repeating
+  publish cycle, so chain continuity across separate `run-once` invocations was judged out of scope
+  for this fix (see the design review's own scoping note).
+
+---
+
 *Generated 2026-09-12 from repository commit `2e9088c` (plus the uncommitted `src/directory.rs`
 observability-log change already deployed to Guard) and a live, read-only audit of
 89.167.84.13 / 204.168.177.167 / 204.168.174.147 / 204.168.195.49. Re-verify time-sensitive
 facts (consensus `valid_until`, systemd `NRestarts`, binary hashes) before relying on them.
 Sections 24-25 added after a Stage 1 local/offline feature validation pass — no live node was
-contacted or modified while producing them.*
+contacted or modified while producing them. Section 26 added after implementing and locally
+testing the Authority-side `prev_hash` chain fix — also produced with no live node or Authority
+contact, and not committed/pushed.*

@@ -180,6 +180,113 @@ impl ConsensusDocument {
         };
         serde_json_canonicalizer::to_vec(&b).map_err(|e| format!("JCS: {e}"))
     }
+
+    /// Raw 32-byte BLAKE2b hash of this document's `canonical_bytes()` —
+    /// the single source of truth for the chain-continuity hash. Both
+    /// `directory.rs`'s client-side held-tip computation and any
+    /// Authority-side `prev_hash` assignment MUST derive from this same
+    /// function; a second, independently-written hash computation is
+    /// exactly the kind of drift that would silently break the chain
+    /// (see the `prev_hash` root-cause investigation this method closes
+    /// out). Returns `None` only if `canonical_bytes()` itself fails.
+    pub fn chain_hash_bytes(&self) -> Option<[u8; 32]> {
+        use blake2::{
+            digest::{Update, VariableOutput},
+            Blake2bVar,
+        };
+        let bytes = self.canonical_bytes().ok()?;
+        let mut h = Blake2bVar::new(32).ok()?;
+        h.update(&bytes);
+        let mut out = [0u8; 32];
+        h.finalize_variable(&mut out).ok()?;
+        Some(out)
+    }
+
+    /// `chain_hash_bytes()`, formatted exactly the way a `prev_hash` field
+    /// and `verify::verify_consensus`'s Step 5 comparison expect:
+    /// `"b2:<64 lowercase hex chars>"`. This is what an Authority-side
+    /// consensus generator should assign to the *next* document's
+    /// `prev_hash` field.
+    pub fn chain_hash_string(&self) -> Option<String> {
+        self.chain_hash_bytes()
+            .map(|b| format!("b2:{}", hex::encode(b)))
+    }
+}
+
+#[cfg(test)]
+mod chain_hash_tests {
+    use super::*;
+
+    fn sample_doc(period: u64, prev_hash: &str) -> ConsensusDocument {
+        ConsensusDocument {
+            doc_type: "zero-consensus".into(),
+            schema: 3,
+            protocol_versions: vec!["3.0".into()],
+            min_client_version: "3.0.0".into(),
+            period,
+            valid_from: "2026-01-01T00:00:00Z".into(),
+            valid_until: "2026-01-01T03:00:00Z".into(),
+            prev_hash: prev_hash.to_string(),
+            params: BTreeMap::new(),
+            relays: Vec::new(),
+            families: Vec::new(),
+            bandwidth_weights: BTreeMap::new(),
+            shared_random: SHARED_RANDOM_PLACEHOLDER.to_string(),
+            revocations: Vec::new(),
+            network_attribution: Vec::new(),
+            merkle_knowledge_root: None,
+            signatures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn chain_hash_is_deterministic() {
+        let doc = sample_doc(497004, "");
+        let a = doc.chain_hash_string().expect("hash must succeed");
+        let b = doc.chain_hash_string().expect("hash must succeed");
+        assert_eq!(a, b, "hashing the same document twice must be identical");
+    }
+
+    #[test]
+    fn chain_hash_string_matches_bytes_hex_with_prefix() {
+        let doc = sample_doc(497004, "");
+        let bytes = doc.chain_hash_bytes().expect("hash must succeed");
+        let s = doc.chain_hash_string().expect("hash must succeed");
+        assert_eq!(s, format!("b2:{}", hex::encode(bytes)));
+        assert!(s.starts_with("b2:"));
+        assert_eq!(s.len(), 3 + 64, "\"b2:\" + 64 hex chars");
+    }
+
+    #[test]
+    fn chain_hash_differs_for_different_documents() {
+        let a = sample_doc(497004, "");
+        let b = sample_doc(497005, "");
+        assert_ne!(
+            a.chain_hash_string(),
+            b.chain_hash_string(),
+            "different period must produce a different chain hash"
+        );
+    }
+
+    #[test]
+    fn chain_hash_ignores_signatures() {
+        // chain_hash_bytes() is built on canonical_bytes(), which already
+        // excludes signatures (content_without_signatures()) — a document
+        // that differs only in its signatures must hash identically.
+        let mut a = sample_doc(497004, "");
+        let mut b = a.clone();
+        a.signatures.push(SignatureEntry {
+            alg: "ed25519".into(),
+            key_id: "trust-anchor-01".into(),
+            sig: "aa".repeat(64),
+        });
+        b.signatures.push(SignatureEntry {
+            alg: "ml-dsa-65".into(),
+            key_id: "trust-anchor-02".into(),
+            sig: "cc".repeat(64),
+        });
+        assert_eq!(a.chain_hash_string(), b.chain_hash_string());
+    }
 }
 
 /// `valid_from` / `valid_until` as pure functions of `period` (ADR 0005 §5).

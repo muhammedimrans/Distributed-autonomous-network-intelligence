@@ -490,15 +490,11 @@ impl DirectoryClient {
                 );
 
                 // Update chain state after successful verify (step 8 "load").
-                if let Ok(hash_bytes) = doc.canonical_bytes() {
-                    use blake2::{
-                        digest::{Update, VariableOutput},
-                        Blake2bVar,
-                    };
-                    let mut h = Blake2bVar::new(32).expect("32");
-                    h.update(&hash_bytes);
-                    let mut out = [0u8; 32];
-                    let _ = h.finalize_variable(&mut out);
+                // Hash computation delegates to `ConsensusDocument::chain_hash_bytes()`
+                // (single source of truth shared with any Authority-side
+                // `prev_hash` assignment — see that method's doc comment) rather
+                // than re-implementing BLAKE2b-over-canonical-bytes here.
+                if let Some(out) = doc.chain_hash_bytes() {
                     if let Ok(mut tip) = self.tip.write() {
                         *tip = Some((doc.period, out));
                     }
