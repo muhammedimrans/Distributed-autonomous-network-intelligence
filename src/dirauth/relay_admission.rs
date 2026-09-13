@@ -173,6 +173,30 @@ impl RelayAdmissionRoster {
         Ok(())
     }
 
+    /// Whether `fingerprint` currently has a non-revoked entry — the
+    /// token-independent counterpart to [`Self::check`].
+    ///
+    /// ADR 0034 addendum (post-launch reconciliation gap): `check` alone
+    /// only ever ran at submission time, so a fingerprint revoked AFTER a
+    /// successful submission stayed in an Admin DA's durable `accepted`
+    /// state forever and kept flowing into every subsequent vote and
+    /// published consensus — proven live by a since-revoked placeholder
+    /// relay that never disappeared. `is_active` is what closes that gap:
+    /// called fresh (never cached — same reasoning as `check`'s own doc
+    /// comment) at vote/measurement construction time, over the entries
+    /// already loaded for this round, to exclude anything no longer
+    /// admitted from the ACTIVE set — without touching, deleting, or
+    /// requiring a bearer token for, the durable accepted-descriptor
+    /// history itself. Unknown fingerprint and revoked fingerprint are
+    /// both `false`; the caller doesn't need to (and, by design, can't)
+    /// distinguish them here — reconciliation only ever asks "is this
+    /// still allowed to publish," never "why not."
+    pub fn is_active(&self, fingerprint: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.fingerprint == fingerprint && !e.revoked)
+    }
+
     /// Admit `fingerprint`: generates a fresh token, stores only its hash
     /// (replacing any prior entry for the same fingerprint — a re-admit
     /// rotates the token), and returns the plaintext token exactly once —
@@ -349,5 +373,41 @@ mod tests {
             );
             assert_eq!(entry.token_hash_hex, hash_token(&token));
         }
+    }
+
+    #[test]
+    fn is_active_true_for_admitted_unrevoked_fingerprint() {
+        let mut roster = RelayAdmissionRoster::default();
+        roster.admit("b2:guard".to_string(), "guard-01".to_string());
+        assert!(roster.is_active("b2:guard"));
+    }
+
+    #[test]
+    fn is_active_false_for_unknown_fingerprint() {
+        let roster = RelayAdmissionRoster::default();
+        assert!(!roster.is_active("b2:never-admitted"));
+    }
+
+    #[test]
+    fn is_active_false_after_revoke() {
+        let mut roster = RelayAdmissionRoster::default();
+        roster.admit("b2:placeholder".to_string(), "test".to_string());
+        assert!(roster.is_active("b2:placeholder"));
+        assert!(roster.revoke("b2:placeholder"));
+        assert!(
+            !roster.is_active("b2:placeholder"),
+            "revoked entries must never read back as active, regardless of token"
+        );
+    }
+
+    #[test]
+    fn is_active_requires_no_token_unlike_check() {
+        // The whole point of `is_active`: reconciliation has no bearer
+        // token to present (it isn't a submission), so it must not
+        // require one the way `check` does.
+        let mut roster = RelayAdmissionRoster::default();
+        roster.admit("b2:guard".to_string(), "guard-01".to_string());
+        assert_eq!(roster.check("b2:guard", None), Err(AdmissionError::NoToken));
+        assert!(roster.is_active("b2:guard"));
     }
 }

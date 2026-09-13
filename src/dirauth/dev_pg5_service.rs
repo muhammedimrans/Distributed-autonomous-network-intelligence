@@ -571,7 +571,13 @@ pub(crate) mod topology {
             for desc in relay_descs {
                 let _ = da.submit_descriptor(desc, now_unix);
             }
-            votes.push(da.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None));
+            votes.push(da.produce_vote(
+                period,
+                vec!["3.0".to_string()],
+                "3.0.0".to_string(),
+                None,
+                None,
+            ));
         }
 
         if votes.len() < admin_pool.k {
@@ -1094,7 +1100,7 @@ mod tests {
             for d in &descs {
                 let _ = da.submit_descriptor(d, t);
             }
-            votes.push(da.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None));
+            votes.push(da.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None));
         }
         let trusted_voters: BTreeSet<String> = (1u8..=5)
             .map(|i| DevAdminDaIdentity::dev_fixture(i).key_id)
@@ -1596,7 +1602,7 @@ mod tests {
             for d in &descs {
                 let _ = da.submit_descriptor(d, t);
             }
-            votes.push(da.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None));
+            votes.push(da.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None));
         }
         let (admin_roster_entries, trusted_voters) = {
             let mut entries = Vec::new();

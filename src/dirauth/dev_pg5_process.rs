@@ -68,7 +68,7 @@
 
 #![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -96,6 +96,7 @@ use crate::dirauth::dev_trust_anchor::{
     sign, validate_candidate, DevTrustAnchorIdentity, RawCandidate, TrustAnchorHeldState,
     ValidationError,
 };
+use crate::dirauth::relay_admission::RelayAdmissionRoster;
 use crate::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet};
 use crate::dirauth::vote::ConsensusVote;
 
@@ -166,6 +167,15 @@ pub enum ProcessError {
     FixtureUnavailable {
         detail: String,
     },
+    /// ADR 0034 revocation-reconciliation addendum: `fingerprint` is no
+    /// longer an active entry in the relay admission roster (revoked, or
+    /// the roster itself was unreadable — fail closed either way) at the
+    /// time a measurement was attempted. Distinct from `Network` — this
+    /// is an authorization outcome, not a transport failure, and a caller
+    /// (or an operator reading logs) must be able to tell the two apart.
+    NotAdmitted {
+        fingerprint: String,
+    },
 }
 
 impl std::fmt::Display for ProcessError {
@@ -205,6 +215,11 @@ impl std::fmt::Display for ProcessError {
             Self::FixtureUnavailable { detail } => {
                 write!(f, "fixture key material unavailable: {detail}")
             }
+            Self::NotAdmitted { fingerprint } => write!(
+                f,
+                "fingerprint '{fingerprint}' is not an active admitted relay (revoked, unknown, \
+                 or admission roster unreadable) — refusing (ADR 0034, fail closed)"
+            ),
         }
     }
 }
@@ -818,18 +833,22 @@ pub async fn run_admin_da_process(
     } else {
         None
     };
+    // Cloned, not moved: `admission` (ADR 0034) is also needed below by
+    // the vote-export server and the background probe loop, both of
+    // which must apply the same revocation reconciliation the submission
+    // path already enforces — see `resolve_active_fingerprints`.
     let (submission_addr, submission_task) = AdminDaSubmissionServer::start(
         &config.submission_bind,
         state.clone(),
         Some(config.state_dir.clone()),
-        admission,
+        admission.clone(),
     )
     .await
     .map_err(|e| ProcessError::PortBind {
         detail: format!("submission bind {}: {e}", config.submission_bind),
     })?;
     let (vote_export_addr, vote_export_task) =
-        start_vote_export_server(&config.vote_export_bind, state.clone())
+        start_vote_export_server(&config.vote_export_bind, state.clone(), admission.clone())
             .await
             .map_err(|e| ProcessError::PortBind {
                 detail: format!("vote-export bind {}: {e}", config.vote_export_bind),
@@ -858,6 +877,7 @@ pub async fn run_admin_da_process(
         let interval_secs = config.probe_interval_secs;
         let authority_id = config.authority_id.clone();
         let probe_state_dir = config.state_dir.clone();
+        let probe_admission = admission.clone();
         eprintln!(
             "[admin-da:{authority_id}] DEV_TEST_ONLY — background probing enabled for {} fingerprint(s) every {interval_secs}s",
             fingerprints.len()
@@ -877,6 +897,7 @@ pub async fn run_admin_da_process(
                         DEV_TEST_ONLY_PROBE_PAYLOAD_BYTES,
                         Duration::from_secs(DEV_TEST_ONLY_PROBE_TIMEOUT_SECS),
                         Some(&probe_state_dir),
+                        &probe_admission,
                     )
                     .await
                     {
@@ -900,6 +921,46 @@ pub async fn run_admin_da_process(
     })
 }
 
+/// ADR 0034 revocation-reconciliation addendum. Resolves an
+/// [`AdminDaConfig::relay_admission_path`]-style requirement into the set
+/// of currently active (admitted, non-revoked) fingerprints, at the
+/// single point every reconciliation call site (vote export, measurement)
+/// shares — freshly re-read from disk every call, same reasoning as
+/// [`RelayAdmissionRoster::check`]'s own doc comment: a cached roster
+/// would silently ignore a revocation someone just wrote to disk.
+///
+/// Deliberately kept OUT of [`crate::dirauth::dev_admin_da`] — that
+/// module has no dependency on [`RelayAdmissionRoster`] and this function
+/// preserves that; it only ever hands `DevAdminDaState::produce_vote` a
+/// plain fingerprint set, never the roster type itself.
+///
+/// - `admission = None` — this Admin DA does not enforce admission
+///   (pre-ADR-0034 behavior) — returns `None`, meaning "no restriction."
+/// - `admission = Some(path)`, roster loads — returns the active subset.
+/// - `admission = Some(path)`, roster fails to load (missing, empty,
+///   corrupt) — fail closed: returns `Some(empty set)`, excluding every
+///   relay from this round rather than reverting to "include everyone."
+fn resolve_active_fingerprints(admission: &Option<PathBuf>) -> Option<HashSet<String>> {
+    let path = admission.as_ref()?;
+    let active = match RelayAdmissionRoster::load(path) {
+        Ok(roster) => roster
+            .entries
+            .iter()
+            .map(|e| e.fingerprint.clone())
+            .filter(|fp| roster.is_active(fp))
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "[admin-da] WARNING: relay admission roster at {} unreadable ({e}) — \
+                 excluding ALL relays from this round (fail closed, ADR 0034)",
+                path.display()
+            );
+            HashSet::new()
+        }
+    };
+    Some(active)
+}
+
 /// Task §4's "select relay → probe → MeasurementRecord → validate →
 /// store" orchestration, using the lock discipline
 /// [`DevAdminDaState::probe_target_for`]/[`probe_capacity_dev_test_only`]/
@@ -913,6 +974,13 @@ pub async fn run_admin_da_process(
 /// durable state (still under the same lock acquisition used to store
 /// the measurement) — `None` (existing test call sites) keeps the prior
 /// in-memory-only behavior unchanged.
+///
+/// `admission` (ADR 0034 revocation-reconciliation addendum): same
+/// contract as [`resolve_active_fingerprints`] — `None` preserves prior
+/// behavior exactly; `Some(path)` refuses (never probes, never records)
+/// a fingerprint that is not currently active, fail-closed on an
+/// unreadable roster. Checked BEFORE the network probe, not just before
+/// the record, so a revoked relay's endpoint isn't even contacted.
 pub async fn probe_and_record(
     state: &Arc<Mutex<DevAdminDaState>>,
     fingerprint: &str,
@@ -920,7 +988,15 @@ pub async fn probe_and_record(
     payload_bytes: usize,
     timeout: Duration,
     state_dir: Option<&Path>,
+    admission: &Option<PathBuf>,
 ) -> Result<u64, ProcessError> {
+    if let Some(active) = resolve_active_fingerprints(admission) {
+        if !active.contains(fingerprint) {
+            return Err(ProcessError::NotAdmitted {
+                fingerprint: fingerprint.to_string(),
+            });
+        }
+    }
     let addr = {
         let s = state.lock().expect("admin-DA state mutex poisoned");
         s.probe_target_for(fingerprint)
@@ -964,9 +1040,19 @@ pub async fn probe_and_record(
 /// [`ConsensusVote`] for period `N` (default: the real current
 /// wall-clock hour) as JSON — the existing, already-specified
 /// `ConsensusVote` shape, no new wire format.
+///
+/// `admission` (ADR 0034 revocation-reconciliation addendum): the SAME
+/// requirement passed to [`AdminDaSubmissionServer::start`] for this
+/// Admin DA. `None` preserves prior behavior exactly (every accepted
+/// listing is voted on, unfiltered). `Some(path)` re-evaluates the
+/// roster fresh on every served vote (see `resolve_active_fingerprints`)
+/// and excludes any fingerprint that is no longer active — this is the
+/// fix for the gap where a relay revoked AFTER its descriptor was
+/// accepted kept appearing in every subsequent vote/consensus forever.
 pub async fn start_vote_export_server(
     bind: &str,
     state: Arc<Mutex<DevAdminDaState>>,
+    admission: Option<PathBuf>,
 ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
@@ -975,7 +1061,8 @@ pub async fn start_vote_export_server(
             match listener.accept().await {
                 Ok((conn, _)) => {
                     let st = state.clone();
-                    tokio::spawn(handle_vote_export_conn(conn, st));
+                    let adm = admission.clone();
+                    tokio::spawn(handle_vote_export_conn(conn, st, adm));
                 }
                 Err(_) => break,
             }
@@ -987,6 +1074,7 @@ pub async fn start_vote_export_server(
 async fn handle_vote_export_conn(
     mut conn: tokio::net::TcpStream,
     state: Arc<Mutex<DevAdminDaState>>,
+    admission: Option<PathBuf>,
 ) {
     let mut buf = vec![0u8; 4096];
     let n = match conn.read(&mut buf).await {
@@ -1008,9 +1096,20 @@ async fn handle_vote_export_conn(
                 .as_secs()
                 / 3600
         });
+    // Resolved OUTSIDE the state lock — `RelayAdmissionRoster::load` is a
+    // disk read, and the mutex must never be held across anything that
+    // isn't a cheap, synchronous, in-memory operation (see this module's
+    // existing lock-discipline convention in `probe_and_record`).
+    let active_fingerprints = resolve_active_fingerprints(&admission);
     let vote = {
         let s = state.lock().expect("admin-DA state mutex poisoned");
-        s.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None)
+        s.produce_vote(
+            period,
+            vec!["3.0".to_string()],
+            "3.0.0".to_string(),
+            None,
+            active_fingerprints.as_ref(),
+        )
     };
     let body = serde_json::to_vec(&vote).expect("ConsensusVote serializes");
     let resp = format!(
@@ -2554,9 +2653,10 @@ mod tests {
         let desc = build_self_descriptor(&identity).expect("build");
         forged_state.submit_descriptor(&desc, now()).unwrap();
         let forged_state = Arc::new(Mutex::new(forged_state));
-        let (forged_addr, _forged_handle) = start_vote_export_server("127.0.0.1:0", forged_state)
-            .await
-            .unwrap();
+        let (forged_addr, _forged_handle) =
+            start_vote_export_server("127.0.0.1:0", forged_state, None)
+                .await
+                .unwrap();
 
         let dir = tmp_dir("forged");
         let trust_key = dir.join("trust-1.key.toml");
@@ -2885,6 +2985,7 @@ mod tests {
             16_384,
             Duration::from_secs(5),
             None,
+            &None,
         )
         .await
         .expect("real probe against a live echo server succeeds");
@@ -2894,7 +2995,13 @@ mod tests {
             .measurement_for(&fingerprint)
             .expect("measurement recorded");
         assert_eq!(record.measured_mbps, measured);
-        let vote = s.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
+        let vote = s.produce_vote(
+            period,
+            vec!["3.0".to_string()],
+            "3.0.0".to_string(),
+            None,
+            None,
+        );
         assert_eq!(vote.relays[0].bandwidth.measured_mbps, measured);
     }
 
@@ -2927,6 +3034,7 @@ mod tests {
             16_384,
             Duration::from_secs(2),
             None,
+            &None,
         )
         .await;
         assert!(
@@ -3057,7 +3165,13 @@ mod tests {
         state
             .record_measurement(&fingerprint, period, now(), mbps, 10)
             .unwrap();
-        let vote = state.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
+        let vote = state.produce_vote(
+            period,
+            vec!["3.0".to_string()],
+            "3.0.0".to_string(),
+            None,
+            None,
+        );
         let record = state.measurement_for(&fingerprint).cloned().unwrap();
         (vote, record)
     }
@@ -3169,7 +3283,13 @@ mod tests {
             state.measurement_for(&fingerprint).unwrap().measured_mbps,
             91
         );
-        let vote = state.produce_vote(period, vec!["3.0".to_string()], "3.0.0".to_string(), None);
+        let vote = state.produce_vote(
+            period,
+            vec!["3.0".to_string()],
+            "3.0.0".to_string(),
+            None,
+            None,
+        );
         assert_eq!(vote.relays[0].bandwidth.measured_mbps, 91);
     }
 
@@ -3355,6 +3475,7 @@ mod tests {
             current_period(),
             vec!["3.0".to_string()],
             "3.0.0".to_string(),
+            None,
             None,
         );
         assert_eq!(

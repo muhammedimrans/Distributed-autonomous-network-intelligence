@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -395,14 +396,42 @@ impl DevAdminDaState {
     /// defaults — a real admin DA would populate these from its own
     /// admission/measurement/rate-application decisions, none of which
     /// this dev harness fabricates (see module docs on `measured_mbps`).
+    ///
+    /// `active_fingerprints` (ADR 0034 reconciliation addendum) — deliberately
+    /// typed as a plain fingerprint set here, NOT as
+    /// `&super::relay_admission::RelayAdmissionRoster`, so this module stays
+    /// unaware of the roster's existence; the caller (which already knows
+    /// whether admission is enforced for this Admin DA) is responsible for
+    /// resolving the roster into this set. Semantics:
+    ///   - `None` — admission is not enforced for this Admin DA; every
+    ///     accepted listing is included, exactly the pre-ADR-0034 behavior.
+    ///   - `Some(set)` — only accepted listings whose fingerprint is IN
+    ///     `set` are included. A revoked (or never-admitted, or no-longer-
+    ///     resolvable-roster) fingerprint is silently excluded from THIS
+    ///     vote only — its entry in `self.accepted` is untouched, so a
+    ///     later re-admission needs no resubmission to reappear. Passing
+    ///     `Some(&HashSet::new())` — e.g. because the roster failed to
+    ///     load — excludes every relay, which is the fail-closed choice:
+    ///     never fall back to "include everyone" just because the roster
+    ///     was momentarily unreadable.
     pub fn produce_vote(
         &self,
         period: u64,
         protocol_versions: Vec<String>,
         min_client_version: String,
         randomness: Option<(SrCommit, SrReveal)>,
+        active_fingerprints: Option<&HashSet<String>>,
     ) -> ConsensusVote {
-        let relays: Vec<RelayListing> = self.accepted.values().map(|(l, _)| l.clone()).collect();
+        let relays: Vec<RelayListing> = self
+            .accepted
+            .iter()
+            .filter(|(fingerprint, _)| {
+                active_fingerprints
+                    .map(|active| active.contains(*fingerprint))
+                    .unwrap_or(true)
+            })
+            .map(|(_, (l, _))| l.clone())
+            .collect();
         let (shared_random_commit, shared_random_reveal) = match randomness {
             Some((c, r)) => (Some(c), Some(r)),
             None => (None, None),
@@ -652,7 +681,7 @@ mod tests {
         let desc = build_self_descriptor(&identity).expect("build");
         let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         admin.submit_descriptor(&desc, now()).unwrap();
-        let vote = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert_eq!(vote.relays.len(), 1);
         assert_eq!(vote.voter, "admin-da-01");
         assert_eq!(vote.period, 500);
@@ -662,7 +691,7 @@ mod tests {
     #[test]
     fn test_6_vote_signature() {
         let admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
-        let vote = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert_eq!(vote.signatures.len(), 2);
         assert!(vote.verify(&admin.identity.ml_dsa65_pk, &admin.identity.ed25519_pk));
     }
@@ -696,8 +725,8 @@ mod tests {
         let mut admin_b = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(3));
         admin_a.submit_descriptor(&desc, now()).unwrap();
         admin_b.submit_descriptor(&desc, now()).unwrap();
-        let vote_a = admin_a.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
-        let vote_b = admin_b.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote_a = admin_a.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
+        let vote_b = admin_b.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert_eq!(
             vote_a.canonical_bytes().unwrap(),
             vote_b.canonical_bytes().unwrap(),
@@ -713,7 +742,7 @@ mod tests {
     #[test]
     fn test_9_vote_only_reflects_accepted_descriptors() {
         let admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(4));
-        let vote = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert!(vote.relays.is_empty());
     }
 
@@ -735,8 +764,8 @@ mod tests {
         admin_b
             .submit_descriptor(&build_self_descriptor(&id_y).unwrap(), now())
             .unwrap();
-        let vote_a = admin_a.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
-        let vote_b = admin_b.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote_a = admin_a.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
+        let vote_b = admin_b.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert_ne!(vote_a.relays[0].fingerprint, vote_b.relays[0].fingerprint);
         assert_ne!(vote_a.voter, vote_b.voter);
     }
@@ -775,7 +804,7 @@ mod tests {
         let mut admin = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         admin.submit_descriptor(&desc, now()).unwrap();
 
-        let vote_before = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote_before = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert_eq!(vote_before.relays[0].bandwidth.measured_mbps, 0);
 
         let measured = admin
@@ -783,7 +812,7 @@ mod tests {
             .expect("record measurement");
         assert_eq!(measured, 123);
 
-        let vote_after = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote_after = admin.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert_eq!(
             vote_after.relays[0].bandwidth.measured_mbps, 123,
             "the Admin DA's own measurement must replace the relay's self-claim"

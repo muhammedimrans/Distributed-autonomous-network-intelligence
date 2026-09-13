@@ -2011,3 +2011,679 @@ already-voted-in descriptor from a consensus already produced — that remains t
 *Section 27 added 2026-09-13 after implementing, testing (9/9 new tests plus full existing-suite
 regression), and committing ADR 0034 (authenticated relay descriptor publication). No live
 Authority VM or relay node was contacted or modified while producing this section.*
+## 28. CURRENT LIVE-NODE PRE-STAGE-2 AUDIT
+
+**Timestamp**: 2026-09-13, ~07:03–07:07 UTC. Read-only. No node modified, no service touched, no
+circuit created, no traffic generated. Authority VM (34.32.233.124) was **not** contacted, per
+instruction. SSH used the existing `~/.ssh/config` block (`root@<ip>`, key `~/.ssh/zero_nodes`) —
+no aliases, no username guessing.
+
+### Premise check — do not skip this
+
+This task stated *"The Authority-side prev_hash chain fix has been deployed and validated
+successfully."* That is **not consistent with this repository's own record**: §26's heading reads
+*"implemented locally — NOT deployed to any live node"*, and its closing note says the Authority
+was "never contacted this session." Since the Authority VM is off-limits for this audit, this
+could not be independently re-checked here — flagging the contradiction rather than silently
+trusting either source. Treat "fix is live on the Authority" as **unconfirmed**, not true, until
+someone checks the Authority directly.
+
+### Host / service / binary (all four nodes)
+
+| Check | Guard | Mix1 | Mix2 | Exit |
+|---|---|---|---|---|
+| Hostname | Guard-node | mixnode1 | mixnode2 | exitnode |
+| OS | Ubuntu 24.04.4 LTS | Ubuntu 24.04.4 LTS | Ubuntu 24.04.4 LTS | Ubuntu 24.04.4 LTS |
+| Kernel | 6.8.0-139-generic | 6.8.0-124-generic | 6.8.0-124-generic | 6.8.0-124-generic |
+| Uptime | 22h | 80d 17h | 80d 17h | 80d 17h |
+| Load (1m) | 0.00 | 0.00 | 0.00 | 1.86–1.95 (elevated; 3 sessions incl. this audit — not a Zero-process issue) |
+| Mem / Disk | 449Mi/3.7Gi, 8.5G/38G | 540Mi/3.7Gi, 7.7G/38G | 548Mi/3.7Gi, 7.8G/38G | 530Mi/3.7Gi, 7.8G/38G |
+| Service | zero-guard.service | zero-mix.service | zero-mix.service | zero-exit.service |
+| enabled/active | yes/active | yes/active | yes/active | yes/active |
+| Since (uptime of process) | 2026-09-12 12:24:54Z (~18h) | 2026-09-12 09:41:44Z (~21h) | 2026-09-12 09:53:18Z (~21h) | 2026-09-12 09:56:45Z (~21h) |
+| NRestarts | 0 | 0 | 0 | 0 |
+| Binary SHA256 | `9cea9a5f91f7729cbea78b6212e8b1b04bddadf960a00f8413b4bbd36a88516e` — matches expected | `480259c16c143ab2405a72f0380e915916bc07c38b1bbf9f83859e808d683b3e` — matches expected | same — matches expected | same — matches expected |
+| Role / bind | guard / 89.167.84.13:9001 ✓ | mix / 204.168.177.167:9002 ✓ | mix / 204.168.174.147:9003 ✓ | exit / 204.168.195.49:9004 ✓ |
+
+Guard's distinct hash is the same intentional, previously-documented difference from §17 (its
+own observability-log line); Mix1/Mix2/Exit remain byte-identical to each other.
+
+### Identity (public only — no secret material read or printed)
+
+All four nodes' `node.toml` `[identity]` public keys match the expected fingerprints exactly
+(Ed25519 / ML-DSA-65 / X25519 / ML-KEM-768 prefixes all verified character-for-character), and
+`created_at` is unchanged from prior deployment — no identity was regenerated. Key files
+(`node_*.key`, `node_*_mlkem.key`, `node_*_x25519.key`, `node.toml`, `dirauth_roots.toml`) are all
+mode `0600`, owned `zero:zero`.
+
+### Trust roots
+
+Identical on all four nodes: `k = 2`, exactly 2 `[[authorities]]` entries (`trust-anchor-01`,
+`trust-anchor-02`), both `revoked = false`. Actual SHA256 on disk (all 4 nodes, byte-identical):
+`961c7c89df47ea474b59694a808bcba38ca2bc13a2e4aa2708cbca705d0428f6`. Note: this is one hex
+character longer than the value recorded in both this task's brief and §17's table
+(`...705d0428f` — 63 chars, not a valid SHA256 length); the file content and hash are identical
+across all 4 nodes and match every prior audit's leading 63 characters, so this looks like a
+copy/paste truncation that has been carried forward between audits, not a live discrepancy.
+Recommend fixing the recorded value to the 64-char form above.
+
+### Runtime directory configuration (ExecStart, not node.toml — node.toml's `dir_url` field is
+confirmed present but ineffective on all 4 nodes, exactly as this task warned it might be)
+
+| Node | Actual ExecStart | Runtime directory URL |
+|---|---|---|
+| Guard | `.../zero node 89.167.84.13:9001 --type guard --dir https://dir.0protocol.net` | **https://dir.0protocol.net** (confirmed by ExecStart and by its own `✓ Registered with directory` log line) |
+| Mix1 | `.../zero node 204.168.177.167:9002 --type mix` | **none — no `--dir` flag** |
+| Mix2 | `.../zero node 204.168.174.147:9003 --type mix` | **none — no `--dir` flag** |
+| Exit | `.../zero node 204.168.195.49:9004 --type exit` | **none — no `--dir` flag** |
+
+→ **DIRECTORY INTEGRATION = NOT ENABLED** for Mix1, Mix2, Exit. Per this task's own instruction,
+this is not treated as a node failure — it reads as an intentional, not-yet-rolled-out state — but
+it is a hard prerequisite gap for any circuit leg that needs those three nodes' descriptors served
+via the real directory.
+
+### HTTPS connectivity (from all four nodes)
+
+All four reached `https://dir.0protocol.net/` and `/api/v1/consensus` with TLS 1.3, a valid
+Let's Encrypt cert (`CN=dir.0protocol.net`, SAN matches), HTTP/2 200 on both paths, and a
+well-formed JSON consensus body.
+
+### Consensus — the important part
+
+The document every node fetched just now: `period=497023`, `valid_from=2026-09-13T07:00:00Z`,
+`valid_until=2026-09-13T10:00:00Z` (current at audit time), `prev_hash` present, two
+`ml-dsa-65` signatures (`trust-anchor-01`, `trust-anchor-02`) both present.
+
+**Two concrete problems, not just log-reading gaps:**
+
+1. **`"relays":[]` — the published consensus has zero relay entries.** Also `"families":[]`,
+   `"bandwidth_weights":{}`. Even a client with perfect connectivity to every node in this audit
+   cannot select a Guard/Mix/Exit path from this document, because it lists none. This is
+   independent of everything else below and is the single largest live-circuit blocker found.
+2. **No evidence in Guard's own journal of ongoing per-period consensus acceptance.** Searched
+   6 hours of `journalctl -u zero-guard.service` for `consensus|verify_consensus_raw|
+   ValidityWindow|PrevHashMismatch|PeriodJump|Equivocation|ML-DSA|Ed25519|trust_k|accepted|
+   rejected|valid_until` on all four nodes — **zero matches on all four**. The only
+   directory-related line anywhere in Guard's history is the one-time
+   `✓ Registered with directory (https://dir.0protocol.net)` at process start, 18h ago. Guard has
+   been up long enough to have crossed roughly six 3-hour period boundaries
+   (~497017→497023) without restart, so if the fix were actively re-verifying each new period,
+   *some* log evidence in a 6-hour window would be the expected signal — none was found. This
+   does **not** prove the fix is broken (it may simply not log routine successes under these
+   keywords), but per this task's own instruction not to accept an old success as sufficient,
+   **consecutive period refresh (N → N+1 → N+2) is NOT PROVEN** from available evidence.
+   Recommend tailing Guard's log across the next real boundary (10:00:00Z today) before trusting
+   this silently.
+
+Mix1/Mix2/Exit have no `--dir`, so their consensus status is correctly **not applicable** rather
+than failing.
+
+### DHT / Gossip
+
+Gossip is healthy on all four (steady "Gossiped 2 peers to 2 nodes" every ~30s, no errors).
+DHT differs by node: **Mix1, Mix2, Exit all show `replicate: 3/3 peers acked`** — healthy.
+**Guard shows `replicate: 0/0 peers acked` on every cycle**, plus a recurring
+`[dht] routing table small (0); re-bootstrapping` roughly every 15 minutes. Guard is not
+successfully joining the DHT mesh the other three have formed with each other. Root cause not
+diagnosed (read-only audit); worth investigating before live traffic, independent of the
+directory/consensus issue.
+
+### Panics / errors (2h window, all four)
+
+None. No `panic`, `fatal`, or unexpected restarts anywhere. The only recurring "error-shaped" line
+is `[heartbeat] still failing (NNNN consecutive); directory may be offline or this node is in
+standalone mode` on Mix1/Mix2/Exit — expected and consistent with those three having no `--dir`,
+not a crash or regression.
+
+### Minor / informational
+
+- Guard has an extra loopback-only listener `127.0.0.1:9777` (`node-agent`) not present on the
+  other three — looks like a host-level monitoring agent, not Zero-related, not exposed
+  externally. Not flagged as a problem, just noted as asymmetric.
+- All four expose a secondary TCP listener on `<port>+1000` (10001–10004) alongside the primary
+  UDP port — consistent across all nodes, looks like the binary's own internal/control channel,
+  not an anomaly.
+
+### Final Matrix
+
+| Check | Guard | Mix1 | Mix2 | Exit |
+|---|---|---|---|---|
+| SSH | PASS | PASS | PASS | PASS |
+| Host healthy | PASS | PASS | PASS | PASS |
+| Service active | PASS | PASS | PASS | PASS |
+| Enabled | PASS | PASS | PASS | PASS |
+| NRestarts | PASS (0) | PASS (0) | PASS (0) | PASS (0) |
+| Binary SHA | PASS | PASS | PASS | PASS |
+| Correct role | PASS | PASS | PASS | PASS |
+| Correct bind | PASS | PASS | PASS | PASS |
+| Identity persistent | PASS | PASS | PASS | PASS |
+| Trust roots | PASS* | PASS* | PASS* | PASS* |
+| trust_k=2 | PASS | PASS | PASS | PASS |
+| Runtime directory URL | PASS (`--dir` set, in use) | NOT CONFIGURED | NOT CONFIGURED | NOT CONFIGURED |
+| HTTPS reachable | PASS | PASS | PASS | PASS |
+| Current consensus accepted | FAIL (relays empty) | NOT CONFIGURED | NOT CONFIGURED | NOT CONFIGURED |
+| Consecutive refresh proven | NOT VERIFIED | NOT CONFIGURED | NOT CONFIGURED | NOT CONFIGURED |
+| DHT healthy | FAIL (0/0 acked) | PASS (3/3) | PASS (3/3) | PASS (3/3) |
+| Gossip healthy | PASS | PASS | PASS | PASS |
+| Recent panic | PASS (none) | PASS (none) | PASS (none) | PASS (none) |
+| L1 readiness | BLOCKED | — | — | BLOCKED |
+| L2 readiness | BLOCKED | BLOCKED | — | BLOCKED |
+| L3 readiness | BLOCKED | BLOCKED | BLOCKED | BLOCKED |
+
+*PASS with a one-character documentation-length caveat noted above, not a live discrepancy.
+
+### Critical Final Decision
+
+- **L1 READY = NO** (Guard→Exit blocked by empty consensus relay list + Guard's unhealthy DHT
+  replication + unproven consensus refresh)
+- **L2 READY = NO** (all L1 blockers, plus Mix1 has no directory integration)
+- **L3 READY = NO** (all L2 blockers, plus Mix2 has no directory integration)
+- **OVERALL LIVE TEST READINESS = NO-GO**
+
+**Exact blockers, in priority order:**
+1. The live consensus document currently served by `dir.0protocol.net` lists **zero relays**.
+   No client can path-select through this document regardless of individual node health. This is
+   an Authority/directory-side data problem, not something visible from the relay nodes.
+2. The claim that the Authority-side `prev_hash` fix is "deployed and validated" could not be
+   confirmed — it contradicts this repo's own §26 record, the Authority VM was out of scope for
+   this audit, and Guard's own logs show no evidence of ongoing per-period consensus
+   acceptance during its current 18h uptime.
+3. Mix1, Mix2, and Exit have no `--dir` configured at all — by design/not-yet-rolled-out, per this
+   task's own framing, but still a hard blocker for L2/L3 (and Exit's absence affects L1 too).
+4. Guard's DHT is not replicating (0/0 acked, repeated re-bootstraps) while the other three nodes
+   have formed a healthy 3/3 mesh with each other — asymmetry worth root-causing before Guard is
+   trusted as a mesh member.
+
+**Per-node consensus status:**
+- **Guard**: directory-connected, receives a validly-signed but relay-less consensus; ongoing
+  per-period re-acceptance not evidenced in logs.
+- **Mix1**: not configured to use the directory at all (no `--dir`).
+- **Mix2**: not configured to use the directory at all (no `--dir`).
+- **Exit**: not configured to use the directory at all (no `--dir`).
+
+**Does any node need `--dir` before live circuit testing?** Yes — Mix1, Mix2, and Exit all do, if
+directory-driven path selection is the intended mechanism for Stage 2. (Not changed here, per
+instruction — read-only audit only.)
+
+*Generated 2026-09-13 by a read-only SSH audit of 89.167.84.13 / 204.168.177.167 /
+204.168.174.147 / 204.168.195.49 (Authority VM 34.32.233.124 excluded per instruction). No file,
+service, identity, trust root, or binary was modified on any node. Not committed, not pushed.*
+
+---
+
+## 29. `bc7ae76` ("authority-live") Relay Readiness Audit + Deployment Plan (read-only, not executed)
+
+**Timestamp**: 2026-09-13, ~10:00–10:12 UTC, ~3h after §28. Read-only. Nothing on any of the four
+relay nodes was modified, restarted, or redeployed. Authority VM not contacted. `git fetch` was
+run against `origin` (downloads objects, does not touch the working tree or move any local
+branch) so `bc7ae76` could be inspected with `git show`; local `HEAD` stayed at `0034e3c`
+throughout, working tree unchanged apart from this file.
+
+### Premise resolution: "bclae76"
+
+`bclae76` is not valid hex (contains `l`) and does not resolve in this repo (`git rev-parse`,
+`git tag`, `git branch -a`, `git log --all` all came back empty). `git fetch` showed
+`origin/main` at `bc7ae76c96c02ed059531f2fb5c53cd64c925016` — one commit ahead of local `HEAD`:
+
+```
+bc7ae76 Implement authenticated relay descriptor publication (ADR 0034)
+```
+
+Treating `bclae76` as a typo for `bc7ae76` (`l`↔`7`) is the only match that exists anywhere
+reachable from this repo, and its content matches the task's own description (authenticated
+relay admission, dual-signature verification retained, roster CLI) closely enough to be a strong
+match. Proceeding on that assumption for the rest of this audit — but note it could not be
+proven, only inferred, since the Authority VM itself was off-limits.
+
+`bc7ae76` = local `HEAD` (`0034e3c`, the `prev_hash` chain fix from §26/§28) **plus** the new
+`authority-live` Cargo feature, gated `submit-descriptor --admin-da <url> --token <token>`, and a
+new `zero relay-admission <admit|revoke|list>` CLI for the Admin DA operator. Confirmed by reading
+`Cargo.toml`, `src/main.rs`, and the new `src/dirauth/relay_admission.rs` at that commit via
+`git show bc7ae76:<path>` (no checkout).
+
+### Are the four live relay binaries built with `authority-live`? No — confirmed, not assumed
+
+`strings /usr/local/bin/zero | grep -iE "authority-live|submit-descriptor|relay-admission|dev-fixtures"`
+on all four nodes shows only the **old** (pre-`bc7ae76`) message text:
+
+- `"node submit-descriptor requires a build with --features dev-fixtures"` (singular — the
+  `bc7ae76` build's string is `"...dev-fixtures or --features authority-live"`)
+- Usage string is `"zero node submit-descriptor --admin-da <http://host:port/submit>"` — **no**
+  `[--token <admission-token>]` suffix, which `bc7ae76` adds.
+- No `relay-admission` string present at all on any of the four binaries.
+
+This is conclusive, not inferred: **none of the four live relay binaries (Guard, Mix1, Mix2,
+Exit) were built with `authority-live`.** Binary SHA256 values are unchanged from §28
+(`9cea9a5f...` on Guard, `480259c1...` shared by Mix1/Mix2/Exit) — no redeploy has happened
+between §28 and this audit.
+
+### Public fingerprints (full, not truncated — from each node's own `descriptor.json`)
+
+| Node | Fingerprint (`b2:` + BLAKE2b-256 of its ML-DSA-65 public key) |
+|---|---|
+| Guard | `b2:653c1bc591cd7a15567d1c091af25d7d3b827869716ad516c389aa09cf93bfd2` |
+| Mix1 | `b2:27209efdbd2b0858a3c3a34df2a2324f6e1ab89507bd4053c7a3e01ecbbf525a` |
+| Mix2 | `b2:48caa08e7cb96a8e8e6773052385ead7fd925c299c36812ec64b4b7e885f9c61` |
+| Exit | `b2:fa9dddca2fe9fb011dcd1eb8b23919cbe4c503d252f4c7c4cef4ae14cf7c488e` |
+
+These are the exact values an operator would run
+`zero relay-admission admit --fingerprint <this> --label <node>` with, on the Authority, to admit
+each node. Whether the Authority's roster (`~/.zero_protocol/relay_admission.toml`, on the
+Admin DA host) already contains entries for these could **not** be checked — that file lives on
+the Authority side, which is out of scope for this audit.
+
+### Consensus check — important finding, not just "still relay-less"
+
+§28 found `"relays":[]`. Three hours later the same endpoint now reports **`relay_count = 1`** —
+progress on its face, but the one entry is **not any of these four nodes**:
+
+```
+fingerprint: b2:930ae7d5c43bd2badff1bc52ee06c75acc30dbf555cd74c6b4d400118012abf3
+roles:       ["guard"]
+endpoint:    203.0.113.200:9001  (raw-udp)
+stake:       {amount: "", locked_until: "", proof: ""}   (empty — not a real staked relay)
+```
+
+`203.0.113.200` is an RFC 5737 documentation/test-only address — it cannot be a real relay. This
+fingerprint matches none of the four fingerprints above. The published consensus (period 497026,
+valid 2026-09-13T10:00–13:00Z, properly dual-signed) currently contains **one placeholder/test
+descriptor and none of the real relay nodes.** Likely leftover fixture data from the Authority
+side's own ADR-0034 submission testing mentioned in this task's premise ("authorized descriptor
+submission tested successfully") — but that is inference; the Authority side could not be
+inspected to confirm. Whoever owns the Authority should be told this test entry is currently
+live in production consensus and should be cleared before real relays are admitted, so the relay
+count doesn't silently read as "1 of 4, in progress" when it is actually "0 of 4."
+
+Consensus period has advanced from 497023 (§28, 07:00 UTC) to 497026 (10:00 UTC) — 3 periods over
+3 hours, confirming the directory is actively cutting new periods on schedule. This is newer than
+the old pre-fix period (497004, recorded in §17) by a wide margin — the directory itself is
+clearly alive and moving forward. Whether **Guard's own process** verified and internally
+accepted this specific newer period is still unproven from its logs: the same 6-hour
+consensus-keyword journal search from §28 (`consensus|verified|accepted|PrevHashMismatch|
+ValidityWindow|PeriodJump|Equivocation|ML-DSA|Ed25519|trust_k`) again returned **zero matches** on
+Guard. One new data point since §28: Guard logged a single heartbeat failure —
+`Sep 13 07:57:59 [heartbeat] HTTP error: error sending request for url
+(.../api/v1/nodes/heartbeat)` — a one-off, not recurring in the searched window, but evidence
+Guard's directory connectivity is not perfectly steady either.
+
+### DHT — Guard's asymmetry from §28 has resolved on its own
+
+§28 flagged Guard stuck at `replicate: 0/0 peers acked` with repeated `routing table small (0);
+re-bootstrapping` every ~15 min, while Mix1/Mix2/Exit all showed healthy `3/3`. As of this audit,
+**Guard now shows `replicate: 2/2 peers acked`** with no re-bootstrap messages in the last hour —
+self-healed, without a restart (`ActiveEnterTimestamp` unchanged since Sep 12 12:24:54Z). Mix1 and
+Exit now show `4/4` acked, Mix2 shows `3/3` — peer-count churn is normal DHT behavior, not a
+concern on its own.
+
+### Deployment plan (commands only — nothing below was executed)
+
+**Step 0 — build once, off any live node**, in an isolated worktree so the current checkout
+(local `HEAD` `0034e3c`, with the uncommitted `start_zero.md` edit) is never touched:
+
+```bash
+cd ~/DANI
+git worktree add /tmp/zero-authority-live bc7ae76
+cd /tmp/zero-authority-live
+cargo build --release --features authority-live
+sha256sum target/release/zero          # record this — it will differ from every currently-deployed hash
+file target/release/zero               # confirm ELF x86_64, matches node architecture
+```
+
+**Per-node sequence** (same shape as the existing `deploy_nodes.sh`, but that script's hardcoded
+order — exit→mix2→mix1→guard, gated only by a "looks healthy? y/n" prompt — is the **opposite**
+of the order Phase 13 requires and has no consensus-content gate. Do not run it as-is for this
+rollout; use the per-node commands below, gated on real verification, **Guard first**):
+
+```bash
+IP=89.167.84.13   ; SVC=zero-guard.service   # repeat per node, in the order below
+```
+
+1. **Backup current binary + snapshot identity/trust-root hashes** (so step 6 can prove nothing
+   else moved):
+   ```bash
+   ssh root@$IP "cp /usr/local/bin/zero /usr/local/bin/zero.bak.\$(date +%s); \
+     sha256sum /root/.zero_protocol/node.toml /root/.zero_protocol/dirauth_roots.toml"
+   ```
+2. **Stage the new binary**:
+   ```bash
+   scp -i ~/.ssh/zero_nodes /tmp/zero-authority-live/target/release/zero root@$IP:/tmp/zero_new
+   ```
+3. **Stop, replace, start** (stop-then-copy — overwriting a running binary fails "Text file
+   busy" on Linux, per `deploy_nodes.sh`'s own comment):
+   ```bash
+   ssh root@$IP "systemctl stop $SVC && cp /tmp/zero_new /usr/local/bin/zero && \
+     chmod +x /usr/local/bin/zero && rm -f /tmp/zero_new && systemctl start $SVC"
+   ```
+4. **ExecStart change — Guard only needs none** (`--dir https://dir.0protocol.net` already
+   present). **Mix1/Mix2/Exit need `--dir` added** before step 3's restart, e.g. for Mix1:
+   ```bash
+   ssh root@204.168.177.167 \
+     "sed -i 's#^ExecStart=.*#ExecStart=/usr/local/bin/zero node 204.168.177.167:9002 --type mix --dir https://dir.0protocol.net#' \
+      /etc/systemd/system/zero-mix.service && systemctl daemon-reload"
+   ```
+   (same pattern for Mix2 / Exit, substituting IP/port/service).
+5. **Verify identity and trust roots are byte-identical to step 1's snapshot** (binary swap must
+   never touch `~/.zero_protocol/`):
+   ```bash
+   ssh root@$IP "sha256sum /root/.zero_protocol/node.toml /root/.zero_protocol/dirauth_roots.toml"
+   ```
+6. **Verify service**:
+   ```bash
+   ssh root@$IP "systemctl is-active $SVC; systemctl show $SVC -p NRestarts,MainPID; \
+     sha256sum /usr/local/bin/zero; journalctl -u $SVC -n 30 --no-pager"
+   ```
+7. **Submit descriptor** — needs a token from the Authority operator first
+   (`zero relay-admission admit --fingerprint <node's fingerprint from the table above> --label <node>`,
+   run on the Admin DA host — outside this audit's reach):
+   ```bash
+   ssh root@$IP '/usr/local/bin/zero node submit-descriptor --admin-da <admin-da-url> --token <TOKEN>'
+   ```
+   `<admin-da-url>` is unknown from this audit (Authority VM was not contacted) — the operator
+   must supply the Admin DA's actual `POST /submit` address.
+8. **Verify the descriptor appears in the next published consensus, with the real endpoint (not
+   the `203.0.113.200` placeholder)**:
+   ```bash
+   curl -s https://dir.0protocol.net/api/v1/consensus | python3 -c \
+     "import json,sys; d=json.load(sys.stdin); print([(r['fingerprint'], r['endpoints']) for r in d['relays']])"
+   ```
+9. **Verify the node itself accepts that consensus** — tail its journal across the next period
+   boundary (periods roll hourly, confirmed above) and look for the acceptance markers from §28's
+   Phase 10/11 search; per this task's own instruction, do not accept an old success as sufficient
+   — watch it happen live, don't just check once.
+
+Repeat steps 1–9 for **Mix1, then Mix2, then Exit**, only after the previous node's descriptor is
+confirmed present in a live consensus fetch and that node's own logs show it accepting a
+consensus that includes itself and every node admitted before it — matching Phase 13's required
+chain (Guard → Guard-in-consensus → Guard accepts → Mix1 → … → Exit).
+
+### Final Matrix
+
+| Check | Guard | Mix1 | Mix2 | Exit |
+|---|---|---|---|---|
+| Service active | PASS | PASS | PASS | PASS |
+| NRestarts | PASS (0) | PASS (0) | PASS (0) | PASS (0) |
+| Binary SHA | `9cea9a5f...` (unchanged) | `480259c1...` (unchanged) | `480259c1...` (unchanged) | `480259c1...` (unchanged) |
+| authority-live supported | **NO** | **NO** | **NO** | **NO** |
+| Role | guard ✓ | mix ✓ | mix ✓ | exit ✓ |
+| Bind | 89.167.84.13:9001 ✓ | 204.168.177.167:9002 ✓ | 204.168.174.147:9003 ✓ | 204.168.195.49:9004 ✓ |
+| Identity unchanged | PASS | PASS | PASS | PASS |
+| Trust roots | PASS | PASS | PASS | PASS |
+| trust_k=2 | PASS | PASS | PASS | PASS |
+| Runtime directory URL | `--dir` set, in use | NOT CONFIGURED | NOT CONFIGURED | NOT CONFIGURED |
+| Current consensus accepted | FAIL (consensus has 1 relay; it isn't Guard) | NOT CONFIGURED | NOT CONFIGURED | NOT CONFIGURED |
+| DHT | PASS (2/2, self-healed since §28) | PASS (4/4) | PASS (3/3) | PASS (4/4) |
+| Gossip | PASS | PASS | PASS | PASS |
+
+### CURRENT NODE DEPLOYMENT STATUS
+
+All four nodes are healthy, unmodified, and running the same pre-`authority-live` binary as §28
+(no redeploy occurred in the last 3 hours). Guard remains the only one with directory integration
+wired up, and the live consensus it fetches now has exactly one relay — a placeholder/test entry
+at an RFC-5737 address, not Guard and not any of the other three. None of the four nodes can run
+the new authenticated `submit-descriptor --token` flow yet because none of their binaries were
+built with `authority-live` or `dev-fixtures`.
+
+**GUARD READY FOR AUTHORITY-LIVE DEPLOYMENT: NO** — binary lacks the feature; must be first in
+sequence once rebuilt.
+**MIX1 READY: NO** — binary lacks the feature; also lacks `--dir`; must wait for Guard to succeed
+first per Phase 13's required order.
+**MIX2 READY: NO** — same as Mix1, must wait for Mix1.
+**EXIT READY: NO** — same, must wait for Mix2.
+
+**EXACT NEXT ACTION**: Build `zero` from commit `bc7ae76` with `--features authority-live` in an
+isolated worktree (Step 0 above); separately, have the Authority operator (a) confirm/clear the
+placeholder relay currently occupying the live consensus, and (b) run
+`zero relay-admission admit --fingerprint b2:653c1bc591cd7a15567d1c091af25d7d3b827869716ad516c389aa09cf93bfd2 --label guard-01`
+to produce Guard's admission token. Only then deploy to **Guard alone** (Steps 1–9 above), verify
+its real descriptor replaces/joins the consensus and Guard accepts that consensus across a live
+period rollover, and only then proceed to Mix1.
+
+*Generated 2026-09-13 ~10:12 UTC. Read-only: no node was modified, restarted, or redeployed;
+`git fetch` was the only repository-state change (remote-tracking ref only, working tree and
+local `HEAD` untouched). Not committed, not pushed.*
+
+---
+
+## 30. `bc7ae76` Build + Local Validation (no node touched)
+
+**Timestamp**: 2026-09-13 ~10:15–10:45 UTC. Built and tested in an isolated worktree
+(`git worktree add /tmp/zero-authority-live bc7ae76`) — `~/DANI`'s own working tree and local
+`HEAD` (`0034e3c`) were never touched beyond this file. No SSH to any node or the Authority. No
+descriptor submitted, no admission token created, nothing deployed or restarted.
+
+**Build**: `cargo build --release --features authority-live` — succeeded, 300 warnings / 0
+errors, ~2 min. `target/release/zero` SHA256:
+`62caea57cf028610abadfc20b63bec91bf909a9ae30675de0a81807ef4d2a005` (ELF 64-bit x86-64 PIE,
+dynamically linked). This differs from every currently-deployed hash, as expected — it's a new
+build.
+
+**fmt / check**: `cargo fmt --check` clean. `cargo check --lib` and `--bin zero`, both
+`--features authority-live`, clean.
+
+**Tests**:
+| Suite | Result |
+|---|---|
+| `cargo test --lib` | 637 passed, 0 failed |
+| `cargo test --bin zero` | 840 passed, 0 failed |
+| `cargo test --lib --features payments_bprime` | 798 passed, 0 failed |
+| `cargo test --lib --features dev-fixtures -- --test-threads=1` | 786 passed, **5 failed** — see below |
+| `cargo test --test authority_live_relay_admission_test --features authority-live` | **9 passed, 0 failed** |
+
+**The 5 `dev-fixtures` failures, root-caused, not ignored**: all 5 are in
+`directory::consensus_hash_singleton_tests`, a module untouched by `bc7ae76` (not in its diff at
+all). `load_trusted_authorities()` (src/directory.rs) tries the **real**
+`TrustedAuthoritySet::load()` first and only falls back to `dev_fixture()` (via
+`ZERO_DEV_DIRAUTH=1`) if that load fails. This WSL machine already has a real, unrelated
+`/home/zero/.zero_protocol/dirauth_roots.toml` left over from earlier local dev work, so the real
+load *succeeds*, the dev-fixture fallback is never reached, and the tests' fixture-signed
+documents verify against the wrong trust roots (`InsufficientThreshold { valid: 0, k: 2 }`), which
+poisons a shared test-only `Mutex` and cascades into the other 4. Confirmed by re-running the same
+5 tests with `HOME` pointed at an empty directory (keeping `RUSTUP_HOME`/`CARGO_HOME` real so
+cargo still worked): **5/5 pass**. This is a test-hermeticity gap (the suite assumes no real
+roots file exists in the runner's home directory), not a code defect, not a `bc7ae76` regression,
+and not a weakening — F-019's fail-closed preference for real roots over test keys is working
+exactly as designed.
+
+**CLI verification** (no submission, no real token):
+```
+$ ./target/release/zero node submit-descriptor --help
+Usage: zero node submit-descriptor --admin-da <http://host:port/submit> [--token <admission-token>]
+$ ./target/release/zero relay-admission --help
+Usage: zero relay-admission <admit|revoke|list> ...
+```
+Both confirm the new ADR-0034 surface is present and correctly feature-gated (exit code 1 on
+`--help` is expected — this codebase's manual arg parser treats any unrecognized flag as "missing
+required argument" and prints usage, not a crash).
+
+**Security properties — confirmed via `tests/authority_live_relay_admission_test.rs` (9/9) plus
+the already-green lib/bin suites**:
+
+| Property | Where verified |
+|---|---|
+| Valid token accepted | `contract_end_to_end_and_multi_round_chain_verified` |
+| Missing token rejected | `submission_rejected_without_token_when_admission_required` (HTTP 403) |
+| Wrong token rejected | `submission_rejected_with_wrong_token` (HTTP 403) |
+| Unknown fingerprint rejected | `submission_rejected_for_unknown_fingerprint` |
+| Revoked fingerprint rejected | `submission_rejected_for_revoked_relay` |
+| Admission-disabled back-compat | `submission_succeeds_without_token_when_admission_disabled` |
+| Fail-closed config (no roster path + admission required) | `refuses_to_start_when_admission_required_but_no_roster_path` |
+| Non-loopback bind protection | `refuses_non_loopback_bind_when_admission_disabled` / `starts_with_non_loopback_bind_when_admission_enabled` |
+| `prev_hash` chain enforcement across rounds | `contract_end_to_end_and_multi_round_chain_verified` (`doc3.prev_hash == doc2.chain_hash_string()`), plus §26/§28's existing chain-fix tests |
+| Descriptor signature / ML-DSA-65 / Ed25519 / stale / replay | Untouched by `bc7ae76` (not in its diff); already covered and green in `cargo test --lib`/`--bin zero` (e.g. `wire_cell::tests::validate_rejects_replay`, `key_protect`/`descriptor`/`replay` module tests) |
+
+Nothing was weakened — `bc7ae76` adds an authorization layer in front of the unchanged intake
+pipeline; it does not modify `verify.rs`, `descriptor.rs`'s signature checks, or the replay
+window.
+
+**Node compatibility (inspection only, no node touched)**: `node_loop.rs:877` logs
+`"✓ Using installed identity from node.toml"` on every normal start — identity is loaded if
+present, never regenerated. Deployment can safely replace only `/usr/local/bin/zero` (and, for
+Mix1/Mix2/Exit, add `--dir` to the systemd `ExecStart`); `~/.zero_protocol/node.toml` and
+`dirauth_roots.toml` are untouched by either change, matching §29's plan.
+
+**Live consensus (public HTTPS only, re-checked)**: period `497026`, valid
+`2026-09-13T10:00–13:00Z`, 4 signatures (both trust anchors, both algorithms) — still exactly
+**1 relay**, still the placeholder at `203.0.113.200` (`b2:930ae7d5...`), still not any of the
+four real nodes. Unchanged since §29.
+
+**LIVE NODE DEPLOYMENT: NOT EXECUTED.** The built, tested binary sits at
+`/tmp/zero-authority-live/target/release/zero` (SHA256 above) — the isolated worktree was left in
+place rather than torn down, so §29's deployment plan can use this exact validated artifact
+without rebuilding.
+
+**NEXT SAFE ACTION**: same as §29 — have the Authority operator clear the placeholder relay and
+issue Guard's admission token, then deploy this validated binary to **Guard alone** first.
+
+*Generated 2026-09-13 ~10:45 UTC. Build and test only — no SSH to any node or the Authority, no
+descriptor submitted, no token created, nothing deployed or restarted. Not committed, not
+pushed.*
+
+---
+
+## 31. Fix: Relay Revocation Reconciliation in Active Consensus (implemented, tested, committed)
+
+**Status: committed and pushed to `origin/main`. NOT yet deployed to the Authority VM or any of
+the four live relay nodes** — this task's scope was code fix + tests + push only. See "Exact
+deployment/rollout implication" below for what happens next.
+
+### Root cause
+
+§29/§30 found the live consensus contained exactly one relay: a placeholder/test descriptor at
+`203.0.113.200` — already `revoked: true` in `relay_admission.toml` — that had never left the
+published consensus. `RelayAdmissionRoster::check` (ADR 0034) only ever ran once, at submission
+time, inside `handle_submit_conn`. Once a descriptor was accepted into
+`DevAdminDaState.accepted` (an in-memory, restart-persisted map), `produce_vote` read straight
+from it with **no re-check against the roster**. A relay revoked after acceptance had no code
+path that ever removed it or excluded it from a vote — it kept flowing into every subsequent
+vote → `aggregate` → Trust-Anchor signature → published consensus, forever, with no way to stop
+it short of hand-editing the Admin DA's durable state file (explicitly forbidden by this task).
+
+### Chosen design
+
+Filter at the publication boundary; never touch durable accepted history.
+
+- **`RelayAdmissionRoster::is_active(fingerprint) -> bool`** (new, `src/dirauth/relay_admission.rs`)
+  — the token-independent counterpart to `check`: true iff an entry exists and is not revoked.
+  Reconciliation isn't a submission, so there is no bearer token to present.
+- **`DevAdminDaState::produce_vote`** (`src/dirauth/dev_admin_da.rs`) gains one new parameter,
+  `active_fingerprints: Option<&HashSet<String>>`. `None` (every pre-existing call site)
+  preserves prior behavior exactly. `Some(set)` includes only accepted listings whose fingerprint
+  is in `set`. This module still has **zero** dependency on `RelayAdmissionRoster` or the
+  `relay_admission` module — kept as a deliberately separate concern, per this task's explicit
+  preference.
+- **`resolve_active_fingerprints`** (new, `src/dirauth/dev_pg5_process.rs`) is the single place
+  that turns an `Option<PathBuf>` admission requirement into that fingerprint set — loading the
+  roster fresh from disk every call (never cached, same reasoning `check` already used), and
+  **failing closed to an empty set** (excluding every relay) if the roster is missing, empty, or
+  corrupt. Two call sites use it: the `/vote` HTTP handler (`handle_vote_export_conn` — the exact
+  endpoint every `run_trust_anchor_round` fetches an Admin DA's vote from) and `probe_and_record`
+  (so a revoked relay's endpoint isn't even network-probed).
+
+### Why this design
+
+- It is the smallest change that closes the gap at its actual root: every downstream stage
+  (aggregate, Trust-Anchor signing, Merger, published consensus) only ever sees what a vote
+  contains, so filtering once at vote construction is sufficient — no parallel fix needed at any
+  later stage.
+- It never mutates or deletes `DevAdminDaState.accepted` — satisfies "preserve accepted durable
+  state," "no manual state-file editing required," and "no deleting historical state" all at
+  once, for free, by construction rather than by added exception-handling.
+- Keeping `RelayAdmissionRoster` unknown to `dev_admin_da.rs` (a plain `HashSet<String>` crosses
+  the boundary, never the roster type) means the admission concept can change independently of
+  vote production, and `produce_vote`'s existing, already-tested determinism/signing logic needed
+  zero changes beyond the new filter — reviewed the actual source before choosing this over the
+  alternative of teaching `DevAdminDaState` about rosters directly.
+- Fail-closed-to-empty on an unreadable roster (rather than "last known good" caching, or falling
+  back to unfiltered) was chosen because a cached or bypassed roster could silently republish a
+  relay that was revoked specifically because it's compromised — the whole point of revocation.
+
+### Revocation semantics (precise)
+
+- **Admission authorizes submission** — an admitted, non-revoked fingerprint with a matching
+  bearer token may successfully `POST /submit` (unchanged, ADR 0034).
+- **Revocation prevents future submission** — checked fresh on every request (unchanged, ADR
+  0034); confirmed still true even for a fingerprint that was previously *accepted* before being
+  revoked (new test: `revoked_relay_cannot_submit_newer_descriptor`).
+- **Revocation also removes the relay from the ACTIVE publication set** at the defined
+  reconciliation point (every `/vote` fetch) — this is the new behavior this fix adds. Effective
+  on the very next vote a Trust Anchor fetches; no Admin DA restart required.
+- **Durable accepted-descriptor history is NOT deleted.** `accepted_count()` is unchanged by a
+  revocation (confirmed by every new test) — un-revoking (re-`admit`, since there is no separate
+  `un-revoke` command) makes the relay eligible again on the very next vote, no relay-side
+  resubmission needed.
+- **`ConsensusDocument.revocations[]` (the wire-spec'd announcement array) is NOT populated by
+  this fix.** A revoked relay simply stops appearing in `relays[]`; it is not positively announced
+  as revoked on the wire. This is a real, separate, still-open gap (a client that already
+  cached/pinned the relay gets silent absence, not an explicit signal) — documented accurately in
+  ADR 0034's addendum rather than left implied-but-unimplemented.
+
+### Validation
+
+| Check | Result |
+|---|---|
+| `cargo fmt --check` | PASS |
+| `cargo check --lib` / `--bin zero` (default) | PASS |
+| `cargo check --lib` / `--bin zero --features authority-live` | PASS |
+| `cargo test --lib` | 641 passed, 0 failed (+4 vs. §30's 637 — the new `is_active` unit tests) |
+| `cargo test --bin zero` | 844 passed, 0 failed (+4 vs. §30's 840) |
+| `cargo test --lib --features payments_bprime` | 802 passed, 0 failed (+4 vs. §30's 798) |
+| `cargo test --lib --features dev-fixtures -- --test-threads=1` | 790 passed, **5 failed** — the SAME pre-existing, already-root-caused `consensus_hash_singleton_tests` contaminated-HOME failures from §30 (this module is untouched by this fix). Re-run with `HOME` pointed at an empty directory (`RUSTUP_HOME`/`CARGO_HOME` kept real): **795 passed, 0 failed.** |
+| `cargo test --test authority_live_relay_admission_test --features authority-live` | **14 passed, 0 failed** — the 9 pre-existing tests plus 5 new revocation-reconciliation tests (below) |
+
+New regression tests, all in `tests/authority_live_relay_admission_test.rs`, all via the real
+`run_admin_da_process`/`run_trust_anchor_round` pipeline (no direct `DevAdminDaState`/
+`RelayAdmissionRoster` internals):
+
+- `revoked_relay_excluded_from_next_consensus_after_previously_accepted` — **the most important
+  one**: submit → accept → revoke → `produce_vote` (via a real round) → revoked relay absent from
+  the published consensus; durable `accepted_count()` unchanged.
+- `two_relays_only_unrevoked_remains_in_next_consensus` — reproduces the exact real scenario: a
+  Guard-like relay admitted and a placeholder-like relay admitted-then-revoked; only the Guard-like
+  one appears in the next consensus.
+- `revoked_relay_cannot_submit_newer_descriptor` — same identity, strictly later `published`,
+  original token — still `403` after revocation.
+- `missing_roster_at_vote_time_fails_closed_and_excludes_everyone` — roster deleted after a
+  legitimate accept; next vote has zero relays, not an unfiltered one; durable history survives.
+- `admin_da_restart_preserves_revocation_exclusion` — revoke, `abort()` the process, start a fresh
+  one against the same key/state_dir/roster; accepted history restores from disk (existing
+  behavior) but the revoked relay stays excluded — reconciliation isn't an in-memory artifact a
+  restart could reset.
+
+### Security review (before commit)
+
+No authentication weakening, no admission bypass, no trust-root changes, no private-key changes,
+no token exposure (`is_active`/`resolve_active_fingerprints` never touch token material, only
+public fingerprints), no replay/staleness weakening (`submit_descriptor`'s freshness check is
+untouched code, and the new resubmission test proves both checks still compose correctly), no
+`prev_hash` weakening (`consensus.rs`/`directory.rs`/`verify.rs` are not in this diff at all — the
+3-round contract test still passes unchanged), no fail-open path (every new branch defaults to
+excluding a relay on any doubt). `git diff` reviewed file by file — see the commit for the exact
+diff; every production-code change is additive except the mechanical `produce_vote`/
+`probe_and_record`/`start_vote_export_server` call-site signature updates (~30 call sites across
+`dev_admin_da.rs`, `dev_pg5_process.rs`, `dev_pg5_service.rs`, `dev_trust_anchor.rs` — all just
+adding a trailing `None`/`&None` to preserve exact prior behavior).
+
+### Binaries built after the fix (not deployed)
+
+| Build | SHA256 |
+|---|---|
+| `cargo build --release` (default features) | `0aa807f11457002b22277e9435d36a5b259e865cd106a8f13ff5d890ae4ada53` |
+| `cargo build --release --features authority-live` | `f8d6bba15faa562abc4fc86ef811710d92332a544de361b0e0aa2ff79b49dfb1` |
+
+### Exact deployment/rollout implication
+
+This changes what "the fix" means for §28/§29's deployment plan: the `authority-live` binary
+Guard needs is now the one built from the commit this section documents (SHA256 above), not the
+one built from `bc7ae76` alone — `bc7ae76` had the revocation gap this section closes. Nothing
+else in §28's plan changes: still Guard-first, still requires the Authority operator to (a) clear
+or leave-revoked the placeholder relay (this fix means "leave it revoked" now actually works —
+the next consensus after the Authority itself runs this fix will drop it on its own, no manual
+consensus edit needed) and (b) issue Guard's admission token via
+`zero relay-admission admit --fingerprint b2:653c1bc591cd7a15567d1c091af25d7d3b827869716ad516c389aa09cf93bfd2 --label guard-01`.
+**The Authority VM must run this fix (or a build containing it) before Guard's descriptor is
+submitted** — otherwise Guard's own future revocation (if ever needed) would silently reproduce
+the exact bug this section fixes.
+
+*Generated 2026-09-13. Code fix implemented, tested, and pushed to `origin/main` from this WSL
+environment. No SSH to any node or the Authority. No live node, Authority process, trust root, or
+identity was touched. Nothing was deployed.*

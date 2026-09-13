@@ -491,7 +491,7 @@ mod tests {
 
         let period = current_period();
         let held = base_held(3, trusted_voters(3));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
 
         // a2/a3 ingest the SAME descriptor bytes a1 accepted, so their
         // RelayListing content matches exactly (identity-locked agreement
@@ -562,7 +562,7 @@ mod tests {
         let mut a1 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
-        let mut vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let mut vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         // Tamper one signature byte after signing.
         let sig_hex = &mut vote1.signatures[0].sig;
         let mut raw = hex::decode(&sig_hex).unwrap();
@@ -608,7 +608,7 @@ mod tests {
         let mut a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
         let _fp1 = accept_one_relay(&mut a1);
         let period = current_period();
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let vote2 = clone_vote_as(&vote1, &DevAdminDaIdentity::dev_fixture(2));
         let _ = &a2;
 
@@ -653,7 +653,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let ctx = AggregateContext {
             period,
             k: 1,
@@ -680,7 +680,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let ctx = AggregateContext {
             period,
             k: 1,
@@ -741,7 +741,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let ctx = AggregateContext {
             period,
             k: 1,
@@ -788,7 +788,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let ctx = AggregateContext {
             period,
             k: 1,
@@ -815,7 +815,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let wrong_period_ctx = AggregateContext {
             period: period + 1, // WRONG vs held.period
             k: 1,
@@ -876,7 +876,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let ctx = AggregateContext {
             period,
             k: 1,
@@ -906,8 +906,8 @@ mod tests {
         let mut a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
         let _fp1 = accept_one_relay(&mut a1);
         let period = current_period();
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
-        let vote2 = a2.produce_vote(period, vec!["9.9".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
+        let vote2 = a2.produce_vote(period, vec!["9.9".into()], "3.0.0".into(), None, None);
 
         let held = base_held(2, trusted_voters(2));
         let candidate_doc = ConsensusDocument {
@@ -946,7 +946,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let ctx = AggregateContext {
             period,
             k: 1,
@@ -987,6 +987,7 @@ mod tests {
             vec!["3.0".into()],
             "3.0.0".into(),
             Some((commit.clone(), reveal)),
+            None,
         );
 
         let mut prior_commits = BTreeMap::new();
@@ -1027,7 +1028,7 @@ mod tests {
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
         let held = base_held(1, trusted_voters(1));
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
         let ctx = AggregateContext {
             period,
             k: 1,
@@ -1056,7 +1057,7 @@ mod tests {
         let mut a1 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
         let _fp = accept_one_relay(&mut a1);
         let period = current_period();
-        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None);
+        let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
 
         let mut held = base_held(1, trusted_voters(1));
         held.previous_revocations = vec!["b2:".to_string() + &"cc".repeat(32)];
