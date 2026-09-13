@@ -165,6 +165,8 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: base.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         },
     );
     let _admin_child = KillOnDrop(spawn_logged(
@@ -255,6 +257,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
                 partial_endpoints: vec![],
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
+                reconstruct_from_url: None,
             },
         );
         ta_children.push(KillOnDrop(spawn_logged(
@@ -295,6 +298,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
             partial_endpoints: partial_endpoints.clone(),
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
+            reconstruct_from_url: None,
         },
     );
     // Owned (not wrapped in KillOnDrop) so this test can kill it explicitly

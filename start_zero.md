@@ -1787,3 +1787,227 @@ Sections 24-25 added after a Stage 1 local/offline feature validation pass — n
 contacted or modified while producing them. Section 26 added after implementing and locally
 testing the Authority-side `prev_hash` chain fix — also produced with no live node or Authority
 contact, and not committed/pushed.*
+
+---
+
+## 27. Authenticated Relay Descriptor Publication (ADR 0034)
+
+**Status: implemented, tested locally, committed. NOT yet deployed to the live Authority VM or
+any of the four live relay nodes** — this session had no live network access. See "What is
+explicitly NOT done yet" below.
+
+### Problem this closes
+
+`consensus.relays[]`/`families[]`/`bandwidth_weights` were empty in the live network because the
+only implementation of relay → DirAuth descriptor intake (`POST /submit`, `dirauth/dev_pg5_service.rs`)
+was compiled exclusively under `--features dev-fixtures` — a flag whose own doc comment says "must
+never be a default feature" — and had no authorization step beyond a relay's self-signed
+proof-of-possession (which is not Sybil resistance: anyone can generate unlimited identities and
+self-sign a descriptor for each). Full architectural analysis, alternatives considered, and the
+selected design: **ADR 0034**
+(`document/decisions/0034-authenticated-relay-descriptor-publication.md`) — read that first; this
+section is the operator-facing companion.
+
+### Architecture (one sentence)
+
+The existing, already-correct descriptor/intake/vote/aggregate/sign pipeline is unchanged; two
+things were added: (1) a new Cargo feature, `authority-live`, that compiles the Admin-DA/Trust-Anchor
+process stack and the relay `submit-descriptor` client into a build **without** `dev-fixtures`'
+fixture-key shortcuts, and (2) a new fail-closed relay-admission allowlist
+(`dirauth::relay_admission::RelayAdmissionRoster`) gating `POST /submit` with a per-relay bearer
+token, checked before the existing signature/freshness/rate-limit pipeline ever runs.
+
+```
+Guard/Mix1/Mix2/Exit (built --features authority-live)
+  zero node submit-descriptor --admin-da <url> --token <admission-token>
+       │
+       ▼
+POST /submit → RelayAdmissionRoster::check(fingerprint, token)  [NEW — ADR 0034]
+       │ (403 on failure, BEFORE any of the below runs)
+       ▼
+DevAdminDaState::submit_descriptor  [UNCHANGED: rate-limit → dual-sig verify → freshness]
+       ▼
+produce_vote()  [UNCHANGED]  →  Trust Anchor fetches over GET /vote  →  aggregate()  [UNCHANGED, ADR 0005]
+       ▼
+ConsensusDocument, threshold-signed  [UNCHANGED]  →  GET /api/v1/consensus  [UNCHANGED]
+       ▼
+DirectoryClient::verify_consensus_raw  [UNCHANGED]  — clients, Guards, Mixes, Exits
+```
+
+### Building
+
+```bash
+# Authority (Admin DA + Trust Anchor processes):
+cargo build --release --bin zero --features authority-live
+
+# Relay (Guard/Mix1/Mix2/Exit) — needs the same feature to get a working
+# `zero node submit-descriptor`:
+cargo build --release --bin zero --features authority-live
+```
+
+`--features dev-fixtures` still works exactly as before (dev/test harness, fixture keys available)
+— `authority-live` is the new, separate, production-capable gate. **Never combine the two in a
+deployed binary** — `dev-fixtures` also compiles every fixture/test-only shortcut on top of the
+same module tree.
+
+### Provisioning a new Admin DA (operator steps)
+
+```bash
+# 1. Real (OsRng) key material — NEVER --index on a production build; --index requires
+#    dev-fixtures and authority-live-only builds will refuse it (ProcessError::FixtureUnavailable).
+zero admin-da keygen --out /opt/zero/authority/keys/admin-da-01.key.toml --key-id admin-da-01
+zero trust-anchor keygen --out /opt/zero/authority/keys/trust-anchor-01.key.toml --key-id trust-anchor-01
+
+# 2. Admin DA config (TOML) — new fields vs. the pre-ADR-0034 shape:
+#      require_relay_admission = true
+#      relay_admission_path    = "/opt/zero/authority/relay_admission.toml"
+#    submission_bind MAY be non-loopback ONLY when require_relay_admission = true — the process
+#    refuses to start otherwise (ProcessError::InsecureBinding, fail-closed by design).
+
+# 3. Admit a relay BEFORE it can submit anything — this is the actual Sybil-resistance boundary:
+zero relay-admission admit --fingerprint b2:<relay-fingerprint> --label "guard-01" \
+    --roster /opt/zero/authority/relay_admission.toml
+# prints a one-time token — hand it to that relay's operator out of band. It is never
+# recoverable from the roster file afterward (only its hash is stored).
+
+zero relay-admission list   --roster /opt/zero/authority/relay_admission.toml
+zero relay-admission revoke --fingerprint b2:<relay-fingerprint> --roster /opt/zero/authority/relay_admission.toml
+
+# 4. Start the Admin DA:
+zero admin-da start --config /opt/zero/authority/config/admin-da.toml
+```
+
+### Relay side (operator steps)
+
+```bash
+zero node install --type guard --bind <ip:port>          # unchanged — same NodeIdentity as always
+zero node submit-descriptor --admin-da http://<admin-da-host>:8091/submit --token <admission-token>
+```
+
+The admission token is the ONLY new input a relay operator needs; everything else (identity,
+descriptor construction, dual-signing) is unchanged from before this ADR.
+
+### Security model (summary — full detail in ADR 0034)
+
+- **Proof-of-possession** (unchanged): dual ML-DSA-65 + Ed25519 signature, `RelayDescriptor::verify()`.
+- **Authorization** (new): the fingerprint must have a live, non-revoked entry in the Admin DA's
+  `relay_admission.toml`, and the request must present the matching bearer token
+  (`Authorization: Bearer <token>`, constant-time hash comparison, `subtle::ConstantTimeEq`).
+  Tokens are stored **hashed** (BLAKE2b-256), never in plaintext.
+- **Fail-closed everywhere new**: a missing/corrupt roster is treated as "admit nothing," never
+  "admission disabled." A non-loopback `submission_bind` with admission disabled refuses to start.
+- **Freshness/replay/rate-limit** (unchanged): `DevAdminDaState::submit_descriptor`'s existing
+  strict-monotonic `published` check and per-fingerprint/global rate limits, run *after* the new
+  admission check.
+- **Backward compatible**: every existing config that predates this ADR (`require_relay_admission`
+  defaults to `false`) behaves exactly as before — this only changes behavior for a *new*,
+  non-loopback deployment, which is the exact case this ADR exists to secure.
+
+### Testing
+
+```bash
+# Unit tests (roster load/save, fail-closed, token binding, revocation):
+cargo test --lib --features dev-fixtures dirauth::relay_admission:: -- --test-threads=1
+
+# Contract + admission-enforcement + 3-round chain test, run WITHOUT dev-fixtures:
+cargo test --test authority_live_relay_admission_test --features authority-live
+```
+
+The second command is the load-bearing one: it builds a relay descriptor with the actual node-side
+code (`node_install::generate_identity` + `relay_publish::build_self_descriptor`), submits it over
+real HTTP with a real admission token to a real `run_admin_da_process`-started Admin DA, carries it
+through unmodified vote/aggregate/sign machinery, and verifies the result with the actual,
+unmodified `verify_consensus_raw` — three times, with `prev_hash` chained across all three rounds —
+using **zero** `dev-fixtures`-only shortcuts (every identity is `OsRng`-generated via
+`DevKeyMaterial::generate(.., None)`). It also proves: submission is rejected (403) with no token,
+wrong token, an unknown fingerprint, a revoked entry, and that admission-disabled configs keep
+working unchanged; and that `run_admin_da_process` refuses a non-loopback bind without admission
+enabled, and accepts one when admission is enabled. 9/9 pass.
+
+Full regression (all pre-existing suites, run during this work, all still pass):
+
+```bash
+cargo fmt --check                                              # clean
+cargo test --lib                                                # 637/637
+cargo test --bin zero                                            # 840/840
+cargo test --lib --features payments_bprime                     # 798/798
+cargo test --lib --features dev-fixtures -- --test-threads=1    # 791/791
+cargo check --tests --features dev-fixtures                      # compiles clean (see note below)
+```
+
+**Note (unrelated pre-existing issues fixed incidentally):** `cargo check --tests --features
+dev-fixtures` did NOT compile on this branch before this work — `TrustAnchorConfig` was missing a
+`reconstruct_from_url: None` field in ~15 struct literals across `dev_pg5_process.rs` and 7 test
+files (a pre-existing gap from whenever that field was added, unrelated to descriptor publication,
+confirmed via `git stash` against unmodified `main`). Fixed mechanically alongside this ADR's own
+`AdminDaConfig` field additions so the full test suite is compilable again.
+
+**Note (pre-existing clippy debt, NOT fixed, out of scope):** `cargo clippy --all-targets
+--all-features -- -D warnings` fails with 74 errors — confirmed via `git stash` to be **byte-for-byte
+identical** on unmodified `main` before this work (mutex-held-across-await in `directory.rs` tests,
+clippy pedantic findings in `payments_bprime`/`bprime_bridge` test files). `cargo clippy
+--all-targets --features "dev-fixtures authority-live" -- -D warnings` similarly surfaces ~56-61
+pre-existing style findings in `dev_admin_da.rs`/`dev_trust_anchor.rs`/`dev_pg5_process.rs`/
+`dev_pg5_service.rs`/`dev_measure.rs` (loop-as-while-let, redundant closures, unused-mut, doc-comment
+formatting) that are present identically under `--features dev-fixtures --all-targets` alone on
+unmodified `main` (61 pre-existing errors there too). None of the new code this ADR adds
+(`relay_admission.rs`, `tests/authority_live_relay_admission_test.rs`) appears in either list —
+verified by grep. Fixing ~70 unrelated pre-existing lint findings across unrelated subsystems was
+judged out of scope for this task (smallest safe scope) and is reported here rather than silently
+worked around.
+
+**Optional tools unavailable in this environment** (per the task's own instruction not to fail on
+this): `cargo llvm-cov`, `cargo deny`, `cargo machete`, `cargo miri`, `cargo fuzz` are all not
+installed here. No new dependency was added by this work (only already-used crates: `subtle`,
+`blake2`, `rand`, `dirs_next`, `toml`, `hex`), so `cargo deny`/`cargo machete` are unlikely to have
+new findings, but this is unverified.
+
+### Migration / rollout
+
+1. Deploy the Authority VM with a binary built `--features authority-live` (not `dev-fixtures`).
+2. Generate real (non-`--index`) Admin DA / Trust Anchor keys.
+3. Provision `dirauth_roots.toml` (unchanged mechanism) and a new `relay_admission.toml`.
+4. `zero relay-admission admit` exactly one relay (e.g. Guard) — validate its descriptor reaches
+   `GET /vote` and then a real `ConsensusDocument`.
+5. `zero node submit-descriptor --token <token>` from that one relay — confirm `consensus.relays`
+   is non-empty and contains it.
+6. Admit the remaining relays (Mix1, Mix2, Exit) one at a time, validating the relay set after each.
+7. Validate L1 (Guard-only), then L2, then L3 path selection against the now-populated consensus.
+
+**Rollback at every stage**: stop the `authority-live` process, restart the previous `dev-fixtures`
+binary against the same `state_dir`/`dirauth_roots.toml` — the durable admin/vote state format is
+unchanged by this ADR, so no data migration is required in either direction. Revoking a relay
+(`zero relay-admission revoke`) takes effect on its very next submission attempt (the roster is
+re-read fresh every request, no restart needed) but does not retroactively remove an
+already-voted-in descriptor from a consensus already produced — that remains the existing
+`revocations[]` mechanism's job, unaffected by this ADR.
+
+### Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `admin-da requires a build with --features dev-fixtures or --features authority-live` | Binary built without either feature | Rebuild with `--features authority-live` |
+| `node submit-descriptor requires a build with --features dev-fixtures or --features authority-live` | Relay binary missing the feature | Rebuild relay binary with `--features authority-live` |
+| `403 admission denied: ...` on submit | No/wrong token, unknown fingerprint, or revoked entry | `zero relay-admission list` to check the roster; re-`admit` if needed |
+| `insecure binding refused: submission_bind '0.0.0.0:...' is not loopback and require_relay_admission is false` | Attempted the old GCP-runbook pattern of exposing `/submit` with no admission | Set `require_relay_admission = true` and provision `relay_admission_path` |
+| `fixture key material unavailable: --index fixture-derived key material requires --features dev-fixtures` | Ran `admin-da keygen --index N` on an `authority-live`-only build | Drop `--index` — real deployments always use `OsRng` (no index) |
+
+### What is explicitly NOT done yet
+
+- Not deployed to the Authority VM (never contacted this session).
+- Not deployed to any of the four live relay nodes.
+- No live process restarted; no live `dev-fixtures` build swapped for `authority-live`.
+- The existing `zero_features/GCP_AUTHORITY_NODE_INSTALLATION_RUNBOOK.md` still documents the
+  pre-ADR-0034 `--features dev-fixtures`, `submission_bind = "0.0.0.0:8091"`, no-admission
+  deployment as its worked example — it needs a follow-up pass to switch to `authority-live` +
+  `require_relay_admission` before being used again for a real deployment. This section and ADR
+  0034 are the authoritative source until that runbook is updated.
+- The much larger, still-Proposed KYC-linked operator-identity ADR series (0029-0033) is unrelated
+  and unimplemented — this ADR's allowlist is a deliberately narrower, immediately-usable admission
+  mechanism that does not block or preempt that separate initiative.
+
+---
+
+*Section 27 added 2026-09-13 after implementing, testing (9/9 new tests plus full existing-suite
+regression), and committing ADR 0034 (authenticated relay descriptor publication). No live
+Authority VM or relay node was contacted or modified while producing this section.*

@@ -28,7 +28,7 @@
 //! that handoff would itself violate rule 1; the correct dev/test answer
 //! is to not invent one.
 
-#![cfg(feature = "dev-fixtures")]
+#![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::descriptor::RelayDescriptor;
 use crate::dirauth::consensus::ConsensusDocument;
 use crate::dirauth::dev_admin_da::{save_admin_durable_state, DevAdminDaState};
+use crate::dirauth::relay_admission::RelayAdmissionRoster;
 
 // ---------------------------------------------------------------------------
 // Section 5 — dev relay-submission endpoint (admin-DA side)
@@ -51,6 +52,7 @@ async fn respond(
     let status_text = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         429 => "Too Many Requests",
         _ => "Error",
     };
@@ -82,10 +84,20 @@ const MAX_SUBMIT_REQUEST_BYTES: usize = 65536;
 /// intermittently rejected 400 under load). Bounded by
 /// [`MAX_SUBMIT_REQUEST_BYTES`] — never an unbounded allocation from
 /// network input.
+/// Admission-token requirement passed down to every submission connection
+/// handler. `None` = admission not enforced (pre-ADR-0034 behavior,
+/// still the default for every existing `AdminDaConfig` — see ADR 0034
+/// "Compatibility"). `Some(path)` = re-read `path` fresh on every
+/// submission (see [`RelayAdmissionRoster`]'s own doc comment for why a
+/// fresh read, not a cached in-memory roster) and reject anything that
+/// does not pass [`RelayAdmissionRoster::check`].
+type RelayAdmissionRequirement = Option<PathBuf>;
+
 async fn handle_submit_conn(
     mut conn: tokio::net::TcpStream,
     state: Arc<Mutex<DevAdminDaState>>,
     state_dir: Option<PathBuf>,
+    admission: RelayAdmissionRequirement,
 ) {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -131,6 +143,21 @@ async fn handle_submit_conn(
         let _ = respond(&mut conn, 400, b"bad request").await;
         return;
     };
+    // Headers only (ADR 0034): `Authorization: Bearer <token>`, parsed
+    // from the same buffered head text `content-length` already came
+    // from — never from the body.
+    let auth_token: Option<String> = {
+        let head = String::from_utf8_lossy(&buf[..body_start]);
+        head.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if !k.trim().eq_ignore_ascii_case("authorization") {
+                return None;
+            }
+            v.trim()
+                .strip_prefix("Bearer ")
+                .map(|t| t.trim().to_string())
+        })
+    };
     let body = &buf[body_start..];
     let desc: RelayDescriptor = match serde_json::from_slice(body) {
         Ok(d) => d,
@@ -139,6 +166,29 @@ async fn handle_submit_conn(
             return;
         }
     };
+    // ADR 0034 — relay admission: checked BEFORE `submit_descriptor`'s
+    // own rate-limit/freshness/signature pipeline, and independent of
+    // it. `None` (admission not required by this Admin DA's config)
+    // skips this block entirely, preserving pre-ADR-0034 behavior byte
+    // for byte.
+    if let Some(roster_path) = &admission {
+        let check = RelayAdmissionRoster::load(roster_path)
+            .map_err(|e| e.to_string())
+            .and_then(|roster| {
+                roster
+                    .check(&desc.fingerprint, auth_token.as_deref())
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(reason) = check {
+            let _ = respond(
+                &mut conn,
+                403,
+                format!("admission denied: {reason}").as_bytes(),
+            )
+            .await;
+            return;
+        }
+    }
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -190,11 +240,15 @@ impl AdminDaSubmissionServer {
     /// submission's durable state (see [`crate::dirauth::dev_admin_da::DevAdminDaDurableState`])
     /// is synchronously persisted before the 200 OK response is sent —
     /// `None` (existing test call sites) keeps the prior in-memory-only
-    /// behavior unchanged.
+    /// behavior unchanged. `admission` (ADR 0034), when `Some(path)`,
+    /// requires every submission to carry an `Authorization: Bearer`
+    /// token admitted in the [`RelayAdmissionRoster`] at `path` — `None`
+    /// (every existing call site) preserves pre-ADR-0034 behavior exactly.
     pub async fn start(
         bind: &str,
         state: Arc<Mutex<DevAdminDaState>>,
         state_dir: Option<PathBuf>,
+        admission: RelayAdmissionRequirement,
     ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
@@ -204,7 +258,8 @@ impl AdminDaSubmissionServer {
                     Ok((conn, _)) => {
                         let st = state.clone();
                         let dir = state_dir.clone();
-                        tokio::spawn(handle_submit_conn(conn, st, dir));
+                        let adm = admission.clone();
+                        tokio::spawn(handle_submit_conn(conn, st, dir, adm));
                     }
                     Err(_) => break,
                 }
@@ -217,14 +272,21 @@ impl AdminDaSubmissionServer {
 /// POST `descriptor` to a running [`AdminDaSubmissionServer`] at `addr`,
 /// returning the raw HTTP status line's code. Test/orchestration helper —
 /// a real relay would use its own HTTP client, not this function.
+/// `token`, when `Some`, is sent as `Authorization: Bearer <token>` (ADR
+/// 0034) — pass `None` against an Admin DA that has admission disabled.
 pub async fn submit_descriptor_over_http(
     addr: std::net::SocketAddr,
     descriptor: &RelayDescriptor,
+    token: Option<&str>,
 ) -> std::io::Result<u16> {
     let body = serde_json::to_vec(descriptor).expect("RelayDescriptor serializes");
     let mut conn = tokio::net::TcpStream::connect(addr).await?;
+    let auth_header = match token {
+        Some(t) => format!("authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
     let req = format!(
-        "POST /submit HTTP/1.1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "POST /submit HTTP/1.1\r\ncontent-length: {}\r\n{auth_header}connection: close\r\n\r\n",
         body.len()
     );
     conn.write_all(req.as_bytes()).await?;
@@ -672,11 +734,12 @@ mod tests {
         let state = Arc::new(Mutex::new(DevAdminDaState::new(
             DevAdminDaIdentity::dev_fixture(1),
         )));
-        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
-            .await
-            .expect("bind");
+        let (addr, _handle) =
+            AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None, None)
+                .await
+                .expect("bind");
         let desc = one_relay_desc("203.0.121.2");
-        let status = submit_descriptor_over_http(addr, &desc)
+        let status = submit_descriptor_over_http(addr, &desc, None)
             .await
             .expect("post");
         assert_eq!(status, 200);
@@ -691,14 +754,15 @@ mod tests {
         let state = Arc::new(Mutex::new(DevAdminDaState::new(
             DevAdminDaIdentity::dev_fixture(1),
         )));
-        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
-            .await
-            .expect("bind");
+        let (addr, _handle) =
+            AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None, None)
+                .await
+                .expect("bind");
         let desc = one_relay_desc("203.0.121.3");
-        let status1 = submit_descriptor_over_http(addr, &desc)
+        let status1 = submit_descriptor_over_http(addr, &desc, None)
             .await
             .expect("post1");
-        let status2 = submit_descriptor_over_http(addr, &desc)
+        let status2 = submit_descriptor_over_http(addr, &desc, None)
             .await
             .expect("post2");
         assert_eq!(status1, 200);
@@ -714,9 +778,10 @@ mod tests {
         let state = Arc::new(Mutex::new(DevAdminDaState::new(
             DevAdminDaIdentity::dev_fixture(1),
         )));
-        let (addr, _handle) = AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None)
-            .await
-            .expect("bind");
+        let (addr, _handle) =
+            AdminDaSubmissionServer::start("127.0.0.1:0", state.clone(), None, None)
+                .await
+                .expect("bind");
 
         let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let garbage = b"not json";
@@ -739,7 +804,7 @@ mod tests {
 
         // Server still alive and functional afterward.
         let desc = one_relay_desc("203.0.121.4");
-        let status = submit_descriptor_over_http(addr, &desc)
+        let status = submit_descriptor_over_http(addr, &desc, None)
             .await
             .expect("post ok");
         assert_eq!(status, 200);

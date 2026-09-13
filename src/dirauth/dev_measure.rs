@@ -39,7 +39,7 @@
 //! *consensus* wire format, just a new *dev-harness-internal* one, exactly
 //! the same category of addition as that module's existing `GET /vote`.
 
-#![cfg(feature = "dev-fixtures")]
+#![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;

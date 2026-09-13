@@ -5,26 +5,33 @@
 pub mod consensus;
 pub mod intake;
 pub mod observation;
+pub mod relay_admission;
 pub mod sr;
 pub mod trust;
 pub mod verify;
 pub mod vote;
 
-/// PG-5 dev/test administrative-DA and trust-anchor harness — see each
-/// module's own doc comment. NOT production PG-5; production headcounts,
-/// key custody, and rate-limit policy remain governance-gated (see
-/// `document/V3_MASTER.md`'s PG-5 governance-decision-package entries).
-#[cfg(feature = "dev-fixtures")]
+/// PG-5 administrative-DA and trust-anchor process stack — see each
+/// module's own doc comment. Reachable under two features: `dev-fixtures`
+/// (dev/test harness, also unlocks fixture-seeded keys/rosters) and
+/// `authority-live` (production-capable build — real key material only,
+/// no fixture shortcuts outside `cfg(test)`) — see ADR 0034
+/// (`document/decisions/0034-authenticated-relay-descriptor-publication.md`).
+/// Production headcounts, key custody, and rate-limit *numeric defaults*
+/// remain governance-gated (see `document/V3_MASTER.md`'s PG-5
+/// governance-decision-package entries); the *mechanism* itself is what
+/// ADR 0034 promotes out of dev-fixtures-only.
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_admin_da;
-#[cfg(feature = "dev-fixtures")]
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_measure;
-#[cfg(feature = "dev-fixtures")]
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_pg5_config;
-#[cfg(feature = "dev-fixtures")]
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_pg5_process;
-#[cfg(feature = "dev-fixtures")]
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_pg5_service;
-#[cfg(feature = "dev-fixtures")]
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_trust_anchor;
 
 pub use consensus::{

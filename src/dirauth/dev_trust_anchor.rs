@@ -23,7 +23,7 @@
 //! [`crate::dirauth::verify::parse_rfc3339_z`]. No new cryptographic
 //! primitive is introduced.
 
-#![cfg(feature = "dev-fixtures")]
+#![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,6 +58,10 @@ const TRUST_ANCHOR_SEED_DOMAIN: &[u8] = b"zero-pg5-dev-trust-anchor-v1";
 
 /// Deterministic, PUBLIC, dev-only seed pair for trust-anchor fixture `i`
 /// (1-based). Never production key material.
+///
+/// ADR 0034: gated `any(test, dev-fixtures)`, matching
+/// `trust::fixture_seeds`'s precedent.
+#[cfg(any(test, feature = "dev-fixtures"))]
 pub fn dev_trust_anchor_seeds(i: u8) -> ([u8; MLDSA65_SEED_LEN], [u8; 32]) {
     use blake2::{
         digest::{Update, VariableOutput},
@@ -93,6 +97,10 @@ impl DevTrustAnchorIdentity {
     /// `i` alone, unaffected by current pool size (see
     /// [`super::dev_admin_da::DevAdminDaIdentity::dev_fixture`]'s doc for
     /// why that matters).
+    ///
+    /// ADR 0034: gated `any(test, dev-fixtures)` — same reasoning as
+    /// [`dev_trust_anchor_seeds`].
+    #[cfg(any(test, feature = "dev-fixtures"))]
     pub fn dev_fixture(i: u8) -> Self {
         let (ml_dsa65_seed, ed25519_seed) = dev_trust_anchor_seeds(i);
         Self::from_seeds(format!("trust-anchor-0{i}"), ml_dsa65_seed, ed25519_seed)

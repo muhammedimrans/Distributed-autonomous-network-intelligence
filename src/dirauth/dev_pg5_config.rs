@@ -17,7 +17,7 @@
 //! populations" (e.g. 3 admin DAs / 5 trust anchors) a real, tested
 //! configuration rather than an accident of shared state.
 
-#![cfg(feature = "dev-fixtures")]
+#![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
 /// This dev/test program's ceiling — NOT a production headcount. Every
 /// `AuthorityPoolConfig::new(n)` call refuses `n` above this.

@@ -32,6 +32,16 @@ dev-fixtures = []
 # AUTHORIZED, and this feature's absence from `default` is part of how
 # that is enforced at build time, not just at runtime.
 payments_bprime = []
+# Enables the production-capable PG-5 authority stack (Admin DA + Trust
+# Anchor processes, relay `submit-descriptor` client, relay-admission
+# roster CLI) WITHOUT dev-fixtures' fixture-seed key derivation,
+# TrustedAuthoritySet::dev_fixture, or ZERO_DEV_DIRAUTH opt-in — those
+# remain reachable only under `dev-fixtures` (or `cfg(test)`). See ADR
+# 0034 (document/decisions/0034-authenticated-relay-descriptor-publication.md).
+# Must never be combined with `dev-fixtures` in a deployed binary —
+# dev-fixtures also compiles this same module tree plus every
+# fixture/test-only shortcut on top of it.
+authority-live = []
 
 [dependencies]
 argon2 = "0.5"

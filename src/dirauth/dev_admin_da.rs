@@ -19,7 +19,7 @@
 //! ([`super::dev_trust_anchor`]), which independently re-derives and
 //! byte-compares before it will ever sign anything this module produces.
 
-#![cfg(feature = "dev-fixtures")]
+#![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -68,6 +68,12 @@ const ADMIN_DA_SEED_DOMAIN: &[u8] = b"zero-pg5-dev-admin-da-v1";
 /// function with a separate domain-separation label — never call
 /// `dirauth::trust::fixture_seeds` for an admin-DA key, and never call
 /// this for a trust-anchor key. Never production key material.
+///
+/// ADR 0034: gated `any(test, dev-fixtures)`, matching
+/// `trust::fixture_seeds`'s precedent — an `authority-live`-only build
+/// must never be able to construct this public, deterministic seed
+/// material outside a test binary.
+#[cfg(any(test, feature = "dev-fixtures"))]
 pub fn dev_admin_da_seeds(i: u8) -> ([u8; MLDSA65_SEED_LEN], [u8; 32]) {
     use blake2::{
         digest::{Update, VariableOutput},
@@ -105,6 +111,10 @@ impl DevAdminDaIdentity {
     /// alone — unaffected by how large the pool currently is, which is
     /// exactly what lets the pool grow/shrink without existing members'
     /// keys ever changing (see `dev_pg5_service.rs`'s scale-up tests).
+    ///
+    /// ADR 0034: gated `any(test, dev-fixtures)` — same reasoning as
+    /// [`dev_admin_da_seeds`].
+    #[cfg(any(test, feature = "dev-fixtures"))]
     pub fn dev_fixture(i: u8) -> Self {
         let (ml_dsa65_seed, ed25519_seed) = dev_admin_da_seeds(i);
         Self::from_seeds(format!("admin-da-0{i}"), ml_dsa65_seed, ed25519_seed)

@@ -203,7 +203,7 @@ async fn main() {
         // so this arm is gated behind the same `dev-fixtures` feature as
         // `admin-da`/`trust-anchor`.
         Some("node") if args.get(2).map(String::as_str) == Some("submit-descriptor") => {
-            #[cfg(feature = "dev-fixtures")]
+            #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
             {
                 let admin_da_url = args
                     .windows(2)
@@ -211,10 +211,20 @@ async fn main() {
                     .map(|w| w[1].clone());
                 let Some(admin_da_url) = admin_da_url else {
                     eprintln!(
-                        "Usage: zero node submit-descriptor --admin-da <http://host:port/submit>"
+                        "Usage: zero node submit-descriptor --admin-da <http://host:port/submit> [--token <admission-token>]"
                     );
                     std::process::exit(1);
                 };
+                // Admission token (ADR 0034): required whenever the Admin
+                // DA's config has `require_relay_admission = true`. Sent
+                // as `Authorization: Bearer <token>` — see
+                // `dirauth::relay_admission`. Absent (`None`) preserves
+                // the pre-ADR-0034 behavior against an Admin DA that has
+                // admission disabled.
+                let token = args
+                    .windows(2)
+                    .find(|w| w[0] == "--token")
+                    .map(|w| w[1].clone());
                 let Some(desc) = relay_publish::read_self_descriptor() else {
                     eprintln!(
                         "[submit-descriptor] no descriptor.json found — run `zero node install` first"
@@ -234,7 +244,13 @@ async fn main() {
                         std::process::exit(1);
                     }
                 };
-                match dirauth::dev_pg5_service::submit_descriptor_over_http(addr, &desc).await {
+                match dirauth::dev_pg5_service::submit_descriptor_over_http(
+                    addr,
+                    &desc,
+                    token.as_deref(),
+                )
+                .await
+                {
                     Ok(200) => println!(
                         "[submit-descriptor] accepted by Admin DA at {admin_da_url} (fingerprint={})",
                         desc.fingerprint
@@ -249,11 +265,11 @@ async fn main() {
                     }
                 }
             }
-            #[cfg(not(feature = "dev-fixtures"))]
+            #[cfg(not(any(feature = "dev-fixtures", feature = "authority-live")))]
             {
                 eprintln!(
                     "node submit-descriptor requires a build with --features dev-fixtures \
-                     (development/testnet only — never available in a production build)"
+                     or --features authority-live"
                 );
                 std::process::exit(1);
             }
@@ -317,7 +333,7 @@ async fn main() {
         }
 
         Some("admin-da") => {
-            #[cfg(feature = "dev-fixtures")]
+            #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
             {
                 match args.get(2).map(String::as_str) {
                     Some("keygen") => {
@@ -390,18 +406,18 @@ async fn main() {
                     }
                 }
             }
-            #[cfg(not(feature = "dev-fixtures"))]
+            #[cfg(not(any(feature = "dev-fixtures", feature = "authority-live")))]
             {
                 eprintln!(
                     "admin-da requires a build with --features dev-fixtures \
-                     (development/testnet only — never available in a production build)"
+                     or --features authority-live"
                 );
                 std::process::exit(1);
             }
         }
 
         Some("trust-anchor") => {
-            #[cfg(feature = "dev-fixtures")]
+            #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
             {
                 match args.get(2).map(String::as_str) {
                     Some("keygen") => {
@@ -648,11 +664,133 @@ async fn main() {
                     }
                 }
             }
-            #[cfg(not(feature = "dev-fixtures"))]
+            #[cfg(not(any(feature = "dev-fixtures", feature = "authority-live")))]
             {
                 eprintln!(
                     "trust-anchor requires a build with --features dev-fixtures \
-                     (development/testnet only — never available in a production build)"
+                     or --features authority-live"
+                );
+                std::process::exit(1);
+            }
+        }
+
+        Some("relay-admission") => {
+            #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
+            {
+                use dirauth::relay_admission::RelayAdmissionRoster;
+
+                let roster_path = args
+                    .windows(2)
+                    .find(|w| w[0] == "--roster")
+                    .map(|w| std::path::PathBuf::from(&w[1]))
+                    .unwrap_or_else(RelayAdmissionRoster::default_path);
+
+                match args.get(2).map(String::as_str) {
+                    Some("admit") => {
+                        let fingerprint = args
+                            .windows(2)
+                            .find(|w| w[0] == "--fingerprint")
+                            .map(|w| w[1].clone());
+                        let label = args
+                            .windows(2)
+                            .find(|w| w[0] == "--label")
+                            .map(|w| w[1].clone())
+                            .unwrap_or_default();
+                        let Some(fingerprint) = fingerprint else {
+                            eprintln!(
+                                "Usage: zero relay-admission admit --fingerprint <b2:...> [--label <text>] [--roster <path>]"
+                            );
+                            std::process::exit(1);
+                        };
+                        // Fail-closed roster load has one legitimate
+                        // "missing" case here: first-ever admit on a
+                        // brand-new roster file. Distinguish that from a
+                        // present-but-corrupt file rather than silently
+                        // overwriting either.
+                        let mut roster = if roster_path.exists() {
+                            match RelayAdmissionRoster::load(&roster_path) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    eprintln!("[relay-admission] {e}");
+                                    std::process::exit(1);
+                                }
+                            }
+                        } else {
+                            RelayAdmissionRoster::default()
+                        };
+                        let token = roster.admit(fingerprint.clone(), label);
+                        if let Err(e) = roster.save(&roster_path) {
+                            eprintln!(
+                                "[relay-admission] failed to save roster to {}: {e}",
+                                roster_path.display()
+                            );
+                            std::process::exit(1);
+                        }
+                        println!("[relay-admission] admitted {fingerprint}");
+                        println!(
+                            "[relay-admission] token (shown once — give to the relay operator, not recoverable from the roster file): {token}"
+                        );
+                        println!(
+                            "[relay-admission] relay side: zero node submit-descriptor --admin-da <url> --token {token}"
+                        );
+                    }
+                    Some("revoke") => {
+                        let fingerprint = args
+                            .windows(2)
+                            .find(|w| w[0] == "--fingerprint")
+                            .map(|w| w[1].clone());
+                        let Some(fingerprint) = fingerprint else {
+                            eprintln!(
+                                "Usage: zero relay-admission revoke --fingerprint <b2:...> [--roster <path>]"
+                            );
+                            std::process::exit(1);
+                        };
+                        let mut roster = match RelayAdmissionRoster::load(&roster_path) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                eprintln!("[relay-admission] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        if !roster.revoke(&fingerprint) {
+                            eprintln!("[relay-admission] no roster entry found for {fingerprint}");
+                            std::process::exit(1);
+                        }
+                        if let Err(e) = roster.save(&roster_path) {
+                            eprintln!(
+                                "[relay-admission] failed to save roster to {}: {e}",
+                                roster_path.display()
+                            );
+                            std::process::exit(1);
+                        }
+                        println!("[relay-admission] revoked {fingerprint}");
+                    }
+                    Some("list") => {
+                        let roster = match RelayAdmissionRoster::load(&roster_path) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                eprintln!("[relay-admission] {e}");
+                                std::process::exit(1);
+                            }
+                        };
+                        for e in &roster.entries {
+                            println!(
+                                "{}  revoked={}  label={:?}",
+                                e.fingerprint, e.revoked, e.label
+                            );
+                        }
+                    }
+                    _ => {
+                        eprintln!("Usage: zero relay-admission <admit|revoke|list> ...");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(any(feature = "dev-fixtures", feature = "authority-live")))]
+            {
+                eprintln!(
+                    "relay-admission requires a build with --features dev-fixtures \
+                     or --features authority-live"
                 );
                 std::process::exit(1);
             }
@@ -1622,7 +1760,7 @@ fn print_node_usage() {
     eprintln!("  zero node upgrade [--check | --rollback]");
     eprintln!("  zero node register");
     eprintln!(
-        "  zero node submit-descriptor --admin-da <url>   (requires --features dev-fixtures)\n"
+        "  zero node submit-descriptor --admin-da <url> [--token <admission-token>]   (requires --features dev-fixtures or authority-live)\n"
     );
 }
 

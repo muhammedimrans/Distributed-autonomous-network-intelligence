@@ -623,6 +623,8 @@ async fn run_suite() {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: base.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         },
     );
     let _admin_child = KillOnDrop(spawn_logged(
@@ -722,6 +724,7 @@ async fn run_suite() {
                 partial_endpoints: vec![],
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
+                reconstruct_from_url: None,
             },
         );
         _ta_children.push(KillOnDrop(spawn_logged(
@@ -761,6 +764,7 @@ async fn run_suite() {
             partial_endpoints: partial_endpoints.clone(),
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
+            reconstruct_from_url: None,
         },
     );
     let _merge_child = KillOnDrop(spawn_logged(

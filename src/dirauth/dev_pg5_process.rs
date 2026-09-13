@@ -66,7 +66,7 @@
 //! Deliberately a second listener on its own configured port rather than
 //! a modification to the already-tested submission server.
 
-#![cfg(feature = "dev-fixtures")]
+#![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -79,7 +79,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::crypto::MLDSA65_SEED_LEN;
 use crate::descriptor::RelayDescriptor;
 use crate::dirauth::consensus::{aggregate, AggregateContext, ConsensusDocument};
-use crate::dirauth::dev_admin_da::{dev_admin_da_seeds, DevAdminDaIdentity, DevAdminDaState};
+#[cfg(any(test, feature = "dev-fixtures"))]
+use crate::dirauth::dev_admin_da::dev_admin_da_seeds;
+use crate::dirauth::dev_admin_da::{DevAdminDaIdentity, DevAdminDaState};
 use crate::dirauth::dev_measure::{
     probe_capacity_dev_test_only, validate_measurement, MeasurementRecord,
     DEV_TEST_ONLY_PROBE_PAYLOAD_BYTES, DEV_TEST_ONLY_PROBE_TIMEOUT_SECS,
@@ -88,9 +90,11 @@ use crate::dirauth::dev_pg5_config::{
     derive_threshold, AuthorityPoolConfig, AuthorityPoolConfigError,
 };
 use crate::dirauth::dev_pg5_service::{start_publication_server, AdminDaSubmissionServer};
+#[cfg(any(test, feature = "dev-fixtures"))]
+use crate::dirauth::dev_trust_anchor::dev_trust_anchor_seeds;
 use crate::dirauth::dev_trust_anchor::{
-    dev_trust_anchor_seeds, sign, validate_candidate, DevTrustAnchorIdentity, RawCandidate,
-    TrustAnchorHeldState, ValidationError,
+    sign, validate_candidate, DevTrustAnchorIdentity, RawCandidate, TrustAnchorHeldState,
+    ValidationError,
 };
 use crate::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet};
 use crate::dirauth::vote::ConsensusVote;
@@ -151,6 +155,17 @@ pub enum ProcessError {
     SigningError {
         detail: String,
     },
+    /// ADR 0034 — a non-loopback `submission_bind` with relay admission
+    /// disabled, or `require_relay_admission = true` without a
+    /// provisioned roster path.
+    InsecureBinding {
+        detail: String,
+    },
+    /// ADR 0034 — `--index`-derived fixture key material was requested in
+    /// a build without `dev-fixtures`/`cfg(test)`.
+    FixtureUnavailable {
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for ProcessError {
@@ -186,6 +201,10 @@ impl std::fmt::Display for ProcessError {
                 write!(f, "trust-anchor validation failed: {detail}")
             }
             Self::SigningError { detail } => write!(f, "signing failed: {detail}"),
+            Self::InsecureBinding { detail } => write!(f, "insecure binding refused: {detail}"),
+            Self::FixtureUnavailable { detail } => {
+                write!(f, "fixture key material unavailable: {detail}")
+            }
         }
     }
 }
@@ -224,8 +243,8 @@ impl DevKeyMaterial {
     /// DEV_TEST_ONLY, never written anywhere but this file.
     pub fn generate(role: &str, key_id: String, index: Option<u8>) -> Result<Self, ProcessError> {
         let (ml_seed, ed_seed): ([u8; MLDSA65_SEED_LEN], [u8; 32]) = match (role, index) {
-            (ROLE_ADMIN_DA, Some(i)) => dev_admin_da_seeds(i),
-            (ROLE_TRUST_ANCHOR, Some(i)) => dev_trust_anchor_seeds(i),
+            (ROLE_ADMIN_DA, Some(i)) => indexed_admin_da_seed_pair(i)?,
+            (ROLE_TRUST_ANCHOR, Some(i)) => indexed_trust_anchor_seed_pair(i)?,
             (ROLE_ADMIN_DA, None) | (ROLE_TRUST_ANCHOR, None) => random_seed_pair(),
             (other, _) => {
                 return Err(ProcessError::InvalidRoster {
@@ -315,6 +334,43 @@ fn random_seed_pair() -> ([u8; 32], [u8; 32]) {
     (ml, ed)
 }
 
+/// ADR 0034 load-bearing gate: `--index N` fixture-derived key material
+/// (public, deterministic, domain-separated from an index alone — see
+/// [`dev_admin_da_seeds`]) must never be constructible in an
+/// `authority-live`-only build (no `dev-fixtures`, no `cfg(test)`) — an
+/// attacker who knows the derivation could otherwise pass off a
+/// known-seed identity as an operator-generated one. Real deployments
+/// must use `--index`-less `generate()` (`OsRng`, [`random_seed_pair`]).
+#[cfg(any(test, feature = "dev-fixtures"))]
+fn indexed_admin_da_seed_pair(i: u8) -> Result<([u8; MLDSA65_SEED_LEN], [u8; 32]), ProcessError> {
+    Ok(dev_admin_da_seeds(i))
+}
+#[cfg(not(any(test, feature = "dev-fixtures")))]
+fn indexed_admin_da_seed_pair(_i: u8) -> Result<([u8; MLDSA65_SEED_LEN], [u8; 32]), ProcessError> {
+    Err(ProcessError::FixtureUnavailable {
+        detail: "--index fixture-derived key material requires --features dev-fixtures — \
+                 an authority-live build must generate random (OsRng) keys only (ADR 0034)"
+            .to_string(),
+    })
+}
+
+#[cfg(any(test, feature = "dev-fixtures"))]
+fn indexed_trust_anchor_seed_pair(
+    i: u8,
+) -> Result<([u8; MLDSA65_SEED_LEN], [u8; 32]), ProcessError> {
+    Ok(dev_trust_anchor_seeds(i))
+}
+#[cfg(not(any(test, feature = "dev-fixtures")))]
+fn indexed_trust_anchor_seed_pair(
+    _i: u8,
+) -> Result<([u8; MLDSA65_SEED_LEN], [u8; 32]), ProcessError> {
+    Err(ProcessError::FixtureUnavailable {
+        detail: "--index fixture-derived key material requires --features dev-fixtures — \
+                 an authority-live build must generate random (OsRng) keys only (ADR 0034)"
+            .to_string(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Admin DA process configuration
 // ---------------------------------------------------------------------------
@@ -352,6 +408,21 @@ pub struct AdminDaConfig {
     #[serde(default = "default_probe_interval_secs")]
     pub probe_interval_secs: u64,
     pub state_dir: PathBuf,
+    /// ADR 0034 — require every `POST /submit` to carry an
+    /// `Authorization: Bearer` token admitted in the roster at
+    /// `relay_admission_path`. Defaults to `false` so every config
+    /// predating ADR 0034 (all loopback-bound) keeps working unchanged.
+    /// [`validate`](Self::validate) refuses a non-loopback
+    /// `submission_bind` unless this is `true` — see ADR 0034's
+    /// fail-closed startup guard.
+    #[serde(default)]
+    pub require_relay_admission: bool,
+    /// Path to the [`super::relay_admission::RelayAdmissionRoster`] TOML
+    /// file, re-read on every submission. Required (and validated
+    /// non-empty) when `require_relay_admission` is `true`; ignored
+    /// otherwise.
+    #[serde(default)]
+    pub relay_admission_path: Option<PathBuf>,
 }
 
 fn default_measurement_export_bind() -> String {
@@ -409,8 +480,40 @@ impl AdminDaConfig {
                 ),
             });
         }
+        // ADR 0034 — fail-closed startup guard: a non-loopback submission
+        // bind with admission disabled would be exactly today's live
+        // "0.0.0.0:8091, self-signature only" exposure this ADR closes.
+        // Refuse to start rather than silently reproduce it.
+        if !bind_host_is_loopback(&self.submission_bind) && !self.require_relay_admission {
+            return Err(ProcessError::InsecureBinding {
+                detail: format!(
+                    "submission_bind '{}' is not loopback and require_relay_admission is \
+                     false — refusing to start with an authenticated-in-name-only endpoint \
+                     reachable from the network (ADR 0034). Either bind loopback behind a \
+                     reverse proxy, or set require_relay_admission = true with a provisioned \
+                     relay_admission_path.",
+                    self.submission_bind
+                ),
+            });
+        }
+        if self.require_relay_admission && self.relay_admission_path.is_none() {
+            return Err(ProcessError::InsecureBinding {
+                detail: "require_relay_admission is true but relay_admission_path is not set"
+                    .to_string(),
+            });
+        }
         Ok(())
     }
+}
+
+/// `true` if `bind`'s host component is a loopback address
+/// (`127.0.0.1`/`::1`/`localhost`) — used only for ADR 0034's fail-closed
+/// startup guard, never for any security decision beyond "should this
+/// process refuse to start without admission enabled."
+fn bind_host_is_loopback(bind: &str) -> bool {
+    let host = bind.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
 fn pool_err_to_process_err(e: AuthorityPoolConfigError) -> ProcessError {
@@ -651,6 +754,25 @@ impl AdminDaProcessHandle {
 pub async fn run_admin_da_process(
     config: AdminDaConfig,
 ) -> Result<AdminDaProcessHandle, ProcessError> {
+    // ADR 0034 — enforced here too (not only in `AdminDaConfig::validate`,
+    // which only runs on the `load()` path), so a config built by literal
+    // construction rather than loaded from TOML cannot bypass the
+    // fail-closed "non-loopback bind requires admission" guard.
+    if !bind_host_is_loopback(&config.submission_bind) && !config.require_relay_admission {
+        return Err(ProcessError::InsecureBinding {
+            detail: format!(
+                "submission_bind '{}' is not loopback and require_relay_admission is \
+                 false — refusing to start (ADR 0034)",
+                config.submission_bind
+            ),
+        });
+    }
+    if config.require_relay_admission && config.relay_admission_path.is_none() {
+        return Err(ProcessError::InsecureBinding {
+            detail: "require_relay_admission is true but relay_admission_path is not set"
+                .to_string(),
+        });
+    }
     let material = DevKeyMaterial::load(&config.key_path, ROLE_ADMIN_DA)?;
     let identity = DevAdminDaIdentity::from_seeds(
         material.key_id.clone(),
@@ -691,10 +813,16 @@ pub async fn run_admin_da_process(
         );
     }
 
+    let admission = if config.require_relay_admission {
+        config.relay_admission_path.clone()
+    } else {
+        None
+    };
     let (submission_addr, submission_task) = AdminDaSubmissionServer::start(
         &config.submission_bind,
         state.clone(),
         Some(config.state_dir.clone()),
+        admission,
     )
     .await
     .map_err(|e| ProcessError::PortBind {
@@ -1948,6 +2076,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let toml_str = toml::to_string(&cfg).unwrap();
         let cfg_path = dir.join("admin-da.toml");
@@ -2024,6 +2154,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let result = run_admin_da_process(cfg).await;
         assert!(matches!(result, Err(ProcessError::WrongKeyRole { .. })));
@@ -2079,6 +2211,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         assert!(matches!(
             cfg.validate(),
@@ -2105,6 +2239,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         assert!(matches!(
             cfg.validate(),
@@ -2131,6 +2267,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let handle = run_admin_da_process(cfg).await.expect("process starts");
         assert_ne!(handle.submission_addr.port(), 0);
@@ -2166,6 +2304,8 @@ mod tests {
                 probe_fingerprints: vec![],
                 probe_interval_secs: 60,
                 state_dir: dir.join(format!("admin-{i}-state")),
+                require_relay_admission: false,
+                relay_admission_path: None,
             };
             let h = run_admin_da_process(cfg)
                 .await
@@ -2178,9 +2318,10 @@ mod tests {
         let identity = generate_identity(NodeRole::Guard, "203.0.140.10:9001".to_string());
         let desc = build_self_descriptor(&identity).expect("build");
         for addr in &admin_addrs {
-            let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(*addr, &desc)
-                .await
-                .expect("post");
+            let status =
+                crate::dirauth::dev_pg5_service::submit_descriptor_over_http(*addr, &desc, None)
+                    .await
+                    .expect("post");
             assert_eq!(status, 200);
         }
 
@@ -2244,6 +2385,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let handle = run_admin_da_process(cfg).await.unwrap();
 
@@ -2309,6 +2452,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
 
@@ -2317,6 +2462,7 @@ mod tests {
         let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             admin_handle.submission_addr,
             &desc,
+            None,
         )
         .await
         .unwrap();
@@ -2486,6 +2632,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let handle = run_admin_da_process(cfg).await.unwrap();
         let addr = handle.submission_addr;
@@ -2495,7 +2643,7 @@ mod tests {
         let identity = generate_identity(NodeRole::Guard, "203.0.140.13:9001".to_string());
         let desc = build_self_descriptor(&identity).expect("build");
         let result =
-            crate::dirauth::dev_pg5_service::submit_descriptor_over_http(addr, &desc).await;
+            crate::dirauth::dev_pg5_service::submit_descriptor_over_http(addr, &desc, None).await;
         assert!(
             result.is_err(),
             "stopped server must no longer accept connections"
@@ -2525,6 +2673,8 @@ mod tests {
                 probe_fingerprints: vec![],
                 probe_interval_secs: 60,
                 state_dir: dir.join("state"),
+                require_relay_admission: false,
+                relay_admission_path: None,
             };
             cfg.validate()
                 .unwrap_or_else(|e| panic!("n={n} must validate: {e}"));
@@ -2819,6 +2969,8 @@ mod tests {
                 probe_fingerprints: vec![],
                 probe_interval_secs: 60,
                 state_dir: dir.join(format!("admin-{i}-state")),
+                require_relay_admission: false,
+                relay_admission_path: None,
             };
             let h = run_admin_da_process(cfg)
                 .await
@@ -2832,9 +2984,10 @@ mod tests {
 
         let (desc, fingerprint) = build_relay_at("203.0.140.30:9001");
         for addr in &admin_addrs {
-            let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(*addr, &desc)
-                .await
-                .expect("post");
+            let status =
+                crate::dirauth::dev_pg5_service::submit_descriptor_over_http(*addr, &desc, None)
+                    .await
+                    .expect("post");
             assert_eq!(status, 200);
         }
 
@@ -3045,11 +3198,14 @@ mod tests {
             probe_fingerprints: vec![fingerprint.clone()],
             probe_interval_secs: 1,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let handle = run_admin_da_process(cfg).await.unwrap();
         let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             handle.submission_addr,
             &desc,
+            None,
         )
         .await
         .expect("post");
@@ -3166,6 +3322,8 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: state_dir.clone(),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
 
         let (desc, _fp) = build_relay_at("203.0.141.11:9001");
@@ -3173,6 +3331,7 @@ mod tests {
         let status = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             handle1.submission_addr,
             &desc,
+            None,
         )
         .await
         .unwrap();
@@ -3210,6 +3369,7 @@ mod tests {
         let status2 = crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             handle2.submission_addr,
             &desc,
+            None,
         )
         .await
         .unwrap();
@@ -3276,12 +3436,15 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let (desc, _fp) = build_relay_at("203.0.141.12:9001");
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
         crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             admin_handle.submission_addr,
             &desc,
+            None,
         )
         .await
         .unwrap();
@@ -3364,12 +3527,15 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let (desc, _fp) = build_relay_at("203.0.141.20:9001");
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
         crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             admin_handle.submission_addr,
             &desc,
+            None,
         )
         .await
         .unwrap();
@@ -3554,12 +3720,15 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let (desc, _fp) = build_relay_at("203.0.141.21:9001");
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
         crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             admin_handle.submission_addr,
             &desc,
+            None,
         )
         .await
         .unwrap();
@@ -3747,12 +3916,15 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let (desc, _fp) = build_relay_at("203.0.141.20:9001");
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
         crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             admin_handle.submission_addr,
             &desc,
+            None,
         )
         .await
         .unwrap();
@@ -4320,12 +4492,15 @@ mod tests {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         };
         let admin_handle = run_admin_da_process(admin_cfg).await.unwrap();
         let (desc1, _fp1) = build_relay_at("203.0.141.30:9001");
         crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             admin_handle.submission_addr,
             &desc1,
+            None,
         )
         .await
         .unwrap();
@@ -4407,6 +4582,7 @@ mod tests {
         crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
             admin_handle.submission_addr,
             &desc2,
+            None,
         )
         .await
         .unwrap();

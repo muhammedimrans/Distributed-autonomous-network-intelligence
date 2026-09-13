@@ -174,6 +174,8 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         },
     );
 
@@ -206,7 +208,7 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
     let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
         .parse()
         .unwrap();
-    let status = submit_descriptor_over_http(submit_addr, &desc)
+    let status = submit_descriptor_over_http(submit_addr, &desc, None)
         .await
         .expect("POST /submit to the real admin-da process");
     assert_eq!(status, 200, "relay descriptor must be accepted");
@@ -246,6 +248,7 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
             partial_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         },
     );
 
@@ -358,6 +361,8 @@ async fn test_admin_da_port_collision_fails_closed() {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         },
     );
 
@@ -444,6 +449,7 @@ async fn test_trust_anchor_refuses_admin_da_key() {
             partial_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{}", free_port()),
             state_dir: dir.join("state"),
+            reconstruct_from_url: None,
         },
     );
 
@@ -557,6 +563,8 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
                 probe_fingerprints: vec![fingerprint.clone()],
                 probe_interval_secs: 1,
                 state_dir: dir.join(format!("admin-{i}-state")),
+                require_relay_admission: false,
+                relay_admission_path: None,
             },
         );
 
@@ -581,7 +589,7 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
     // processes over HTTP, from this test process.
     for addr_str in &submission_addrs {
         let addr: std::net::SocketAddr = addr_str.parse().unwrap();
-        let status = submit_descriptor_over_http(addr, &desc)
+        let status = submit_descriptor_over_http(addr, &desc, None)
             .await
             .expect("POST /submit");
         assert_eq!(
@@ -652,6 +660,7 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
             partial_endpoints: vec![],
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-state"),
+            reconstruct_from_url: None,
         },
     );
 
@@ -771,6 +780,8 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         },
     );
     let admin_child = KillOnDrop(
@@ -797,7 +808,7 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
         .parse()
         .unwrap();
-    let status = submit_descriptor_over_http(submit_addr, &desc)
+    let status = submit_descriptor_over_http(submit_addr, &desc, None)
         .await
         .expect("POST /submit");
     assert_eq!(status, 200);
@@ -841,6 +852,7 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
                 partial_endpoints: vec![],
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: dir.join(format!("trust-{i}-state")),
+                reconstruct_from_url: None,
             },
         );
         partial_children.push(KillOnDrop(
@@ -892,6 +904,7 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
             partial_endpoints: partial_endpoints.clone(),
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-merge-state"),
+            reconstruct_from_url: None,
         },
     );
     let merge_child = KillOnDrop(
@@ -991,6 +1004,8 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         },
     );
     let admin_child = KillOnDrop(
@@ -1013,7 +1028,7 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
     let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
         .parse()
         .unwrap();
-    submit_descriptor_over_http(submit_addr, &desc)
+    submit_descriptor_over_http(submit_addr, &desc, None)
         .await
         .expect("POST /submit");
 
@@ -1048,6 +1063,7 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
             partial_endpoints: vec![],
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-1-state"),
+            reconstruct_from_url: None,
         },
     );
     let partial_child = KillOnDrop(
@@ -1085,6 +1101,7 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
             partial_endpoints: vec![partial_url],
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-merge-state"),
+            reconstruct_from_url: None,
         },
     );
     let mut merge_child = Command::new(zero_bin())
@@ -1156,6 +1173,8 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
             probe_fingerprints: vec![],
             probe_interval_secs: 60,
             state_dir: dir.join("admin-state"),
+            require_relay_admission: false,
+            relay_admission_path: None,
         },
     );
     let admin_child = KillOnDrop(
@@ -1178,7 +1197,7 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     let submit_addr: std::net::SocketAddr = format!("127.0.0.1:{admin_submission_port}")
         .parse()
         .unwrap();
-    submit_descriptor_over_http(submit_addr, &desc)
+    submit_descriptor_over_http(submit_addr, &desc, None)
         .await
         .expect("POST /submit");
 
@@ -1217,6 +1236,7 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
                 partial_endpoints: vec![],
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: dir.join(format!("trust-{i}-state")),
+                reconstruct_from_url: None,
             },
         );
         partial_children.push(KillOnDrop(
@@ -1255,6 +1275,7 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
         partial_endpoints: partial_endpoints.clone(),
         publication_bind: format!("127.0.0.1:{publication_port}"),
         state_dir: dir.join("trust-merge-state"),
+        reconstruct_from_url: None,
     };
     write_toml(&merge_cfg_path, &build_merge_cfg());
 
