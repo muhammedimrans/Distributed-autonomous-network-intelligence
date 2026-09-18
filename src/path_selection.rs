@@ -159,6 +159,28 @@ impl DiversityCandidate for GuardSetMember {
 pub struct DiversityValidator;
 
 impl DiversityValidator {
+    /// TESTING ONLY — temporary exception for the current Hetzner V3
+    /// integration test topology. Remove this override after Mix2 and Exit
+    /// are moved to distinct IPv4 /16 networks. Do not enable for normal
+    /// deployments.
+    ///
+    /// When set to exactly `"1"`, [`check_diversity`](Self::check_diversity)
+    /// skips only Rule 3 (IPv4 `/16` / IPv6 `/32` network-prefix isolation).
+    /// Every other diversity rule (fingerprint uniqueness, operator family,
+    /// AS number, hosting provider) and every other path-selection
+    /// precondition (V3 capability, revocation, online status, protocol
+    /// version, trust verification, role pool membership) is untouched by
+    /// this constant and remains fully enforced. Absent, or set to any
+    /// value other than `"1"`, this has no effect — default behavior is
+    /// exactly what it was before this override existed.
+    pub const V3_TEST_ALLOW_SAME_SUBNET_ENV: &str = "ZERO_V3_TEST_ALLOW_SAME_SUBNET";
+
+    /// TESTING ONLY — see [`Self::V3_TEST_ALLOW_SAME_SUBNET_ENV`]. Not
+    /// called from anywhere except the Rule 3 check below.
+    fn same_subnet_test_override_enabled() -> bool {
+        std::env::var(Self::V3_TEST_ALLOW_SAME_SUBNET_ENV).as_deref() == Ok("1")
+    }
+
     /// Evaluates if `candidate` violates any of the 5 diversity constraints against any member in `chosen`.
     /// Returns `Some(violation_reason)` if invalid, or `None` if completely diverse.
     pub fn check_diversity<C: DiversityCandidate, X: DiversityCandidate>(
@@ -197,11 +219,27 @@ impl DiversityValidator {
 
             // Rule 3: Network Prefix isolation (IPv4 /16 and IPv6 /32)
             if Self::same_subnet(candidate.address(), prev.address()) {
-                return Err(format!(
-                    "subnet collision between '{}' and hop {idx} '{}'",
-                    candidate.address(),
-                    prev.address()
-                ));
+                if Self::same_subnet_test_override_enabled() {
+                    // TESTING ONLY — temporary exception for the current Hetzner
+                    // V3 integration test topology. Remove this override after
+                    // Mix2 and Exit are moved to distinct IPv4 /16 networks. Do
+                    // not enable for normal deployments. See
+                    // `V3_TEST_ALLOW_SAME_SUBNET_ENV` doc comment.
+                    eprintln!(
+                        "[diversity] WARNING: {}=1 — bypassing IPv4/16 same-subnet \
+                         rule for '{}' vs hop {idx} '{}' (TESTING ONLY, not for \
+                         production — see V3_TEST_ALLOW_SAME_SUBNET_ENV doc comment)",
+                        Self::V3_TEST_ALLOW_SAME_SUBNET_ENV,
+                        candidate.address(),
+                        prev.address()
+                    );
+                } else {
+                    return Err(format!(
+                        "subnet collision between '{}' and hop {idx} '{}'",
+                        candidate.address(),
+                        prev.address()
+                    ));
+                }
             }
 
             // Rule 4 & 5: AS and Hosting Provider isolation (ADR 0010)

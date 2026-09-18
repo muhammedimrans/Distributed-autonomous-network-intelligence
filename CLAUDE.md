@@ -66,3 +66,14 @@ CI greps for these. Adding one is a build failure, not a review comment.
 ## Test that proves the protocol works
 
 Capture two consecutive links of one circuit. Payload bytes MUST differ in >99% of positions. If they match, onion routing is not implemented, regardless of what else passes.
+
+## TEMPORARY V3 TEST OVERRIDE
+
+**Why it exists:** the live Hetzner V3 integration testnet (Guard `89.167.84.13`, Mix1 `204.168.177.167`, Mix2 `204.168.174.147`, Exit `204.168.195.49`) has Mix1, Mix2, and Exit all in `204.168.0.0/16`, so `select_path_require_v3` cannot build a 4-hop L3 path — `DiversityValidator`'s mandatory IPv4 `/16` isolation rule (ADR 0013 §2, architecture §4.1) correctly and deterministically rejects it. This is intentional, working security policy, not a bug. To unblock V3 data-plane testing before the nodes are re-homed to distinct `/16`s, a narrow, explicit, opt-in bypass of only that one rule was added.
+
+- **Env var:** `ZERO_V3_TEST_ALLOW_SAME_SUBNET` — must be set to exactly `"1"` to take effect. Absent, unset, or any other value: zero behavior change.
+- **Scope:** `DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV` / `same_subnet_test_override_enabled()`, `src/path_selection.rs`, inside `check_diversity`'s Rule 3 (IPv4 `/16`/IPv6 `/32`) branch only.
+- **Client-side only.** Nothing in Authority/relay/consensus-generation/DHT code reads this variable. It is not deployed to any relay or DirAuth server — it only affects which paths a client is willing to select from an already-verified consensus.
+- **NOT for production.** Every time it takes effect it prints a loud `[diversity] WARNING: ZERO_V3_TEST_ALLOW_SAME_SUBNET=1 — bypassing IPv4/16 same-subnet rule ...` line — this is deliberate, per "never downgrade silently."
+- **Narrow bypass:** it skips only the `/16`/`/32` same-subnet check. Fingerprint uniqueness, operator-family exclusion, AS-number isolation, hosting-provider isolation, guard-exit country/AS separation, V3 capability filtering, revocation, online status, protocol-version/trust verification, and role-pool requirements are all unaffected and still fully enforced.
+- **Must be removed** once Mix2 and Exit are re-homed to genuinely distinct IPv4 `/16` networks. At that point the override becomes dead code and should be deleted along with its tests in `tests/phase5_path_selection_tests.rs`, not left in place "just in case."

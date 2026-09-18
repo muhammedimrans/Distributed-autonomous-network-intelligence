@@ -118,6 +118,141 @@ fn test_5point_diversity_ipv4_16_subnet_collision() {
     assert!(res.unwrap_err().contains("subnet collision"));
 }
 
+// ---------------------------------------------------------------------------
+// TESTING ONLY — ZERO_V3_TEST_ALLOW_SAME_SUBNET temporary override
+// (src/path_selection.rs `V3_TEST_ALLOW_SAME_SUBNET_ENV`). Remove these
+// three tests along with the override itself once Mix2/Exit are re-homed
+// to distinct IPv4 /16 networks and the override is deleted.
+//
+// Serialized on ENV_MUTEX since std::env mutation is process-global and
+// `cargo test` runs tests in this binary in parallel by default — without
+// the lock, one test's set_var/remove_var could race another's read.
+// ---------------------------------------------------------------------------
+static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn test_5point_diversity_same_subnet_override_absent_still_rejects() {
+    let _guard = ENV_MUTEX.lock().unwrap();
+    std::env::remove_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV);
+
+    let node1 = mock_node("204.168.177.167:9002", "mix", "b2:1111", vec![], 0, "", "");
+    let node2 = mock_node("204.168.174.147:9003", "mix", "b2:2222", vec![], 0, "", "");
+
+    let res = DiversityValidator::check_diversity(&node2, &[&node1]);
+    assert!(
+        res.is_err(),
+        "default behavior (env var absent) must still reject a same-/16 candidate"
+    );
+    assert!(res.unwrap_err().contains("subnet collision"));
+}
+
+#[test]
+fn test_5point_diversity_same_subnet_override_enabled_allows_same_topology() {
+    let _guard = ENV_MUTEX.lock().unwrap();
+    std::env::set_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV, "1");
+
+    // Exact live Hetzner topology from the failing L3 test: mix1/mix2 both
+    // in 204.168.0.0/16.
+    let node1 = mock_node("204.168.177.167:9002", "mix", "b2:1111", vec![], 0, "", "");
+    let node2 = mock_node("204.168.174.147:9003", "mix", "b2:2222", vec![], 0, "", "");
+
+    let res = DiversityValidator::check_diversity(&node2, &[&node1]);
+
+    std::env::remove_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV);
+
+    assert!(
+        res.is_ok(),
+        "explicitly enabled override must allow a same-/16 candidate: {res:?}"
+    );
+}
+
+#[test]
+fn test_5point_diversity_same_subnet_override_does_not_weaken_other_rules() {
+    let _guard = ENV_MUTEX.lock().unwrap();
+    std::env::set_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV, "1");
+
+    // Fingerprint collision, same /16 too — override must still let the
+    // fingerprint-uniqueness rejection through untouched.
+    let node1 = mock_node("204.168.177.167:9002", "mix", "b2:1111", vec![], 0, "", "");
+    let fp_collision = mock_node("204.168.174.147:9003", "mix", "b2:1111", vec![], 0, "", "");
+    let fp_res = DiversityValidator::check_diversity(&fp_collision, &[&node1]);
+    assert!(
+        fp_res.is_err()
+            && fp_res
+                .as_ref()
+                .unwrap_err()
+                .contains("fingerprint collision"),
+        "override must not weaken fingerprint-uniqueness rule: {fp_res:?}"
+    );
+
+    // Family collision, same /16 too — override must still let the
+    // operator-family rejection through untouched.
+    let family_node = mock_node(
+        "198.51.100.1:9001",
+        "guard",
+        "b2:3333",
+        vec!["b2:4444".to_string()],
+        0,
+        "",
+        "",
+    );
+    let family_collision = mock_node("198.51.200.1:9001", "exit", "b2:4444", vec![], 0, "", "");
+    let family_res = DiversityValidator::check_diversity(&family_collision, &[&family_node]);
+    assert!(
+        family_res.is_err() && family_res.as_ref().unwrap_err().contains("family"),
+        "override must not weaken operator-family rule: {family_res:?}"
+    );
+
+    // AS collision, distinct /16 — override must still let the AS-isolation
+    // rejection through untouched (it never even reaches Rule 3 for this pair).
+    let as_node1 = mock_node(
+        "198.51.100.10:9001",
+        "guard",
+        "b2:5555",
+        vec![],
+        13335,
+        "Cloudflare",
+        "US",
+    );
+    let as_collision = mock_node(
+        "203.0.113.20:9001",
+        "exit",
+        "b2:6666",
+        vec![],
+        13335,
+        "Hetzner",
+        "DE",
+    );
+    let as_res = DiversityValidator::check_diversity(&as_collision, &[&as_node1]);
+    assert!(
+        as_res.is_err() && as_res.as_ref().unwrap_err().contains("AS collision"),
+        "override must not weaken AS-isolation rule: {as_res:?}"
+    );
+
+    // Hosting-provider collision, distinct /16 — override must still let
+    // this rejection through untouched.
+    let provider_collision = mock_node(
+        "203.0.113.30:9001",
+        "exit",
+        "b2:7777",
+        vec![],
+        24940,
+        "Cloudflare",
+        "DE",
+    );
+    let provider_res = DiversityValidator::check_diversity(&provider_collision, &[&as_node1]);
+    assert!(
+        provider_res.is_err()
+            && provider_res
+                .as_ref()
+                .unwrap_err()
+                .contains("hosting provider collision"),
+        "override must not weaken hosting-provider rule: {provider_res:?}"
+    );
+
+    std::env::remove_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV);
+}
+
 #[test]
 fn test_5point_diversity_asn_and_provider_collision() {
     let node1 = mock_node(

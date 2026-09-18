@@ -137,6 +137,172 @@ impl MultiCircuit {
 }
 
 // ---------------------------------------------------------------------------
+// TCP flow → circuit affinity
+// ---------------------------------------------------------------------------
+//
+// Root cause: `MultiCircuit`'s own doc comment above ("Individual packets
+// within a flow stay on the same circuit") was never actually implemented —
+// the outbound task called `c.next()` unconditionally on every packet,
+// including every packet of an already-open TCP flow, not just on the
+// flow's first (SYN) packet. A TCP flow whose SYN happened to select
+// circuit A could have its ClientHello, data, or ACKs independently
+// round-robined onto circuit B/C on the very next packet. Those packets are
+// sealed under circuit B/C's own V3 CID, and the exit's TCP flow table is
+// deliberately keyed by `(5-tuple, cid)` (`forwarder.rs` — a real security
+// property that must not be weakened: it stops one circuit's traffic from
+// being spliced into another circuit's stream after rotation). A non-SYN
+// packet whose `(5-tuple, cid)` has no matching flow falls through the
+// exit's branch chain with no trailing `else` and is silently dropped — no
+// RST, no log, no counter. Symptom: TUN traffic partially corrupted mid-
+// stream (the real destination server legitimately alerts
+// `bad_record_mac` on the gapped byte stream it receives), SOCKS5 traffic
+// hangs outright when the flow's one-shot ClientHello segment draws a
+// mismatched circuit.
+//
+// Fix: pin every non-SYN/ACK/data/FIN/RST packet of a TCP 5-tuple to
+// whichever circuit its SYN was assigned by the *existing* round-robin
+// (`MultiCircuit::next`) — new flows still load-balance exactly as before;
+// only packets within one already-open flow stop being independently
+// re-rolled. Cleaned up on FIN/RST, mirroring the same lifecycle every
+// other per-flow table in this codebase already uses (`tun_stack.rs`'s
+// `conns4`/`conns6`, `forwarder.rs`'s `v3_tcp_conns`). Bounded, per
+// CLAUDE.md's "no unbounded allocation from network input": once at
+// capacity, a newly-seen 5-tuple simply doesn't get pinned (falls back to
+// today's per-packet round-robin for that flow only) rather than growing
+// without limit or rejecting the connection outright.
+//
+// Scope is deliberately narrow: this only ever touches which of the
+// already-built V3 circuits a TCP packet is sealed under. It does not
+// touch UDP/ICMP (unaffected — those protocols have no flow/stream
+// identity for a mismatched CID to break), the wire format, onion_fwd/
+// onion_bwd, cryptography, the Exit's per-CID flow scoping, DiversityValidator,
+// or the DHT.
+
+/// Identifies one TCP flow by its 5-tuple (protocol is always TCP here —
+/// this key is only ever constructed by `tcp_flow_key`, which already
+/// filters on `ip_protocol(pkt) == 6`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct TcpFlowKey {
+    src_ip: std::net::IpAddr,
+    src_port: u16,
+    dst_ip: std::net::IpAddr,
+    dst_port: u16,
+}
+
+/// Extract a TCP flow key and the segment's raw TCP flags byte from a
+/// captured or synthesized IP packet. `None` for anything that isn't a
+/// well-formed TCP segment — including every non-TCP protocol, which
+/// callers must continue routing via the unmodified per-packet
+/// round-robin (this fix is TCP-only, per its own scope).
+fn tcp_flow_key(pkt: &[u8]) -> Option<(TcpFlowKey, u8)> {
+    if crate::ip_pkt::ip_protocol(pkt) != 6 {
+        return None;
+    }
+    let off = crate::ip_pkt::l4_offset(pkt)?;
+    if pkt.len() < off + 14 {
+        return None;
+    }
+    let src_ip = crate::ip_pkt::src_ip(pkt)?;
+    let dst_ip = crate::ip_pkt::dst_ip(pkt)?;
+    let src_port = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+    let dst_port = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+    let flags = pkt[off + 13];
+    Some((
+        TcpFlowKey {
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+        },
+        flags,
+    ))
+}
+
+const TCP_FLOW_FLAG_FIN: u8 = 0x01;
+const TCP_FLOW_FLAG_RST: u8 = 0x04;
+
+/// Bounds `TcpFlowAffinity`'s map, matching the same "bounded, not
+/// unbounded" shape as `forwarder.rs::MAX_V3_TCP_FLOWS` (that constant is
+/// exit-side and not reused here — this is a separate, client-side-only
+/// table, deliberately not sharing state or a type with relay code).
+const MAX_TCP_FLOW_AFFINITY_ENTRIES: usize = 4096;
+
+/// Sticky circuit assignment for TCP flows. One instance owned exclusively
+/// by the outbound task (single writer, no locking needed). New flows are
+/// assigned via the caller-supplied `assign` closure — always the existing
+/// `MultiCircuit::next()` round-robin in production, so new-flow load
+/// balancing is completely unchanged; only already-assigned flows stop
+/// being re-rolled per packet.
+struct TcpFlowAffinity {
+    map: std::collections::HashMap<TcpFlowKey, usize>,
+}
+
+impl TcpFlowAffinity {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Resolve the circuit index for one TCP packet, or `None` if this
+    /// packet must not be sent at all.
+    ///
+    /// `flags` is the packet's raw TCP flags byte — a FIN or RST clears the
+    /// flow's affinity entry after resolving this packet's index (the
+    /// FIN/RST itself still goes out on the flow's existing circuit, so the
+    /// exit can match and tear down its own flow state; the *next*
+    /// connection to reuse this 5-tuple gets a fresh, independent
+    /// assignment).
+    ///
+    /// At capacity, a never-before-seen 5-tuple is refused outright —
+    /// `None` — rather than resolved via a one-off, unrecorded call to
+    /// `assign`. That one-off fallback was the bug this whole fix exists to
+    /// remove: recording nothing means every later packet of the same flow
+    /// would independently hit this same "unknown key" branch and get its
+    /// own fresh, unrelated `assign()` call, i.e. the flow would silently
+    /// round-robin per packet for as long as the table stayed full —
+    /// exactly the correctness violation (packets of one flow landing on
+    /// different circuits/CIDs) this affinity table exists to prevent.
+    /// Refusing instead guarantees the invariant unconditionally: a flow
+    /// either gets one circuit for its entire observed lifetime, or gets
+    /// none of its packets sent — never a mix. This mirrors the exact
+    /// precedent `forwarder.rs`'s own exit-side `v3_tcp_conns` table
+    /// already sets one hop away for the identical situation (new flow,
+    /// table at capacity): reject the new flow, do not let it through in a
+    /// form that breaks an invariant. No eviction policy exists anywhere in
+    /// this codebase for either table, and this change does not invent one
+    /// — an already-pinned flow is completely unaffected by capacity
+    /// pressure from other flows, since its lookup never reaches the
+    /// capacity check at all.
+    fn resolve(
+        &mut self,
+        key: TcpFlowKey,
+        flags: u8,
+        mut assign: impl FnMut() -> usize,
+    ) -> Option<usize> {
+        let idx = if let Some(&pinned) = self.map.get(&key) {
+            pinned
+        } else {
+            if self.map.len() >= MAX_TCP_FLOW_AFFINITY_ENTRIES {
+                return None;
+            }
+            let idx = assign();
+            self.map.insert(key, idx);
+            idx
+        };
+        if flags & (TCP_FLOW_FLAG_FIN | TCP_FLOW_FLAG_RST) != 0 {
+            self.map.remove(&key);
+        }
+        Some(idx)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Anti-traffic-correlation helpers
 // ---------------------------------------------------------------------------
 
@@ -2849,6 +3015,7 @@ async fn start_vpn(
 
         tokio::spawn(async move {
             let level = outbound_level; // shadow for use inside task
+            let mut tcp_flow_affinity = TcpFlowAffinity::new();
             loop {
                 tokio::select! {
                     _ = ct.cancelled() => break,
@@ -2890,8 +3057,37 @@ async fn start_vpn(
                         // Skipping it meant circuits[1,2] — which may fall back to
                         // localhost paths when select_path fails — handled all ICMP/UDP,
                         // causing Sphinx build failures and 100% packet loss.
+                        //
+                        // TCP flow affinity: a TCP packet belonging to an
+                        // already-assigned flow reuses that flow's circuit
+                        // instead of rolling `c.next()` again — see
+                        // `TcpFlowAffinity`'s doc comment for why. Every other
+                        // packet (a TCP flow's first/SYN packet, and all
+                        // ICMP/UDP traffic) is unaffected and still round-robins
+                        // exactly as before.
                         let n = c.circuits.len();
-                        let sphinx_idx = c.next() % n;
+                        let sphinx_idx = match tcp_flow_key(&ip_pkt) {
+                            Some((key, flags)) => {
+                                match tcp_flow_affinity.resolve(key, flags, || c.next() % n) {
+                                    Some(idx) => idx,
+                                    None => {
+                                        // Affinity table at capacity for a
+                                        // never-before-seen flow — refuse
+                                        // this packet outright rather than
+                                        // let it (and every later packet of
+                                        // the same flow) round-robin
+                                        // unpinned. See `TcpFlowAffinity::
+                                        // resolve`'s doc comment.
+                                        drop(c);
+                                        crate::obs::event_discard(
+                                            crate::obs::DiscardReason::Malformed,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => c.next() % n,
+                        };
                         let circ = c.get(sphinx_idx);
                         let first_addr = circ.path.hops[0].address;
 
@@ -6207,6 +6403,369 @@ mod nat_punch_scope_tests {
             result.is_err(),
             "handshake to an unreachable Guard must fail closed, never \
              silently succeed or fall back"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TCP flow → circuit affinity — regression tests for the round-robin/CID
+// mismatch root cause documented above `TcpFlowKey`. Uses
+// `ip_pkt::build_tcp_segment` (the same packet builder `forwarder.rs` and
+// `socks5.rs` already use) to synthesize real IPv4 TCP segments rather than
+// hand-rolling packet bytes.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tcp_flow_affinity_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    const SYN: u8 = 0x02;
+    const ACK: u8 = 0x10;
+    const PSH_ACK: u8 = 0x18;
+    const FIN_ACK: u8 = 0x11;
+    const RST: u8 = 0x04;
+
+    fn client_ip() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2))
+    }
+
+    fn dest_ip(n: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, n))
+    }
+
+    fn seg(src_port: u16, dst_ip: IpAddr, dst_port: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        crate::ip_pkt::build_tcp_segment(
+            client_ip(),
+            src_port,
+            dst_ip,
+            dst_port,
+            1,
+            1,
+            flags,
+            payload,
+        )
+        .expect("build_tcp_segment should succeed for well-formed v4 args")
+    }
+
+    /// A round-robin stand-in identical in shape to `MultiCircuit::next() %
+    /// n` — a plain incrementing counter mod `n`, tracked separately so
+    /// tests can assert exactly how many times (and with what result) the
+    /// underlying round-robin was actually invoked.
+    struct FakeRoundRobin {
+        next: usize,
+        n: usize,
+        calls: usize,
+    }
+    impl FakeRoundRobin {
+        fn new(n: usize) -> Self {
+            Self {
+                next: 0,
+                n,
+                calls: 0,
+            }
+        }
+        fn assign(&mut self) -> usize {
+            self.calls += 1;
+            let idx = self.next % self.n;
+            self.next += 1;
+            idx
+        }
+    }
+
+    // A. New TCP flow: SYN selects a circuit using the existing round-robin.
+    #[test]
+    fn new_flow_syn_uses_round_robin() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+        let pkt = seg(40000, dest_ip(1), 443, SYN, &[]);
+        let (key, flags) = tcp_flow_key(&pkt).expect("SYN packet must parse as a TCP flow key");
+        let idx = affinity
+            .resolve(key, flags, || rr.assign())
+            .expect("table has room — must resolve");
+        assert_eq!(idx, 0, "first assignment must come from the round-robin");
+        assert_eq!(rr.calls, 1);
+        assert_eq!(affinity.len(), 1);
+    }
+
+    // B. Same TCP flow: subsequent packets remain on the same circuit.
+    #[test]
+    fn same_flow_stays_pinned_across_packets() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+
+        let syn = seg(40001, dest_ip(1), 443, SYN, &[]);
+        let (key, flags) = tcp_flow_key(&syn).unwrap();
+        let syn_idx = affinity.resolve(key, flags, || rr.assign()).unwrap();
+
+        // ClientHello-equivalent data packet, same 5-tuple.
+        let data = seg(40001, dest_ip(1), 443, PSH_ACK, b"client hello bytes");
+        let (key2, flags2) = tcp_flow_key(&data).unwrap();
+        let data_idx = affinity.resolve(key2, flags2, || rr.assign()).unwrap();
+
+        assert_eq!(
+            syn_idx, data_idx,
+            "data packet must reuse the SYN's circuit"
+        );
+        assert_eq!(
+            rr.calls, 1,
+            "round-robin must be consulted only once — at the SYN, not again for data"
+        );
+    }
+
+    // C. Multiple flows: different new TCP flows may still distribute
+    // across multiple active circuits.
+    #[test]
+    fn distinct_flows_distribute_across_circuits() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+
+        let mut idxs = vec![];
+        for port in [40010u16, 40011, 40012] {
+            let syn = seg(port, dest_ip(1), 443, SYN, &[]);
+            let (key, flags) = tcp_flow_key(&syn).unwrap();
+            idxs.push(affinity.resolve(key, flags, || rr.assign()).unwrap());
+        }
+
+        assert_eq!(
+            idxs,
+            vec![0, 1, 2],
+            "three new flows must draw three distinct round-robin slots"
+        );
+        assert_eq!(rr.calls, 3);
+    }
+
+    // D. Retransmitted/data/ACK/FIN/RST packets for one flow remain pinned.
+    #[test]
+    fn full_lifecycle_stays_pinned_until_teardown() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+
+        let syn = seg(40020, dest_ip(1), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&syn).unwrap();
+        let pinned = affinity.resolve(k, f, || rr.assign()).unwrap();
+
+        // client ACK of the SYN-ACK
+        let ack = seg(40020, dest_ip(1), 443, ACK, &[]);
+        let (k, f) = tcp_flow_key(&ack).unwrap();
+        assert_eq!(affinity.resolve(k, f, || rr.assign()).unwrap(), pinned);
+
+        // data, and a retransmission of the same data (same seq/flags here —
+        // affinity keys purely on the 5-tuple, not on seq, so this is
+        // indistinguishable from — and must behave identically to — a
+        // genuine retransmit)
+        let data = seg(40020, dest_ip(1), 443, PSH_ACK, b"GET / HTTP/1.1\r\n\r\n");
+        let (k, f) = tcp_flow_key(&data).unwrap();
+        assert_eq!(affinity.resolve(k, f, || rr.assign()).unwrap(), pinned);
+        let retransmit = seg(40020, dest_ip(1), 443, PSH_ACK, b"GET / HTTP/1.1\r\n\r\n");
+        let (k, f) = tcp_flow_key(&retransmit).unwrap();
+        assert_eq!(affinity.resolve(k, f, || rr.assign()).unwrap(), pinned);
+
+        assert_eq!(
+            rr.calls, 1,
+            "no packet after the SYN should ever consult the round-robin"
+        );
+
+        // FIN tears the flow down.
+        let fin = seg(40020, dest_ip(1), 443, FIN_ACK, &[]);
+        let (k, f) = tcp_flow_key(&fin).unwrap();
+        assert_eq!(
+            affinity.resolve(k, f, || rr.assign()).unwrap(),
+            pinned,
+            "the FIN itself must still go out on the flow's own circuit"
+        );
+        assert_eq!(
+            affinity.len(),
+            0,
+            "FIN must clear the flow's affinity entry"
+        );
+    }
+
+    #[test]
+    fn rst_also_clears_affinity_entry() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+        let syn = seg(40021, dest_ip(1), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&syn).unwrap();
+        affinity.resolve(k, f, || rr.assign()).unwrap();
+        assert_eq!(affinity.len(), 1);
+
+        let rst = seg(40021, dest_ip(1), 443, RST, &[]);
+        let (k, f) = tcp_flow_key(&rst).unwrap();
+        affinity.resolve(k, f, || rr.assign()).unwrap();
+        assert_eq!(
+            affinity.len(),
+            0,
+            "RST must clear the flow's affinity entry"
+        );
+    }
+
+    // E. Two different TCP 5-tuples are not incorrectly treated as the same
+    // flow (differing only by destination — same source port, common for
+    // two connections to different sites opened back-to-back).
+    #[test]
+    fn distinct_five_tuples_never_collide() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+
+        let a = seg(40030, dest_ip(1), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&a).unwrap();
+        let idx_a = affinity.resolve(k, f, || rr.assign()).unwrap();
+
+        let b = seg(40030, dest_ip(2), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&b).unwrap();
+        let idx_b = affinity.resolve(k, f, || rr.assign()).unwrap();
+
+        assert_eq!(
+            affinity.len(),
+            2,
+            "both flows must have independent entries"
+        );
+        assert_eq!(
+            rr.calls, 2,
+            "each distinct 5-tuple must independently draw from the round-robin"
+        );
+        // Not asserting idx_a != idx_b (round-robin could legitimately repeat
+        // with n=... no — n=3 here so they will differ, but the property
+        // that actually matters is independence, not inequality):
+        let _ = (idx_a, idx_b);
+    }
+
+    // F. Cleanup: once the flow is removed/closed, a new connection reusing
+    // the same tuple can select a circuit normally (fresh round-robin draw,
+    // not stuck reusing the torn-down flow's old assignment).
+    #[test]
+    fn tuple_reuse_after_teardown_gets_a_fresh_assignment() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+
+        let syn1 = seg(40040, dest_ip(1), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&syn1).unwrap();
+        let first_idx = affinity.resolve(k, f, || rr.assign()).unwrap();
+
+        let fin = seg(40040, dest_ip(1), 443, FIN_ACK, &[]);
+        let (k, f) = tcp_flow_key(&fin).unwrap();
+        affinity.resolve(k, f, || rr.assign()).unwrap();
+        assert_eq!(affinity.len(), 0);
+
+        // Same 5-tuple, brand new connection.
+        let syn2 = seg(40040, dest_ip(1), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&syn2).unwrap();
+        let second_idx = affinity.resolve(k, f, || rr.assign()).unwrap();
+
+        assert_eq!(
+            rr.calls, 2,
+            "teardown then reconnect must consult the round-robin again"
+        );
+        assert_eq!(second_idx, 1, "round-robin state keeps advancing — the new connection is not silently pinned to the old flow's circuit");
+        let _ = first_idx;
+    }
+
+    // Capacity bound, corrected: a never-before-seen 5-tuple arriving while
+    // the table is full is refused outright (`None`) — it must NOT fall
+    // back to an unrecorded, one-off round-robin call, because that
+    // fallback would itself reproduce the exact bug this fix exists to
+    // remove (every later packet of the same flow would independently
+    // re-roll, landing on a different circuit/CID each time). Mirrors
+    // `forwarder.rs`'s own exit-side capacity handling: refuse the new
+    // flow rather than let it through in a form that breaks the
+    // one-flow-one-circuit invariant.
+    #[test]
+    fn new_flow_beyond_capacity_is_refused_not_unpinned() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+
+        for port in 0..MAX_TCP_FLOW_AFFINITY_ENTRIES as u16 {
+            let syn = seg(port, dest_ip(1), 443, SYN, &[]);
+            let (k, f) = tcp_flow_key(&syn).unwrap();
+            affinity.resolve(k, f, || rr.assign()).unwrap();
+        }
+        assert_eq!(affinity.len(), MAX_TCP_FLOW_AFFINITY_ENTRIES);
+        let calls_before = rr.calls;
+
+        let overflow_port = MAX_TCP_FLOW_AFFINITY_ENTRIES as u16;
+        let syn = seg(overflow_port, dest_ip(1), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&syn).unwrap();
+        let result = affinity.resolve(k, f, || rr.assign());
+
+        assert_eq!(
+            result, None,
+            "a new flow at capacity must be refused, never silently resolved"
+        );
+        assert_eq!(
+            rr.calls, calls_before,
+            "a refused flow must not consult the round-robin at all — there is nothing to record, so nothing must be assigned"
+        );
+        assert_eq!(
+            affinity.len(),
+            MAX_TCP_FLOW_AFFINITY_ENTRIES,
+            "table must not grow past its bound"
+        );
+
+        // And the refusal is consistent on retry, not a one-shot fluke —
+        // every packet of this never-admitted flow is refused identically
+        // for as long as the table stays full.
+        let data = seg(overflow_port, dest_ip(1), 443, PSH_ACK, b"still refused");
+        let (k, f) = tcp_flow_key(&data).unwrap();
+        assert_eq!(affinity.resolve(k, f, || rr.assign()), None);
+    }
+
+    // Requirement 7: capacity pressure from OTHER new flows must never
+    // cause an ALREADY-PINNED flow to move circuits. An established flow's
+    // lookup hits `self.map.get(&key)` and returns immediately — it never
+    // reaches the capacity check, which only ever gates admission of a
+    // never-before-seen key.
+    #[test]
+    fn established_flow_is_immune_to_capacity_pressure_from_other_flows() {
+        let mut affinity = TcpFlowAffinity::new();
+        let mut rr = FakeRoundRobin::new(3);
+
+        // Pin a real flow first, while there is plenty of room.
+        let syn = seg(50000, dest_ip(9), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&syn).unwrap();
+        let pinned = affinity.resolve(k, f, || rr.assign()).unwrap();
+
+        // Fill the rest of the table with distinct other flows so the next
+        // never-before-seen flow will be refused.
+        for port in 1..MAX_TCP_FLOW_AFFINITY_ENTRIES as u16 {
+            let other = seg(port, dest_ip(1), 443, SYN, &[]);
+            let (k, f) = tcp_flow_key(&other).unwrap();
+            affinity.resolve(k, f, || rr.assign()).unwrap();
+        }
+        assert_eq!(affinity.len(), MAX_TCP_FLOW_AFFINITY_ENTRIES);
+
+        // A brand-new flow is now refused — confirms the table really is
+        // at capacity for this test.
+        let new_flow = seg(60000, dest_ip(1), 443, SYN, &[]);
+        let (k, f) = tcp_flow_key(&new_flow).unwrap();
+        assert_eq!(affinity.resolve(k, f, || rr.assign()), None);
+
+        // The original, already-pinned flow — data, ACK, retransmit, all
+        // while the table remains completely full — must keep resolving to
+        // exactly its original circuit, every single time.
+        for _ in 0..5 {
+            let data = seg(50000, dest_ip(9), 443, PSH_ACK, b"payload");
+            let (k, f) = tcp_flow_key(&data).unwrap();
+            assert_eq!(
+                affinity.resolve(k, f, || rr.assign()),
+                Some(pinned),
+                "an established flow must never switch circuits due to \
+                 capacity pressure from unrelated new flows"
+            );
+        }
+    }
+
+    // Non-TCP traffic (ICMP/UDP) must be completely untouched by this fix —
+    // `tcp_flow_key` returns `None` and callers fall back to the unmodified
+    // per-packet round-robin.
+    #[test]
+    fn non_tcp_protocol_is_not_a_flow_key() {
+        let mut pkt = seg(40050, dest_ip(1), 443, SYN, &[]);
+        // Flip the IPv4 protocol field (byte 9) from TCP(6) to UDP(17) —
+        // same technique `ip_pkt::ip_protocol` itself reads from.
+        pkt[9] = 17;
+        assert!(
+            tcp_flow_key(&pkt).is_none(),
+            "a non-TCP packet must never be treated as a TCP flow"
         );
     }
 }
