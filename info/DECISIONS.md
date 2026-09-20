@@ -365,9 +365,10 @@ Cargo feature (`testnet-unsafe-diversity`, not in `default`) — a binary built 
 it cannot bypass Rule 3 under any environment configuration. Documents three distinct
 subnet-comparison call chains (not two, as an earlier pass assumed) and records why one
 of them (the persisted `GuardSet`'s own construction/refill path) is deliberately never
-wired to the override. Records, but does not fix, a found-not-fixed gap: a guard set
-built while the override was active can persist to disk and be reused by a later,
-non-override build (`guard::load_set()` performs zero diversity re-validation) — see
+wired to the override. Also fixes a found-in-drafting gap (§5): a guard set built while
+the override was active could persist to disk and be reused by a later, non-override
+build — `guard::load_set()` now re-validates diversity pairwise on every load and
+discards a set that fails, which every existing caller already rebuilds from — see
 [MEMORY.md](./MEMORY.md) and [TASKS.md](./TASKS.md).
 
 ### [0036 — Hidden-Service Reply-MAC Independence from `sphinx.rs`](../document/decisions/0036-hs-reply-mac-independence.md)

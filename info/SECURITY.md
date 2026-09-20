@@ -177,19 +177,22 @@ observability helpers live in `src/obs.rs`. **This gate is currently passing.**
    (`document/decisions/0035-diversity-policy-and-network-maturity.md`).
    Highest-priority follow-up: implement the ADR 0010 §3 population mechanism —
    see [TASKS.md](./TASKS.md).
-10. **A guard set built under the `testnet-unsafe-diversity` override can outlive
-    the override's own compile-time scope, via disk persistence.**
+10. **FIXED — a guard set built under the `testnet-unsafe-diversity` override could
+    outlive the override's own compile-time scope, via disk persistence.**
     `path_selection::GuardManager::get_or_create_guard_set` (reached as a fallback
     inside `directory::select_path` when no persisted guard set exists) evaluates
     diversity through the override-sensitive `DiversityValidator::check_diversity`,
-    then unconditionally calls `guard::save_set()`. `guard::load_set()`
-    (`guard.rs:245-249`) performs pure deserialization with **zero diversity
-    re-validation**. A same-subnet-inclusive guard set persisted while the
-    override was active can therefore be silently reused by a later run of a
-    binary built *without* `testnet-unsafe-diversity` at all. Found and recorded,
-    not fixed, in ADR 0035's open items; proposed fix (not implemented):
-    `guard::load_set()` should re-validate diversity pairwise on every load and
-    discard/rebuild on any violation.
+    then unconditionally calls `guard::save_set()`. `guard::load_set()` previously
+    performed pure deserialization with **zero diversity re-validation**, so a
+    same-subnet-inclusive guard set persisted while the override was active could
+    be silently reused by a later run of a binary built *without*
+    `testnet-unsafe-diversity` at all. Found in ADR 0035's drafting and fixed in
+    the same change (ADR 0035 §5): `guard::load_set()` now re-runs
+    `DiversityValidator::check_diversity` pairwise across the loaded set on every
+    load and returns `None` (discarding the stale set) on any violation; every
+    existing caller already treats `None` as "build a fresh set," so this both
+    discards and triggers a rebuild with no other code change. Tested by
+    `guard::tests::load_set_discards_and_rebuilds_a_persisted_same_subnet_set`.
 11. **A relay cannot narrow itself out of MSG_SPHINX/MSG_SPHINX_REPLY handling
     (confirms/extends risk 4)** — this remains true regardless of the diversity
     work above; unrelated code paths, noted here only to avoid a reader concluding

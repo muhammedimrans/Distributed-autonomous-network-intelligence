@@ -90,11 +90,14 @@ function itself remains in `src/sphinx.rs:514` with its own unit test — intent
   populates `network_attribution` with real data
   (`src/dirauth/dev_pg5_process.rs:4438`, `vote.rs:215` hardcode it empty). Rule 3
   (subnet) is the only diversity property currently enforcing anything.
-- **A new, separate gap found and recorded (not fixed):** a guard set built while the
-  override was active can persist to `~/.zero_protocol/guard_set.json` and be silently
+- **A separate gap found and fixed in the same change:** a guard set built while the
+  override was active could persist to `~/.zero/guard_set.json` and be silently
   reused by a later, non-`testnet-unsafe-diversity` build — `guard::load_set()`
-  performs zero diversity re-validation. Open item in ADR 0035; see
-  [TASKS.md](./TASKS.md) task 22.
+  previously performed zero diversity re-validation. Now fixed: `load_set()`
+  re-runs `DiversityValidator::check_diversity` pairwise on every load and
+  returns `None` (discard) on any violation, which every existing caller already
+  treats as "build a fresh set" — no other code change needed. ADR 0035 §5; see
+  [TASKS.md](./TASKS.md) task 22 (now implemented, not blocked).
 - **HS's `sphinx.rs` dependency is now formally documented, not just found.**
   `src/hs_relay.rs:309,320` unconditionally call `sphinx::derive_relay_reply_key`/
   `compute_reply_mac`, independent of `require_v3` entirely. ADR 0036 (`Proposed`)
