@@ -134,7 +134,7 @@ observability helpers live in `src/obs.rs`. **This gate is currently passing.**
 | T2 | Malicious relay forging its own identity | Consensus-sourced keys, dual-signature k-of-n | **Mitigated** — `src/dirauth/verify.rs` |
 | T3 | Rogue relay joining the network | Fail-closed admission allowlist | **Mitigated** — ADR 0034, `src/dirauth/relay_admission.rs` |
 | T4 | Silent downgrade V3 → classical | Fail-closed forward path; `require_v3` hard-fails rather than falling back | **Mitigated when `require_v3=true`** — `src/daemon.rs:3151-3155`, `src/config.rs:87-89` |
-| T5 | Path correlation via co-located relays | `DiversityValidator` `/16` isolation, family/AS/provider separation (ADR 0013) | **Mitigated — but overridable.** `ZERO_V3_TEST_ALLOW_SAME_SUBNET=1` bypasses the `/16` rule; loudly logged, "NOT for production" |
+| T5 | Path correlation via co-located relays | `DiversityValidator` `/16`/`/32` isolation (Rule 3), + AS/provider separation (Rules 4/5, ADR 0013) | **Rule 3 mitigated, compile-time gated (ADR 0035).** The `/16`/`/32` bypass now requires the `testnet-unsafe-diversity` Cargo feature (not in `default`) plus the env var — a normal build cannot bypass it under any runtime configuration. **Rules 4/5 (AS, hosting-provider) are NOT mitigating anything today** — see risk below. |
 | T6 | Traffic-analysis via volume/timing on V3 circuits | Cover traffic | **NOT mitigated for V3.** `src/daemon.rs:3290-3303` skips cover for `is_v3_ready()` circuits; `ChaffGenerator` unwired |
 | T7 | Deanonymisation via logs | Forbidden-field CI scan | **Mitigated** — `scripts/check_privacy_log_fields.sh` |
 | T8 | Panic-induced DoS in a relay forward loop | `CLAUDE.md` hot-path ban on `.unwrap()`/`.expect()` | **Partially verified** — production regions are near-clean except `src/sphinx.rs` (11) |
@@ -163,6 +163,37 @@ observability helpers live in `src/obs.rs`. **This gate is currently passing.**
    continuously.
 8. **The repository's own stated proof-of-correctness may be unexecuted** — see
    [TASKS.md](./TASKS.md) task 20.
+9. **AS-number and hosting-provider path diversity (ADR 0013 Rules 4/5) are
+   structurally vacuous — no relay in this network is currently protected by them,
+   regardless of consensus content.** `src/dirauth/dev_pg5_process.rs:4438` and
+   `src/dirauth/vote.rs:215` hardcode `network_attribution: vec![]` in vote
+   construction; no code anywhere implements ADR 0010 §3's specified DirAuth-side
+   AS/geoip lookup. Per the "absent = unknown, never matches" rule (ADR 0010 §5),
+   a missing attribution can never trigger a Rule 4/5 rejection — so these two
+   rules pass vacuously against every vote this codebase's own tooling can produce.
+   **IPv4 `/16`/IPv6 `/32` isolation (Rule 3) is the sole diversity property
+   structurally enforcing anything against real consensus data today.** Recorded
+   as this codebase's primary diversity finding in ADR 0035
+   (`document/decisions/0035-diversity-policy-and-network-maturity.md`).
+   Highest-priority follow-up: implement the ADR 0010 §3 population mechanism —
+   see [TASKS.md](./TASKS.md).
+10. **A guard set built under the `testnet-unsafe-diversity` override can outlive
+    the override's own compile-time scope, via disk persistence.**
+    `path_selection::GuardManager::get_or_create_guard_set` (reached as a fallback
+    inside `directory::select_path` when no persisted guard set exists) evaluates
+    diversity through the override-sensitive `DiversityValidator::check_diversity`,
+    then unconditionally calls `guard::save_set()`. `guard::load_set()`
+    (`guard.rs:245-249`) performs pure deserialization with **zero diversity
+    re-validation**. A same-subnet-inclusive guard set persisted while the
+    override was active can therefore be silently reused by a later run of a
+    binary built *without* `testnet-unsafe-diversity` at all. Found and recorded,
+    not fixed, in ADR 0035's open items; proposed fix (not implemented):
+    `guard::load_set()` should re-validate diversity pairwise on every load and
+    discard/rebuild on any violation.
+11. **A relay cannot narrow itself out of MSG_SPHINX/MSG_SPHINX_REPLY handling
+    (confirms/extends risk 4)** — this remains true regardless of the diversity
+    work above; unrelated code paths, noted here only to avoid a reader concluding
+    ADR 0035 addressed it.
 
 ## 10. Reporting
 

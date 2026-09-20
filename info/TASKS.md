@@ -45,10 +45,13 @@ sequenced and gated — do not reorder.**
 | # | Task | Priority | Status | Evidence |
 |---|---|---|---|---|
 | 11 | Decide whether `require_v3=false` is still a supported deployment mode. **Everything below is blocked on this** | P1 | Open decision | `src/config.rs:91,122` — `require_v3` defaults to `false`; env override `ZERO_REQUIRE_V3` at `src/config.rs:186-189` |
-| 12 | Re-home `sphinx::compute_reply_mac` / `derive_relay_reply_key` — `hs_relay.rs` depends on them independently of Sphinx | P1 | Not started | `src/hs_relay.rs:309,320`; blocks any deletion of `src/sphinx.rs` |
+| 12 | Re-home `sphinx::compute_reply_mac` / `derive_relay_reply_key` — `hs_relay.rs` depends on them independently of Sphinx | P1 | **ADR written (0036, Proposed) — code not implemented, awaiting explicit approval** | `src/hs_relay.rs:309,320`; blocks any deletion of `src/sphinx.rs`; `document/decisions/0036-hs-reply-mac-independence.md` |
 | 13 | Retire the classical data-plane branches in `daemon.rs` and the `MSG_SPHINX`/`MSG_SPHINX_REPLY` dispatch in `node_loop.rs` | P2 | Blocked on #11 and #12 | `src/daemon.rs` Sphinx call sites; `src/node_loop.rs:3391,3528` |
 | 14 | Migrate hidden services off the third classical onion mechanism to V3 | P2 | Not started | `src/hs_circuit.rs`, `src/hs_relay.rs` use `crypto::onion_encrypt`/`client_session`; never consult `require_v3` |
-| 15 | Delete the `ZERO_V3_TEST_ALLOW_SAME_SUBNET` override once testnet relays are re-homed to distinct `/16`s | P2 | Blocked on infrastructure | `CLAUDE.md` § "TEMPORARY V3 TEST OVERRIDE"; `src/path_selection.rs`; tests in `tests/phase5_path_selection_tests.rs` |
+| 15 | Delete the `testnet-unsafe-diversity` feature (formerly the bare `ZERO_V3_TEST_ALLOW_SAME_SUBNET` env var, now compile-time gated per ADR 0035) once testnet relays are re-homed to distinct `/16`s | P2 | Blocked on infrastructure | `CLAUDE.md` § "TEMPORARY V3 TEST OVERRIDE"; `src/path_selection.rs`; `Cargo.toml`; tests in `tests/phase5_path_selection_tests.rs`; `document/decisions/0035-diversity-policy-and-network-maturity.md` |
+| 21 | Implement ADR 0010 §3's DirAuth-side AS/geoip lookup mechanism so `network_attribution` is populated with real data | **P0 — highest-priority follow-up to ADR 0035** | Not started | `src/dirauth/dev_pg5_process.rs:4438`, `src/dirauth/vote.rs:215` hardcode `network_attribution: vec![]`; this is what would make ADR 0013 Rules 4/5 (AS, hosting-provider isolation) real instead of structurally vacuous — see [SECURITY.md](./SECURITY.md) risk 9 |
+| 22 | Fix the guard-set-persistence override-leak: `guard::load_set()` performs zero diversity re-validation, so a set built under `testnet-unsafe-diversity` can be silently reused by a later non-feature build | P1 | Found and recorded, not fixed | `path_selection::GuardManager::get_or_create_guard_set` → `guard::save_set()`; `guard.rs:245-249`; open item in ADR 0035; proposed fix (re-validate on load) not implemented |
+| 23 | **Workstream A — diversity ADR + compile-time feature gate + deduplicated `same_subnet`.** Shipped in branch `security/diversity-and-hs-sphinx-dependency` | P1 | **Implemented, in this PR** | `document/decisions/0035-diversity-policy-and-network-maturity.md`; `src/net_prefix.rs` (new); `Cargo.toml` `testnet-unsafe-diversity` feature; `src/path_selection.rs`, `src/directory.rs` delegation; tests in `tests/phase5_path_selection_tests.rs` |
 
 ## Phase 4 — Documentation and tooling hygiene (P2)
 
@@ -67,9 +70,11 @@ sequenced and gated — do not reorder.**
 | # | Task | Blocked by | Nature of block |
 |---|---|---|---|
 | 2 | Land the dependency fix on `main` | Human decision | Commit `6b715ef` sits on `claude/zero-protocol-v3-audit-8kxac9`; merging to `main` is a maintainer action |
-| 12 | Re-home the two `sphinx` reply-MAC functions | Task 11 | Pointless unless `require_v3=false` is being retired |
+| 12 | Re-home the two `sphinx` reply-MAC functions | **ADR 0036 approval** (corrected — NOT blocked on task 11/`require_v3`; ADR 0036 §"Why this is the right prerequisite" is explicit this relocation is independent of the classical-data-plane retirement decision) | ADR written and Proposed; code deliberately withheld pending your explicit, separate go-ahead |
 | 13 | Retire classical data-plane branches | Tasks 11, 12 | Deleting `sphinx.rs` breaks `hs_relay.rs` until #12 lands |
 | 14 | Migrate HS to V3 | Architecture decision | No V3-native HS design exists in `spec/` or the ADRs — needs an ADR first (`CLAUDE.md` rule 2) |
-| 15 | Delete the same-subnet override | Infrastructure | Requires relays re-homed to genuinely distinct IPv4 `/16` networks; `CLAUDE.md` names Mix1/Mix2/Exit as all in `204.168.0.0/16` |
+| 15 | Delete the `testnet-unsafe-diversity` feature | Infrastructure | Requires relays re-homed to genuinely distinct IPv4 `/16` networks; `CLAUDE.md` names Mix1/Mix2/Exit as all in `204.168.0.0/16` |
+| 21 | Implement ADR 0010 §3 population mechanism | Product/ops decision | Requires choosing and standing up a real AS/geoip dataset per DirAuth operator (ADR 0010 §3) — an operational commitment, not just code |
+| 22 | Fix guard-set-persistence override leak | None — ready to implement | Proposed fix recorded in ADR 0035's open items; not implemented because it wasn't requested, not because anything blocks it |
 | 6 | Wire or retire ZDIL | Product decision | Eight ADRs (0019–0026) describe a subsystem the runtime does not use; only a human can say whether it is dormant-by-design or abandoned |
 | 20 | Confirm the acceptance test | Verification pass | Requires reading all 128 `tests/*.rs` files; not completed during derivation |

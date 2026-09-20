@@ -999,6 +999,8 @@ The last two rows are honest limits, not oversights. No software achieves them.
 
 The v2.2 document deferred this. That was correct when nothing existed; it is wrong now, because a working implementation exists (intro circuits, rendezvous, vanguards, descriptor v3). Freezing what you have is cheaper and safer than redesigning it.
 
+**Correction (ADR 0036, 2026-09-20):** this section's wire format, descriptor schema, and connection flow (§13.1–13.5) are frozen and unchanged by this correction. What is **not** independent of the classical/Sphinx data plane, contrary to any reading of "frozen" as "self-contained": `src/hs_relay.rs` unconditionally calls `sphinx::derive_relay_reply_key` (`hs_relay.rs:309`) and `sphinx::compute_reply_mac` (`hs_relay.rs:320`) — two helper functions that currently live in `src/sphinx.rs`. This has nothing to do with the Sphinx *packet format* (hidden services do not use `SphinxPacket`, and never consult `require_v3`); it is a reply-MAC construction that happens to be implemented in the same file as the classical data plane, for historical reasons, not structural ones. Practical consequence: `src/sphinx.rs` cannot be deleted while `hs_relay.rs` depends on these two functions, regardless of any decision about the classical (`require_v3=false`) data plane's fate. ADR 0036 (Proposed) records a relocation-only fix — moving these two functions out of `sphinx.rs`, not redesigning hidden services or making them "V3-native." Hidden services also depend throughout on `crypto.rs`'s classical session/onion family (`SessionKeys`, `onion_encrypt`/`onion_decrypt`, `client_session`, `hybrid_derive_keys`) — a separate, larger dependency ADR 0036 does not address.
+
 ### 13.1 Address format (frozen)
 
 ```

@@ -34,6 +34,7 @@ pub mod kdf;
 pub mod key_protect;
 pub mod metrics;
 pub mod mtu;
+pub mod net_prefix;
 pub mod network_status;
 pub mod network_validation;
 pub mod node_ads;

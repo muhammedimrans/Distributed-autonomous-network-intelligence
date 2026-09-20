@@ -1,10 +1,8 @@
 //! Comprehensive integration tests for Phase 5: Path Selection and Diversity Enforcement (ADR 0013 / Architecture §4).
 
 use zero_protocol::directory::{NetworkAttribution, RemoteNode};
-use zero_protocol::guard::{GuardSet, GuardSetMember, GuardSetRole};
 use zero_protocol::path_selection::{
-    DiversityValidator, GuardManager, PathProfile, PathSelectionError, PathSelector,
-    SublinearWeightCalculator,
+    DiversityValidator, GuardManager, PathProfile, PathSelector, SublinearWeightCalculator,
 };
 
 fn mock_node(
@@ -147,6 +145,7 @@ fn test_5point_diversity_same_subnet_override_absent_still_rejects() {
 }
 
 #[test]
+#[cfg(feature = "testnet-unsafe-diversity")]
 fn test_5point_diversity_same_subnet_override_enabled_allows_same_topology() {
     let _guard = ENV_MUTEX.lock().unwrap();
     std::env::set_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV, "1");
@@ -166,7 +165,106 @@ fn test_5point_diversity_same_subnet_override_enabled_allows_same_topology() {
     );
 }
 
+/// ADR 0035 — without the `testnet-unsafe-diversity` feature compiled in,
+/// `same_subnet_test_override_enabled()` is a `const false`: the env var
+/// is never read, so setting it has no effect and Rule 3 still rejects.
+/// This is the load-bearing security property the feature gate exists to
+/// guarantee (a non-feature binary cannot be induced into bypassing Rule 3
+/// by any runtime configuration) — complement to the `feature`-gated test
+/// above, which proves the override DOES work when explicitly compiled in.
 #[test]
+#[cfg(not(feature = "testnet-unsafe-diversity"))]
+fn test_5point_diversity_same_subnet_override_has_no_effect_without_feature() {
+    let _guard = ENV_MUTEX.lock().unwrap();
+    std::env::set_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV, "1");
+
+    let node1 = mock_node("204.168.177.167:9002", "mix", "b2:1111", vec![], 0, "", "");
+    let node2 = mock_node("204.168.174.147:9003", "mix", "b2:2222", vec![], 0, "", "");
+
+    let res = DiversityValidator::check_diversity(&node2, &[&node1]);
+
+    std::env::remove_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV);
+
+    assert!(
+        res.is_err(),
+        "env var must have NO effect in a binary built without \
+         testnet-unsafe-diversity — a same-/16 candidate must still be \
+         rejected even with ZERO_V3_TEST_ALLOW_SAME_SUBNET=1 set: {res:?}"
+    );
+    assert!(res.unwrap_err().contains("subnet collision"));
+}
+
+/// ADR 0035 — the persisted-guard-set construction path
+/// (`guard::construct_set`, reached via `directory::diversity_narrow` /
+/// `directory::same_subnet`) is deliberately NOT wired to the
+/// `testnet-unsafe-diversity` override at all — confirmed by reading the
+/// call graph, not merely by the feature being off. Setting the env var
+/// (harmless no-op if the feature isn't compiled in; read-but-ignored-by-
+/// this-path if it is) must never let `construct_set` complete a
+/// same-subnet-inclusive guard set: given a candidate pool where two of
+/// the only four available candidates collide on /16, fewer than
+/// `GUARD_SET_SIZE` mutually-diverse candidates are available, so
+/// construction must fail closed (`None`), exactly as it would with the
+/// feature absent entirely.
+#[test]
+fn test_guard_set_construction_ignores_override_even_when_set() {
+    let _guard = ENV_MUTEX.lock().unwrap();
+    std::env::set_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV, "1");
+
+    let colliding_a = mock_node(
+        "198.51.100.10:9001",
+        "guard",
+        "b2:a1",
+        vec![],
+        1001,
+        "P1",
+        "US",
+    );
+    let colliding_b = mock_node(
+        "198.51.100.20:9001",
+        "guard",
+        "b2:a2",
+        vec![],
+        2002,
+        "P2",
+        "CA",
+    );
+    let diverse_c = mock_node(
+        "198.52.30.1:9001",
+        "guard",
+        "b2:a3",
+        vec![],
+        3003,
+        "P3",
+        "NL",
+    );
+    let diverse_d = mock_node(
+        "198.53.40.1:9001",
+        "guard",
+        "b2:a4",
+        vec![],
+        4004,
+        "P4",
+        "DE",
+    );
+
+    let candidates = vec![colliding_a, colliding_b, diverse_c, diverse_d];
+    let excluded = std::collections::HashSet::new();
+
+    let result = zero_protocol::guard::construct_set(&candidates, &excluded);
+
+    std::env::remove_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV);
+
+    assert!(
+        result.is_none(),
+        "guard-set construction must fail closed on a /16 collision \
+         regardless of the test override — chain #3 (guard.rs::construct_set) \
+         is not wired to it by design (ADR 0035): {result:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "testnet-unsafe-diversity")]
 fn test_5point_diversity_same_subnet_override_does_not_weaken_other_rules() {
     let _guard = ENV_MUTEX.lock().unwrap();
     std::env::set_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV, "1");

@@ -76,6 +76,40 @@ blocked on a human decision**, not on engineering.
 `042c59a` removed the `sphinx::self_test()` call site from the `zero sphinx` arm. The
 function itself remains in `src/sphinx.rs:514` with its own unit test — intentionally.
 
+### 3.4 Diversity policy landed; HS dependency documented but not re-homed
+
+**Current state, as of this update:**
+
+- **Diversity refactor landed** (ADR 0035, `Status: Proposed`): the `/16`/`/32` subnet
+  bypass (`ZERO_V3_TEST_ALLOW_SAME_SUBNET`) now requires the `testnet-unsafe-diversity`
+  Cargo feature (not in `default`) in addition to the env var — a normal build cannot
+  bypass Rule 3 under any runtime configuration. `same_subnet` deduplicated into
+  `src/net_prefix.rs` (mask arithmetic, named constants), both `path_selection.rs` and
+  `directory.rs` delegate to it. Primary finding, not a footnote: ADR 0013 Rules 4/5
+  (AS, hosting-provider isolation) are **structurally vacuous** — no code anywhere
+  populates `network_attribution` with real data
+  (`src/dirauth/dev_pg5_process.rs:4438`, `vote.rs:215` hardcode it empty). Rule 3
+  (subnet) is the only diversity property currently enforcing anything.
+- **A new, separate gap found and recorded (not fixed):** a guard set built while the
+  override was active can persist to `~/.zero_protocol/guard_set.json` and be silently
+  reused by a later, non-`testnet-unsafe-diversity` build — `guard::load_set()`
+  performs zero diversity re-validation. Open item in ADR 0035; see
+  [TASKS.md](./TASKS.md) task 22.
+- **HS's `sphinx.rs` dependency is now formally documented, not just found.**
+  `src/hs_relay.rs:309,320` unconditionally call `sphinx::derive_relay_reply_key`/
+  `compute_reply_mac`, independent of `require_v3` entirely. ADR 0036 (`Proposed`)
+  proposes relocating exactly these two functions to a new module — a move, not a
+  redesign. **No code implementing ADR 0036 exists.** This is deliberate: the ADR
+  requires its own, separate approval before any `hs_relay.rs` change is made.
+  `document/architecture/ZERO_PROTOCOL_V3_ARCHITECTURE.md` §13 (hidden services) was
+  corrected to state this dependency plainly — it previously implied HS was already
+  independent of the classical data plane.
+- **Unchanged by this work:** `require_v3` still defaults to `false`
+  (`src/config.rs:122`); `src/sphinx.rs` is still fully load-bearing (`zero client`/
+  `demo`/`sphinx` CLI, `daemon.rs`'s classical send/ping/cover, `node_loop.rs`'s
+  MSG_SPHINX dispatch, and now formally documented as `hs_relay.rs`'s dependency too);
+  nothing under `src/` was deleted.
+
 ## 4. Gotchas
 
 **Build and test**

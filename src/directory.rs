@@ -1132,18 +1132,15 @@ fn violates_diversity<C: DiversityIdentity, X: DiversityIdentity>(
 /// Same IPv4 /16 or IPv6 /32. Addresses that fail to parse (or mix families)
 /// are treated as not-determined-to-share — this check only ever narrows a
 /// candidate pool, so an inconclusive parse must not spuriously reject one.
+///
+/// Delegates to `net_prefix` (ADR 0035) — single implementation shared with
+/// `path_selection::DiversityValidator::same_subnet`. Deliberately NOT
+/// feature-gated: this is the persisted-guard-set construction/refill path
+/// (`guard::construct_set`/`refill_warm_slot`), which ADR 0035 records as
+/// intentionally override-immune — the `testnet-unsafe-diversity` escape
+/// hatch applies only to per-circuit path selection, never to this path.
 fn same_subnet(a: &str, b: &str) -> bool {
-    let ip_a = a.parse::<SocketAddr>().ok().map(|s| s.ip());
-    let ip_b = b.parse::<SocketAddr>().ok().map(|s| s.ip());
-    match (ip_a, ip_b) {
-        (Some(std::net::IpAddr::V4(a4)), Some(std::net::IpAddr::V4(b4))) => {
-            a4.octets()[0..2] == b4.octets()[0..2]
-        }
-        (Some(std::net::IpAddr::V6(a6)), Some(std::net::IpAddr::V6(b6))) => {
-            a6.segments()[0..2] == b6.segments()[0..2]
-        }
-        _ => false,
-    }
+    crate::net_prefix::same_subnet(a, b)
 }
 
 /// Narrow `pool` to candidates that don't violate diversity against

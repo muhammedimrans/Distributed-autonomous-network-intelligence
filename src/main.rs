@@ -99,6 +99,7 @@ mod identity;
 mod intro_circuit;
 mod intro_point;
 mod metrics;
+mod net_prefix;
 mod network_status;
 mod network_validation;
 mod node_ads;
