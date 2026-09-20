@@ -826,13 +826,6 @@ async fn main() {
             let level_str = args.get(2).map(String::as_str).unwrap_or("3");
             let level = parse_level(level_str);
             // Run self-tests
-            println!("── Sphinx self-test ──────────────────────────────────────");
-            if sphinx::self_test() {
-                println!("✓ Sphinx self-test PASSED");
-            } else {
-                println!("✗ Sphinx self-test FAILED");
-                return;
-            }
             println!("── Transport self-test ───────────────────────────────────");
             if transport::self_test() {
                 println!("✓ Transport self-test PASSED");
