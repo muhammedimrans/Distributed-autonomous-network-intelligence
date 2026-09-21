@@ -377,9 +377,15 @@ segmentation sub-section touching the CELL LAYER boundary (chunk size
 dimensioned against the 1280B cell payload). **Duplication flag:**
 `compute_internet_checksum`/`compute_internet_checksum_accumulate`
 (361-392) implement the same one's-complement algorithm as `ip_pkt.rs`'s
-canonical `internet_checksum` — see the consolidated checksum finding
-(Finding D3) below. Also defines `INNER_MTU_BYTES = 1220`, used only by its
-own test — see Finding D2.
+canonical `internet_checksum` — see Finding D3 below. **Resolved, status:
+permanently not consolidated** — `mtu.rs` is compiled into the
+`zero_protocol` library crate (`pub mod mtu;` in `lib.rs`) while `ip_pkt.rs`
+is binary-only, so `mtu.rs` cannot reference it without breaking the
+library build; see Finding D3 for the full reasoning. Also defines
+`INNER_MTU_BYTES = 1220` — **resolved, per Finding D2:** now an alias
+(`= crate::onion_bwd::MAX_BWD_IP_LEN`) rather than an independent literal,
+keeping the name (needed by `tests/phase1h_zdil_canary_tests.rs`'s frozen-
+constant assertion) while collapsing the two sources of truth into one.
 
 ### src/morphing.rs (713 lines)
 TLS 1.3 cosmetic mimicry framing for hop-1 traffic. TRANSPORT ADAPTATION,
@@ -473,11 +479,14 @@ bespoke line-based protocol and synthesizing IP/TCP packets by hand,
 including manual checksum computation. CLIENT DAEMON. **Note:** talks to
 `exit_proxy` over a separate bespoke protocol rather than the CIRCUIT/CELL
 LAYER onion-routed path used elsewhere — may be an intentional local/legacy
-fast path; not concluded either way. **Duplication flag (strong, see
-Finding D3):** its checksum and TCP/IP segment-building code (385-627)
-reimplements the same algorithm `ip_pkt.rs` already provides as a shared
-helper specifically to avoid this pattern (per `ip_pkt.rs`'s own doc comment
-citing `docs/migration/CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md`).
+fast path; not concluded either way. **Duplication flag (see Finding D3)
+— partially resolved:** its checksum *primitive* (the standalone
+`internet_checksum` function, 487-513/616-626) reimplemented the same
+algorithm `ip_pkt.rs` already provides — **now consolidated**, this file's
+copy deleted and repointed to `crate::ip_pkt::internet_checksum`. The
+surrounding TCP/IP segment-*building* code (`fix_checksums`/`tcp_checksum`/
+`fill_ip`/etc., the rest of 385-627) was outside that fix's scope and
+remains a separate, lower-priority duplication note, unchanged.
 
 ### src/replay.rs (616 lines)
 Three replay-window/dedup structures: legacy `ReplayWindow` (disk-persisted),
@@ -747,31 +756,67 @@ Not a live bug (both equal 1220), but exactly the hazard CLAUDE.md's
 wire-constants rule exists to prevent — a future revision to one constant
 with no compiler-enforced link to the other.
 
-### Finding D3 — Internet/TCP checksum algorithm implemented independently 3 times
+### Finding D3 — Internet/TCP checksum algorithm implemented independently 5 times — STATUS: 4 of 5 consolidated, 1 permanently excluded
+
+**Updated after implementation.** This finding's original title undercounted
+the pattern as "3 times, with a fourth/fifth not yet fully cross-verified."
+A follow-up implementation task re-confirmed the actual count as **5**
+independent implementations, diffed all five bodies directly (not just by
+name), and consolidated 4 of them. The fifth (`mtu.rs`) is **not** a
+leftover cleanup item — it is permanently excluded by a hard crate-boundary
+constraint, recorded here explicitly so a future pass does not re-flag it
+as unfinished work.
+
+The five sites, all confirmed byte-for-byte identical RFC 1071 logic (odd
+trailing-byte handling, carry-fold loop, one's-complement finish — the only
+differences were cosmetic: `x as u32` vs. `u32::from(x)`, `0xffff` vs.
+`0xFFFF`, `!= 0` vs. `> 0`, all equivalent for `u32`):
 
 - `src/ip_pkt.rs:253-267` — canonical `internet_checksum`, whose own doc
   comment (283-288) states it exists specifically because `forwarder.rs` and
   `socks5.rs` were previously "each hand-rolling its own checksum/header
   logic," per `docs/migration/CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md`
   — i.e. this exact duplication pattern was already identified and
-  remediated once, for two other files.
-- `src/tun_stack.rs:487-513` (+ IPv6 variant at 616-626) — confirmed via
-  direct byte-for-byte comparison of both function bodies to be the
-  identical algorithm, independently implemented, not calling `ip_pkt.rs`.
-- `src/mtu.rs:361-392` — same algorithm again, a third time, scoped to ICMP
-  generation.
+  remediated once, for two other files. **Status: unchanged (canonical),
+  now `pub(crate)` so the other bin-only modules below can call it.**
+- `src/forwarder.rs:504-518` (`internet_checksum`) — **CONSOLIDATED.** Own
+  copy deleted; now `use crate::ip_pkt::internet_checksum;`.
+- `src/socks5.rs:1205-1219` (`icmp_checksum`) — **CONSOLIDATED.** Own copy
+  deleted; now `use crate::ip_pkt::internet_checksum as icmp_checksum;`
+  (Unix-only, matching its sole call site's existing `#[cfg(not(target_os =
+  "windows"))]` gate).
+- `src/tun_stack.rs:487-513` (+ IPv6 variant at 616-626) — **CONSOLIDATED.**
+  Own copy deleted; now `use crate::ip_pkt::internet_checksum;`.
+- `src/mtu.rs:369-383` (`compute_internet_checksum`) — **NOT consolidated,
+  permanently.** `mtu` is declared `pub mod mtu;` in `lib.rs` (compiled into
+  the `zero_protocol` *library* crate), while `ip_pkt` is declared only
+  `mod ip_pkt;` in `main.rs` (present only in the *binary* crate — absent
+  from `lib.rs` entirely). `mtu.rs` referencing `crate::ip_pkt::*` would fail
+  to compile whenever the library target is built (`cargo build --lib`,
+  `cargo test --lib`, and any external consumer of the `zero_protocol`
+  crate). This is a hard compilation constraint, not a judgment call to
+  revisit later — confirmed by directly inspecting both `mod`
+  declarations, not inferred. Separately, `mtu.rs`'s companion
+  `compute_internet_checksum_accumulate` (369-399, used to fold a pseudo-header's
+  running sum together with payload bytes for IPv6 checksums) takes an
+  extra pre-existing-sum parameter that `ip_pkt::internet_checksum`'s
+  simpler `fn(data: &[u8]) -> u16` signature has no equivalent for, so it
+  was never a 1:1 duplicate of the canonical function regardless of the
+  crate-boundary issue. **If this dual-crate-compilation constraint on
+  `mtu.rs` is ever lifted (e.g. `ip_pkt.rs` is promoted to `pub mod` in
+  `lib.rs`, or `mtu.rs`'s checksum helpers are split out of the
+  dual-compiled module), this becomes revisitable — until then, treat it as
+  closed, not as remaining cleanup.**
 
-Also related but not yet fully cross-verified: `socks5.rs:1205-1219`
-(`icmp_checksum`) and `forwarder.rs:504-518` (`internet_checksum`) appear to
-implement the same RFC-1071 algorithm a fourth/fifth time.
-
-This is the strongest cross-file duplication finding in the audit — the
+This was the strongest cross-file duplication finding in the audit — the
 prior remediation report `ip_pkt.rs` itself cites shows this class of
 duplication was already fixed once (for `forwarder.rs`/`socks5.rs`'s TCP
-segment *construction*), but the underlying checksum primitive was not
-consolidated to the same degree, and `tun_stack.rs`'s ~240 lines of
-equivalent TCP/IP segment-building code were not migrated to `ip_pkt.rs` at
-all.
+segment *construction*), but the underlying checksum primitive had not been
+consolidated to the same degree. `tun_stack.rs`'s equivalent TCP/IP
+segment-building code (the surrounding `fix_checksums`/`tcp_checksum`/etc.
+that *call* the checksum primitive) was not part of this consolidation and
+remains a separate, lower-priority duplication note (see its own file entry
+above) — only the checksum primitive itself was in scope for this fix.
 
 ### Finding D4 — `build_onion` duplicated between vpn.rs and client.rs
 
