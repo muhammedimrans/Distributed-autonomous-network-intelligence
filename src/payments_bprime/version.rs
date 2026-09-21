@@ -12,8 +12,6 @@
 //! answers: which version(s) are currently *eligible* — for new
 //! acceptance, or for redemption-only during a bounded grace window.
 
-use std::collections::BTreeSet;
-
 /// A protocol format version. Not a monetary parameter — Finance/F-4 has
 /// no stake in this number; it is a Protocol/Security concern.
 #[derive(
@@ -181,16 +179,4 @@ pub struct VersionPolicySnapshot {
     /// one round trip.
     pub grace: Option<(ProtocolVersion, u64)>,
     pub highest_ever: u16,
-}
-
-/// Convenience set for validators that need to answer "is this version
-/// known at all" without caring about new-vs-redemption eligibility
-/// (e.g. rejecting a completely unrecognized future version outright).
-pub fn known_versions(policy: &VersionPolicy) -> BTreeSet<ProtocolVersion> {
-    let mut s = BTreeSet::new();
-    s.insert(policy.active_version());
-    if let Some(g) = policy.grace_version() {
-        s.insert(g);
-    }
-    s
 }

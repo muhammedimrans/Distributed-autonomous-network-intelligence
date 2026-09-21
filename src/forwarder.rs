@@ -41,6 +41,7 @@
 //!   - Entries expire automatically to prevent table exhaustion
 
 use crate::accounting::AccountingMetrics;
+use crate::ip_pkt::internet_checksum;
 use dirs_next::home_dir as dirs_home_dir;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
@@ -500,22 +501,10 @@ fn fix_transport_checksum_v6(pkt: &mut [u8], off: usize) {
     }
 }
 
-/// RFC 1071 checksum over a byte slice.
-pub fn internet_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
+// RFC 1071 checksum — see `crate::ip_pkt::internet_checksum` (imported
+// above). Code Health Audit finding D3: this file previously carried its
+// own copy, confirmed byte-for-byte equivalent to the canonical one, now
+// consolidated.
 
 fn udp_checksum_v4(pkt: &[u8], ihl: usize) -> u16 {
     let src_ip = &pkt[12..16];
@@ -764,7 +753,7 @@ impl ExitForwarder {
                                         // same as how ICMP replies are sent at the exit.
                                         if let Some(ref s) = node_sock {
                                             let padded = crate::packet::pad_to_cell(&ip_pkt);
-                                            let mac = crate::sphinx::compute_reply_mac(
+                                            let mac = crate::hs_crypto::compute_reply_mac(
                                                 &e.reply_key,
                                                 &padded,
                                             );
@@ -887,7 +876,7 @@ impl ExitForwarder {
                                             orig_port,
                                         ) {
                                             let padded = crate::packet::pad_to_cell(&ip_pkt);
-                                            let mac = crate::sphinx::compute_reply_mac(
+                                            let mac = crate::hs_crypto::compute_reply_mac(
                                                 &tcp_reply_key,
                                                 &padded,
                                             );

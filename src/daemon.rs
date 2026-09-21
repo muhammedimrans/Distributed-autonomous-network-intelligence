@@ -334,7 +334,7 @@ fn store_relay_reply_key(
         Some(s) => s,
         None => return,
     };
-    let relay_k = crate::sphinx::derive_relay_reply_key(&exit_sess.circuit_key);
+    let relay_k = crate::hs_crypto::derive_relay_reply_key(&exit_sess.circuit_key);
     let relay_k = zeroize::Zeroizing::new(relay_k);
     let mut win = reply_keys.lock().unwrap();
     if win.contains(&relay_k) {

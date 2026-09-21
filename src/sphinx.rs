@@ -105,49 +105,17 @@ fn derive_hop_keys(shared_secret: &[u8; 32]) -> HopKeys {
     }
 }
 
-/// Compute a 32-byte BLAKE2b MAC over `body` keyed by `k_reply`.
-/// Domain-separated to prevent cross-protocol confusion.
-pub fn compute_reply_mac(k_reply: &[u8; 32], body: &[u8]) -> [u8; 32] {
-    use blake2::{
-        digest::{Update, VariableOutput},
-        Blake2bVar,
-    };
-    let mut inp = Vec::with_capacity(32 + 19 + body.len());
-    inp.extend_from_slice(k_reply);
-    inp.extend_from_slice(b"sphinx-v1-reply-mac");
-    inp.extend_from_slice(body);
-    let mut h = Blake2bVar::new(32).expect("32 is a valid BLAKE2b output size");
-    h.update(&inp);
-    let mut out = [0u8; 32];
-    h.finalize_variable(&mut out).expect("output size matches");
-    out
-}
-
 /// Constant-time MAC verification for MSG_SPHINX_REPLY.
+///
+/// `compute_reply_mac` moved to `crate::hs_crypto` (ADR 0036) — this
+/// function stays here since it's Sphinx-reply-specific, not itself part
+/// of HS's dependency; it calls the relocated function by its new path.
 pub fn verify_reply_mac(k_reply: &[u8; 32], body: &[u8], mac: &[u8]) -> bool {
     if mac.len() != 32 {
         return false;
     }
-    let expected = compute_reply_mac(k_reply, body);
+    let expected = crate::hs_crypto::compute_reply_mac(k_reply, body);
     bool::from(expected.ct_eq(mac))
-}
-
-/// Derive a reply-authentication key for the classical relay path (MSG_RELAY).
-/// Uses the circuit's shared secret and a domain separator distinct from the
-/// Sphinx per-hop k_reply to prevent cross-context confusion.
-pub fn derive_relay_reply_key(circuit_key: &[u8; 32]) -> [u8; 32] {
-    use blake2::{
-        digest::{Update, VariableOutput},
-        Blake2bVar,
-    };
-    let mut inp = Vec::with_capacity(32 + 22);
-    inp.extend_from_slice(circuit_key);
-    inp.extend_from_slice(b"zero-v1-relay-reply-v1");
-    let mut h = Blake2bVar::new(32).expect("32 is a valid BLAKE2b output size");
-    h.update(&inp);
-    let mut k = [0u8; 32];
-    h.finalize_variable(&mut k).expect("output size matches");
-    k
 }
 
 // ── Keystream ─────────────────────────────────────────────────────────────────

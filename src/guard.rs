@@ -242,10 +242,52 @@ fn guard_set_path() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(home).join(GUARD_SET_PATH_SUFFIX))
 }
 
+/// Re-validates a loaded `GuardSet` against ADR 0013 §4.1's diversity rules,
+/// via the exact same pairwise engine (`path_selection::DiversityValidator::
+/// check_diversity`) `construct_set`/`get_or_create_guard_set` already run
+/// before a member is ever added — ADR 0035's fix for the persistence gap
+/// its own "open items" section originally just recorded: `get_or_create_
+/// guard_set`'s inline-fallback path persists via `save_set()` with no
+/// re-validation on load, so a set built while `ZERO_V3_TEST_ALLOW_SAME_
+/// SUBNET=1` was in effect (`testnet-unsafe-diversity` feature builds only)
+/// could previously survive on disk and be silently reused later —
+/// including by a binary built WITHOUT that feature, where the override
+/// doesn't exist to even warn about it. Each member is checked against
+/// every member before it, the same incremental "candidate vs.
+/// already-chosen" shape `check_diversity` is called with everywhere else.
+fn guard_set_passes_diversity(set: &GuardSet) -> bool {
+    for i in 0..set.members.len() {
+        let candidate = &set.members[i];
+        let chosen: Vec<&GuardSetMember> = set.members[..i].iter().collect();
+        if crate::path_selection::DiversityValidator::check_diversity(candidate, &chosen).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn load_set() -> Option<GuardSet> {
     let path = guard_set_path()?;
     let data = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&data).ok()
+    let set: GuardSet = serde_json::from_str(&data).ok()?;
+    if !guard_set_passes_diversity(&set) {
+        // No addresses/fingerprints here — CLAUDE.md's logging rules apply
+        // to this file's output like any other. The fact of discarding is
+        // itself the security-relevant signal (never downgrade silently);
+        // every caller already treats `None` as "no set yet, build one"
+        // (`directory::select_path`'s `load_set().or_else(get_or_create_
+        // guard_set)`, `load_or_construct_set`'s reconstruction fallback),
+        // so returning `None` here both discards the stale set AND triggers
+        // a fresh, diversity-valid rebuild through existing call paths —
+        // no separate rebuild call is needed from inside this function.
+        eprintln!(
+            "[security] ERROR: persisted guard set failed diversity \
+             re-validation on load (ADR 0035) — discarding; caller will \
+             construct and persist a fresh diverse set"
+        );
+        return None;
+    }
+    Some(set)
 }
 
 pub fn save_set(set: &GuardSet) {
@@ -2432,6 +2474,94 @@ mod tests {
         assert!(
             load_set().is_some(),
             "must persist the freshly-built set so the NEXT call can pin to it"
+        );
+
+        match prior_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    /// ADR 0035's persistence-gap fix. A `GuardSet` that could only have
+    /// reached disk via the (feature-gated, testing-only) Rule-3 override
+    /// or by hand-editing the file — two members sharing one IPv4 /16 —
+    /// must be discarded on load, not returned stale. Builds and persists
+    /// such a set directly via `save_set()`, bypassing
+    /// `construct_set()`/`get_or_create_guard_set()` entirely (neither
+    /// would ever produce this: both diversity-check every member before
+    /// it's added), then confirms `load_set()` rejects it AND that the
+    /// real call chain (`load_or_construct_set`, this module's own
+    /// load-or-rebuild entry point, same shape as `directory::select_path`'s
+    /// `load_set().or_else(get_or_create_guard_set)`) rebuilds a fresh,
+    /// diverse set rather than resurrecting the discarded one.
+    #[tokio::test]
+    async fn load_set_discards_and_rebuilds_a_persisted_same_subnet_set() {
+        let _guard = HOME_MUTEX.lock().await;
+        let tmpdir = tempfile::tempdir().unwrap();
+        let prior_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmpdir.path());
+
+        let now = chrono::Utc::now().timestamp();
+        // 204.168.177.x / 204.168.174.x — same /16 as the real Hetzner V3
+        // testnet's Mix1/Mix2 (CLAUDE.md's TEMPORARY V3 TEST OVERRIDE
+        // section), the actual scenario this override and this gap exist
+        // for.
+        let same_subnet_member = |host: u8, fp: &str| GuardSetMember {
+            address: format!("204.168.{host}.1:9001"),
+            public_key: format!("pk-{fp}"),
+            node_type: "guard".to_string(),
+            fingerprint: fp.to_string(),
+            family: Vec::new(),
+            network_attribution: None,
+            ml_kem_768: String::new(),
+            ml_dsa65_pk: String::new(),
+            ed25519_pk: String::new(),
+            chosen_at: now,
+            last_seen: now,
+            role: GuardSetRole::Primary,
+            settle_until: None,
+        };
+        let same_subnet_set = GuardSet {
+            members: vec![
+                same_subnet_member(177, "SAME1"),
+                same_subnet_member(174, "SAME2"),
+            ],
+        };
+        // Direct save_set() call — NOT construct_set()/get_or_create_guard_set(),
+        // which would refuse to ever build this set in the first place.
+        save_set(&same_subnet_set);
+
+        assert!(
+            load_set().is_none(),
+            "load_set() must discard a persisted set that fails pairwise \
+             diversity re-validation, not return it stale"
+        );
+
+        let a1 = spawn_fake_relay("127.0.0.1:0").await;
+        let a2 = spawn_fake_relay("127.1.0.1:0").await;
+        let a3 = spawn_fake_relay("127.2.0.1:0").await;
+        let a4 = spawn_fake_relay("127.3.0.1:0").await;
+        let candidates = vec![
+            step_b_candidate(&a1, "REBUILD1"),
+            step_b_candidate(&a2, "REBUILD2"),
+            step_b_candidate(&a3, "REBUILD3"),
+            step_b_candidate(&a4, "REBUILD4"),
+        ];
+        let excluded = std::collections::HashSet::new();
+
+        let rebuilt = load_or_construct_set(&candidates, &excluded).await;
+        assert!(
+            rebuilt.is_some(),
+            "must rebuild a fresh diverse set, not stay stuck on the discarded one"
+        );
+
+        let persisted = load_set().expect("rebuild must persist a fresh, diversity-valid set");
+        assert!(
+            !persisted
+                .members
+                .iter()
+                .any(|m| m.fingerprint == "SAME1" || m.fingerprint == "SAME2"),
+            "the rebuilt set must not be the discarded same-subnet set"
         );
 
         match prior_home {

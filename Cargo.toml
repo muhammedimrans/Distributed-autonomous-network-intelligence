@@ -42,6 +42,15 @@ payments_bprime = []
 # dev-fixtures also compiles this same module tree plus every
 # fixture/test-only shortcut on top of it.
 authority-live = []
+# Compiles in the ZERO_V3_TEST_ALLOW_SAME_SUBNET env-var bypass of the IPv4
+# /16 / IPv6 /32 path-selection diversity check (Rule 3, ADR 0013 §2). See
+# ADR 0035 (document/decisions/0035-diversity-policy-and-network-maturity.md).
+# Exists only to unblock V3 4-hop testing on the current Hetzner testnet,
+# whose Mix1/Mix2/Exit share one /16. A binary built WITHOUT this feature
+# cannot bypass Rule 3 under any environment configuration — the bypass
+# code path does not exist in that binary. Must NEVER be a default
+# feature, and must never be enabled in a production build.
+testnet-unsafe-diversity = []
 
 [dependencies]
 argon2 = "0.5"

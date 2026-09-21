@@ -8,7 +8,7 @@
 //!   5. Wait for reply
 
 use crate::directory::{CircuitPath, DirectoryClient, HopInfo};
-use crate::packet::{Cell, RelayPayload};
+use crate::packet::Cell;
 use crate::privacy::{ClientPolicy, PrivacyLevel};
 use crate::{crypto, packet};
 
@@ -213,7 +213,7 @@ pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
     // Pad to fixed cell size — prevents size correlation across hops
     let message_padded = crate::packet::pad_to_cell(&message);
     let hop_addrs: Vec<String> = path.hops.iter().map(|h| h.address.to_string()).collect();
-    let onion = build_onion(&hop_addrs, &sessions, &message_padded);
+    let onion = crate::onion_build::build_onion(&hop_addrs, &sessions, &message_padded);
 
     // ── 4. CLIENT-SIDE JITTER (L3) ───────────────────────────────────────
 
@@ -429,28 +429,6 @@ fn decrypt_reply(raw: &[u8], sessions: &[crypto::SessionKeys], _circuit_id: u32)
     );
 }
 
-// ---------------------------------------------------------------------------
-// Build onion — exit layer innermost, entry layer outermost
-// ---------------------------------------------------------------------------
-
-fn build_onion(hops: &[String], sessions: &[crypto::SessionKeys], message: &[u8]) -> Vec<u8> {
-    let n = hops.len();
-    assert_eq!(n, sessions.len());
-
-    let exit_payload = RelayPayload::Data(message.to_vec()).serialize();
-    let mut blob = crypto::onion_encrypt(&sessions[n - 1].circuit_key, &exit_payload, None);
-
-    for i in (0..n - 1).rev() {
-        let relay = RelayPayload::Hop {
-            next_hop: hops[i + 1].clone(),
-            inner_onion: blob,
-        }
-        .serialize();
-        blob = crypto::onion_encrypt(&sessions[i].circuit_key, &relay, None);
-    }
-
-    blob
-}
 /// Build and send a Sphinx-routed demo packet for L3.
 pub async fn run_sphinx_demo(level: crate::privacy::PrivacyLevel) {
     use crate::directory::DirectoryClient;

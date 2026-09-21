@@ -342,3 +342,50 @@ Option (b) is the larger refactor but would align the two targets permanently.
 `deny.toml` sets `unmaintained = "none"` and `unsound = "none"`, delegating entirely to
 `cargo-audit` — which is currently failing on `main`. The `rustls-pemfile` advisory
 (RUSTSEC-2025-0134) is precisely an unmaintained-crate finding.
+
+---
+
+## Part C — Real ADRs (not this pack's own analysis)
+
+Unlike Parts A/B above (this pack's own backfilled/synthesized entries), the two below
+are real, repo-native ADRs in `document/decisions/`, added in the same change as this
+update. Indexed here for discoverability; read the actual files for full content.
+
+### [0035 — Diversity Policy and Network Maturity](../document/decisions/0035-diversity-policy-and-network-maturity.md)
+
+**Status:** Proposed
+
+Retains ADR 0013's Rule 3 (IPv4 `/16`/IPv6 `/32` subnet isolation) unconditionally, in
+every profile. Primary finding: Rules 4/5 (AS, hosting-provider isolation) are
+**structurally vacuous today** — `src/dirauth/dev_pg5_process.rs:4438` and
+`src/dirauth/vote.rs:215` hardcode `network_attribution: vec![]` in vote construction,
+so ADR 0010 §3's DirAuth-side lookup mechanism was specified but never implemented.
+Converts the `ZERO_V3_TEST_ALLOW_SAME_SUBNET` runtime env-var bypass into a compile-time
+Cargo feature (`testnet-unsafe-diversity`, not in `default`) — a binary built without
+it cannot bypass Rule 3 under any environment configuration. Documents three distinct
+subnet-comparison call chains (not two, as an earlier pass assumed) and records why one
+of them (the persisted `GuardSet`'s own construction/refill path) is deliberately never
+wired to the override. Also fixes a found-in-drafting gap (§5): a guard set built while
+the override was active could persist to disk and be reused by a later, non-override
+build — `guard::load_set()` now re-validates diversity pairwise on every load and
+discards a set that fails, which every existing caller already rebuilds from — see
+[MEMORY.md](./MEMORY.md) and [TASKS.md](./TASKS.md).
+
+### [0036 — Hidden-Service Reply-MAC Independence from `sphinx.rs`](../document/decisions/0036-hs-reply-mac-independence.md)
+
+**Status:** **Implemented**
+
+`src/hs_relay.rs:309,320` unconditionally called `sphinx::derive_relay_reply_key`/
+`sphinx::compute_reply_mac`, independent of `require_v3`, blocking `sphinx.rs`'s
+eventual deletion regardless of any decision about the classical data plane's fate.
+Following explicit approval, both functions were relocated verbatim to a new
+`src/hs_crypto.rs` module — a move, not a redesign, and explicitly not a step
+toward making hidden services "V3-native." All six call sites (the five the ADR
+named, plus `sphinx.rs`'s own `verify_reply_mac`, found during pre-implementation
+re-verification) were repointed. Zero behavior change, proven by identical
+before/after pass/fail results on every test exercising these functions (8
+`tests/release10c_*.rs` files, `hs_relay.rs`'s 17 internal tests,
+`tests/w2_crypto_fix_tests.rs`) plus a new golden-value test in `src/hs_crypto.rs`
+covering what no prior test did: the real (non-mirrored) functions with a fixed
+input and fixed expected output. `sphinx.rs` itself is untouched otherwise and
+still fully load-bearing for the classical data plane.

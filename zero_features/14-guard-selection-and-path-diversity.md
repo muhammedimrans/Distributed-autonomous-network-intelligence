@@ -81,7 +81,7 @@ No numerical data present. The two-tier (Primary/Warm) structure is specifically
 
 ## Production Status
 
-**Production implemented.** Note: the guard-set module's own doc comment states only 2 of ADR 0013's 5 diversity rules (fingerprint/family and subnet) are enforced *within the persistent guard set itself*; AS/hosting-provider checks are noted as dependent on missing geoip/AS data for that specific context (tracked as F-034) — the full 5-point check *is* enforced at general path selection (`path_selection.rs`), just not fully duplicated inside guard-set construction itself.
+**Production implemented, with a correction (ADR 0035):** the guard-set module's own doc comment states only 2 of ADR 0013's 5 diversity rules (fingerprint/family and subnet) are enforced *within the persistent guard set itself*; AS/hosting-provider checks are noted as dependent on missing geoip/AS data for that specific context (tracked as F-034). That framing implies the remaining 2 rules (AS, hosting-provider) *are* live at general path selection (`path_selection.rs`) just not duplicated in guard-set construction — **this is not the case.** No mechanism anywhere in this codebase populates `network_attribution` with real data: `src/dirauth/dev_pg5_process.rs:4438` and `src/dirauth/vote.rs:215` hardcode `network_attribution: vec![]` in vote construction, and ADR 0010 §3's specified DirAuth-side lookup mechanism was never implemented. Per ADR 0035, AS/hosting-provider diversity (Rules 4/5) is structurally vacuous everywhere in this codebase today, not only inside guard-set construction — subnet isolation (Rule 3) is the sole diversity rule that currently enforces anything against real consensus data.
 
 ## Tests and Validation
 
@@ -99,3 +99,4 @@ No numerical data present. The two-tier (Primary/Warm) structure is specifically
 ## Known Limitations / Gaps
 
 - AS-number/hosting-provider diversity checks within the *guard set itself* (as opposed to general path selection) are noted as dependent on geoip/AS data availability (tracked as F-034 in the module's own doc comment) — not a silent gap, but a stated dependency.
+- **Correction (ADR 0035):** this dependency is not scoped to the guard set specifically — no `network_attribution` population mechanism exists anywhere in this codebase (see "Production Status" above), so AS/hosting-provider diversity (Rules 4/5) is vacuous at general path selection too, not just inside guard-set construction.

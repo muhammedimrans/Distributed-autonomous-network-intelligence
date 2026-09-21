@@ -2,6 +2,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 
+use crate::ip_pkt::internet_checksum;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -484,21 +485,10 @@ fn fix_checksums(pkt: &mut [u8]) {
     pkt[37] = (tcp_ck & 0xff) as u8;
 }
 
-fn internet_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
+// RFC 1071 checksum — see `crate::ip_pkt::internet_checksum` (imported
+// above). Code Health Audit finding D3: this file previously carried its
+// own copy, confirmed byte-for-byte equivalent to the canonical one, now
+// consolidated.
 
 fn tcp_checksum(pkt: &[u8], ihl: usize) -> u16 {
     let tcp_len = (pkt.len() - ihl) as u16;

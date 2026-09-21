@@ -11,7 +11,15 @@ use std::time::{Duration, Instant};
 
 /// Standard inner MTU for TUN interface and user payload (§10.1).
 /// Wire cell payload is 1280 bytes − 16-byte redundancy header = 1264 bytes maximum single frame.
-pub const INNER_MTU_BYTES: usize = 1220;
+///
+/// Alias, not an independent value (Code Health Audit finding D2): the
+/// canonical, production-enforced source of truth for this frozen
+/// CLAUDE.md constant is `onion_bwd::MAX_BWD_IP_LEN` (the constant real
+/// backward-path traffic in `node_loop.rs`/`forwarder.rs` is actually
+/// checked against). This name is kept — rather than deleted — because
+/// `zero_protocol::mtu::INNER_MTU_BYTES` is asserted directly by
+/// `tests/phase1h_zdil_canary_tests.rs`'s CLAUDE.md frozen-table check.
+pub const INNER_MTU_BYTES: usize = crate::onion_bwd::MAX_BWD_IP_LEN;
 
 /// Standard IPv4 TCP MSS clamp target (1220 MTU − 20 IP − 20 TCP = 1180 B).
 pub const TCP_MSS_CLAMP_IPV4: u16 = 1180;

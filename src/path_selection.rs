@@ -22,7 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use crate::directory::{HopInfo, NetworkAttribution, RemoteNode};
 use crate::guard::{GuardSet, GuardSetMember, GuardSetRole};
@@ -164,7 +164,8 @@ impl DiversityValidator {
     /// are moved to distinct IPv4 /16 networks. Do not enable for normal
     /// deployments.
     ///
-    /// When set to exactly `"1"`, [`check_diversity`](Self::check_diversity)
+    /// When set to exactly `"1"` in a binary built with the
+    /// `testnet-unsafe-diversity` feature, [`check_diversity`](Self::check_diversity)
     /// skips only Rule 3 (IPv4 `/16` / IPv6 `/32` network-prefix isolation).
     /// Every other diversity rule (fingerprint uniqueness, operator family,
     /// AS number, hosting provider) and every other path-selection
@@ -172,13 +173,32 @@ impl DiversityValidator {
     /// version, trust verification, role pool membership) is untouched by
     /// this constant and remains fully enforced. Absent, or set to any
     /// value other than `"1"`, this has no effect — default behavior is
-    /// exactly what it was before this override existed.
+    /// exactly what it was before this override existed. See ADR 0035
+    /// (document/decisions/0035-diversity-policy-and-network-maturity.md).
+    ///
+    /// The constant name itself is not feature-gated (it's inert metadata
+    /// referenced by the warning message and by tests below); only the
+    /// function that actually reads it is.
     pub const V3_TEST_ALLOW_SAME_SUBNET_ENV: &str = "ZERO_V3_TEST_ALLOW_SAME_SUBNET";
 
     /// TESTING ONLY — see [`Self::V3_TEST_ALLOW_SAME_SUBNET_ENV`]. Not
-    /// called from anywhere except the Rule 3 check below.
+    /// called from anywhere except the Rule 3 check below. Reads the env
+    /// var only when this binary was built with `testnet-unsafe-diversity`
+    /// (ADR 0035) — without that feature this is a `const false` with no
+    /// env read compiled in at all, so no runtime configuration of any
+    /// kind can make a non-`testnet-unsafe-diversity` binary bypass Rule 3.
+    #[cfg(feature = "testnet-unsafe-diversity")]
     fn same_subnet_test_override_enabled() -> bool {
         std::env::var(Self::V3_TEST_ALLOW_SAME_SUBNET_ENV).as_deref() == Ok("1")
+    }
+
+    /// Non-`testnet-unsafe-diversity` builds: no env var is read, no
+    /// bypass code path exists at all. `#[inline]` so this compiles to
+    /// nothing at the call site.
+    #[cfg(not(feature = "testnet-unsafe-diversity"))]
+    #[inline]
+    fn same_subnet_test_override_enabled() -> bool {
+        false
     }
 
     /// Evaluates if `candidate` violates any of the 5 diversity constraints against any member in `chosen`.
@@ -226,9 +246,10 @@ impl DiversityValidator {
                     // not enable for normal deployments. See
                     // `V3_TEST_ALLOW_SAME_SUBNET_ENV` doc comment.
                     eprintln!(
-                        "[diversity] WARNING: {}=1 — bypassing IPv4/16 same-subnet \
+                        "[security] ERROR: {}=1 — bypassing IPv4/16 same-subnet \
                          rule for '{}' vs hop {idx} '{}' (TESTING ONLY, not for \
-                         production — see V3_TEST_ALLOW_SAME_SUBNET_ENV doc comment)",
+                         production — requires the testnet-unsafe-diversity build \
+                         feature, ADR 0035 — see V3_TEST_ALLOW_SAME_SUBNET_ENV doc comment)",
                         Self::V3_TEST_ALLOW_SAME_SUBNET_ENV,
                         candidate.address(),
                         prev.address()
@@ -270,16 +291,10 @@ impl DiversityValidator {
     }
 
     /// Checks if two IP socket strings belong to the same IPv4 /16 or IPv6 /32.
+    /// Delegates to `net_prefix` (ADR 0035) — single implementation shared
+    /// with `directory::same_subnet`.
     pub fn same_subnet(a: &str, b: &str) -> bool {
-        let ip_a = a.parse::<SocketAddr>().ok().map(|s| s.ip());
-        let ip_b = b.parse::<SocketAddr>().ok().map(|s| s.ip());
-        match (ip_a, ip_b) {
-            (Some(IpAddr::V4(a4)), Some(IpAddr::V4(b4))) => a4.octets()[0..2] == b4.octets()[0..2],
-            (Some(IpAddr::V6(a6)), Some(IpAddr::V6(b6))) => {
-                a6.segments()[0..2] == b6.segments()[0..2]
-            }
-            _ => false,
-        }
+        crate::net_prefix::same_subnet(a, b)
     }
 
     /// Validates Guard-Exit country and client AS separation.

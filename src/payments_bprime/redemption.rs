@@ -3,8 +3,6 @@
 //! redemption timing — the client is not involved in redemption at all.
 //! No production epoch length or jitter window is chosen here.
 
-use super::denomination::Denomination;
-use super::guard_binding::GuardId;
 use rand::{Rng, SeedableRng};
 use std::time::Duration;
 
@@ -21,18 +19,6 @@ impl EpochConfig {
         epoch_length: Duration::from_secs(3600),
         jitter_max: Duration::from_secs(120),
     };
-}
-
-/// One idempotent redemption batch submitted by a Guard for one epoch.
-/// Keyed by `(guard, epoch_id)` so a re-submission after a crash/restart
-/// is a no-op, never a duplicate credit — ties into
-/// `accounting::PayoutIdempotency`.
-#[derive(Debug, Clone)]
-pub struct RedemptionBatch {
-    pub guard: GuardId,
-    pub epoch_id: u64,
-    pub increment_count: u64,
-    pub total_value: Denomination,
 }
 
 /// Deterministic jitter as a pure function of a seed, not wall-clock
