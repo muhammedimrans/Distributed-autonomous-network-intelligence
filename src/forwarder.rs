@@ -753,7 +753,7 @@ impl ExitForwarder {
                                         // same as how ICMP replies are sent at the exit.
                                         if let Some(ref s) = node_sock {
                                             let padded = crate::packet::pad_to_cell(&ip_pkt);
-                                            let mac = crate::sphinx::compute_reply_mac(
+                                            let mac = crate::hs_crypto::compute_reply_mac(
                                                 &e.reply_key,
                                                 &padded,
                                             );
@@ -876,7 +876,7 @@ impl ExitForwarder {
                                             orig_port,
                                         ) {
                                             let padded = crate::packet::pad_to_cell(&ip_pkt);
-                                            let mac = crate::sphinx::compute_reply_mac(
+                                            let mac = crate::hs_crypto::compute_reply_mac(
                                                 &tcp_reply_key,
                                                 &padded,
                                             );

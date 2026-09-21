@@ -94,6 +94,7 @@ mod cert;
 mod hidden_service;
 mod hs_circuit;
 mod hs_client;
+mod hs_crypto;
 mod hs_listener;
 mod hs_vanguard;
 mod identity;

@@ -24,6 +24,7 @@ pub mod handshake_runtime;
 pub mod hidden_service;
 pub mod hs_circuit;
 pub mod hs_client;
+pub mod hs_crypto;
 pub mod hs_listener;
 pub mod hs_v3;
 pub mod hs_vanguard;

@@ -1,10 +1,72 @@
 # 0036 — Hidden-Service Reply-MAC Independence from `sphinx.rs`
 
 **Date:** 2026-09-20
-**Status:** Proposed — **not implemented by this ADR or the PR it ships in**
-**Affects (if approved and implemented):** `src/hs_relay.rs:309,320` (call sites only — signatures/call shape unchanged); new module (e.g. `src/hs_crypto.rs`, name not finalized); `src/sphinx.rs` (two functions removed after relocation: `derive_relay_reply_key`, `compute_reply_mac`); `src/lib.rs`/`src/main.rs` (new `mod` declaration for the relocated module)
-**Spec sections:** none — this is a proposed code relocation, not a protocol, wire, or cryptographic design change. The relocated functions' behavior, inputs, outputs, and call sites are proposed to be byte-identical to today.
-**Does not affect:** `sphinx.rs`'s remaining functions (`build_sphinx_packet`, `process_sphinx_packet`, `path_to_sphinx_hops`, etc. — untouched, `sphinx.rs` is not deleted by this ADR or its eventual implementation); `crypto.rs`'s classical session/onion family (`SessionKeys`, `onion_encrypt`/`decrypt`, `client_session`, `hybrid_derive_keys`) — HS's other, larger dependency on classical crypto is unaffected and unaddressed by this ADR; `handshake_engine.rs`, `kdf.rs`, or any V3-native mechanism — this ADR does not make HS "V3-native" in any sense, see "What this ADR is not" below.
+**Status:** **Implemented** (approved by the project owner and implemented on
+branch `claude/zero-protocol-v3-audit-8kxac9`, in the commit that adds
+`src/hs_crypto.rs`, removes `derive_relay_reply_key`/`compute_reply_mac`
+from `src/sphinx.rs`, and updates this file — see that commit's diff for
+the exact file list, and PR #22 for the branch this shipped on). This does
+**not** make HS "V3-native" — see "What this ADR is not" below, unchanged
+by implementation.
+**Affects (implemented):** `src/hs_relay.rs:309,320` (call sites updated to
+the new module path, signatures/call shape unchanged); new module
+`src/hs_crypto.rs` (both functions moved verbatim, `pub` — same visibility
+as before the move, since narrowing to `pub(crate)` was tried and reverted:
+it introduced a real `dead_code` lint in the `zero_protocol` *library*
+crate build, because `derive_relay_reply_key`'s only callers,
+`hs_relay.rs`/`daemon.rs`, are binary-crate-only modules — `pub` avoids
+that without changing anything meaningful about who can actually reach the
+functions); `src/sphinx.rs` (both functions removed; `verify_reply_mac`
+stays, now calls `crate::hs_crypto::compute_reply_mac`); `src/lib.rs`/
+`src/main.rs` (`hs_crypto` declared in both, matching `sphinx`'s own
+dual-crate declaration — `sphinx` is `pub mod` in `lib.rs` and `mod` in
+`main.rs`, so `hs_crypto` needed the same shape or `sphinx.rs`'s own
+internal call would fail to compile in the library target). Also updated:
+`src/daemon.rs:337`, `src/node_loop.rs:3460`, `src/forwarder.rs:756,879`
+(all four additional call sites the original ADR draft already
+enumerated, plus `sphinx.rs:131`'s own internal call, found during
+pre-implementation re-verification and not previously enumerated — see
+implementation notes below).
+**Spec sections:** none — this was a code relocation, not a protocol,
+wire, or cryptographic design change. The relocated functions' behavior,
+inputs, outputs, and call sites are byte-identical to before the move —
+proven by a golden-value test (`src/hs_crypto.rs`'s `tests` module) and by
+identical pass/fail results on every test exercising these functions,
+before and after the move (see implementation notes below).
+**Does not affect:** `sphinx.rs`'s remaining functions (`build_sphinx_packet`, `process_sphinx_packet`, `path_to_sphinx_hops`, etc. — untouched, `sphinx.rs` is not deleted by this ADR's implementation); `crypto.rs`'s classical session/onion family (`SessionKeys`, `onion_encrypt`/`decrypt`, `client_session`, `hybrid_derive_keys`) — HS's other, larger dependency on classical crypto is unaffected and unaddressed by this ADR; `handshake_engine.rs`, `kdf.rs`, or any V3-native mechanism — this ADR does not make HS "V3-native" in any sense, see "What this ADR is not" below.
+
+## Implementation notes (added post-approval, not part of the original Proposed text)
+
+Re-verification immediately before implementing (as instructed) found two
+things the original ADR draft didn't anticipate, neither of which changed
+the ADR's premise or required stopping:
+
+1. **Line-number drift, not content drift.** The ADR's cited `forwarder.rs`
+   line numbers (767, 890) had drifted to 756/879 by the time of
+   implementation, from this session's own later, unrelated D3
+   checksum-consolidation commit. The call sites themselves — same two
+   functions, same call shape — were unaffected; only their line numbers
+   moved.
+2. **A sixth call site the ADR didn't enumerate:** `sphinx.rs`'s own
+   `verify_reply_mac` (kept in `sphinx.rs`) calls `compute_reply_mac`
+   internally. This needed repointing to `crate::hs_crypto::compute_reply_mac`
+   alongside the five call sites the ADR did enumerate
+   (`daemon.rs:337`, `node_loop.rs:3460`, `hs_relay.rs:309,320`,
+   `forwarder.rs:756,879`).
+
+No V3-native equivalent was found to have appeared since the ADR was
+written (re-checked `handshake_engine.rs`, `kdf.rs`, and a broader
+`relay_reply`/`reply_mac` grep across `src/`) — the ADR's premise still
+held at implementation time.
+
+Before/after test evidence: all 8 `tests/release10c_*.rs` files (119 tests
+total), `hs_relay.rs`'s own 17 internal tests, and `tests/w2_crypto_fix_tests.rs`'s
+9 tests were run against the pre-move code (via `git stash`) and the
+post-move code — identical pass counts and identical individual results in
+every case. A new golden-value test was added (`src/hs_crypto.rs`'s `tests`
+module) since no existing test called the real (non-mirrored)
+`derive_relay_reply_key`/`compute_reply_mac` with a fixed input and a fixed
+expected output before this work.
 
 ---
 
@@ -61,7 +123,7 @@ None formally evaluated — per this ADR's scope, only the relocation option was
 
 ## Operational rollout
 
-**None — this ADR is Proposed, not Accepted, and no code implementing it ships in this PR.** Implementation is gated on explicit, separate approval of this ADR, distinct from Workstream A's diversity refactor in the same PR.
+**Implemented, following explicit approval.** No staged rollout needed — this is a compile-time relocation with no runtime configuration, feature flag, or migration step. The implementing commit ships the relocation, the updated call sites, and a golden-value test in one change; see "Implementation notes" above for what re-verification found at implementation time and the before/after test evidence.
 
 ## Related ADRs
 

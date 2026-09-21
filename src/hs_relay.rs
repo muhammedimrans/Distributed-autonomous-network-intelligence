@@ -306,7 +306,7 @@ pub(crate) async fn handle_relay_payload(
 
             // Derive the reply authentication key from the circuit session.
             // Verifiable by the client because it holds the same circuit_key.
-            let relay_reply_key = crate::sphinx::derive_relay_reply_key(&session.circuit_key);
+            let relay_reply_key = crate::hs_crypto::derive_relay_reply_key(&session.circuit_key);
 
             let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(ip_pkt);
 
@@ -317,7 +317,7 @@ pub(crate) async fn handle_relay_payload(
                 // and sphinx_routes on upstream will route the reply back to the client.
                 if let Some(reply_pkt) = crate::ip_pkt::build_icmp_echo_reply(ip_pkt) {
                     let body = crate::packet::pad_to_cell(&reply_pkt);
-                    let mac = crate::sphinx::compute_reply_mac(&relay_reply_key, &body);
+                    let mac = crate::hs_crypto::compute_reply_mac(&relay_reply_key, &body);
                     let mut out = vec![crate::packet::MSG_SPHINX_REPLY];
                     out.extend_from_slice(&body);
                     out.extend_from_slice(&mac);

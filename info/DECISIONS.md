@@ -373,12 +373,19 @@ discards a set that fails, which every existing caller already rebuilds from —
 
 ### [0036 — Hidden-Service Reply-MAC Independence from `sphinx.rs`](../document/decisions/0036-hs-reply-mac-independence.md)
 
-**Status:** Proposed — **not implemented**
+**Status:** **Implemented**
 
-`src/hs_relay.rs:309,320` unconditionally call `sphinx::derive_relay_reply_key`/
-`sphinx::compute_reply_mac`, independent of `require_v3`. This blocks `sphinx.rs`'s
+`src/hs_relay.rs:309,320` unconditionally called `sphinx::derive_relay_reply_key`/
+`sphinx::compute_reply_mac`, independent of `require_v3`, blocking `sphinx.rs`'s
 eventual deletion regardless of any decision about the classical data plane's fate.
-Proposes relocating exactly these two functions to a new, standalone module — a move,
-not a redesign, and explicitly not a step toward making hidden services "V3-native."
-No code implementing this ADR exists yet; it requires separate, explicit approval before
-any `hs_relay.rs` change is made.
+Following explicit approval, both functions were relocated verbatim to a new
+`src/hs_crypto.rs` module — a move, not a redesign, and explicitly not a step
+toward making hidden services "V3-native." All six call sites (the five the ADR
+named, plus `sphinx.rs`'s own `verify_reply_mac`, found during pre-implementation
+re-verification) were repointed. Zero behavior change, proven by identical
+before/after pass/fail results on every test exercising these functions (8
+`tests/release10c_*.rs` files, `hs_relay.rs`'s 17 internal tests,
+`tests/w2_crypto_fix_tests.rs`) plus a new golden-value test in `src/hs_crypto.rs`
+covering what no prior test did: the real (non-mirrored) functions with a fixed
+input and fixed expected output. `sphinx.rs` itself is untouched otherwise and
+still fully load-bearing for the classical data plane.

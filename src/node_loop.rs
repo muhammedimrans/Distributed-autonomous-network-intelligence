@@ -3457,7 +3457,7 @@ pub async fn run_node_typed_with_monitor(
                     // Build an authenticated MSG_SPHINX_REPLY: [0x08][padded_1024B][mac_32B]
                     let send_reply = |reply: Vec<u8>| {
                         let body = crate::packet::pad_to_cell(&reply);
-                        let mac = crate::sphinx::compute_reply_mac(&exit_k_reply, &body);
+                        let mac = crate::hs_crypto::compute_reply_mac(&exit_k_reply, &body);
                         let mut out = vec![crate::packet::MSG_SPHINX_REPLY];
                         out.extend_from_slice(&body);
                         out.extend_from_slice(&mac);
