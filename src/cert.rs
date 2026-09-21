@@ -27,7 +27,6 @@
 //! (NOT body[0..136] as the raw spec says).
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // Role codes
@@ -532,33 +531,6 @@ impl ZeroCert {
             role::GUARD | role::RELAY | role::MIX | role::EXIT
         )
     }
-}
-
-// ---------------------------------------------------------------------------
-// Standalone verify function
-// ---------------------------------------------------------------------------
-
-/// Verify a `ZeroCert` (convenience wrapper around `ZeroCert::verify`).
-pub fn verify_certificate(
-    cert: &ZeroCert,
-    dir_pubkey: &[u8; 32],
-    current_time: u64,
-) -> Result<(), CertError> {
-    cert.verify(dir_pubkey, current_time)
-}
-
-// ---------------------------------------------------------------------------
-// ML-KEM fingerprint helper
-// ---------------------------------------------------------------------------
-
-/// Compute the ML-KEM encapsulation-key fingerprint: SHA-256(mlkem_ek_bytes).
-pub fn compute_mlkem_ek_fp(mlkem_ek_bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(mlkem_ek_bytes);
-    let result = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
 }
 
 // ---------------------------------------------------------------------------

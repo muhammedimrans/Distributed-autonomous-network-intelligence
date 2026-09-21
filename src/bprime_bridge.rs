@@ -892,13 +892,5 @@ pub fn guard_id_from_hop(hop: &HopInfo) -> Option<GuardId> {
     Some(GuardId(DualPublicKey { ml_dsa65, ed25519 }))
 }
 
-/// Every real `Denomination`/`ProtocolVersion`/etc. this module surfaces is
-/// re-exported from `payments_bprime` unchanged — nothing here redefines a
-/// B′ type. This helper exists only so `daemon.rs`/`node_loop.rs` call
-/// sites do not need to know `Denomination`'s internal shape.
-pub fn dev_test_denomination() -> Denomination {
-    Denomination::DEV_TEST_ONLY
-}
-
 #[cfg(test)]
 mod tests;

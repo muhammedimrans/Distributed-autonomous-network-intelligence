@@ -7,7 +7,6 @@
 use crate::crypto::{self, RatchetState};
 use crate::directory::{self, CircuitPath, DirectoryClient, HopInfo};
 use crate::packet;
-use crate::packet::RelayPayload;
 use crate::privacy::PrivacyLevel;
 use crate::tun::{self, CLIENT_TUN_IP, TUN_MTU};
 
@@ -321,21 +320,6 @@ fn build_onion_ratcheted(
     blob
 }
 
-fn build_onion(hops: &[String], sessions: &[crypto::SessionKeys], ip_pkt: &[u8]) -> Vec<u8> {
-    let n = hops.len();
-    let exit_payload = RelayPayload::Data(ip_pkt.to_vec()).serialize();
-    let mut blob = crypto::onion_encrypt(&sessions[n - 1].circuit_key, &exit_payload, None);
-    for i in (0..n - 1).rev() {
-        let relay = RelayPayload::Hop {
-            next_hop: hops[i + 1].clone(),
-            inner_onion: blob,
-        }
-        .serialize();
-        blob = crypto::onion_encrypt(&sessions[i].circuit_key, &relay, None);
-    }
-    blob
-}
-
 // ---------------------------------------------------------------------------
 // Path selection
 // ---------------------------------------------------------------------------
@@ -409,7 +393,7 @@ pub fn build_onion_pub(
     sessions: &[crate::crypto::SessionKeys],
     ip_pkt: &[u8],
 ) -> Vec<u8> {
-    build_onion(hops, sessions, ip_pkt)
+    crate::onion_build::build_onion(hops, sessions, ip_pkt)
 }
 
 // ---------------------------------------------------------------------------

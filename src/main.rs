@@ -35,6 +35,7 @@ mod hs_v3;
 mod kdf;
 mod mtu;
 mod obs;
+mod onion_build;
 mod onion_bwd;
 mod onion_fwd;
 #[cfg(feature = "payments_bprime")]

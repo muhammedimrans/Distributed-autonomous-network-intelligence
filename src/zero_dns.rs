@@ -588,10 +588,6 @@ impl Default for DhtValueStore {
 
 // ── DNS wire format ───────────────────────────────────────────────────────────
 
-pub fn normalize_domain_for_dns(domain: &str) -> String {
-    domain.to_lowercase().trim_end_matches('.').to_string()
-}
-
 pub fn is_zero_domain(qname: &str) -> bool {
     qname.ends_with(DNS_DOMAIN_SUFFIX)
 }

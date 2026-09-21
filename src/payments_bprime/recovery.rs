@@ -185,7 +185,6 @@ use super::denomination::Denomination;
 use super::guard_binding::{GuardBoundIncrement, GuardId};
 use super::persistence::{DurableKey, DurableStore};
 use super::pipeline::{self, RedemptionOutcome};
-use super::quality::{RelayEvidence, RelayId};
 use super::retention::{GuardPendingIncrementStore, RetentionState};
 use super::treasury::RoleShares;
 use super::version::{ProtocolVersion, VersionError, VersionPolicy, VersionPolicySnapshot};
@@ -563,40 +562,4 @@ pub fn durable_activate_version(
     let result = policy.activate(new_version, at_epoch);
     policy_store.put(&DurableKey::new(VERSION_POLICY_KEY), policy.snapshot());
     result
-}
-
-/// Durable P9 grace-window expiry.
-pub fn durable_expire_grace(
-    policy: &mut VersionPolicy,
-    policy_store: &mut impl DurableStore<VersionPolicySnapshot>,
-    current_epoch: u64,
-    n_grace: u64,
-) {
-    policy.expire_grace(current_epoch, n_grace);
-    policy_store.put(&DurableKey::new(VERSION_POLICY_KEY), policy.snapshot());
-}
-
-/// Durable P6→P5 interior-pool allocation pass. `sum(interior payouts)
-/// <= rho_interior * alpha * redeemed_value` holds across restart for the
-/// same reason it holds in-memory (see `pipeline::allocate_interior_pool`'s
-/// doc): `InteriorPoolLedger`'s `funded`/`allocated` round-trip exactly,
-/// so `remaining_for_epoch` after a restore is identical to what it was
-/// immediately before the crash — recovery cannot regrant already-spent
-/// pool capacity.
-pub fn durable_allocate_interior_pool(
-    treasury: &mut BPrimeAccountingState,
-    treasury_store: &mut impl DurableStore<RecoverySnapshot>,
-    epoch_id: u64,
-    evidence: &BTreeMap<RelayId, RelayEvidence>,
-    receipt_norm_scale: f64,
-) -> BTreeMap<RelayId, u64> {
-    let disbursed = pipeline::allocate_interior_pool(
-        &mut treasury.interior_pool,
-        &mut treasury.interior_allocations,
-        epoch_id,
-        evidence,
-        receipt_norm_scale,
-    );
-    treasury_store.put(&DurableKey::new(TREASURY_STATE_KEY), treasury.snapshot());
-    disbursed
 }

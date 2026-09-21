@@ -807,19 +807,6 @@ pub fn unwrap(data: &[u8], transport: TransportType, key: &[u8; 32]) -> Option<V
     }
 }
 
-#[doc(hidden)]
-#[cfg(test)]
-pub fn derive_transport_key(session_key: &[u8; 32]) -> [u8; 32] {
-    let mut inp = Vec::with_capacity(44);
-    inp.extend_from_slice(session_key);
-    inp.extend_from_slice(b"zero-transport-obfs");
-    let mut h = Blake2bVar::new(32).expect("32 is a valid BLAKE2b output size");
-    h.update(&inp);
-    let mut out = [0u8; 32];
-    h.finalize_variable(&mut out).expect("output size matches");
-    out
-}
-
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

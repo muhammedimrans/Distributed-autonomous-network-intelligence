@@ -250,7 +250,7 @@ fn icmpv6_checksum(pkt: &[u8], icmp_off: usize, icmp_len: usize) -> u16 {
     internet_checksum(&pseudo)
 }
 
-fn internet_checksum(data: &[u8]) -> u16 {
+pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut i = 0;
     while i + 1 < data.len() {

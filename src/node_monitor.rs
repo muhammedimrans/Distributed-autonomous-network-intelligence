@@ -340,13 +340,6 @@ pub async fn start_monitor(port: u16, metrics: Arc<NodeMetrics>) -> std::io::Res
     }
 }
 
-/// Print current metrics to stdout in Prometheus format (one-shot CLI use).
-pub fn print_prometheus_metrics() {
-    let snap = collect_protocol_metrics();
-    let hot = HotPathSnapshot::default();
-    print!("{}", render_prometheus(&snap, &hot));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

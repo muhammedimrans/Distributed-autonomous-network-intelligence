@@ -1201,22 +1201,13 @@ fn icmp_send_recv(
     Some(reply.to_vec())
 }
 
+// RFC 1071 checksum — see `crate::ip_pkt::internet_checksum` (imported
+// below, Unix-only to match this file's sole caller). Code Health Audit
+// finding D3: this file previously carried its own copy under the name
+// `icmp_checksum`, confirmed byte-for-byte equivalent to the canonical
+// one, now consolidated.
 #[cfg(not(target_os = "windows"))]
-fn icmp_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
+use crate::ip_pkt::internet_checksum as icmp_checksum;
 
 // ---------------------------------------------------------------------------
 // V3 SOCKS5 bridge — focused tests (CRITICAL_TCP_V3_BYPASS_REMEDIATION_
