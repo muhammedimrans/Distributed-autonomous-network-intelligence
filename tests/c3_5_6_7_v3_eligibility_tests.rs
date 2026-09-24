@@ -232,23 +232,25 @@ fn item6_and_step9_mixed_pool_produces_exact_eligible_and_excluded_sets() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 7: require_v3=false preserves compatibility behavior (config default).
+// 7: require_v3=true is the config default (ADR 0037 — flipped from the
+// original compatibility default of false; classical require_v3=false
+// remains fully supported via an explicit config.toml/env override, see
+// the require_v3=false regression test below).
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn item7_require_v3_defaults_to_false() {
+fn item7_require_v3_defaults_to_true() {
     let cfg = ZeroConfig::default();
-    assert!(
-        !cfg.require_v3,
-        "existing compatibility behaviour must be the default"
-    );
+    assert!(cfg.require_v3, "ADR 0037: require_v3 must default to true");
 }
 
 #[test]
 fn item7b_pre_c3_5_config_toml_without_require_v3_still_loads() {
     // A config.toml written before this task has no `require_v3` key at
     // all — #[serde(default)] must let it still parse, same backward-
-    // compat treatment every prior ZeroConfig field addition got.
+    // compat treatment every prior ZeroConfig field addition got. Since
+    // ADR 0037, a missing key now defaults to true, same as the struct
+    // default above.
     let legacy_toml = r#"
 default_level = 3
 kill_switch = true
@@ -262,8 +264,29 @@ exit = "203.0.113.4:9004"
 "#;
     let cfg: ZeroConfig = toml::from_str(legacy_toml).expect("legacy config.toml must still parse");
     assert!(
+        cfg.require_v3,
+        "missing field must default to true (ADR 0037), not fail"
+    );
+}
+
+#[test]
+fn item7c_explicit_require_v3_false_in_config_toml_still_loads_as_false() {
+    // ADR 0037: the classical path is still a fully supported opt-out, not
+    // merely dead code — an operator who explicitly writes `require_v3 =
+    // false` must get exactly that value back, not the new default.
+    let toml_with_explicit_false = r#"
+require_v3 = false
+
+[nodes]
+guard = "203.0.113.1:9001"
+mix1 = "203.0.113.2:9002"
+mix2 = "203.0.113.3:9003"
+exit = "203.0.113.4:9004"
+"#;
+    let cfg: ZeroConfig = toml::from_str(toml_with_explicit_false).expect("config.toml must parse");
+    assert!(
         !cfg.require_v3,
-        "missing field must default to false, not fail"
+        "an explicit require_v3 = false in config.toml must be honored, not overridden by the new default"
     );
 }
 

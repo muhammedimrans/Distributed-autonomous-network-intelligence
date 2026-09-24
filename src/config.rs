@@ -76,18 +76,21 @@ pub struct ZeroConfig {
     /// C3-5/C3-6/C3-7 — require every circuit hop to be V3 (ML-KEM-768)
     /// capable, sourced from authenticated consensus/directory data only.
     ///
-    /// `false` (default): existing compatibility behaviour, byte-for-byte
-    /// unchanged — path selection and circuit building are exactly as
-    /// they were before this field existed.
+    /// `true` (default since ADR 0037): path selection only considers
+    /// relays whose `ml_kem_768` capability is present, correctly encoded,
+    /// and exactly `MLKEM768_EK_SIZE` (1184) bytes once decoded, as
+    /// reported by `RemoteNode::is_v3_capable()`/
+    /// `directory::select_path_require_v3`. A path that cannot be fully
+    /// satisfied by V3-capable relays is a hard failure — `start_vpn`
+    /// returns `Err`, never a legacy/TLS/Sphinx circuit. See
+    /// `docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md`.
     ///
-    /// `true`: path selection only considers relays whose `ml_kem_768`
-    /// capability is present, correctly encoded, and exactly
-    /// `MLKEM768_EK_SIZE` (1184) bytes once decoded, as reported by
-    /// `RemoteNode::is_v3_capable()`/`directory::select_path_require_v3`.
-    /// A path that cannot be fully satisfied by V3-capable relays is a
-    /// hard failure — `start_vpn` returns `Err`, never a legacy/TLS/Sphinx
-    /// circuit. See `docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md`.
-    #[serde(default = "default_false")]
+    /// `false`: the original compatibility behaviour, byte-for-byte
+    /// unchanged — path selection and circuit building exactly as before
+    /// this field existed. Still fully supported: set explicitly via
+    /// `config.toml` (`require_v3 = false`) or `ZERO_REQUIRE_V3=0`. See
+    /// `document/decisions/0037-flip-require-v3-default.md`.
+    #[serde(default = "default_true")]
     pub require_v3: bool,
     /// ADR 0038 §5: client↔guard link padding on V3 circuits (PADDING
     /// cells, rate ladder step 0 = 50 cells/s per circuit). Default on.
@@ -128,7 +131,7 @@ impl Default for ZeroConfig {
             directory_mode: "legacy".to_string(),
             admission_token: None,
             startup_validation: false,
-            require_v3: false,
+            require_v3: true,
             link_padding: true,
             loop_cells: true,
         }
@@ -204,15 +207,12 @@ impl ZeroConfig {
             cfg.directory_mode = mode;
         }
         // Session-only require_v3 override — same convention as
-        // ZERO_DIRECTORY_MODE above. Only "1"/"true" (case-insensitive)
-        // enable it; any other value (including unset) leaves the
-        // config-file/default value untouched rather than silently
-        // disabling an operator's persisted require_v3=true.
-        if let Ok(v) = std::env::var("ZERO_REQUIRE_V3") {
-            let v = v.trim().to_ascii_lowercase();
-            if v == "1" || v == "true" {
-                cfg.require_v3 = true;
-            }
+        // ZERO_DIRECTORY_MODE above.
+        // ADR 0037: require_v3 defaults to true; `ZERO_REQUIRE_V3=0` is the
+        // explicit, session-only opt-out (and `=1` forces it on over a
+        // persisted `false`). Any other value leaves the config alone.
+        if let Some(on) = env_switch("ZERO_REQUIRE_V3") {
+            cfg.require_v3 = on;
         }
         // ADR 0038 §5 cover-traffic switches: `1` turns on, `0` turns off,
         // anything else leaves the config value alone.

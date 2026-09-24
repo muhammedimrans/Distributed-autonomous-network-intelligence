@@ -2353,6 +2353,13 @@ async fn start_vpn(
     let t_vpn = std::time::Instant::now();
     eprintln!("[TIMING][vpn] +0ms start_vpn L{}", level_u8);
     let zero_cfg = crate::config::ZeroConfig::load();
+    if !zero_cfg.require_v3 {
+        // ADR 0037: V3-only is the default; running without it is an
+        // explicit opt-out and never silent.
+        eprintln!(
+            "[security] WARNING: require_v3 = false (config or ZERO_REQUIRE_V3=0) — classical, non-V3 circuits allowed"
+        );
+    }
     use crate::crypto;
     use crate::packet;
     use crate::tun::{self, CLIENT_TUN_IP, TUN_MTU};
