@@ -47,11 +47,17 @@ audits surfaced.
 
 ### 3.1 Legacy retirement, Batch 2 — not started, gated
 
-The audit produced a sequenced plan. **Batch 1 is done** (`6b715ef`). **Batch 2 is
-blocked on a human decision**, not on engineering.
+The audit produced a sequenced plan. **Batch 1 is done** (`6b715ef`). **ADR-P01 itself
+is now decided** (`document/decisions/0037-flip-require-v3-default.md`): `require_v3`
+defaults to `true`; `require_v3=false` remains fully supported as an explicit opt-out.
+That decision did **not** retire the classical data plane — **Batch 2 (the actual
+retirement) is still blocked**, now on three specific items rather than the open
+question: (1) the CLI subcommands' fate (§3.2 below, still deferred), (2)
+`node_loop.rs`'s relay-side `MSG_SPHINX` dispatch has no opt-out and deployed-client
+population is unknown, (3) `pq_kdf.rs`'s live callers outside the classical path.
 
-- **Stopped at:** the question in [DECISIONS.md](./DECISIONS.md) ADR-P01 — is
-  `require_v3=false` still supported?
+- **Stopped at (superseded):** the question in [DECISIONS.md](./DECISIONS.md) ADR-P01 —
+  is `require_v3=false` still supported? Now answered: yes, as an explicit opt-out.
 - **First blocker if the answer is "retire it":** `src/hs_relay.rs:309,320` calls
   `sphinx::derive_relay_reply_key` and `sphinx::compute_reply_mac`. Those two functions
   must be re-homed before `src/sphinx.rs` can be deleted.
@@ -107,11 +113,13 @@ function itself remains in `src/sphinx.rs:514` with its own unit test — intent
   `document/architecture/ZERO_PROTOCOL_V3_ARCHITECTURE.md` §13 (hidden services) was
   corrected to state this dependency plainly — it previously implied HS was already
   independent of the classical data plane.
-- **Unchanged by this work:** `require_v3` still defaults to `false`
-  (`src/config.rs:122`); `src/sphinx.rs` is still fully load-bearing (`zero client`/
+- **Unchanged by this work:** at the time of this diversity/ADR-0036 update,
+  `require_v3` still defaulted to `false` (`src/config.rs:122`). **Since superseded by
+  ADR 0037** — `require_v3` now defaults to `true`, `require_v3=false` remains a
+  supported explicit opt-out. `src/sphinx.rs` is still fully load-bearing (`zero client`/
   `demo`/`sphinx` CLI, `daemon.rs`'s classical send/ping/cover, `node_loop.rs`'s
-  MSG_SPHINX dispatch, and now formally documented as `hs_relay.rs`'s dependency too);
-  nothing under `src/` was deleted.
+  MSG_SPHINX dispatch, and formally documented as `hs_relay.rs`'s dependency too);
+  nothing under `src/` was deleted by either change.
 
 ## 4. Gotchas
 
@@ -136,10 +144,11 @@ function itself remains in `src/sphinx.rs:514` with its own unit test — intent
 
 **Environment and config**
 
-- `require_v3` defaults to **false**. Testing "the V3 path" without `ZERO_REQUIRE_V3=1`
-  may silently exercise classical code.
+- `require_v3` defaults to **true** (ADR 0037). Testing "the classical path" now
+  requires an explicit `require_v3 = false` in `config.toml` or `ZERO_REQUIRE_V3=0` —
+  omitting it silently exercises the V3 path instead.
 - `ZERO_REQUIRE_V3` is one-directional: only `"1"`/`"true"` enable it; it can never
-  disable a persisted `true` (`src/config.rs:186-189`).
+  disable a persisted `true` (`src/config.rs:186-191`).
 - `ZERO_V3_TEST_ALLOW_SAME_SUBNET=1` exists because the testnet's Mix1/Mix2/Exit share
   `204.168.0.0/16`. Without it, `select_path_require_v3` correctly refuses to build a
   4-hop L3 path. This is working security policy, not a bug.
@@ -169,7 +178,7 @@ Where documentation and code disagree. **Code wins**; these are doc bugs.
 | 5 | ADR 0034 originally claimed revocation was handled by the consensus `revocations[]` field. Commit `e0018c8` found that field "never actually wired up" and corrected the ADR. | **Resolved** by `e0018c8` |
 | 6 | `version2/` (~120 files, separate `ADR-00N` series incl. `ADR-005-sphinx-packet-construction.md`) has no status banner saying whether it is historical or live. | **Open** — [TASKS.md](./TASKS.md) task 17 |
 | 7 | `package.json` advertises `"lint"` and `"build"` scripts that are `console.log` no-ops always reporting success. | **Open** — [TASKS.md](./TASKS.md) task 18 |
-| 8 | `CLAUDE.md` rule 5 forbids long-lived dual paths; the repository ships two (arguably three) coexisting data planes in every binary. | **Open** — [DECISIONS.md](./DECISIONS.md) ADR-P01 |
+| 8 | `CLAUDE.md` rule 5 forbids long-lived dual paths; the repository ships two (arguably three) coexisting data planes in every binary. | **Partially resolved** — ADR-P01's default-value question answered by `document/decisions/0037-flip-require-v3-default.md` (`require_v3` now defaults to `true`); the dual paths themselves still coexist (classical remains a supported opt-out), retirement still blocked on TASKS.md task 13's three items |
 | 9 | `document/BINARY_DISTRIBUTION_AND_INSTALLER_GUIDE.md` disagrees with the real installers; commit `42a033b` added a status banner rather than reconciling. | Acknowledged in-repo |
 
 ## 6. Next 3 tasks
@@ -180,13 +189,17 @@ Where documentation and code disagree. **Code wins**; these are doc bugs.
 2. **Make CI test what ships.** Add `cargo test --bin zero` (+213 tests) and a `tests/`
    integration step (+~1,780). Expect the integration step to need runner tuning for
    sockets and multi-process stacks. ([TASKS.md](./TASKS.md) tasks 3–4)
-3. **Answer ADR-P01** — is `require_v3=false` still supported? Everything in the
-   legacy-retirement programme is gated on it, and it is a product decision, not an
-   engineering one.
+3. **ADR-P01 answered** — `document/decisions/0037-flip-require-v3-default.md` flips
+   `require_v3`'s default to `true`; `require_v3=false` remains a supported opt-out. The
+   legacy-retirement programme ([TASKS.md](./TASKS.md) task 13) is no longer blocked on
+   this open question, but is not itself done — it now has three specific, unblocked
+   items to work through instead.
 
 ## 7. Open questions for the maintainer
 
-1. **`require_v3=false` — keep or retire?** Blocks all of [TASKS.md](./TASKS.md) Phase 3.
+1. **`require_v3=false` — keep or retire? Answered: keep, as an explicit opt-out** (ADR
+   0037; default flipped to `true`). [TASKS.md](./TASKS.md) Phase 3's remaining tasks are
+   unblocked by this but not yet done.
 2. **ZDIL — wire it, mark it dormant, or remove it?** Eight ADRs currently describe an
    unused subsystem.
 3. **Hidden services — what is the V3 migration path?** Needs an ADR before code, and it

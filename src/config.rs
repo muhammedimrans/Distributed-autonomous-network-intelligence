@@ -76,18 +76,21 @@ pub struct ZeroConfig {
     /// C3-5/C3-6/C3-7 — require every circuit hop to be V3 (ML-KEM-768)
     /// capable, sourced from authenticated consensus/directory data only.
     ///
-    /// `false` (default): existing compatibility behaviour, byte-for-byte
-    /// unchanged — path selection and circuit building are exactly as
-    /// they were before this field existed.
+    /// `true` (default since ADR 0037): path selection only considers
+    /// relays whose `ml_kem_768` capability is present, correctly encoded,
+    /// and exactly `MLKEM768_EK_SIZE` (1184) bytes once decoded, as
+    /// reported by `RemoteNode::is_v3_capable()`/
+    /// `directory::select_path_require_v3`. A path that cannot be fully
+    /// satisfied by V3-capable relays is a hard failure — `start_vpn`
+    /// returns `Err`, never a legacy/TLS/Sphinx circuit. See
+    /// `docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md`.
     ///
-    /// `true`: path selection only considers relays whose `ml_kem_768`
-    /// capability is present, correctly encoded, and exactly
-    /// `MLKEM768_EK_SIZE` (1184) bytes once decoded, as reported by
-    /// `RemoteNode::is_v3_capable()`/`directory::select_path_require_v3`.
-    /// A path that cannot be fully satisfied by V3-capable relays is a
-    /// hard failure — `start_vpn` returns `Err`, never a legacy/TLS/Sphinx
-    /// circuit. See `docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md`.
-    #[serde(default = "default_false")]
+    /// `false`: the original compatibility behaviour, byte-for-byte
+    /// unchanged — path selection and circuit building exactly as before
+    /// this field existed. Still fully supported: set explicitly via
+    /// `config.toml` (`require_v3 = false`) or `ZERO_REQUIRE_V3=0`. See
+    /// `document/decisions/0037-flip-require-v3-default.md`.
+    #[serde(default = "default_true")]
     pub require_v3: bool,
 }
 
@@ -119,7 +122,7 @@ impl Default for ZeroConfig {
             directory_mode: "legacy".to_string(),
             admission_token: None,
             startup_validation: false,
-            require_v3: false,
+            require_v3: true,
         }
     }
 }

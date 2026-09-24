@@ -52,20 +52,22 @@ cause of the CI test-coverage gap documented in [TEST_PLAN.md](./TEST_PLAN.md).
 ### ADR-B02 — Runtime flag, not build flag, selects V3 versus classical
 
 **Status:** Accepted
-**Evidence:** `src/config.rs:91` (`require_v3`, `#[serde(default = "default_false")]`),
-`:122` (default `false`), `:186-189` (`ZERO_REQUIRE_V3` env override, one-directional —
-only `"1"`/`"true"` enable it, never disables a persisted `true`).
+**Evidence:** `src/config.rs:93` (`require_v3`, `#[serde(default = "default_true")]`,
+since ADR 0037 — originally `default_false`), `:125` (default `true`, since ADR 0037 —
+originally `false`), `:189-194` (`ZERO_REQUIRE_V3` env override, one-directional — only
+`"1"`/`"true"` enable it, never disables a persisted `true`).
 
 **Decision:** Select between the V3 and classical data planes at runtime per circuit,
 not at compile time. No Cargo feature gates Sphinx or V3; both are unconditionally
 compiled into every build.
 
-**Consequence:** `require_v3=true` guarantees pure-V3 circuits and hard-fails rather than
-downgrading (`src/config.rs:87-89`). `require_v3=false` — the default — permits classical
-and Sphinx paths. Both code paths ship in every binary, which stands in tension with
-`CLAUDE.md` rule 5 ("Delete the path you replaced. No long-lived dual paths"). Rejected
-alternative: a compile-time feature split, which would have prevented one binary serving
-both modes.
+**Consequence:** `require_v3=true` — the default since ADR 0037 — guarantees pure-V3
+circuits and hard-fails rather than downgrading (`src/config.rs:87-90`).
+`require_v3=false` remains fully supported as an explicit opt-out and still permits
+classical and Sphinx paths. Both code paths ship in every binary, which stands in
+tension with `CLAUDE.md` rule 5 ("Delete the path you replaced. No long-lived dual
+paths"). Rejected alternative: a compile-time feature split, which would have prevented
+one binary serving both modes.
 
 ---
 
@@ -261,18 +263,21 @@ removal is `UNKNOWN — needs human input`.**
 
 ### ADR-P01 — Is `require_v3=false` still a supported deployment mode?
 
-**Status:** Proposed — **blocks the entire legacy-retirement programme**
+**Status:** **Decided (partially) — see `document/decisions/0037-flip-require-v3-default.md`**
 
-Everything in [TASKS.md](./TASKS.md) Phase 3 depends on this. `require_v3` defaults to
-`false` (`src/config.rs:122`), meaning a default-configured client still uses classical
-and Sphinx paths. `CLAUDE.md` rule 5 forbids long-lived dual paths, and the repository
-maintains two (arguably three, counting the `vpn::build_onion_pub` classical mechanism).
+Option (a) was chosen, in part: the default is now `true` (`src/config.rs:125`), so a
+default-configured client uses only V3-only paths unless it explicitly opts back into
+`require_v3=false`. This does **not** by itself "begin retiring classical paths" — ADR
+0037 is a default-value flip only, scoped away from `node_loop.rs`'s relay-side dispatch,
+`client.rs`'s CLI commands, and any file deletion. [TASKS.md](./TASKS.md) task 13 (the
+actual retirement) is unblocked by this decision but remains not started, now gated on
+three specific items instead of this open question. `CLAUDE.md` rule 5's tension with the
+dual-path state is unchanged — both paths still ship in every binary.
 
-**Options:** (a) flip the default to `true` and begin retiring classical paths; (b) keep
-`false` and formally accept the dual-path state, amending `CLAUDE.md` rule 5; (c) keep
-`false` until a deprecation window elapses.
-
-**Needs:** a human decision about deployed clients.
+**Original options considered:** (a) flip the default to `true` and begin retiring
+classical paths [chosen, default-flip half only]; (b) keep `false` and formally accept
+the dual-path state, amending `CLAUDE.md` rule 5 [rejected]; (c) keep `false` until a
+deprecation window elapses [rejected].
 
 ---
 
