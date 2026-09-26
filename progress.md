@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 6 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 2 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 3 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -173,11 +173,11 @@ These affect V3 as it runs today and should come first.
 
 Spec-first: vector before implementation, ADR for any `spec/` change.
 
-### [ ] P2-1 — DESTROY (0x05) teardown
+### [x] P2-1 — DESTROY (0x05) teardown
 - **Evidence:** `WirePacketType::Destroy` has no references outside `wire_cell.rs`. Circuits are never torn down on the wire.
 - **Spec:** architecture §8.4, `spec/wire.md` §5. **Vector:** none yet (write first).
 - **Done when:** client and relays send/handle DESTROY, free state and zeroize keys; tested.
-- **Completed:**
+- **Completed:** 2026-09-26 — Link-level DESTROY per ADR 0038 §1 / spec/wire.md §5.7 (vector-pinned `circuit_control::build_destroy_cell`). Relay verify/propagate/zeroize + eviction DESTROY; client send on replace/disconnect, receive → rebuild. 10 unit tests + multi-process `test_real_disconnect_destroys_every_relay_session`. Commit 2ab9e46.
 
 ### [x] P2-2 — KEY_UPDATE / KEY_UPDATE_ACK and the epoch ratchet
 - **Evidence:** no references to `KeyUpdate`/`KeyUpdateAck`; `v3_epoch` is always 0; the `ratchet` key is derived in `handshake_engine.rs` but unused. `crypto::RatchetState` is used only by legacy `vpn.rs`. Spec requires rekey before sequence reaches 2^32.
@@ -535,6 +535,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P2-1 — V3 DESTROY teardown, relay + client, unit + multi-process tests — 2ab9e46
 - 2026-09-26 — P2-2 — V3 epoch rekey runtime (client + relay), unit + multi-process tests — fe2eee8, cb77538
 - 2026-09-26 — P2-6 — RETRY stateless DoS cookie — a9db564
 - 2026-09-26 — P1-3 — integration + multi-process tests in CI — 87aa283
