@@ -217,6 +217,10 @@ jobs:
         run: cargo test --bin zero
       - name: Run bin unit tests (dev-fixtures, payments_bprime)
         run: cargo test --bin zero --features dev-fixtures,payments_bprime
+      # TESTING-ONLY node-rule switches (ADR 0035): exercised in the one
+      # build that contains them; never part of a release build.
+      - name: Path-selection tests (testnet-unsafe-diversity)
+        run: cargo test --features testnet-unsafe-diversity --test phase5_path_selection_tests
 
   # ── integration tests (tests/*.rs) ──────────────────────────────────────
   # P1-3: every integration test except the multi-process ones, which need

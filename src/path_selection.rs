@@ -155,6 +155,100 @@ impl DiversityCandidate for GuardSetMember {
     }
 }
 
+/// TESTING ONLY — per-rule switches that relax *node-placement* diversity
+/// rules on small test networks whose relays share a /16, an AS, a hosting
+/// provider or a country (e.g. the current Hetzner testnet, where Mix1, Mix2
+/// and Exit are all Hetzner in 204.168.0.0/16).
+///
+/// Each switch is an environment variable set to `1` (relax) or `0` /
+/// unset (enforce). `ZERO_V3_TEST_RELAX_NODE_RULES=1` relaxes all of them at
+/// once; an individual variable set to `0` still wins over the master
+/// switch, so single rules can be re-enabled while testing.
+///
+/// Safety properties (ADR 0035):
+/// - Compiled in only with the `testnet-unsafe-diversity` Cargo feature. In
+///   every other build `enabled()` is `const false` and no variable is read.
+/// - Fingerprint uniqueness and operator-family exclusion (Rules 1–2) have
+///   no switch and are always enforced, as are V3 capability, consensus
+///   identity, revocation, online status and role pools.
+/// - Every bypass prints a `[security] ERROR` line (never silent).
+/// - Client side only: persisted guard-set construction (`guard::construct_set`)
+///   never honours these switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiversityTestOverride {
+    /// Rule 3 — same IPv4 /16 or IPv6 /32.
+    SameSubnet,
+    /// Rule 4 — same autonomous system (ADR 0010 `network_attribution`).
+    SameAs,
+    /// Rule 5 — same hosting provider (ADR 0010 `network_attribution`).
+    SameProvider,
+    /// §4.1 — guard and exit in the same country.
+    SameCountry,
+}
+
+impl DiversityTestOverride {
+    /// Master switch relaxing every rule above.
+    pub const ALL_ENV: &'static str = "ZERO_V3_TEST_RELAX_NODE_RULES";
+
+    pub const ALL: [Self; 4] = [
+        Self::SameSubnet,
+        Self::SameAs,
+        Self::SameProvider,
+        Self::SameCountry,
+    ];
+
+    /// The environment variable controlling this rule.
+    pub fn env(self) -> &'static str {
+        match self {
+            Self::SameSubnet => DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV,
+            Self::SameAs => "ZERO_V3_TEST_ALLOW_SAME_AS",
+            Self::SameProvider => "ZERO_V3_TEST_ALLOW_SAME_PROVIDER",
+            Self::SameCountry => "ZERO_V3_TEST_ALLOW_SAME_COUNTRY",
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::SameSubnet => "IPv4 /16 / IPv6 /32 same-subnet rule",
+            Self::SameAs => "same-AS rule",
+            Self::SameProvider => "same-hosting-provider rule",
+            Self::SameCountry => "guard/exit same-country rule",
+        }
+    }
+
+    /// Whether this rule is relaxed. `false` in any build without the
+    /// `testnet-unsafe-diversity` feature.
+    #[cfg(feature = "testnet-unsafe-diversity")]
+    pub fn enabled(self) -> bool {
+        match std::env::var(self.env()).as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => std::env::var(Self::ALL_ENV).as_deref() == Ok("1"),
+        }
+    }
+
+    #[cfg(not(feature = "testnet-unsafe-diversity"))]
+    #[inline]
+    pub fn enabled(self) -> bool {
+        false
+    }
+
+    /// `enabled()`, printing the mandatory security warning when it is.
+    fn bypass_logged(self) -> bool {
+        if self.enabled() {
+            eprintln!(
+                "[security] ERROR: {} — bypassing the {} (TESTING ONLY, not for \
+                 production; testnet-unsafe-diversity build, ADR 0035)",
+                self.env(),
+                self.describe()
+            );
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Core 5-point diversity validator.
 pub struct DiversityValidator;
 
@@ -181,24 +275,10 @@ impl DiversityValidator {
     /// function that actually reads it is.
     pub const V3_TEST_ALLOW_SAME_SUBNET_ENV: &str = "ZERO_V3_TEST_ALLOW_SAME_SUBNET";
 
-    /// TESTING ONLY — see [`Self::V3_TEST_ALLOW_SAME_SUBNET_ENV`]. Not
-    /// called from anywhere except the Rule 3 check below. Reads the env
-    /// var only when this binary was built with `testnet-unsafe-diversity`
-    /// (ADR 0035) — without that feature this is a `const false` with no
-    /// env read compiled in at all, so no runtime configuration of any
-    /// kind can make a non-`testnet-unsafe-diversity` binary bypass Rule 3.
-    #[cfg(feature = "testnet-unsafe-diversity")]
+    /// TESTING ONLY — Rule 3 switch. Kept as a thin wrapper so existing
+    /// callers and tests keep working; see [`DiversityTestOverride`].
     fn same_subnet_test_override_enabled() -> bool {
-        std::env::var(Self::V3_TEST_ALLOW_SAME_SUBNET_ENV).as_deref() == Ok("1")
-    }
-
-    /// Non-`testnet-unsafe-diversity` builds: no env var is read, no
-    /// bypass code path exists at all. `#[inline]` so this compiles to
-    /// nothing at the call site.
-    #[cfg(not(feature = "testnet-unsafe-diversity"))]
-    #[inline]
-    fn same_subnet_test_override_enabled() -> bool {
-        false
+        DiversityTestOverride::SameSubnet.enabled()
     }
 
     /// Evaluates if `candidate` violates any of the 5 diversity constraints against any member in `chosen`.
@@ -270,6 +350,7 @@ impl DiversityValidator {
                 if cand_attr.as_number != 0
                     && prev_attr.as_number != 0
                     && cand_attr.as_number == prev_attr.as_number
+                    && !DiversityTestOverride::SameAs.bypass_logged()
                 {
                     return Err(format!(
                         "AS collision (AS {}) with hop {idx}",
@@ -279,6 +360,7 @@ impl DiversityValidator {
                 if !cand_attr.provider.is_empty()
                     && !prev_attr.provider.is_empty()
                     && cand_attr.provider.eq_ignore_ascii_case(&prev_attr.provider)
+                    && !DiversityTestOverride::SameProvider.bypass_logged()
                 {
                     return Err(format!(
                         "hosting provider collision ('{}') with hop {idx}",
@@ -311,6 +393,7 @@ impl DiversityValidator {
             if !g.country.is_empty()
                 && !e.country.is_empty()
                 && g.country.eq_ignore_ascii_case(&e.country)
+                && !DiversityTestOverride::SameCountry.bypass_logged()
             {
                 return Err(PathSelectionError::GuardExitCountryCollusion {
                     guard_country: g.country.clone(),

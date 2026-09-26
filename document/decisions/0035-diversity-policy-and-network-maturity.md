@@ -73,3 +73,31 @@ Tested by `guard::tests::load_set_discards_and_rebuilds_a_persisted_same_subnet_
 ## Related ADRs
 
 ADR 0013 (Phase 5 Path Selection, Diversity Enforcement, and Guard Management — defines Rule 3 and the 5-point diversity model this ADR narrows the escape hatch for). ADR 0010 (Network Attribution — defines the `network_attribution` schema Rules 4/5 depend on, and whose §3 population mechanism remains unimplemented, per this ADR's primary finding).
+
+
+---
+
+## Update — 2026-09-26: per-rule node-placement switches
+
+Appended (ADRs are append-only); the decision above is unchanged in kind.
+
+The Hetzner testnet's Mix1, Mix2 and Exit share one hosting provider and
+AS as well as one /16. Once consensus `network_attribution` is populated
+(ADR 0010, progress item P2-8), Rules 4–5 and the guard/exit country rule
+would block that testnet exactly as Rule 3 does today. The single Rule 3
+switch is therefore generalised into `path_selection::DiversityTestOverride`:
+
+| Variable (`1` relax, `0`/unset enforce) | Rule |
+|---|---|
+| `ZERO_V3_TEST_ALLOW_SAME_SUBNET` | Rule 3 — /16 or /32 |
+| `ZERO_V3_TEST_ALLOW_SAME_AS` | Rule 4 — AS |
+| `ZERO_V3_TEST_ALLOW_SAME_PROVIDER` | Rule 5 — hosting provider |
+| `ZERO_V3_TEST_ALLOW_SAME_COUNTRY` | guard/exit country |
+| `ZERO_V3_TEST_RELAX_NODE_RULES` | all four (a per-rule `0` still wins) |
+
+Unchanged safety properties: compiled in only with `testnet-unsafe-diversity`
+(otherwise `enabled()` is `const false` and nothing is read); fingerprint and
+family rules are never relaxable; every bypass logs a `[security] ERROR`
+line; persisted guard-set construction ignores all switches. Tests:
+`tests/phase5_path_selection_tests.rs` (`node_rule_switches` module under the
+feature, plus an always-on test that the switches are inert without it).

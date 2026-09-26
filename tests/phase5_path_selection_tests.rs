@@ -657,3 +657,179 @@ fn test_json_vectors_load_and_validate() {
     let test_cases = parsed["test_cases"].as_array().expect("test_cases array");
     assert!(!test_cases.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// TESTING ONLY — per-rule node-placement switches (DiversityTestOverride).
+// Serialized on ENV_MUTEX (process-global env).
+// ---------------------------------------------------------------------------
+
+fn clear_override_env() {
+    for r in zero_protocol::path_selection::DiversityTestOverride::ALL {
+        std::env::remove_var(r.env());
+    }
+    std::env::remove_var(zero_protocol::path_selection::DiversityTestOverride::ALL_ENV);
+}
+
+/// Two relays on the same Hetzner-like network: same /16, AS, provider and
+/// country, different fingerprints.
+fn same_network_pair() -> (RemoteNode, RemoteNode) {
+    (
+        mock_node(
+            "204.168.177.167:9002",
+            "mix",
+            "b2:m1",
+            vec![],
+            24940,
+            "Hetzner",
+            "FI",
+        ),
+        mock_node(
+            "204.168.195.49:9004",
+            "exit",
+            "b2:ex",
+            vec![],
+            24940,
+            "Hetzner",
+            "FI",
+        ),
+    )
+}
+
+/// Same AS/provider/country but distinct /16s.
+fn same_operator_distinct_subnets() -> (RemoteNode, RemoteNode) {
+    (
+        mock_node(
+            "204.168.177.167:9002",
+            "mix",
+            "b2:m1",
+            vec![],
+            24940,
+            "Hetzner",
+            "FI",
+        ),
+        mock_node(
+            "89.167.84.13:9001",
+            "guard",
+            "b2:g1",
+            vec![],
+            24940,
+            "Hetzner",
+            "FI",
+        ),
+    )
+}
+
+#[test]
+fn node_rule_switches_have_no_effect_without_the_build_feature_or_when_unset() {
+    let _g = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    clear_override_env();
+    let (a, b) = same_operator_distinct_subnets();
+    assert!(
+        DiversityValidator::check_diversity(&a, &[&b]).is_err(),
+        "same AS/provider must be rejected by default"
+    );
+    #[cfg(not(feature = "testnet-unsafe-diversity"))]
+    {
+        std::env::set_var(
+            zero_protocol::path_selection::DiversityTestOverride::ALL_ENV,
+            "1",
+        );
+        for r in zero_protocol::path_selection::DiversityTestOverride::ALL {
+            std::env::set_var(r.env(), "1");
+            assert!(!r.enabled(), "{r:?} must be inert in a production build");
+        }
+        assert!(DiversityValidator::check_diversity(&a, &[&b]).is_err());
+        clear_override_env();
+    }
+}
+
+#[cfg(feature = "testnet-unsafe-diversity")]
+mod node_rule_switches {
+    use super::*;
+    use zero_protocol::path_selection::DiversityTestOverride as O;
+
+    #[test]
+    fn as_and_provider_rules_need_both_switches() {
+        let _g = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_override_env();
+        let (a, b) = same_operator_distinct_subnets();
+
+        std::env::set_var(O::SameAs.env(), "1");
+        let err = DiversityValidator::check_diversity(&a, &[&b]).unwrap_err();
+        assert!(
+            err.contains("provider"),
+            "AS relaxed, provider still enforced: {err}"
+        );
+
+        std::env::set_var(O::SameProvider.env(), "1");
+        assert!(DiversityValidator::check_diversity(&a, &[&b]).is_ok());
+
+        std::env::set_var(O::SameAs.env(), "0");
+        assert!(DiversityValidator::check_diversity(&a, &[&b])
+            .unwrap_err()
+            .contains("AS"));
+        clear_override_env();
+    }
+
+    #[test]
+    fn master_switch_relaxes_all_rules_for_the_same_network_testnet() {
+        let _g = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_override_env();
+        let (a, b) = same_network_pair();
+        assert!(DiversityValidator::check_diversity(&a, &[&b]).is_err());
+
+        std::env::set_var(O::ALL_ENV, "1");
+        for r in O::ALL {
+            assert!(r.enabled(), "{r:?} relaxed by the master switch");
+        }
+        assert!(DiversityValidator::check_diversity(&a, &[&b]).is_ok());
+        clear_override_env();
+    }
+
+    #[test]
+    fn a_rule_set_to_zero_stays_enforced_under_the_master_switch() {
+        let _g = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_override_env();
+        std::env::set_var(O::ALL_ENV, "1");
+        std::env::set_var(O::SameSubnet.env(), "0");
+        assert!(!O::SameSubnet.enabled());
+        let (a, b) = same_network_pair();
+        assert!(DiversityValidator::check_diversity(&a, &[&b])
+            .unwrap_err()
+            .contains("subnet"));
+        clear_override_env();
+    }
+
+    #[test]
+    fn guard_exit_country_rule_has_its_own_switch() {
+        let _g = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_override_env();
+        let (exit, guard) = same_operator_distinct_subnets();
+        assert!(DiversityValidator::check_guard_exit_isolation(&guard, &exit, None).is_err());
+        std::env::set_var(O::SameCountry.env(), "1");
+        assert!(DiversityValidator::check_guard_exit_isolation(&guard, &exit, None).is_ok());
+        clear_override_env();
+    }
+
+    #[test]
+    fn fingerprint_and_family_rules_can_never_be_relaxed() {
+        let _g = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_override_env();
+        std::env::set_var(O::ALL_ENV, "1");
+        let a = mock_node("1.1.0.1:1", "mix", "b2:same", vec![], 1, "A", "DE");
+        let b = mock_node("2.2.0.1:1", "mix", "b2:same", vec![], 2, "B", "NL");
+        assert!(DiversityValidator::check_diversity(&a, &[&b]).is_err());
+        let c = mock_node(
+            "3.3.0.1:1",
+            "mix",
+            "b2:c",
+            vec!["b2:d".into()],
+            3,
+            "C",
+            "SE",
+        );
+        let d = mock_node("4.4.0.1:1", "mix", "b2:d", vec![], 4, "D", "PL");
+        assert!(DiversityValidator::check_diversity(&d, &[&c]).is_err());
+        clear_override_env();
+    }
+}

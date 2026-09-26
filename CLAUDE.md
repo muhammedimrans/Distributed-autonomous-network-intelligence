@@ -72,7 +72,13 @@ Capture two consecutive links of one circuit. Payload bytes MUST differ in >99% 
 **Why it exists:** the live Hetzner V3 integration testnet (Guard `89.167.84.13`, Mix1 `204.168.177.167`, Mix2 `204.168.174.147`, Exit `204.168.195.49`) has Mix1, Mix2, and Exit all in `204.168.0.0/16`, so `select_path_require_v3` cannot build a 4-hop L3 path — `DiversityValidator`'s mandatory IPv4 `/16` isolation rule (ADR 0013 §2, architecture §4.1) correctly and deterministically rejects it. This is intentional, working security policy, not a bug. To unblock V3 data-plane testing before the nodes are re-homed to distinct `/16`s, a narrow, explicit, opt-in bypass of only that one rule was added.
 
 - **Compile-time feature, not a runtime setting (ADR 0035):** the bypass requires the Cargo feature `testnet-unsafe-diversity` — not in `default` — to even exist in the binary. A binary built without it cannot bypass Rule 3 under any environment configuration; the code path is absent, not merely unreachable.
-- **Env var (feature builds only):** `ZERO_V3_TEST_ALLOW_SAME_SUBNET` — must be set to exactly `"1"` to take effect, and only reads at all in a binary built with `testnet-unsafe-diversity`. Absent, unset, or any other value: zero behavior change.
+- **Env vars (feature builds only), `1` = relax, `0`/unset = enforce:**
+  - `ZERO_V3_TEST_ALLOW_SAME_SUBNET` — Rule 3, same IPv4 /16 / IPv6 /32.
+  - `ZERO_V3_TEST_ALLOW_SAME_AS` — Rule 4, same AS number.
+  - `ZERO_V3_TEST_ALLOW_SAME_PROVIDER` — Rule 5, same hosting provider.
+  - `ZERO_V3_TEST_ALLOW_SAME_COUNTRY` — guard and exit in the same country.
+  - `ZERO_V3_TEST_RELAX_NODE_RULES` — master switch for all four; a rule's own variable set to `0` still wins.
+  Implemented as `path_selection::DiversityTestOverride`. They are read only in a binary built with `testnet-unsafe-diversity`; any other value has no effect. Fingerprint uniqueness and operator-family exclusion have no switch.
 - **Scope:** `DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV` / `same_subnet_test_override_enabled()`, `src/path_selection.rs`, inside `check_diversity`'s Rule 3 (IPv4 `/16`/IPv6 `/32`) branch only. Deliberately does **not** reach the persisted-guard-set construction/refill path (`guard::construct_set`/`refill_warm_slot` via `directory::violates_diversity`) — that asymmetry is intentional, recorded in ADR 0035, not an oversight.
 - **Client-side only.** Nothing in Authority/relay/consensus-generation/DHT code reads this variable. It is not deployed to any relay or DirAuth server — it only affects which paths a client is willing to select from an already-verified consensus.
 - **NOT for production.** Every time it takes effect it prints a loud `[security] ERROR: ZERO_V3_TEST_ALLOW_SAME_SUBNET=1 — bypassing IPv4/16 same-subnet rule ...` line — this is deliberate, per "never downgrade silently."

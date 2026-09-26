@@ -598,6 +598,38 @@ env | grep '^ZERO_'
 ```
 - **Verifies:** both variables (and any other `ZERO_*` overrides) are actually set in your current shell before you connect — a very common source of "why is this behaving like the old path" confusion is a forgotten `export`.
 
+### Node-rule switches (1 = relax, 0 = enforce)
+
+The client binary must be built with the test-only feature, otherwise these
+variables are ignored:
+
+```bash
+cargo build --release --bin zero --features testnet-unsafe-diversity
+```
+
+| Variable | Relaxes |
+|---|---|
+| `ZERO_V3_TEST_ALLOW_SAME_SUBNET` | same IPv4 /16 / IPv6 /32 (Rule 3) |
+| `ZERO_V3_TEST_ALLOW_SAME_AS` | same AS number (Rule 4) |
+| `ZERO_V3_TEST_ALLOW_SAME_PROVIDER` | same hosting provider (Rule 5) |
+| `ZERO_V3_TEST_ALLOW_SAME_COUNTRY` | guard and exit in the same country |
+| `ZERO_V3_TEST_RELAX_NODE_RULES` | all four at once |
+
+```bash
+# All node-placement rules off for this Hetzner testnet:
+export ZERO_V3_TEST_RELAX_NODE_RULES=1
+# ...but keep, say, the country rule on:
+export ZERO_V3_TEST_ALLOW_SAME_COUNTRY=0
+# Back to full enforcement:
+unset ZERO_V3_TEST_RELAX_NODE_RULES ZERO_V3_TEST_ALLOW_SAME_SUBNET \
+      ZERO_V3_TEST_ALLOW_SAME_AS ZERO_V3_TEST_ALLOW_SAME_PROVIDER ZERO_V3_TEST_ALLOW_SAME_COUNTRY
+```
+
+Only the client reads them (relays and authorities never do). Fingerprint
+uniqueness and operator-family exclusion cannot be relaxed. Each bypass prints
+a `[security] ERROR: <VARIABLE> — bypassing the <rule> ...` line. See ADR 0035
+(update of 2026-09-26) and `path_selection::DiversityTestOverride`.
+
 ### `ZERO_REQUIRE_V3=1`
 
 `[REPO-VERIFIED]` (`src/config.rs`): forces `require_v3 = true`. This makes the
