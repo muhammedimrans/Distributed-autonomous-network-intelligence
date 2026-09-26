@@ -72,6 +72,7 @@ mod privacy;
 mod replay;
 mod reply;
 mod reputation;
+mod retry;
 mod socks5;
 mod sphinx;
 mod stun;

@@ -1425,6 +1425,15 @@ pub async fn run_node_typed_with_monitor(
     // ADR 0028: reverse index (downstream_cid -> own cid) for cells arriving
     // on a telescoped circuit's downstream leg — see resolve_relay_session_cid.
     let mut downstream_cid_index: HashMap<[u8; 8], [u8; 8]> = HashMap::new();
+    // P2-6 — RETRY stateless DoS defence (spec/handshake.md §8): per-slot
+    // relay-local cookie keys and the first-attempt CREATE load gate.
+    let mut retry_keys = crate::retry::RetryCookieKeys::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+    let mut create_gate = crate::retry::CreateLoadGate::default();
 
     // ── ADR 0027 §7 — B′ Guard-side bridge + real relay identity ────────────
     // A no-op unless `payments_bprime` is compiled in AND
@@ -1781,6 +1790,43 @@ pub async fn run_node_typed_with_monitor(
         if len == crate::wire_cell::CELL_TOTAL_LEN && buf[0] == crate::wire_cell::PROTOCOL_VERSION {
             if let Ok(cell) = crate::wire_cell::WireCell::parse(&buf[..len]) {
                 if cell.transport.packet_type == crate::wire_cell::WirePacketType::Create {
+                    // P2-6 — RETRY (spec/handshake.md §8), strictly before any
+                    // asymmetric work. A non-zero retry_cookie is ALWAYS
+                    // verified (constant time); a mismatch is a silent
+                    // discard. A zero cookie is admitted while the load gate
+                    // has capacity, otherwise answered with a RETRY cell and
+                    // no state is kept.
+                    {
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let mut echoed = [0u8; 16];
+                        echoed.copy_from_slice(&cell.payload[1225..1241]);
+                        if echoed != [0u8; 16] {
+                            if !retry_keys.verify(from, &echoed, now_unix) {
+                                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                                continue;
+                            }
+                        } else if consensus_index
+                            .read()
+                            .await
+                            .resolve_address(&from)
+                            .is_none()
+                            && !create_gate.admit(std::time::Instant::now())
+                        {
+                            // Consensus relays extending a circuit are never
+                            // sent RETRY (§3: RETRY protects the guard before
+                            // any circuit exists; relay-originated CREATEs
+                            // are part of an EXTEND and do not retry).
+                            if let Some(cookie) = retry_keys.issue(from, now_unix) {
+                                let retry =
+                                    crate::retry::build_retry_cell(cell.routing.cid, cookie);
+                                let _ = socket.send_to(&retry.serialize(), from).await;
+                            }
+                            continue;
+                        }
+                    }
                     // Runtime-2 (relay mirror fix): bind the transcript to a
                     // verified, non-zero, UNEXPIRED consensus hash only. No
                     // zero/default substitution — if this relay's own

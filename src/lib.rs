@@ -60,6 +60,7 @@ pub mod rendezvous;
 pub mod rendezvous_circuit;
 pub mod replay;
 pub mod reputation;
+pub mod retry;
 pub mod sphinx;
 pub mod tls_transport;
 pub mod traffic_shaping;

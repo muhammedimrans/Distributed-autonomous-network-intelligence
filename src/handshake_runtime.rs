@@ -29,6 +29,7 @@ use crate::handshake_engine::{
 };
 use crate::wire_cell::{
     RoutingHeader, TransportHeader, WireCell, WirePacketType, CELL_TOTAL_LEN, PROTOCOL_VERSION,
+    TRANSPORT_HEADER_LEN,
 };
 
 /// Derive a deterministic 32-byte relay fingerprint from the node's signing public key
@@ -270,78 +271,92 @@ pub async fn client_handshake_v3(
     consensus_hash: &[u8; 32],
     timeout: Duration,
 ) -> Result<V3SessionKeys, V3HandshakeError> {
-    // 1. Generate client ephemeral keypairs and CreatePayload
-    let (create_payload, pending) = client_initiate(
-        network_id,
-        PROTOCOL_VERSION_ZP3,
-        SUITE_ZP3_A,
-        SUPPORTED_CAPS,
-        hop_index,
-        epoch,
-    );
-
-    // 2. Serialize to 1280-byte handshake payload
-    let payload_bytes = serialize(&HandshakeMessage::Create(create_payload));
-
-    // 3. Wrap in 1320-byte WireCell
-    let cell = WireCell {
-        transport: TransportHeader {
-            version: PROTOCOL_VERSION,
-            packet_type: WirePacketType::Create,
-            flags: 0,
-            reserved: 0,
-            header_mac: [0u8; 8],
-        },
-        routing: RoutingHeader {
-            cid,
-            sequence: hop_index as u64,
-            epoch,
-            reserved: [0u8; 6],
-        },
-        payload: payload_bytes,
-    };
-
-    let send_bytes = cell.serialize();
-    socket
-        .send_to(&send_bytes, hop_addr)
-        .await
-        .map_err(|e| transient_err(format!("V3 handshake send to {}: {}", hop_addr, e)))?;
-
-    // 4. Await response WireCell
+    // 1–4. Send CREATE and await CREATED. A relay under load may answer
+    // with RETRY (spec/handshake.md §8): the client then sends one more
+    // CREATE carrying the cookie, with FRESH ephemeral keys (§3 forbids
+    // reusing them across CREATE messages). At most one retry.
+    let mut retry_cookie = [0u8; 16];
+    let mut attempts = 0u8;
     let mut recv_buf = [0u8; 65536];
-    let deadline = tokio::time::Instant::now() + timeout;
+    let (pending, len) = 'attempt: loop {
+        attempts += 1;
+        let (mut create_payload, pending) = client_initiate(
+            network_id,
+            PROTOCOL_VERSION_ZP3,
+            SUITE_ZP3_A,
+            SUPPORTED_CAPS,
+            hop_index,
+            epoch,
+        );
+        create_payload.retry_cookie = retry_cookie;
+        let payload_bytes = serialize(&HandshakeMessage::Create(create_payload));
+        let cell = WireCell {
+            transport: TransportHeader {
+                version: PROTOCOL_VERSION,
+                packet_type: WirePacketType::Create,
+                flags: 0,
+                reserved: 0,
+                header_mac: [0u8; 8],
+            },
+            routing: RoutingHeader {
+                cid,
+                sequence: hop_index as u64,
+                epoch,
+                reserved: [0u8; 6],
+            },
+            payload: payload_bytes,
+        };
+        socket
+            .send_to(&cell.serialize(), hop_addr)
+            .await
+            .map_err(|e| transient_err(format!("V3 handshake send to {}: {}", hop_addr, e)))?;
 
-    let len = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(transient_err(format!(
-                "V3 handshake timeout with {}",
-                hop_addr
-            )));
-        }
-        let (n, _from_addr) =
-            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
-                Ok(Ok((n, addr))) => (n, addr),
-                Ok(Err(e)) => {
-                    return Err(transient_err(format!(
-                        "V3 handshake recv from {}: {}",
-                        hop_addr, e
-                    )))
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(transient_err(format!(
+                    "V3 handshake timeout with {}",
+                    hop_addr
+                )));
+            }
+            let (n, from_addr) =
+                match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
+                    Ok(Ok((n, addr))) => (n, addr),
+                    Ok(Err(e)) => {
+                        return Err(transient_err(format!(
+                            "V3 handshake recv from {}: {}",
+                            hop_addr, e
+                        )))
+                    }
+                    Err(_) => {
+                        return Err(transient_err(format!(
+                            "V3 handshake timeout with {}",
+                            hop_addr
+                        )))
+                    }
+                };
+            // Only cells from the hop this CREATE went to, for our CID.
+            if from_addr != hop_addr
+                || n != CELL_TOTAL_LEN
+                || recv_buf[0] != PROTOCOL_VERSION
+                || recv_buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + 8] != cid[..]
+            {
+                continue;
+            }
+            if recv_buf[1] == WirePacketType::Created.as_u8() {
+                break 'attempt (pending, n);
+            }
+            if recv_buf[1] == WirePacketType::Retry.as_u8() && attempts == 1 {
+                if let Ok(c) = WireCell::parse(&recv_buf[..n]) {
+                    if let Ok(HandshakeMessage::Retry(r)) = parse(&c.payload) {
+                        if r.cookie != [0u8; 16] {
+                            retry_cookie = r.cookie;
+                            continue 'attempt;
+                        }
+                    }
                 }
-                Err(_) => {
-                    return Err(transient_err(format!(
-                        "V3 handshake timeout with {}",
-                        hop_addr
-                    )))
-                }
-            };
-
-        // Filter packets: must be 1320 bytes from the expected hop with version 0x30 and packet_type 0x81 (Created)
-        if n == CELL_TOTAL_LEN
-            && recv_buf[0] == PROTOCOL_VERSION
-            && recv_buf[1] == WirePacketType::Created.as_u8()
-        {
-            break n;
+            }
         }
     };
 
@@ -849,5 +864,135 @@ mod strict_hop_key_tests {
             extract_hop_v3_keys_strict(&h),
             Err(HopKeyError::Fingerprint)
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_handshake_tests {
+    use super::*;
+
+    /// P2-6: a loaded relay answers the first CREATE with RETRY; the client
+    /// re-sends CREATE with the cookie and FRESH ephemeral keys; the relay
+    /// verifies the cookie before any KEM work and completes the handshake.
+    #[tokio::test]
+    async fn client_completes_after_one_retry_with_fresh_ephemerals() {
+        let relay_sock =
+            std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
+        let relay_kp = crate::crypto::pq_generate_keypair();
+        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek.try_into().unwrap();
+        let relay_fingerprint = [0x44u8; 32];
+        let consensus_hash = [0x55u8; 32];
+        let cid = [9u8; 8];
+
+        let rs = relay_sock.clone();
+        let relay = tokio::spawn(async move {
+            let now = 1_800_000_000u64;
+            let mut keys = crate::retry::RetryCookieKeys::new(now);
+            let mut buf = [0u8; 65536];
+
+            // First CREATE: no cookie -> RETRY.
+            let (n, from) = rs.recv_from(&mut buf).await.unwrap();
+            let first = WireCell::parse(&buf[..n]).unwrap();
+            assert_eq!(&first.payload[1225..1241], &[0u8; 16]);
+            let cookie = keys.issue(from, now).unwrap();
+            rs.send_to(
+                &crate::retry::build_retry_cell(cid, cookie).serialize(),
+                from,
+            )
+            .await
+            .unwrap();
+
+            // Second CREATE: cookie echoed, ephemerals fresh.
+            let (n, from2) = rs.recv_from(&mut buf).await.unwrap();
+            let second = WireCell::parse(&buf[..n]).unwrap();
+            let mut echoed = [0u8; 16];
+            echoed.copy_from_slice(&second.payload[1225..1241]);
+            assert_eq!(echoed, cookie);
+            assert!(keys.verify(from2, &echoed, now));
+            assert_ne!(
+                &first.payload[9..41],
+                &second.payload[9..41],
+                "client X25519 ephemeral must be fresh on the retried CREATE"
+            );
+            let (resp, relay_keys) = relay_handle_v3_create(
+                &second,
+                &relay_sk,
+                &relay_pk,
+                &relay_mlkem_ek,
+                &relay_fingerprint,
+                1,
+                &consensus_hash,
+            )
+            .unwrap();
+            rs.send_to(&resp.serialize(), from2).await.unwrap();
+            relay_keys
+        });
+
+        let client_keys = client_handshake_v3(
+            &client_sock,
+            relay_addr,
+            0,
+            cid,
+            0,
+            1,
+            &relay_fingerprint,
+            &relay_pk,
+            &relay_mlkem_ek,
+            &consensus_hash,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("handshake completes after one RETRY");
+        assert_eq!(client_keys, relay.await.unwrap());
+    }
+
+    /// A second RETRY is ignored: the client retries at most once, then
+    /// times out (fail closed) instead of looping.
+    #[tokio::test]
+    async fn client_does_not_retry_twice() {
+        let relay_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cid = [3u8; 8];
+        let relay = tokio::spawn(async move {
+            let mut buf = [0u8; 65536];
+            let mut creates = 0;
+            while let Ok(Ok((_, from))) = tokio::time::timeout(
+                std::time::Duration::from_millis(900),
+                relay_sock.recv_from(&mut buf),
+            )
+            .await
+            {
+                creates += 1;
+                let _ = relay_sock
+                    .send_to(
+                        &crate::retry::build_retry_cell(cid, [7u8; 16]).serialize(),
+                        from,
+                    )
+                    .await;
+            }
+            creates
+        });
+        let (pk, _) = crate::crypto::generate_keypair();
+        let res = client_handshake_v3(
+            &client_sock,
+            relay_addr,
+            0,
+            cid,
+            0,
+            1,
+            &[1u8; 32],
+            &pk,
+            &[2u8; 1184],
+            &[3u8; 32],
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(relay.await.unwrap(), 2, "exactly one retried CREATE");
     }
 }
