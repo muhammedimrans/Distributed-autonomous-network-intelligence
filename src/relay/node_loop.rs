@@ -3398,6 +3398,7 @@ pub async fn run_node_typed_with_monitor(
                 &session_for_handler,
                 upstream,
                 &forwarder,
+                &exit_policy,
                 &fwd_reply_tx,
                 morph_enabled,
                 &mut sphinx_routes,
@@ -3499,6 +3500,7 @@ pub async fn run_node_typed_with_monitor(
                     &session_for_relay,
                     upstream_addr,
                     &forwarder,
+                    &exit_policy,
                     &fwd_reply_tx,
                     morph_enabled,
                     &mut sphinx_routes,
@@ -3637,6 +3639,7 @@ pub async fn run_node_typed_with_monitor(
                 &session_for_handler,
                 from,
                 &forwarder,
+                &exit_policy,
                 &fwd_reply_tx,
                 morph_enabled,
                 &mut sphinx_routes,
@@ -3783,6 +3786,7 @@ pub async fn run_node_typed_with_monitor(
                                     synthetic_cid,
                                     fwd_reply_tx.clone(),
                                     exit_k_reply,
+                                    &exit_policy,
                                 )
                                 .await;
                             crate::obs::event_exit_forward(if protocol == 6 {

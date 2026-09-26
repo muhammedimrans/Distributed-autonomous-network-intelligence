@@ -291,8 +291,10 @@ fn health_failure_and_rebuild_semantics_are_unchanged() {
         read_daemon_src().contains("const MAX_MISSED_PINGS: u32 = 3;"),
         "the 3-consecutive-miss threshold must be unchanged"
     );
+    // ADR 0038 §3 adds lifetime rotation as a second rebuild trigger; the
+    // missed-count check itself is unchanged.
     assert!(
-        body.contains("if missed[idx] >= MAX_MISSED_PINGS {"),
+        body.contains("if missed[idx] >= MAX_MISSED_PINGS || rotate {"),
         "the dead-circuit decision must still be driven by the same missed-count check"
     );
     assert!(

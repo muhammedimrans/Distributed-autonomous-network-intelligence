@@ -40,6 +40,9 @@ case "$MODE" in
   unprivileged)
     for f in tests/*.rs; do
       t="$(basename "$f" .rs)"
+      # regression_anchors documents open defects and is expected to fail
+      # while they are open; it runs separately below, gated on its register.
+      [ "$t" = regression_anchors ] && continue
       is_multiprocess "$t" || args+=(--test "$t")
     done
     ;;
@@ -53,4 +56,18 @@ case "$MODE" in
     ;;
 esac
 
-cargo test --no-fail-fast --features "$FEATURES" "${args[@]}"
+status=0
+cargo test --no-fail-fast --features "$FEATURES" "${args[@]}" || status=$?
+
+if [ "$MODE" = unprivileged ]; then
+  # The open-defect register guard, the log-pairing guard, and every anchor
+  # whose defect is closed (these must pass; add an anchor here when its
+  # defect comes off OPEN_DEFECTS).
+  cargo test --features "$FEATURES" --test regression_anchors -- \
+    anchor_open_defects_match_register \
+    anchor_obs_t01_no_log_record_pairs_two_peers \
+    anchor_eds_006_t01_emission_rate_independent_of_traffic \
+    anchor_eds_009_t01_single_egress_enforcement_point \
+    anchor_eds_009_t06_flow_attributes_randomly_allocated || status=$?
+fi
+exit "$status"

@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 9 | 6 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 6 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 6 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -248,6 +248,16 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 ### [?] P2-12 — Link handshake with credential
 - **Evidence:** no V3 link handshake; `spec/handshake.md` §10 says it is not frozen. Blind-RSA credentials were retired (ADR 0015) in favour of B′.
 - **Depends on:** D-P4 (is B′ shipping?) and an ADR for the link handshake.
+- **Completed:**
+
+### [ ] P2-13 — Containment that survives client process death
+- **Evidence:** regression anchor EDS-007-T01 (open). The kill switch is installed and removed by the running daemon, so if the process dies (crash, `kill -9`) traffic can leave outside the tunnel.
+- **Done when:** platform-level enforcement (e.g. nftables/pf/WFP rules installed with a lifetime independent of the process, removed only by an explicit disconnect) is in place, and a multi-process test kills the daemon mid-transfer and shows nothing leaves the physical interface.
+- **Completed:**
+
+### [ ] P2-14 — Slot-scheduled emission (EDS-006-T02)
+- **Evidence:** regression anchor EDS-006-T02 (open). P2-4 link padding tops the link up to ≥50 cells/s, but real cells are still sent on arrival rather than only in scheduled slots, so bursts above the rate are visible.
+- **Done when:** outbound V3 cells go through an emission scheduler that sends exactly one cell per slot at the current rate-ladder step (real if queued, else padding), with step changes held ≥60 s; latency and throughput measured before switching it on by default.
 - **Completed:**
 
 ---

@@ -957,7 +957,9 @@ pub async fn handle_proxy_connection(mut stream: TcpStream) {
             }
         };
         let policy = crate::forwarder::ExitPolicy::load();
-        if let crate::forwarder::PolicyVerdict::Block { reason } = policy.check(dst_ip, 0) {
+        if let crate::forwarder::PolicyVerdict::Block { reason } =
+            policy.check_egress(std::net::IpAddr::V4(dst_ip), 0)
+        {
             let msg = format!("ERR blocked: {}\r\n", reason);
             let _ = stream.write_all(msg.as_bytes()).await;
             return;
@@ -1014,7 +1016,7 @@ pub async fn handle_proxy_connection(mut stream: TcpStream) {
             }
         };
         let policy = crate::forwarder::ExitPolicy::load();
-        if let crate::forwarder::PolicyVerdict::Block { reason } = policy.check_ip(ip, port) {
+        if let crate::forwarder::PolicyVerdict::Block { reason } = policy.check_egress(ip, port) {
             let msg = format!("ERR blocked: {}\r\n", reason);
             let _ = stream.write_all(msg.as_bytes()).await;
             return;

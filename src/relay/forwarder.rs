@@ -227,7 +227,16 @@ block_private_ip = true\n\
         policy
     }
 
-    pub fn check_ip(&self, dst_ip: IpAddr, dst_port: u16) -> PolicyVerdict {
+    /// The single egress enforcement point (ADR-014, anchor EDS-009-T01).
+    /// Every exit datapath — V3 (`forward_packet_v3`), classical
+    /// (`forward_packet`) and the SOCKS5 exit — calls this and only this
+    /// before opening anything toward a destination, so the rules cannot
+    /// diverge between paths again.
+    pub fn check_egress(&self, dst_ip: IpAddr, dst_port: u16) -> PolicyVerdict {
+        self.check_ip(dst_ip, dst_port)
+    }
+
+    fn check_ip(&self, dst_ip: IpAddr, dst_port: u16) -> PolicyVerdict {
         if self.block_private_ip {
             match dst_ip {
                 IpAddr::V4(v4) => {
@@ -272,10 +281,6 @@ block_private_ip = true\n\
         self.check_ports(dst_port)
     }
 
-    pub fn check(&self, dst_ip: std::net::Ipv4Addr, dst_port: u16) -> PolicyVerdict {
-        self.check_ip(IpAddr::V4(dst_ip), dst_port)
-    }
-
     fn check_ports(&self, dst_port: u16) -> PolicyVerdict {
         // Block BitTorrent — primary source of DMCA notices
         if self.block_bittorrent && ((6881..=6889).contains(&dst_port) || dst_port == 51413) {
@@ -308,8 +313,6 @@ pub struct ForwardTable {
     by_port: HashMap<u16, FlowEntry>,
     /// FlowKey → ephemeral_port (to avoid creating duplicate entries)
     by_flow: HashMap<FlowKey, u16>,
-    /// Next ephemeral port to try (wraps around)
-    next_port: u16,
 }
 
 impl ForwardTable {
@@ -317,7 +320,6 @@ impl ForwardTable {
         Self {
             by_port: HashMap::new(),
             by_flow: HashMap::new(),
-            next_port: EPHEMERAL_START,
         }
     }
 
@@ -391,22 +393,15 @@ impl ForwardTable {
         }
     }
 
+    /// Uniformly random ephemeral port (anchor EDS-009-T06): successive
+    /// flows of one client must not get adjacent, groupable ports. Probes
+    /// forward from a random start only when that port is taken.
     fn alloc_port(&mut self) -> Option<u16> {
-        let start = self.next_port;
-        loop {
-            let p = self.next_port;
-            self.next_port = if self.next_port >= EPHEMERAL_END {
-                EPHEMERAL_START
-            } else {
-                self.next_port + 1
-            };
-            if !self.by_port.contains_key(&p) {
-                return Some(p);
-            }
-            if self.next_port == start {
-                return None; // full
-            }
-        }
+        let span = u32::from(EPHEMERAL_END - EPHEMERAL_START) + 1;
+        let start = rand::random::<u32>() % span;
+        (0..span)
+            .map(|i| EPHEMERAL_START + ((start + i) % span) as u16)
+            .find(|p| !self.by_port.contains_key(p))
     }
 }
 
@@ -675,6 +670,7 @@ impl ExitForwarder {
         circuit_id: u32,
         reply_tx: tokio::sync::mpsc::Sender<(u32, Vec<u8>, SocketAddr)>,
         reply_key: [u8; 32],
+        policy: &ExitPolicy,
     ) -> Option<()> {
         let flow = FlowKey::from_packet(pkt)?;
         let protocol = flow.protocol;
@@ -694,8 +690,15 @@ impl ExitForwarder {
             (flow.dst_ip, flow.dst_port)
         };
 
+        // Same single chokepoint as the V3 and SOCKS5 paths — this path
+        // previously applied no exit policy at all.
+        if let PolicyVerdict::Block { reason: _ } = policy.check_egress(dst_ip, dst_port) {
+            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+            return None;
+        }
+
         let ep = {
-            let mut table = self.table.lock().unwrap();
+            let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
             table.expire();
             table.insert(flow.clone(), reply_to, circuit_id, reply_key)?
         };
@@ -956,7 +959,7 @@ impl ExitForwarder {
         // — the same `ExitPolicy` (SSRF/private-network/DMCA-category
         // blocking) the SOCKS5 path already enforces (`socks5.rs`), reused
         // verbatim, not weakened or duplicated.
-        if let PolicyVerdict::Block { reason: _ } = policy.check_ip(dst_ip, dst_port) {
+        if let PolicyVerdict::Block { reason: _ } = policy.check_egress(dst_ip, dst_port) {
             crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
             return None;
         }
@@ -2023,6 +2026,136 @@ mod v3_tcp_bridge_tests {
         assert!(
             no_synack.is_err(),
             "a refused-at-capacity SYN must not produce a SYN-ACK"
+        );
+    }
+}
+
+#[cfg(test)]
+mod egress_chokepoint_tests {
+    use super::*;
+
+    fn syn_to(dst: IpAddr, port: u16) -> Vec<u8> {
+        crate::ip_pkt::build_tcp_segment(
+            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+            40_001,
+            dst,
+            port,
+            1,
+            0,
+            0x02,
+            &[],
+        )
+        .unwrap()
+    }
+
+    async fn classical(pkt: &[u8], policy: &ExitPolicy) -> (Option<()>, usize) {
+        let f = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let r = f
+            .forward_packet(pkt, "127.0.0.1:9".parse().unwrap(), 1, tx, [0; 32], policy)
+            .await;
+        let flows = f
+            .table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_port
+            .len();
+        (r, flows)
+    }
+
+    #[tokio::test]
+    async fn classical_exit_path_now_enforces_the_exit_policy() {
+        let strict = ExitPolicy::default();
+        for (dst, port) in [
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 80),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 443),
+            (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 80),
+            (IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 25),
+            (IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 6881),
+        ] {
+            let (r, flows) = classical(&syn_to(dst, port), &strict).await;
+            assert!(r.is_none(), "{dst}:{port} must be refused");
+            assert_eq!(
+                flows, 0,
+                "{dst}:{port}: refused before any flow state exists"
+            );
+        }
+    }
+
+    #[test]
+    fn check_egress_is_the_one_policy_entry_point() {
+        let p = ExitPolicy::default();
+        assert!(matches!(
+            p.check_egress(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 443),
+            PolicyVerdict::Block { .. }
+        ));
+        assert_eq!(
+            p.check_egress(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            PolicyVerdict::Allow
+        );
+        // Every exit datapath goes through it (source check — the paths live
+        // in different modules and must not grow their own rules again).
+        let fwd = include_str!("forwarder.rs");
+        let socks = include_str!("../client_runtime/socks5.rs");
+        for (name, body) in [
+            (
+                "forward_packet",
+                fn_body(fwd, "pub async fn forward_packet("),
+            ),
+            (
+                "forward_packet_v3",
+                fn_body(fwd, "pub async fn forward_packet_v3("),
+            ),
+        ] {
+            assert!(
+                body.contains("check_egress("),
+                "{name} must call check_egress"
+            );
+        }
+        assert_eq!(
+            socks.matches("check_egress(").count(),
+            2,
+            "both SOCKS5 exit branches"
+        );
+        assert!(!socks.contains(".check_ip(") && !socks.contains("policy.check("));
+    }
+
+    fn fn_body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src.find(sig).unwrap();
+        let rest = &src[start + sig.len()..];
+        let end = rest.find("\n    pub ").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn ephemeral_ports_are_random_unique_and_bounded() {
+        let mut t = ForwardTable::new();
+        let mut ports = Vec::new();
+        for i in 0..200u16 {
+            let flow = FlowKey {
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+                src_port: 1000 + i,
+                dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                dst_port: 443,
+                protocol: 6,
+            };
+            let p = t
+                .insert(flow, "127.0.0.1:9".parse().unwrap(), 1, [0; 32])
+                .unwrap();
+            assert!((EPHEMERAL_START..=EPHEMERAL_END).contains(&p));
+            ports.push(p);
+        }
+        let mut sorted = ports.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ports.len(), "no port handed out twice");
+        let adjacent = ports
+            .windows(2)
+            .filter(|w| w[1] == w[0].wrapping_add(1))
+            .count();
+        assert!(
+            adjacent < 5,
+            "successive flows must not get adjacent ports ({adjacent}/199)"
         );
     }
 }

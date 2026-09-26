@@ -512,7 +512,7 @@ fn forward_packet_v3_enforces_exit_policy_before_connecting() {
             .unwrap_or(src.len() - start);
     let body = &src[start..end];
     let policy_check_pos = body
-        .find("policy.check_ip(")
+        .find("policy.check_egress(")
         .expect("Safe Exit policy must be checked");
     let udp_connect_pos = body.find("UdpSocket::bind(\"0.0.0.0:0\")");
     let tcp_connect_pos = body.find("TcpStream::connect(dst_sock)");

@@ -386,9 +386,32 @@ fn every_circuitcore_construction_site_gets_a_fresh_replay_window() {
 #[test]
 fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication() {
     let src = read_src("daemon.rs");
-    let start = src
+    let block = src
         .find("Zero Protocol V3 Return WireCell")
         .expect("V3 return block must exist");
+    // ADR 0038: the DESTROY branch precedes the Data branch in this block and
+    // must follow the same order — authenticate, then consult replay state.
+    let destroy: String = src[block..]
+        .split("WirePacketType::Data")
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let d_auth = destroy
+        .find("verify_header_mac(")
+        .expect("DESTROY must be authenticated");
+    let d_replay = destroy
+        .find("check_v3_bwd_replay(cell.routing.sequence)")
+        .expect("DESTROY must be replay-checked");
+    assert!(
+        d_auth < d_replay,
+        "DESTROY: authentication before the replay check"
+    );
+    let start = block
+        + src[block..]
+            .find("packet_type == crate::wire_cell::WirePacketType::Data")
+            .expect("Data branch must exist");
     // Whitespace-insensitive: rustfmt may split calls over lines.
     let body: String = src[start..(start + 9000).min(src.len())]
         .chars()
