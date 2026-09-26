@@ -159,6 +159,8 @@ mod hidden_service;
 mod hs_circuit;
 #[path = "hs/hs_client.rs"]
 mod hs_client;
+#[path = "hs/hs_control.rs"]
+mod hs_control;
 #[path = "hs/hs_crypto.rs"]
 mod hs_crypto;
 #[path = "hs/hs_listener.rs"]

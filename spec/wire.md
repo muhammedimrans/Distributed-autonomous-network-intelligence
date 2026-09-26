@@ -393,6 +393,66 @@ L3 loop cells are also sent as `packet_type = 0x03`; `0x07` is never sent.
 The exit MUST NOT inject a loop cell into its TUN or the internet. The
 client matches `loop_id`; a loop not returned within 10 s is counted as lost.
 
+### 5.11 `INTRO` control — FROZEN (ADR 0039)
+
+Hidden-service introduction rides V3 DATA cells, not the registered `0x0D`
+type (which stays registered and is never sent). An INTRO control cell is an
+ordinary forward DATA cell whose exit-layer redundancy header (§9.4) sets
+`flags` bit 3 (`FLAG_INTRO = 0x0008`); its terminal hop is an introduction
+point. The exit-layer inner body is `opcode(1) ‖ message`:
+
+```
+ opcode  name                message
+ ------  ------------------  ------------------------------------------------
+   0x01  INTRO_REGISTER      service_pubkey(32) ‖ intro_auth_pubkey(32)
+   0x02  INTRO_REGISTER_ACK  service_pubkey(32)                      (backward)
+   0x03  INTRODUCE           u16(len) BE ‖ introduce_payload[len]
+```
+
+`introduce_payload` is the §13.3-step-5 payload
+(`client_eph_pk(32) ‖ XChaCha20-Poly1305 ciphertext`), opaque to the intro
+point. The intro point keeps `service_pubkey → (service circuit,
+intro_auth_pubkey)` from `INTRO_REGISTER`; on `INTRODUCE` it rate-limits
+(§13.5) then re-emits the same `INTRODUCE` message as a backward cell on the
+registered service circuit. No registration, or over the rate limit, is a
+silent discard (§0).
+
+Vectors: `spec/vectors/hs_control.json`.
+
+### 5.12 `RENDEZVOUS` control and splice — FROZEN (ADR 0039)
+
+Rendezvous also rides V3 DATA cells; `0x0E` stays registered and unsent. A
+RENDEZVOUS control cell sets exit-layer `flags` bit 4
+(`FLAG_RENDEZVOUS = 0x0010`); its terminal hop is a rendezvous point. Inner
+body `opcode(1) ‖ message`:
+
+```
+ opcode  name             message
+ ------  ---------------  ---------------------------------------------------
+   0x01  RV_ESTABLISH     cookie(32)
+   0x02  RV_ESTABLISHED   cookie(32)                                (backward)
+   0x03  RV_JOIN          cookie(32) ‖ service_eph_pk(32) ‖ auth_tag(32)
+   0x04  RV_JOINED        cookie(32)                                (backward)
+   0x05  RV_DELIVER       service_eph_pk(32) ‖ auth_tag(32)         (backward)
+```
+
+`cookie` is the frozen `RendezvousCookie` (32 B). `service_eph_pk` and
+`auth_tag` are the §13.3-step-7 rendezvous values, opaque to the RP. The RP
+keeps `cookie → client circuit` from `RV_ESTABLISH` (answered `RV_ESTABLISHED`);
+on a matching `RV_JOIN` it splices the two circuits, sends `RV_DELIVER`
+backward to the client and `RV_JOINED` backward to the service, and forgets
+the cookie (single use). No match, or a repeat, is a silent discard.
+
+**Splice.** Once two circuits are joined the RP is the terminal hop of both.
+A forward DATA cell with no HS/cover/loop flag arriving on one, peeled to the
+RP's layer, is re-emitted as a backward cell on the other (RP applies that
+circuit's backward layer per §9.3 and forwards it). The application payload
+is end-to-end sealed under the client↔service key; the RP cross-connects
+ciphertext and never opens it. `DESTROY` (§5.7) on either half tears down the
+other.
+
+Vectors: `spec/vectors/hs_control.json`.
+
 ## 6. Fragmentation header — FROZEN, universal
 
 Applies to **every** packet type that exceeds one cell. There is no per-type exemption. This uniformity is itself a security property: if only handshakes fragmented, multi-cell bursts would be a reliable circuit-setup fingerprint for a passive DPI classifier.

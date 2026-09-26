@@ -48,6 +48,8 @@ pub mod hidden_service;
 pub mod hs_circuit;
 #[path = "hs/hs_client.rs"]
 pub mod hs_client;
+#[path = "hs/hs_control.rs"]
+pub mod hs_control;
 #[path = "hs/hs_crypto.rs"]
 pub mod hs_crypto;
 #[path = "hs/hs_listener.rs"]

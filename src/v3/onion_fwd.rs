@@ -36,6 +36,12 @@ pub const FLAG_COVER: u16 = 1 << 0;
 pub const FLAG_LOOP: u16 = 1 << 1;
 /// §9.4 flag bit: segment continues in the next cell.
 pub const FLAG_SEGMENT_CONTINUES: u16 = 1 << 2;
+/// §9.4 flag bit: HS introduction control (ADR 0039 §5.11); terminal hop is
+/// an introduction point.
+pub const FLAG_INTRO: u16 = 1 << 3;
+/// §9.4 flag bit: HS rendezvous control (ADR 0039 §5.12); terminal hop is a
+/// rendezvous point.
+pub const FLAG_RENDEZVOUS: u16 = 1 << 4;
 
 // ---------------------------------------------------------------------------
 // Error types
