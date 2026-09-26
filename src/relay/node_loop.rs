@@ -772,24 +772,77 @@ fn insert_pending(
 const V3_SESSION_IDLE_TIMEOUT_SECS: u64 = 600; // 10 minutes idle
 const MAX_V3_SESSIONS: usize = 4096;
 
+/// Remove one V3 relay session and every index entry pointing at it.
+pub(crate) fn remove_v3_relay_session(
+    cid: &[u8; 8],
+    v3_relay_sessions: &mut HashMap<[u8; 8], crate::circuit::V3RelaySession>,
+    v3_sessions: &mut HashMap<SocketAddr, std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
+    v3_sessions_cid: &mut HashMap<[u8; 8], std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
+    downstream_cid_index: &mut HashMap<[u8; 8], [u8; 8]>,
+) -> Option<crate::circuit::V3RelaySession> {
+    let sess = v3_relay_sessions.remove(cid)?;
+    v3_sessions.remove(&sess.upstream);
+    v3_sessions_cid.remove(cid);
+    if let Some(dcid) = sess.downstream_cid {
+        downstream_cid_index.remove(&dcid);
+    }
+    Some(sess)
+}
+
+/// ADR 0038 §1: a relay dropping a session for its own reasons sends
+/// `DESTROY` on both links, then zeroizes. Never logs the CID or peers.
+async fn destroy_evicted_v3_sessions(
+    evicted: Vec<crate::circuit::V3RelaySession>,
+    socket: &tokio::net::UdpSocket,
+    consensus_index: &RwLock<crate::consensus_index::ConsensusNodeIndex>,
+    node_sk: &[u8; 32],
+    relay_fingerprint: &[u8; 32],
+) {
+    for mut sess in evicted {
+        if let Some((cell, addr)) = sess.destroy_toward_downstream() {
+            let _ = socket.send_to(&cell.serialize(), addr).await;
+        }
+        if let Some(k) = resolve_hop_hdr_key(
+            consensus_index,
+            node_sk,
+            relay_fingerprint,
+            sess.upstream,
+            &sess.keys.hdr,
+        )
+        .await
+        {
+            let cell = sess.destroy_toward_upstream(&k);
+            let _ = socket.send_to(&cell.serialize(), sess.upstream).await;
+        }
+        sess.close();
+    }
+}
+
+/// Evict idle and over-capacity sessions; returns them so the caller can
+/// send `DESTROY` on both links (`destroy_evicted_v3_sessions`).
 pub(crate) fn evict_stale_v3_relay_sessions(
     v3_relay_sessions: &mut HashMap<[u8; 8], crate::circuit::V3RelaySession>,
     v3_sessions: &mut HashMap<SocketAddr, std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
     v3_sessions_cid: &mut HashMap<[u8; 8], std::sync::Arc<crate::handshake_engine::V3SessionKeys>>,
     downstream_cid_index: &mut HashMap<[u8; 8], [u8; 8]>,
     now: Instant,
-) {
+) -> Vec<crate::circuit::V3RelaySession> {
     let ttl = Duration::from_secs(V3_SESSION_IDLE_TIMEOUT_SECS);
+    let mut evicted = Vec::new();
 
     // 1. Evict idle sessions
-    v3_relay_sessions.retain(|cid, sess| {
-        let is_active = now.duration_since(sess.last_active) <= ttl;
-        if !is_active {
+    let idle: Vec<[u8; 8]> = v3_relay_sessions
+        .iter()
+        .filter(|(_, sess)| now.duration_since(sess.last_active) > ttl)
+        .map(|(cid, _)| *cid)
+        .collect();
+    for cid in idle {
+        if let Some(sess) = v3_relay_sessions.remove(&cid) {
             v3_sessions.remove(&sess.upstream);
-            v3_sessions_cid.remove(cid);
+            v3_sessions_cid.remove(&cid);
+            evicted.push(sess);
         }
-        is_active
-    });
+    }
     // Prune reverse-index entries whose owning session no longer exists —
     // otherwise this map grows unbounded across circuit churn (hot-path
     // rule: no unbounded allocation from network input).
@@ -804,12 +857,15 @@ pub(crate) fn evict_stale_v3_relay_sessions(
         entries.sort_by_key(|e| e.1);
         let excess = v3_relay_sessions.len() - MAX_V3_SESSIONS;
         for (cid, _, upstream) in entries.into_iter().take(excess) {
-            v3_relay_sessions.remove(&cid);
+            if let Some(sess) = v3_relay_sessions.remove(&cid) {
+                evicted.push(sess);
+            }
             v3_sessions.remove(&upstream);
             v3_sessions_cid.remove(&cid);
         }
         downstream_cid_index.retain(|_, own_cid| v3_relay_sessions.contains_key(own_cid));
     }
+    evicted
 }
 
 pub async fn run_node_typed_with_monitor(
@@ -1914,13 +1970,25 @@ pub async fn run_node_typed_with_monitor(
                                 ),
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
-                            evict_stale_v3_relay_sessions(
+                            let evicted = evict_stale_v3_relay_sessions(
                                 &mut v3_relay_sessions,
                                 &mut v3_sessions,
                                 &mut v3_sessions_cid,
                                 &mut downstream_cid_index,
                                 Instant::now(),
                             );
+                            destroy_evicted_v3_sessions(
+                                evicted,
+                                &socket,
+                                &consensus_index,
+                                &node_sk,
+                                &relay_fingerprint,
+                            )
+                            .await;
+                            // Aggregate gauge only — never per-circuit data.
+                            node_metrics
+                                .circuits_active
+                                .store(v3_relay_sessions.len() as u64, Ordering::Relaxed);
 
                             // Transitional SessionKeys for compatibility with intermediate routing
                             let transitional_session = crypto::SessionKeys {
@@ -2352,6 +2420,92 @@ pub async fn run_node_typed_with_monitor(
                             .fetch_add(1, Ordering::Relaxed);
                         crate::obs::event_backward_relay_reply();
                     }
+                    continue;
+                }
+
+                // ── ADR 0038 §1 / spec/wire.md §5.7 — DESTROY ──────────────────
+                // Link-level teardown. Accepted only from this circuit's own
+                // upstream or downstream peer, under that link's header key
+                // and the cell's epoch; then the session is removed and
+                // zeroized and DESTROY goes out on the *other* link only.
+                // Every failure is a silent discard.
+                if cell.transport.packet_type == crate::wire_cell::WirePacketType::Destroy {
+                    let lookup_cid = resolve_relay_session_cid(
+                        &cell.routing.cid,
+                        &v3_relay_sessions,
+                        &downstream_cid_index,
+                    );
+                    let Some(sess) = v3_relay_sessions.get_mut(&lookup_cid) else {
+                        continue;
+                    };
+                    let from_downstream = sess.downstream == Some(from);
+                    if !from_downstream && from != sess.upstream {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                        continue;
+                    }
+                    let Some((keys, choice)) =
+                        sess.destroy_keys(cell.routing.epoch, !from_downstream, Instant::now())
+                    else {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                        continue;
+                    };
+                    let Some(verify_key) = resolve_hop_hdr_key(
+                        &consensus_index,
+                        &node_sk,
+                        &relay_fingerprint,
+                        from,
+                        &keys.hdr,
+                    )
+                    .await
+                    else {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                        continue;
+                    };
+                    if !crate::wire_cell::verify_header_mac(
+                        &verify_key,
+                        &cell.transport,
+                        &cell.routing,
+                    ) {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                        continue;
+                    }
+                    if !sess.accept_destroy_sequence(
+                        choice.as_ref(),
+                        from_downstream,
+                        cell.routing.sequence,
+                    ) {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                        continue;
+                    }
+                    let Some(mut sess) = remove_v3_relay_session(
+                        &lookup_cid,
+                        &mut v3_relay_sessions,
+                        &mut v3_sessions,
+                        &mut v3_sessions_cid,
+                        &mut downstream_cid_index,
+                    ) else {
+                        continue;
+                    };
+                    if from_downstream {
+                        if let Some(k) = resolve_hop_hdr_key(
+                            &consensus_index,
+                            &node_sk,
+                            &relay_fingerprint,
+                            sess.upstream,
+                            &sess.keys.hdr,
+                        )
+                        .await
+                        {
+                            let out = sess.destroy_toward_upstream(&k);
+                            let _ = socket.send_to(&out.serialize(), sess.upstream).await;
+                        }
+                    } else if let Some((out, addr)) = sess.destroy_toward_downstream() {
+                        let _ = socket.send_to(&out.serialize(), addr).await;
+                    }
+                    sess.close();
+                    node_metrics
+                        .circuits_active
+                        .store(v3_relay_sessions.len() as u64, Ordering::Relaxed);
                     continue;
                 }
 

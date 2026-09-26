@@ -76,6 +76,10 @@ struct State {
     epoch_started: Instant,
     previous: Option<(Arc<Vec<V3SessionKeys>>, Instant)>,
     policy: RekeyPolicy,
+    /// Hit the mandatory limit without being able to rekey.
+    exhausted: bool,
+    /// Torn down (DESTROY sent or received): keys are gone.
+    closed: bool,
 }
 
 impl State {
@@ -110,6 +114,13 @@ impl State {
         self.cells_in_epoch = 0;
         self.epoch_started = now;
         true
+    }
+
+    /// Drop every key so the last `Arc` zeroizes them.
+    fn close(&mut self) {
+        self.closed = true;
+        self.current = Arc::new(Vec::new());
+        self.previous = None;
     }
 
     fn expire_previous(&mut self, now: Instant) {
@@ -151,6 +162,8 @@ impl ClientEpochs {
                 epoch_started: now,
                 previous: None,
                 policy,
+                exhausted: false,
+                closed: false,
             }),
         }
     }
@@ -160,16 +173,21 @@ impl ClientEpochs {
     }
 
     /// Allocate the keys, epoch and sequence for the next forward cell,
-    /// rekeying first if a trigger is due. `None` means the circuit reached
-    /// the mandatory limit and could not rekey: it must be destroyed.
+    /// rekeying first if a trigger is due. `None` means the circuit is torn
+    /// down, or reached the mandatory limit and could not rekey — then it
+    /// must be destroyed (`needs_replacement`).
     pub fn next_send(&self, now: Instant) -> Option<SendSlot> {
         let mut s = self.lock();
+        if s.closed || s.exhausted {
+            return None;
+        }
         s.expire_previous(now);
         if s.rekey_due(now) {
             if s.ratchet(now) {
                 // Epoch number only — no circuit identifier, no timestamp.
                 eprintln!("[v3] rekey: epoch {}", s.epoch);
             } else if s.next_sequence >= SEQUENCE_LIMIT {
+                s.exhausted = true;
                 return None;
             }
         }
@@ -183,12 +201,6 @@ impl ClientEpochs {
         })
     }
 
-    /// Current keys and epoch (no sequence allocated, no rekey).
-    pub fn current(&self) -> (Arc<Vec<V3SessionKeys>>, u16) {
-        let s = self.lock();
-        (s.current.clone(), s.epoch)
-    }
-
     /// Current epoch.
     pub fn epoch(&self) -> u16 {
         self.lock().epoch
@@ -198,6 +210,9 @@ impl ClientEpochs {
     /// or previous inside its grace window. Anything else is a discard.
     pub fn keys_for_epoch(&self, epoch: u16, now: Instant) -> Option<Arc<Vec<V3SessionKeys>>> {
         let mut s = self.lock();
+        if s.closed {
+            return None;
+        }
         s.expire_previous(now);
         if epoch == s.epoch {
             return Some(s.current.clone());
@@ -209,9 +224,40 @@ impl ClientEpochs {
     }
 
     /// Force a rekey now (tests and operator tooling). `false` if the
-    /// epoch counter is exhausted.
+    /// epoch counter is exhausted or the circuit is closed.
     pub fn rekey_now(&self, now: Instant) -> bool {
-        self.lock().ratchet(now)
+        let mut s = self.lock();
+        !s.closed && s.ratchet(now)
+    }
+
+    /// The one slot a `DESTROY` is built with (current epoch, a fresh
+    /// sequence, no rekey), then close: every key is dropped. `None` if
+    /// already closed — a circuit is destroyed at most once.
+    pub fn take_destroy_slot(&self) -> Option<SendSlot> {
+        let mut s = self.lock();
+        if s.closed || s.current.is_empty() {
+            return None;
+        }
+        let slot = SendSlot {
+            keys: s.current.clone(),
+            epoch: s.epoch,
+            sequence: s.next_sequence,
+        };
+        s.next_sequence = s.next_sequence.saturating_add(1);
+        s.close();
+        Some(slot)
+    }
+
+    /// The guard tore the circuit down (verified `DESTROY` received).
+    pub fn close(&self) {
+        self.lock().close();
+    }
+
+    /// Torn down, or unable to continue: the caller must build a new
+    /// circuit (and `DESTROY` this one if it is not closed yet).
+    pub fn needs_replacement(&self) -> bool {
+        let s = self.lock();
+        s.closed || s.exhausted
     }
 }
 
@@ -330,6 +376,49 @@ mod tests {
         let e = ClientEpochs::new(hops(2, 0), SEQUENCE_LIMIT, policy(600, u64::MAX), t);
         let s = e.next_send(t).unwrap();
         assert_eq!((s.epoch, s.sequence), (1, 1));
+    }
+
+    #[test]
+    fn destroy_slot_is_taken_once_then_everything_stops() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(4, 0), 1, policy(600, REKEY_CELLS), t);
+        let _ = e.next_send(t).unwrap();
+        assert!(!e.needs_replacement());
+        let d = e.take_destroy_slot().unwrap();
+        assert_eq!((d.epoch, d.sequence), (0, 2));
+        assert_eq!(d.keys.len(), 4);
+        assert!(e.needs_replacement());
+        assert!(e.take_destroy_slot().is_none(), "destroyed at most once");
+        assert!(e.next_send(t).is_none(), "no traffic after DESTROY");
+        assert!(e.keys_for_epoch(0, t).is_none(), "no return traffic either");
+        assert!(!e.rekey_now(t));
+    }
+
+    #[test]
+    fn received_destroy_closes_and_drops_keys() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(3, 0), 1, policy(600, REKEY_CELLS), t);
+        let held = e.keys_for_epoch(0, t).unwrap();
+        e.close();
+        assert!(e.needs_replacement());
+        assert!(e.take_destroy_slot().is_none(), "no DESTROY echoed back");
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "state no longer holds the keys"
+        );
+    }
+
+    #[test]
+    fn exhaustion_requires_replacement() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(2, u16::MAX), SEQUENCE_LIMIT, policy(600, u64::MAX), t);
+        assert!(e.next_send(t).is_none());
+        assert!(e.needs_replacement());
+        assert!(
+            e.take_destroy_slot().is_some(),
+            "exhausted circuit can still be destroyed"
+        );
     }
 
     #[test]

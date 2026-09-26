@@ -95,6 +95,50 @@ impl CircuitCore {
             .keys_for_epoch(epoch, std::time::Instant::now())
     }
 
+    /// This V3 circuit was torn down or cannot continue and must be rebuilt.
+    pub fn v3_needs_replacement(&self) -> bool {
+        self.v3_epochs
+            .as_ref()
+            .is_some_and(|e| e.needs_replacement())
+    }
+
+    /// A verified `DESTROY` arrived from the guard: stop using the circuit
+    /// and drop its keys (ADR 0038 §1). Nothing is sent back.
+    pub fn v3_mark_destroyed(&self) {
+        if let Some(e) = &self.v3_epochs {
+            e.close();
+        }
+    }
+
+    /// `DESTROY` for this circuit on the client↔guard link (`spec/wire.md`
+    /// §5.7), closing the circuit's key state. `None` for a non-V3 circuit
+    /// or one already torn down.
+    pub fn v3_destroy_cell(&self) -> Option<crate::wire_cell::WireCell> {
+        let slot = self.v3_epochs.as_ref()?.take_destroy_slot()?;
+        let guard = slot.keys.first()?;
+        Some(crate::circuit_control::build_destroy_cell(
+            &guard.hdr,
+            self.v3_cid,
+            slot.epoch,
+            slot.sequence,
+        ))
+    }
+
+    /// Send `v3_destroy_cell` to the guard over whichever transport the
+    /// circuit uses. A no-op for non-V3 or already-destroyed circuits.
+    pub async fn send_v3_destroy(&self) {
+        let Some(cell) = self.v3_destroy_cell() else {
+            return;
+        };
+        let bytes = cell.serialize();
+        if let Some(tw) = &self.tls_write {
+            let mut w = tw.lock().await;
+            let _ = crate::tls_transport::send_cell_to_write_half(&mut *w, &bytes).await;
+        } else if let Some(guard) = self.path.hops.first() {
+            let _ = self.socket.send_to(&bytes, guard.address).await;
+        }
+    }
+
     /// Runtime-5: check-and-insert `seq` into this circuit's V3
     /// backward-direction replay window. Returns `true` if accepted (novel,
     /// in-window), `false` if it must be rejected as a replay/stale sequence.
@@ -742,7 +786,14 @@ fn spawn_health_monitor(
 
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                _ = cancel.cancelled() => {
+                    // ADR 0038 §1: tear every V3 circuit down on the wire.
+                    let c = core.read().await;
+                    for circ in &c.circuits {
+                        circ.send_v3_destroy().await;
+                    }
+                    break;
+                }
                 _ = interval.tick() => {}
             }
 
@@ -867,6 +918,12 @@ fn spawn_health_monitor(
                         }
                         missed[idx] = 0;
                     }
+                }
+
+                // Torn down by DESTROY, or out of sequence space: rebuild now.
+                if core.read().await.get(idx).v3_needs_replacement() {
+                    eprintln!("[health] Circuit[{}] closed — rebuilding now", idx);
+                    missed[idx] = MAX_MISSED_PINGS;
                 }
 
                 // Dead circuit — rebuild
@@ -1031,7 +1088,12 @@ fn spawn_health_monitor(
                                 }
                             }
                             let mut mc = core.write().await;
-                            mc.circuits[idx] = new_core;
+                            let old = std::mem::replace(&mut mc.circuits[idx], new_core);
+                            drop(mc);
+                            // ADR 0038 §1: the replaced circuit is torn down
+                            // on the wire (a no-op if a DESTROY already
+                            // closed it).
+                            old.send_v3_destroy().await;
                             missed[idx] = 0;
                         }
                         Err(e) => {
@@ -3565,6 +3627,39 @@ async fn start_vpn(
                     && (raw[0] == 0x03 || raw[0] == 0x30)
                 {
                     if let Ok(cell) = crate::wire_cell::WireCell::parse(raw) {
+                        // ADR 0038 §1 / spec/wire.md §5.7: the guard tore the
+                        // circuit down. Verified under the guard hdr key of
+                        // the cell's epoch and the backward replay window;
+                        // anything else is a silent discard. The health
+                        // monitor rebuilds the circuit on its next tick.
+                        if cell.transport.packet_type == crate::wire_cell::WirePacketType::Destroy {
+                            let c = core.read().await;
+                            if let Some(circ) = c
+                                .circuits
+                                .iter()
+                                .find(|circ| circ.is_v3_ready() && circ.v3_cid == cell.routing.cid)
+                            {
+                                let authentic = circ
+                                    .v3_keys_for_epoch(cell.routing.epoch)
+                                    .and_then(|ks| ks.first().map(|k| k.hdr))
+                                    .is_some_and(|hdr| {
+                                        crate::wire_cell::verify_header_mac(
+                                            &hdr,
+                                            &cell.transport,
+                                            &cell.routing,
+                                        )
+                                    });
+                                if authentic && circ.check_v3_bwd_replay(cell.routing.sequence) {
+                                    circ.v3_mark_destroyed();
+                                    eprintln!(
+                                        "[v3] circuit closed by guard (DESTROY) — will rebuild"
+                                    );
+                                } else {
+                                    crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                                }
+                            }
+                            continue;
+                        }
                         if cell.transport.packet_type == crate::wire_cell::WirePacketType::Data {
                             let c = core.read().await;
                             // Match circuit by CID or recv_cidx

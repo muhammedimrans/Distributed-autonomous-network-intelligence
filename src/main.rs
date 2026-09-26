@@ -20,6 +20,8 @@ mod bootstrap;
 mod bprime_bridge;
 #[path = "v3/bwd_reassembly.rs"]
 mod bwd_reassembly;
+#[path = "v3/circuit_control.rs"]
+mod circuit_control;
 #[path = "legacy/client.rs"]
 mod client;
 mod config;

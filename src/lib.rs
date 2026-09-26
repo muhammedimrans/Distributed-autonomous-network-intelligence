@@ -14,6 +14,8 @@ pub mod bridge;
 pub mod bwd_reassembly;
 #[path = "identity/cert.rs"]
 pub mod cert;
+#[path = "v3/circuit_control.rs"]
+pub mod circuit_control;
 pub mod config;
 #[path = "v3/consensus_fetch.rs"]
 pub mod consensus_fetch;

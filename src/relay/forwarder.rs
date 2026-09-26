@@ -1333,7 +1333,10 @@ async fn send_v3_segment(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id:
     let seq = ctx
         .bwd_sequence
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let keys = crate::circuit::current_keys(&ctx.keys);
+    // Circuit torn down (DESTROY): nothing more is sealed for it.
+    let Some(keys) = crate::circuit::current_keys(&ctx.keys) else {
+        return;
+    };
     if let Ok(cell) = crate::onion_bwd::build_exit_return_cell_segment(
         &keys,
         &ctx.hdr_key,

@@ -247,10 +247,50 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
 /// waits past `d` and does a second round trip over the same circuit. The
 /// fifth value is true when that second round trip succeeded *and* the
 /// client logged the epoch-1 rollover (always true without `rekey_after`).
+/// What a pass does after its first successful round trip.
+#[derive(Clone, Copy)]
+enum AfterFirstRoundTrip {
+    Nothing,
+    /// ADR 0038 §2: client runs with `ZERO_V3_REKEY_INTERVAL_S` = d, waits
+    /// past d, and does a second round trip over the same circuit.
+    Rekey(Duration),
+    /// ADR 0038 §1: `zero daemon --disconnect`, then every relay's V3
+    /// session gauge must fall to 0 (idle eviction is 600 s, so only
+    /// DESTROY can do that within the test's few seconds).
+    Disconnect,
+}
+
+async fn metric(port: u16, name: &str) -> Option<u64> {
+    let body = reqwest::get(format!("http://127.0.0.1:{port}/metrics"))
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    body.lines()
+        .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+}
+
 async fn run_traffic_pass(
     run_label: &str,
     rekey_after: Option<Duration>,
 ) -> (bool, bool, bool, bool, bool) {
+    let after = match rekey_after {
+        Some(d) => AfterFirstRoundTrip::Rekey(d),
+        None => AfterFirstRoundTrip::Nothing,
+    };
+    run_traffic_pass_with(run_label, after).await
+}
+
+/// The fifth value is the `after` step's own verdict (true for `Nothing`).
+async fn run_traffic_pass_with(
+    run_label: &str,
+    after: AfterFirstRoundTrip,
+) -> (bool, bool, bool, bool, bool) {
+    let rekey_after = match after {
+        AfterFirstRoundTrip::Rekey(d) => Some(d),
+        _ => None,
+    };
     let base = std::env::temp_dir().join(format!(
         "zero-v3-traffic-{run_label}-{}-{}",
         std::process::id(),
@@ -489,11 +529,25 @@ async fn run_traffic_pass(
 
     // 4. Real Guard/Mix1/Mix2/Exit `zero node` processes.
     let mut node_children = Vec::new();
+    let mut monitor_ports = Vec::new();
     for (role, addr, name) in ROLES {
         let home = homes.join(name);
+        let monitor_port = free_port();
+        monitor_ports.push(monitor_port);
+        let monitor_arg = monitor_port.to_string();
         let child = spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &[
+                "node",
+                addr,
+                "2",
+                "--type",
+                role,
+                "--dir",
+                &dir_url,
+                "--monitor-port",
+                &monitor_arg,
+            ],
             &logs.join(format!("{name}.log")),
             Some(&home),
             &[],
@@ -589,9 +643,35 @@ async fn run_traffic_pass(
         }
     }
 
+    let mut after_ok = matches!(after, AfterFirstRoundTrip::Nothing);
+    if let (AfterFirstRoundTrip::Disconnect, true) = (after, http_ok && response_contains_marker) {
+        let mut before = Vec::new();
+        for p in &monitor_ports {
+            before.push(metric(*p, "zero_circuits_active").await.unwrap_or(0));
+        }
+        let _ = Command::new(&bin)
+            .args(["daemon", "--disconnect"])
+            .env("HOME", &client_home)
+            .output();
+        let mut after_counts = before.clone();
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            after_counts.clear();
+            for p in &monitor_ports {
+                after_counts.push(metric(*p, "zero_circuits_active").await.unwrap_or(u64::MAX));
+            }
+            if after_counts.iter().all(|c| *c == 0) {
+                break;
+            }
+        }
+        eprintln!(
+            "[{run_label}] V3 relay sessions before={before:?} after disconnect={after_counts:?}"
+        );
+        after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
+    }
+
     // ADR 0038 §2: traffic keeps flowing over the same circuit after the
     // client rolls every hop to epoch 1.
-    let mut rekey_ok = rekey_after.is_none();
     if let (Some(d), true) = (rekey_after, http_ok && response_contains_marker) {
         tokio::time::sleep(d + Duration::from_secs(2)).await;
         let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
@@ -602,7 +682,7 @@ async fn run_traffic_pass(
             .map(|c| c.contains("[v3] rekey: epoch 1"))
             .unwrap_or(false);
         eprintln!("[{run_label}] after rekey interval: second_roundtrip={second_ok} epoch1_logged={rolled}");
-        rekey_ok = second_ok && rolled;
+        after_ok = second_ok && rolled;
     }
 
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
@@ -635,7 +715,7 @@ async fn run_traffic_pass(
         vpn_connected,
         http_ok,
         response_contains_marker,
-        rekey_ok,
+        after_ok,
     )
 }
 
@@ -696,4 +776,20 @@ async fn test_real_traffic_survives_epoch_rekey() {
     assert!(built && vpn, "circuit must build");
     assert!(http_ok && marker, "epoch-0 round trip must work");
     assert!(rekey_ok, "round trip after the epoch-1 rollover must work");
+}
+
+/// ADR 0038 §1 / P2-1: `zero daemon --disconnect` sends DESTROY on every V3
+/// circuit and each relay propagates it, so every relay's V3 session gauge
+/// drops to 0 within seconds (idle eviction alone would take 600 s).
+#[tokio::test]
+async fn test_real_disconnect_destroys_every_relay_session() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, destroyed) =
+        run_traffic_pass_with("destroy", AfterFirstRoundTrip::Disconnect).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "round trip must work before teardown");
+    assert!(
+        destroyed,
+        "every relay must drop its V3 sessions after DESTROY"
+    );
 }

@@ -79,20 +79,30 @@ pub(crate) struct V3RelaySession {
 /// ADR 0038 §2 `PREVIOUS_EPOCH_GRACE_SECS`.
 pub(crate) const PREVIOUS_EPOCH_GRACE: Duration = Duration::from_secs(10);
 
-/// Shared, swappable handle to a session's current-epoch keys.
-pub type V3KeyCell = Arc<std::sync::RwLock<Arc<V3SessionKeys>>>;
+/// Shared, swappable handle to a session's current-epoch keys; `None`
+/// once the session is torn down (ADR 0038 §1), which stops every exit
+/// flow from sealing further backward cells and releases their key refs.
+pub type V3KeyCell = Arc<std::sync::RwLock<Option<Arc<V3SessionKeys>>>>;
 
 /// New key cell holding `keys`.
 pub fn new_key_cell(keys: Arc<V3SessionKeys>) -> V3KeyCell {
-    Arc::new(std::sync::RwLock::new(keys))
+    Arc::new(std::sync::RwLock::new(Some(keys)))
 }
 
-/// Snapshot of the keys currently in `cell`. A poisoned lock still holds a
-/// fully written `Arc` (the only write is a pointer swap), so recover it.
-pub fn current_keys(cell: &V3KeyCell) -> Arc<V3SessionKeys> {
+/// Snapshot of the keys currently in `cell`, `None` after teardown. A
+/// poisoned lock still holds a fully written value (the only writes are
+/// pointer swaps), so recover it.
+pub fn current_keys(cell: &V3KeyCell) -> Option<Arc<V3SessionKeys>> {
     match cell.read() {
         Ok(g) => g.clone(),
         Err(e) => e.into_inner().clone(),
+    }
+}
+
+fn set_key_cell(cell: &V3KeyCell, value: Option<Arc<V3SessionKeys>>) {
+    match cell.write() {
+        Ok(mut g) => *g = value,
+        Err(e) => *e.into_inner() = value,
     }
 }
 
@@ -182,10 +192,99 @@ impl V3RelaySession {
             replay: std::mem::take(&mut self.replay),
             expires: now + PREVIOUS_EPOCH_GRACE,
         });
-        match self.key_cell.write() {
-            Ok(mut g) => *g = next,
-            Err(e) => *e.into_inner() = next,
+        set_key_cell(&self.key_cell, Some(next));
+    }
+
+    /// Keys a `DESTROY` carrying `epoch` is verified with (current,
+    /// previous-in-grace, or — forward only — the not-yet-committed next
+    /// epoch, since the client may rekey and tear down before this hop saw
+    /// a data cell of the new epoch). Never commits.
+    pub(crate) fn destroy_keys(
+        &mut self,
+        epoch: u16,
+        forward: bool,
+        now: Instant,
+    ) -> Option<(Arc<V3SessionKeys>, Option<EpochChoice>)> {
+        match self.choose_epoch(epoch, forward, now)? {
+            EpochChoice::Next(k) => Some((Arc::new(*k), None)),
+            c => Some((self.keys_for(&c), Some(c))),
         }
+    }
+
+    /// §5.7 step 5 for a received `DESTROY`: replay check in the window of
+    /// its direction and epoch. `None` = next epoch, which has no window
+    /// yet (and the session ends here, so there is nothing to replay into).
+    pub(crate) fn accept_destroy_sequence(
+        &mut self,
+        choice: Option<&EpochChoice>,
+        from_downstream: bool,
+        sequence: u64,
+    ) -> bool {
+        if from_downstream {
+            return self.bwd_replay.check_and_insert(sequence);
+        }
+        match choice {
+            Some(c) => self.forward_replay_for(c).check_and_insert(sequence),
+            None => true,
+        }
+    }
+
+    /// Sequence for a relay-originated forward-direction cell: one past the
+    /// highest client sequence this hop forwarded, which is exactly what the
+    /// downstream hop's forward window has seen.
+    fn next_forward_sequence(&self) -> u64 {
+        self.replay.highest().map_or(1, |h| h.saturating_add(1))
+    }
+
+    /// Sequence for a relay-originated backward-direction cell. The exit
+    /// draws from its own counter (as for every backward cell it sends);
+    /// other hops continue the exit's space the upstream windows already
+    /// track, falling back to their own counter before any return traffic.
+    fn next_backward_sequence(&self) -> u64 {
+        let own = || {
+            self.bwd_sequence
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+        match (self.downstream, self.bwd_replay.highest()) {
+            (Some(_), Some(h)) => h.saturating_add(1),
+            _ => own(),
+        }
+    }
+
+    /// `DESTROY` toward the downstream hop (§5.7), if this hop has one.
+    pub(crate) fn destroy_toward_downstream(
+        &self,
+    ) -> Option<(crate::wire_cell::WireCell, SocketAddr)> {
+        let addr = self.downstream?;
+        let cid = self.downstream_cid?;
+        let k = self.downstream_k_hdr?;
+        Some((
+            crate::circuit_control::build_destroy_cell(
+                &k,
+                cid,
+                self.keys.epoch,
+                self.next_forward_sequence(),
+            ),
+            addr,
+        ))
+    }
+
+    /// `DESTROY` toward the upstream peer, MAC'd with `k_hdr` — the link key
+    /// for a relay peer, this session's `hdr` for the client.
+    pub(crate) fn destroy_toward_upstream(&self, k_hdr: &[u8; 32]) -> crate::wire_cell::WireCell {
+        crate::circuit_control::build_destroy_cell(
+            k_hdr,
+            self.cid,
+            self.keys.epoch,
+            self.next_backward_sequence(),
+        )
+    }
+
+    /// Tear down: stop every exit flow for this circuit and drop the
+    /// retired epoch. Key material zeroizes as the last `Arc` drops.
+    pub(crate) fn close(&mut self) {
+        set_key_cell(&self.key_cell, None);
+        self.prev_epoch = None;
     }
 }
 
@@ -200,7 +299,7 @@ pub(crate) struct ReplyRoute {
 }
 
 #[cfg(test)]
-mod epoch_rollover_tests {
+mod v3_session_lifecycle_tests {
     use super::*;
     use crate::replay::{BoundedSequenceReplaySet, SlidingReplayWindow};
 
@@ -261,7 +360,7 @@ mod epoch_rollover_tests {
         let _ = s.choose_epoch(1, true, Instant::now());
         assert_eq!(s.keys.epoch, 0);
         assert!(s.prev_epoch.is_none());
-        assert_eq!(current_keys(&s.key_cell).epoch, 0);
+        assert_eq!(current_keys(&s.key_cell).unwrap().epoch, 0);
     }
 
     #[test]
@@ -270,7 +369,7 @@ mod epoch_rollover_tests {
         let expected = s.keys.next_epoch().unwrap();
         commit(&mut s, Instant::now());
         assert_eq!(*s.keys, expected);
-        assert_eq!(*current_keys(&s.key_cell), expected);
+        assert_eq!(*current_keys(&s.key_cell).unwrap(), expected);
         let prev = s.prev_epoch.as_ref().unwrap();
         assert_eq!(prev.keys.epoch, 0);
         assert_eq!(prev.keys.ms, [0u8; 64], "retired MS must be zeroized");
@@ -402,7 +501,7 @@ mod epoch_rollover_tests {
         now: Instant,
     ) -> Option<Vec<u8>> {
         let last = relays.len() - 1;
-        let exit_keys = current_keys(&relays[last].key_cell);
+        let exit_keys = current_keys(&relays[last].key_cell)?;
         let mut cell = crate::onion_bwd::build_exit_return_cell(
             &exit_keys,
             &exit_keys.hdr,
@@ -479,7 +578,9 @@ mod epoch_rollover_tests {
         assert_eq!((c1.routing.epoch, c1.routing.sequence), (1, 1));
         assert_eq!(forward(&mut relays, c1, t).as_deref(), Some(&pkt[..]));
         assert!(relays.iter().all(|r| r.keys.epoch == 1));
-        assert!(relays.iter().all(|r| current_keys(&r.key_cell).epoch == 1));
+        assert!(relays
+            .iter()
+            .all(|r| current_keys(&r.key_cell).unwrap().epoch == 1));
 
         // The late epoch-0 cell is still delivered inside the grace window.
         assert_eq!(
@@ -532,7 +633,241 @@ mod epoch_rollover_tests {
         let mut s = session_at(0);
         let ctx_cell = s.key_cell.clone();
         commit(&mut s, Instant::now());
-        assert_eq!(current_keys(&ctx_cell).epoch, 1);
+        assert_eq!(current_keys(&ctx_cell).unwrap().epoch, 1);
+    }
+
+    // ── DESTROY (ADR 0038 §1, spec/wire.md §5.7) ───────────────────────
+
+    /// A linked chain as node_loop builds it: hop h's downstream leg uses
+    /// `link(h)` as its header key and `dcid(h)` as the next hop's CID.
+    fn link(h: u8) -> [u8; 32] {
+        [0xA0 + h; 32]
+    }
+    fn dcid(h: u8) -> [u8; 8] {
+        [0xC0 + h; 8]
+    }
+    fn addr(h: u8) -> SocketAddr {
+        format!("127.0.0.{}:9000", h + 2).parse().unwrap()
+    }
+    const CLIENT: &str = "127.0.0.1:5555";
+
+    fn chain() -> Vec<V3RelaySession> {
+        let mut rs = relays();
+        let n = rs.len() as u8;
+        for h in 0..n {
+            let r = &mut rs[h as usize];
+            r.cid = if h == 0 { [7; 8] } else { dcid(h - 1) };
+            r.upstream = if h == 0 {
+                CLIENT.parse().unwrap()
+            } else {
+                addr(h - 1)
+            };
+            if h + 1 < n {
+                r.downstream = Some(addr(h + 1));
+                r.downstream_cid = Some(dcid(h));
+                r.downstream_k_hdr = Some(link(h));
+            }
+        }
+        rs
+    }
+
+    /// The node_loop DESTROY handler's checks for hop `h`, with the link
+    /// key `resolve_hop_hdr_key` would return for `from` (None = client).
+    fn receive_destroy(
+        s: &mut V3RelaySession,
+        cell: &crate::wire_cell::WireCell,
+        from: SocketAddr,
+        link_key: Option<[u8; 32]>,
+        now: Instant,
+    ) -> bool {
+        let from_downstream = s.downstream == Some(from);
+        if !from_downstream && from != s.upstream {
+            return false;
+        }
+        let Some((keys, choice)) = s.destroy_keys(cell.routing.epoch, !from_downstream, now) else {
+            return false;
+        };
+        let k = link_key.unwrap_or(keys.hdr);
+        crate::wire_cell::verify_header_mac(&k, &cell.transport, &cell.routing)
+            && s.accept_destroy_sequence(choice.as_ref(), from_downstream, cell.routing.sequence)
+    }
+
+    fn client_epochs(t: Instant) -> crate::v3_epoch::ClientEpochs {
+        crate::v3_epoch::ClientEpochs::new(
+            (0..HOPS).map(hop_keys).collect(),
+            1,
+            crate::v3_epoch::RekeyPolicy {
+                interval: Duration::from_secs(600),
+                cells: crate::v3_epoch::REKEY_CELLS,
+            },
+            t,
+        )
+    }
+
+    #[test]
+    fn client_destroy_propagates_hop_by_hop_to_the_exit() {
+        let t = Instant::now();
+        let client = client_epochs(t);
+        let mut rs = chain();
+        let pkt = crate::ip_pkt::build_icmp_echo_request(1, 1);
+        for _ in 0..3 {
+            assert!(forward(&mut rs, send(&client, t, &pkt), t).is_some());
+        }
+        let slot = client.take_destroy_slot().unwrap();
+        let mut cell = crate::circuit_control::build_destroy_cell(
+            &slot.keys[0].hdr,
+            [7; 8],
+            slot.epoch,
+            slot.sequence,
+        );
+        let mut from: SocketAddr = CLIENT.parse().unwrap();
+        for h in 0..HOPS {
+            let key = if h == 0 { None } else { Some(link(h - 1)) };
+            let r = &mut rs[h as usize];
+            assert_eq!(cell.routing.cid, r.cid, "hop {h} sees its own CID");
+            assert!(receive_destroy(r, &cell, from, key, t), "hop {h} accepts");
+            match r.destroy_toward_downstream() {
+                Some((next, a)) => {
+                    assert_eq!(a, addr(h + 1));
+                    assert!(cell.payload.iter().all(|b| *b == 0));
+                    cell = next;
+                    from = addr(h);
+                }
+                None => assert_eq!(h, HOPS - 1, "only the exit has no downstream"),
+            }
+            r.close();
+            assert!(current_keys(&r.key_cell).is_none());
+        }
+    }
+
+    #[test]
+    fn exit_destroy_propagates_upstream_to_the_client() {
+        let t = Instant::now();
+        let client = client_epochs(t);
+        let mut rs = chain();
+        let pkt = crate::ip_pkt::build_icmp_echo_request(1, 1);
+        assert!(forward(&mut rs, send(&client, t, &pkt), t).is_some());
+        // Return traffic first, so the upstream windows are anchored on the
+        // exit's backward counter.
+        rs[3]
+            .bwd_sequence
+            .store(1_000_000, std::sync::atomic::Ordering::Relaxed);
+        for seq in [1_000_000u64, 1_000_001] {
+            rs[3]
+                .bwd_sequence
+                .store(seq + 1, std::sync::atomic::Ordering::Relaxed);
+            assert!(backward(&mut rs, &client, seq, &pkt, t).is_some());
+        }
+        // backward() does not touch the relays' bwd_replay; record what the
+        // real handler would have.
+        for r in rs.iter_mut().take(3) {
+            assert!(r.bwd_replay.check_and_insert(1_000_000));
+            assert!(r.bwd_replay.check_and_insert(1_000_001));
+        }
+        // Exit evicts its session: DESTROY upstream only.
+        let exit = &rs[3];
+        assert!(exit.destroy_toward_downstream().is_none());
+        let mut cell = exit.destroy_toward_upstream(&link(2));
+        assert_eq!(
+            cell.routing.sequence, 1_000_002,
+            "exit continues its own counter"
+        );
+        let mut from = addr(3);
+        for h in (0..3u8).rev() {
+            let r = &mut rs[h as usize];
+            assert!(
+                receive_destroy(r, &cell, from, Some(link(h)), t),
+                "hop {h} accepts"
+            );
+            let up_key = if h == 0 { r.keys.hdr } else { link(h - 1) };
+            cell = r.destroy_toward_upstream(&up_key);
+            assert_eq!(cell.routing.cid, r.cid);
+            assert!(
+                cell.routing.sequence > 1_000_001,
+                "continues the exit's space, past what upstream has seen"
+            );
+            from = addr(h);
+            r.close();
+        }
+        // Client side (daemon receive branch).
+        let ks = client.keys_for_epoch(cell.routing.epoch, t).unwrap();
+        assert!(crate::wire_cell::verify_header_mac(
+            &ks[0].hdr,
+            &cell.transport,
+            &cell.routing
+        ));
+        client.close();
+        assert!(client.needs_replacement());
+    }
+
+    #[test]
+    fn destroy_from_a_third_party_or_with_a_bad_mac_is_discarded() {
+        let t = Instant::now();
+        let mut rs = chain();
+        let good = crate::circuit_control::build_destroy_cell(&link(0), dcid(0), 0, 1);
+        let stranger: SocketAddr = "127.0.0.9:1".parse().unwrap();
+        assert!(!receive_destroy(
+            &mut rs[1],
+            &good,
+            stranger,
+            Some(link(0)),
+            t
+        ));
+        assert!(!receive_destroy(
+            &mut rs[1],
+            &good,
+            addr(0),
+            Some(link(9)),
+            t
+        ));
+        let mut wrong_epoch = good.clone();
+        wrong_epoch.routing.epoch = 5;
+        assert!(!receive_destroy(
+            &mut rs[1],
+            &wrong_epoch,
+            addr(0),
+            Some(link(0)),
+            t
+        ));
+        assert!(receive_destroy(
+            &mut rs[1],
+            &good,
+            addr(0),
+            Some(link(0)),
+            t
+        ));
+        assert!(
+            !receive_destroy(&mut rs[1], &good, addr(0), Some(link(0)), t),
+            "replay"
+        );
+    }
+
+    #[test]
+    fn guard_accepts_destroy_from_a_client_that_already_rekeyed() {
+        let t = Instant::now();
+        let client = client_epochs(t);
+        let mut rs = chain();
+        assert!(client.rekey_now(t));
+        let slot = client.take_destroy_slot().unwrap();
+        assert_eq!(slot.epoch, 1);
+        let cell =
+            crate::circuit_control::build_destroy_cell(&slot.keys[0].hdr, [7; 8], 1, slot.sequence);
+        assert!(receive_destroy(
+            &mut rs[0],
+            &cell,
+            CLIENT.parse().unwrap(),
+            None,
+            t
+        ));
+        assert_eq!(rs[0].keys.epoch, 0, "DESTROY never commits an epoch");
+    }
+
+    #[test]
+    fn closed_session_stops_exit_flows() {
+        let mut s = session_at(0);
+        let flow_ctx_keys = s.key_cell.clone();
+        s.close();
+        assert!(current_keys(&flow_ctx_keys).is_none());
     }
 
     #[test]
