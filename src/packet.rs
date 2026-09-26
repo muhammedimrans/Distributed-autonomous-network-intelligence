@@ -118,6 +118,25 @@ pub const REPLY_MAC_LEN: usize = 32;
 /// type byte (1) + padded payload (FIXED_CELL_PAYLOAD) + MAC (REPLY_MAC_LEN).
 pub const REPLY_MSG_MIN_LEN: usize = 1 + FIXED_CELL_PAYLOAD + REPLY_MAC_LEN;
 pub const MSG_DHT: u8 = 0x50; // Kademlia DHT peer discovery
+
+/// The classical (pre-V3) data-plane message types a relay handles: the
+/// X25519 / hybrid / ZeroCert handshakes, telescoped cells and Sphinx. A
+/// relay that refuses the classical plane (P3-3, `relay_accept_classical =
+/// false`) drops exactly these. Discovery (DHT, gossip) and NAT control are
+/// not in the list; V3 cells are handled before this check is reached.
+pub fn is_classical_message(msg_type: u8) -> bool {
+    matches!(
+        msg_type,
+        MSG_HANDSHAKE
+            | MSG_HANDSHAKE_WITH_CID
+            | MSG_HANDSHAKE_PQ
+            | MSG_HANDSHAKE_PQ_AUTH
+            | MSG_CELL
+            | MSG_RELAY
+            | MSG_SPHINX
+            | MSG_SPHINX_REPLY
+    )
+}
 pub const RELAY_PING: u8 = 0x04; // congestion probe:  [seq 4B][sent_ms 8B]
 pub const RELAY_PONG: u8 = 0x05; // congestion reply:  [seq 4B][sent_ms 8B]
 
@@ -834,5 +853,32 @@ mod tests {
             looop.len(),
             "cover and loop payloads must be identical size (indistinguishable by observer)"
         );
+    }
+}
+
+#[cfg(test)]
+mod classical_plane_tests {
+    use super::*;
+
+    #[test]
+    fn classical_set_is_exactly_the_pre_v3_data_plane() {
+        for t in [
+            MSG_HANDSHAKE,
+            MSG_HANDSHAKE_WITH_CID,
+            MSG_HANDSHAKE_PQ,
+            MSG_HANDSHAKE_PQ_AUTH,
+            MSG_CELL,
+            MSG_RELAY,
+            MSG_SPHINX,
+            MSG_SPHINX_REPLY,
+        ] {
+            assert!(is_classical_message(t), "{t:#04x}");
+        }
+        for t in [MSG_DHT, MSG_GOSSIP, MSG_PUNCH, MSG_KEEPALIVE] {
+            assert!(
+                !is_classical_message(t),
+                "{t:#04x} is not classical data plane"
+            );
+        }
     }
 }

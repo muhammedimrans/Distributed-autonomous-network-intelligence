@@ -42,6 +42,8 @@ pub struct NodeMetrics {
     pub replay_window_hits: AtomicU64,
     /// ADR 0038 §4: link padding cells received from clients (aggregate).
     pub link_padding_cells: AtomicU64,
+    /// P3-3: classical-plane messages dropped by a V3-only relay (aggregate).
+    pub classical_refused: AtomicU64,
 }
 
 impl NodeMetrics {
@@ -53,6 +55,7 @@ impl NodeMetrics {
             bytes_relayed: AtomicU64::new(0),
             replay_window_hits: AtomicU64::new(0),
             link_padding_cells: AtomicU64::new(0),
+            classical_refused: AtomicU64::new(0),
         })
     }
 
@@ -64,6 +67,7 @@ impl NodeMetrics {
             bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
             replay_window_hits: self.replay_window_hits.load(Ordering::Relaxed),
             link_padding_cells: self.link_padding_cells.load(Ordering::Relaxed),
+            classical_refused: self.classical_refused.load(Ordering::Relaxed),
         }
     }
 }
@@ -76,6 +80,7 @@ pub struct HotPathSnapshot {
     pub bytes_relayed: u64,
     pub replay_window_hits: u64,
     pub link_padding_cells: u64,
+    pub classical_refused: u64,
 }
 
 /// Collect system-level metrics from /proc on Linux; zeros elsewhere.
@@ -257,6 +262,11 @@ pub fn render_prometheus(snap: &MetricsSnapshot, hot: &HotPathSnapshot) -> Strin
         hot.link_padding_cells
     );
     counter!(
+        "zero_classical_refused",
+        "Classical (pre-V3) messages dropped by a V3-only relay",
+        hot.classical_refused
+    );
+    counter!(
         "zero_relay_cells_forwarded",
         "Total Sphinx relay cells forwarded",
         hot.relay_cells_forwarded
@@ -373,7 +383,9 @@ mod tests {
             bytes_relayed: 1024 * 1024,
             replay_window_hits: 0,
             link_padding_cells: 7,
+            classical_refused: 2,
         };
+        assert!(render_prometheus(&snap, &hot).contains("zero_classical_refused_total 2"));
         let output = render_prometheus(&snap, &hot);
         assert!(output.contains("zero_link_padding_cells_total 7"));
         assert!(output.contains("zero_reputation_entries 5"));

@@ -289,6 +289,10 @@ enum AfterFirstRoundTrip {
     /// Same, but every relay is in ONE AS: diversity rule 4 must now make
     /// the client refuse to build any path (the rule is no longer vacuous).
     AttributionSameAs,
+    /// P3-3: every relay runs with `ZERO_RELAY_ACCEPT_CLASSICAL=0`. V3
+    /// traffic must work; a classical handshake gets no reply and is
+    /// counted as refused; the exit has no ZERO_PROXY listener.
+    V3OnlyRelays,
 }
 
 /// The dataset the `Attribution` pass gives its Admin DA — one AS per relay.
@@ -584,6 +588,11 @@ async fn run_traffic_pass_with(
         let monitor_port = free_port();
         monitor_ports.push(monitor_port);
         let monitor_arg = monitor_port.to_string();
+        let relay_env: &[(&str, &str)] = if matches!(after, AfterFirstRoundTrip::V3OnlyRelays) {
+            &[("ZERO_RELAY_ACCEPT_CLASSICAL", "0")]
+        } else {
+            &[]
+        };
         let child = spawn_logged(
             &bin,
             &[
@@ -599,7 +608,7 @@ async fn run_traffic_pass_with(
             ],
             &logs.join(format!("{name}.log")),
             Some(&home),
-            &[],
+            relay_env,
         );
         node_children.push(KillOnDrop(child));
     }
@@ -740,6 +749,34 @@ async fn run_traffic_pass_with(
             "[{run_label}] V3 relay sessions before={before:?} after disconnect={after_counts:?}"
         );
         after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
+    }
+
+    if let (AfterFirstRoundTrip::V3OnlyRelays, true) = (after, http_ok && response_contains_marker)
+    {
+        // A classical X25519 handshake (MSG_HANDSHAKE = 0x01 + 32-byte key).
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut hs = vec![0x01u8];
+        hs.extend_from_slice(&[7u8; 32]);
+        let guard_addr: std::net::SocketAddr = ROLES[0].1.parse().unwrap();
+        let _ = probe.send_to(&hs, guard_addr).await;
+        let mut buf = [0u8; 2048];
+        let answered = tokio::time::timeout(Duration::from_secs(1), probe.recv_from(&mut buf))
+            .await
+            .is_ok();
+        let refused = metric(monitor_ports[0], "zero_classical_refused_total")
+            .await
+            .unwrap_or(0);
+        // ZERO_PROXY would listen on the exit's port + 1000.
+        let exit_addr: std::net::SocketAddr = ROLES[3].1.parse().unwrap();
+        let proxy = std::net::SocketAddr::new(exit_addr.ip(), exit_addr.port() + 1000);
+        let proxy_open = tokio::net::TcpStream::connect(proxy).await.is_ok();
+        let logged = std::fs::read_to_string(logs.join("guard.log"))
+            .map(|c| c.contains("classical (pre-V3) plane: REFUSED"))
+            .unwrap_or(false);
+        eprintln!(
+            "[{run_label}] v3-only relays: classical answered={answered} refused_counter={refused} zero_proxy_open={proxy_open} logged={logged}"
+        );
+        after_ok = !answered && refused >= 1 && !proxy_open && logged;
     }
 
     if let AfterFirstRoundTrip::AttributionSameAs = after {
@@ -1099,5 +1136,21 @@ async fn test_real_same_as_consensus_blocks_v3_path() {
     assert!(
         refused_for_diversity,
         "the refusal must come from V3 path selection"
+    );
+}
+
+/// P3-3 (D-P3): with every relay V3-only (`ZERO_RELAY_ACCEPT_CLASSICAL=0`),
+/// real V3 traffic still flows, a classical handshake is silently refused
+/// and counted, and the exit opens no ZERO_PROXY bypass listener.
+#[tokio::test]
+async fn test_real_v3_only_relays_refuse_classical() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, ok) =
+        run_traffic_pass_with("v3only", AfterFirstRoundTrip::V3OnlyRelays).await;
+    assert!(built && vpn, "V3 circuit must build through V3-only relays");
+    assert!(http_ok && marker, "V3 traffic must flow");
+    assert!(
+        ok,
+        "classical handshake refused and counted, no ZERO_PROXY listener"
     );
 }

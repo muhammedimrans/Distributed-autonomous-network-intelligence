@@ -101,6 +101,13 @@ pub struct ZeroConfig {
     /// Env override `ZERO_LOOP_CELLS=0|1` (session-only).
     #[serde(default = "default_true")]
     pub loop_cells: bool,
+    /// Relay side (P3-3, D-P3): accept the classical (pre-V3) plane —
+    /// classical handshakes, cells, Sphinx and the exit's ZERO_PROXY
+    /// direct-TCP listener. Default on until hidden services run on V3;
+    /// `false` makes the relay V3-only. Env override
+    /// `ZERO_RELAY_ACCEPT_CLASSICAL=0|1`.
+    #[serde(default = "default_true")]
+    pub relay_accept_classical: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +141,7 @@ impl Default for ZeroConfig {
             require_v3: true,
             link_padding: true,
             loop_cells: true,
+            relay_accept_classical: true,
         }
     }
 }
@@ -221,6 +229,9 @@ impl ZeroConfig {
         }
         if let Some(on) = env_switch("ZERO_LOOP_CELLS") {
             cfg.loop_cells = on;
+        }
+        if let Some(on) = env_switch("ZERO_RELAY_ACCEPT_CLASSICAL") {
+            cfg.relay_accept_classical = on;
         }
         cfg
     }
@@ -378,14 +389,18 @@ mod cover_switch_tests {
     #[test]
     fn cover_traffic_defaults_on_and_old_config_files_keep_it_on() {
         let d = ZeroConfig::default();
-        assert!(d.link_padding && d.loop_cells);
+        assert!(d.link_padding && d.loop_cells && d.relay_accept_classical);
         let mut old = toml::to_string(&d).unwrap();
         old = old
             .lines()
-            .filter(|l| !l.starts_with("link_padding") && !l.starts_with("loop_cells"))
+            .filter(|l| {
+                !l.starts_with("link_padding")
+                    && !l.starts_with("loop_cells")
+                    && !l.starts_with("relay_accept_classical")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let parsed: ZeroConfig = toml::from_str(&old).unwrap();
-        assert!(parsed.link_padding && parsed.loop_cells);
+        assert!(parsed.link_padding && parsed.loop_cells && parsed.relay_accept_classical);
     }
 }

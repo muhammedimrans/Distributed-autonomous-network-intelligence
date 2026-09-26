@@ -1602,11 +1602,26 @@ pub async fn run_node_typed_with_monitor(
     let (fwd_reply_tx, mut fwd_reply_rx) =
         tokio::sync::mpsc::channel::<(u32, Vec<u8>, std::net::SocketAddr)>(256);
     println!("[{}] Exit forwarder ready (local IP: {})", bind, exit_ip);
+    // P3-3 (D-P3): does this relay serve the classical (pre-V3) plane?
+    // Stated at startup either way.
+    let accept_classical = crate::config::ZeroConfig::load().relay_accept_classical;
+    if accept_classical {
+        println!(
+            "[{}] classical (pre-V3) plane: ACCEPTED (ZERO_RELAY_ACCEPT_CLASSICAL=0 makes this relay V3-only)",
+            bind
+        );
+    } else {
+        println!(
+            "[{}] classical (pre-V3) plane: REFUSED — V3-only relay, no ZERO_PROXY listener",
+            bind
+        );
+    }
     // ── ZERO_PROXY TCP listener ───────────────────────────────────────────
     // Accepts direct TCP connections from the SOCKS5 proxy on the client.
     // The SOCKS5 proxy connects here and sends "ZERO_PROXY <host> <port>"
     // We then connect to the real destination and pipe data bidirectionally.
-    {
+    // Classical plane only: it bypasses the guard and mixes entirely.
+    if accept_classical {
         let proxy_port = bind
             .split(':')
             .next_back()
@@ -2990,6 +3005,17 @@ pub async fn run_node_typed_with_monitor(
                     continue;
                 }
             }
+        }
+
+        // ── P3-3: V3-only relay ──────────────────────────────────────────
+        // Everything V3 (and consensus/keepalive, NAT control) was handled
+        // above; a relay that refuses the classical plane drops each
+        // classical message silently here. DHT and gossip continue below.
+        if !accept_classical && packet::is_classical_message(msg_type) {
+            node_metrics
+                .classical_refused
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
         }
 
         // ── HANDSHAKE (classical) ────────────────────────────────────────
