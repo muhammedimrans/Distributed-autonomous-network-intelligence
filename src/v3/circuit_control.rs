@@ -79,6 +79,22 @@ pub fn build_forward_padding_cell(
     ))
 }
 
+/// Most padding cells sent in one scheduler wake-up.
+pub const MAX_PADDING_BURST: u64 = 5;
+/// Missed slots remembered after a stall; older ones are forgiven rather
+/// than paid back in one long burst.
+pub const MAX_PADDING_BACKLOG_SLOTS: u64 = 10;
+
+/// Top-up rule (ADR 0038 implementation notes): over `slots` elapsed
+/// step-0 slots the circuit must have sent at least one cell per slot;
+/// `real_sent` cells went out, so pad the shortfall, bounded per wake-up.
+pub fn padding_shortfall(slots: u64, real_sent: u64) -> u64 {
+    slots
+        .min(MAX_PADDING_BACKLOG_SLOTS)
+        .saturating_sub(real_sent)
+        .min(MAX_PADDING_BURST)
+}
+
 /// Guard: after peeling its own forward layer, is this cell link padding?
 pub fn is_forward_padding(guard: &V3SessionKeys, cell: &WireCell) -> bool {
     let tweak = build_tweak(
@@ -431,6 +447,24 @@ mod tests {
         // Forward and backward padding are not interchangeable.
         let fwd = build_forward_padding_cell(&g, [1; 8], 2, 7).unwrap();
         assert!(!is_backward_padding(&g, &fwd));
+    }
+
+    #[test]
+    fn padding_shortfall_tops_up_to_one_cell_per_slot() {
+        assert_eq!(padding_shortfall(1, 0), 1, "idle slot: one padding cell");
+        assert_eq!(padding_shortfall(1, 3), 0, "busy slot: nothing");
+        assert_eq!(
+            padding_shortfall(4, 1),
+            3,
+            "late wake-up: pay back missed slots"
+        );
+        assert_eq!(padding_shortfall(8, 0), MAX_PADDING_BURST, "bounded burst");
+        assert_eq!(
+            padding_shortfall(1000, 0),
+            MAX_PADDING_BURST,
+            "stall forgiven, not replayed"
+        );
+        assert_eq!(padding_shortfall(0, 0), 0);
     }
 
     #[test]

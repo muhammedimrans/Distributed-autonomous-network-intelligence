@@ -159,6 +159,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],

@@ -112,26 +112,29 @@ impl CircuitCore {
         }
     }
 
-    /// Link padding (ADR 0038 §4): send one PADDING cell to the guard if no
-    /// forward cell left on this circuit since `last_total`; returns the
-    /// new total to compare against next slot.
-    pub async fn v3_pad_if_idle(&self, last_total: u64) -> u64 {
+    /// Link padding (ADR 0038 §4): `slots` step-0 slots have elapsed since
+    /// the circuit's forward-cell total was `last_total`; send PADDING cells
+    /// for the slots that carried nothing (`padding_shortfall`). Returns the
+    /// new total to compare against next time.
+    pub async fn v3_top_up_padding(&self, last_total: u64, slots: u64) -> u64 {
         let Some(e) = &self.v3_epochs else {
             return last_total;
         };
-        if e.sends_total() != last_total {
-            return e.sends_total();
-        }
-        if let Some(slot) = e.next_send(std::time::Instant::now()) {
-            if let Some(guard) = slot.keys.first() {
-                if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
-                    guard,
-                    self.v3_cid,
-                    slot.epoch,
-                    slot.sequence,
-                ) {
-                    self.send_to_guard(&cell.serialize()).await;
-                }
+        let real = e.sends_total().saturating_sub(last_total);
+        for _ in 0..crate::circuit_control::padding_shortfall(slots, real) {
+            let Some(slot) = e.next_send(std::time::Instant::now()) else {
+                break;
+            };
+            let Some(guard) = slot.keys.first() else {
+                break;
+            };
+            if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
+                guard,
+                self.v3_cid,
+                slot.epoch,
+                slot.sequence,
+            ) {
+                self.send_to_guard(&cell.serialize()).await;
             }
         }
         e.sends_total()
@@ -892,22 +895,53 @@ fn spawn_consensus_refresh(
 /// so the client→guard link never drops below 50 cells/s per circuit. The
 /// guard answers with backward padding when its return direction was idle.
 fn spawn_link_padding(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken) {
+    let slot = crate::traffic_shaping::RateLadderStep::Step0_50.slot_interval();
     tokio::spawn(async move {
-        let mut tick =
-            tokio::time::interval(crate::traffic_shaping::RateLadderStep::Step0_50.slot_interval());
+        let mut tick = tokio::time::interval(slot);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last: Vec<u64> = Vec::new();
+        // Per circuit: forward-cell total at the last accounted slot, and
+        // where that slot boundary is. A late wake-up (busy runtime) pays
+        // back the slots it missed instead of silently padding less.
+        let mut last: Vec<Option<(u64, tokio::time::Instant)>> = Vec::new();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tick.tick() => {}
             }
+            let now = tokio::time::Instant::now();
             let c = core.read().await;
-            last.resize(c.circuits.len(), u64::MAX);
+            last.resize(c.circuits.len(), None);
             for (i, circ) in c.circuits.iter().enumerate() {
-                if circ.is_v3_ready() {
-                    last[i] = circ.v3_pad_if_idle(last[i]).await;
+                if !circ.is_v3_ready() {
+                    continue;
                 }
+                let Some(e) = circ.v3_epochs.as_ref() else {
+                    continue;
+                };
+                let (total, since) = match last[i] {
+                    // New or replaced circuit: start accounting now.
+                    Some((t, at)) if t <= e.sends_total() => (t, at),
+                    _ => {
+                        last[i] = Some((e.sends_total(), now));
+                        continue;
+                    }
+                };
+                // Rounded, not truncated: the ticker fires at (almost
+                // exactly) each slot boundary, and truncating would count 0
+                // for every wake-up that jitter lands a hair early.
+                let slot_us = slot.as_micros().max(1);
+                let slots = ((now.saturating_duration_since(since).as_micros() + slot_us / 2)
+                    / slot_us) as u64;
+                if slots == 0 {
+                    continue;
+                }
+                let new_total = circ.v3_top_up_padding(total, slots).await;
+                let next_boundary = if slots > crate::circuit_control::MAX_PADDING_BACKLOG_SLOTS {
+                    now
+                } else {
+                    since + slot * slots as u32
+                };
+                last[i] = Some((new_total, next_boundary));
             }
         }
     });

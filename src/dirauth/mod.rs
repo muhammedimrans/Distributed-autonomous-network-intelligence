@@ -21,6 +21,7 @@ pub mod vote;
 /// remain governance-gated (see `document/V3_MASTER.md`'s PG-5
 /// governance-decision-package entries); the *mechanism* itself is what
 /// ADR 0034 promotes out of dev-fixtures-only.
+pub mod attribution;
 #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_admin_da;
 #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]

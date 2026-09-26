@@ -282,7 +282,22 @@ enum AfterFirstRoundTrip {
     /// ADR 0008 / P2-7: the directory goes away mid-session; the client's
     /// consensus refresh must succeed in-network through its guard.
     InNetworkConsensus,
+    /// ADR 0010 / P2-8: the Admin DA has an AS/provider/country dataset;
+    /// the published consensus must attribute every real relay from it,
+    /// and circuits must still build (the four relays are in distinct ASes).
+    Attribution,
+    /// Same, but every relay is in ONE AS: diversity rule 4 must now make
+    /// the client refuse to build any path (the rule is no longer vacuous).
+    AttributionSameAs,
 }
+
+/// The dataset the `Attribution` pass gives its Admin DA — one AS per relay.
+const ATTRIBUTION_DATASET: &str = "\
+192.0.2.0/24,64500,Guard Hosting,DE
+198.51.100.0/24,64501,Mix One Net,NL
+203.0.113.0/24,64502,Mix Two Net,SE
+198.18.0.0/24,64503,Exit Hosting,FI
+";
 
 async fn metric(port: u16, name: &str) -> Option<u64> {
     let body = reqwest::get(format!("http://127.0.0.1:{port}/metrics"))
@@ -358,6 +373,16 @@ async fn run_traffic_pass_with(
             state_dir: base.join("admin-state"),
             require_relay_admission: false,
             relay_admission_path: None,
+            network_attribution_dataset: match after {
+                AfterFirstRoundTrip::Attribution => Some(ATTRIBUTION_DATASET),
+                AfterFirstRoundTrip::AttributionSameAs => Some("0.0.0.0/0,64500,One Big Host,DE\n"),
+                _ => None,
+            }
+            .map(|data| {
+                let p = cfg.join("attribution.csv");
+                std::fs::write(&p, data).unwrap();
+                p
+            }),
         },
     );
     let _admin_child = KillOnDrop(spawn_logged(
@@ -717,6 +742,31 @@ async fn run_traffic_pass_with(
         after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
     }
 
+    if let AfterFirstRoundTrip::AttributionSameAs = after {
+        // The refusal must be the V3 path selector finding no diverse path,
+        // not some unrelated failure.
+        after_ok = std::fs::read_to_string(logs.join("client.log"))
+            .map(|c| c.contains("no eligible V3 path"))
+            .unwrap_or(false);
+    }
+
+    if let (AfterFirstRoundTrip::Attribution, true) = (after, http_ok && response_contains_marker) {
+        let doc: Option<zero_protocol::dirauth::ConsensusDocument> =
+            match reqwest::get(&consensus_url).await {
+                Ok(r) => r.json().await.ok(),
+                Err(_) => None,
+            };
+        let asns: Vec<u32> = doc
+            .as_ref()
+            .map(|d| d.network_attribution.iter().map(|e| e.as_number).collect())
+            .unwrap_or_default();
+        let relays = doc.as_ref().map(|d| d.relays.len()).unwrap_or(0);
+        let mut sorted = asns.clone();
+        sorted.sort();
+        eprintln!("[{run_label}] consensus network_attribution ASNs={asns:?} relays={relays}");
+        after_ok = relays == 4 && sorted == [64500, 64501, 64502, 64503];
+    }
+
     if let (AfterFirstRoundTrip::InNetworkConsensus, true) =
         (after, http_ok && response_contains_marker)
     {
@@ -1002,4 +1052,43 @@ async fn test_real_in_network_consensus_refresh_via_guard() {
         "traffic must work before the directory goes away"
     );
     assert!(ok, "consensus must refresh in-network via the guard");
+}
+
+/// ADR 0010 / P2-8: an Admin DA with a local AS/provider/country dataset
+/// publishes `network_attribution` for every real relay through the real
+/// vote -> aggregate -> trust-anchor -> merger pipeline, and V3 circuits
+/// still build and carry traffic against that consensus.
+#[tokio::test]
+async fn test_real_consensus_carries_network_attribution() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, ok) =
+        run_traffic_pass_with("attrib", AfterFirstRoundTrip::Attribution).await;
+    assert!(
+        built && vpn,
+        "circuit must build against an attributed consensus"
+    );
+    assert!(http_ok && marker, "traffic must work");
+    assert!(
+        ok,
+        "consensus must attribute all four relays from the Admin DA's dataset"
+    );
+}
+
+/// ADR 0010 / P2-8, negative: with every relay attributed to the same AS by
+/// the verified consensus, diversity rule 4 leaves no valid V3 path, so the
+/// client must refuse to build a circuit rather than use one.
+#[tokio::test]
+async fn test_real_same_as_consensus_blocks_v3_path() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, _vpn, http_ok, _marker, refused_for_diversity) =
+        run_traffic_pass_with("sameas", AfterFirstRoundTrip::AttributionSameAs).await;
+    assert!(
+        !built,
+        "no circuit may be built when every relay shares one AS"
+    );
+    assert!(!http_ok, "no traffic without a circuit");
+    assert!(
+        refused_for_diversity,
+        "the refusal must come from V3 path selection"
+    );
 }

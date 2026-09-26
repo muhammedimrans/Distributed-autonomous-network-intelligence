@@ -204,6 +204,10 @@ pub struct DevAdminDaState {
     /// and probing pipeline — this field is populated only by
     /// `record_measurement`, never by `submit_descriptor`.
     measurements: HashMap<String, crate::dirauth::dev_measure::MeasurementRecord>,
+    /// ADR 0010: this Admin DA's own AS/provider/country lookup over its
+    /// local snapshot dataset. `None` = no dataset configured, so this DA
+    /// votes no `network_attribution` (every relay unknown on that axis).
+    attributor: Option<std::sync::Mutex<crate::dirauth::attribution::Attributor>>,
 }
 
 impl DevAdminDaState {
@@ -214,7 +218,19 @@ impl DevAdminDaState {
             last_submit_attempt: HashMap::new(),
             global_submits: Vec::new(),
             measurements: HashMap::new(),
+            attributor: None,
         }
+    }
+
+    /// ADR 0010 §3: use `dataset` (this DA's local snapshot) for the
+    /// `network_attribution` of every vote from now on.
+    pub fn set_attribution_dataset(
+        &mut self,
+        dataset: crate::dirauth::attribution::AttributionDataset,
+    ) {
+        self.attributor = Some(std::sync::Mutex::new(
+            crate::dirauth::attribution::Attributor::new(dataset),
+        ));
     }
 
     /// Submit a relay descriptor for admission. `now_unix` is injected
@@ -453,6 +469,10 @@ impl DevAdminDaState {
             network_attribution: Vec::new(),
             signatures: Vec::new(),
         };
+        if let Some(a) = &self.attributor {
+            let mut a = a.lock().unwrap_or_else(|e| e.into_inner());
+            vote.network_attribution = a.attribute(&vote.relays);
+        }
         vote.sign(&self.identity.ml_dsa65_seed, &self.identity.ed25519_seed)
             .expect("dev fixture dual_sign must succeed — fixed, valid seed material");
         vote
@@ -768,6 +788,106 @@ mod tests {
         let vote_b = admin_b.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
         assert_ne!(vote_a.relays[0].fingerprint, vote_b.relays[0].fingerprint);
         assert_ne!(vote_a.voter, vote_b.voter);
+    }
+
+    // -----------------------------------------------------------------
+    // ADR 0010 — network_attribution from this DA's own dataset (P2-8)
+    // -----------------------------------------------------------------
+
+    const DATASET: &str = "\
+192.0.2.0/24,64500,Example Hosting,DE
+198.51.100.0/24,64501,Other Net,NL
+";
+
+    fn das_with_relays(with_dataset: &[bool]) -> Vec<DevAdminDaState> {
+        let ids = [
+            generate_identity(NodeRole::Guard, "192.0.2.10:9001".to_string()),
+            generate_identity(NodeRole::Mix, "198.51.100.20:9002".to_string()),
+            generate_identity(NodeRole::Exit, "203.0.113.30:9003".to_string()),
+        ];
+        let descs: Vec<_> = ids
+            .iter()
+            .map(|i| build_self_descriptor(i).unwrap())
+            .collect();
+        with_dataset
+            .iter()
+            .enumerate()
+            .map(|(i, has)| {
+                let mut da = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(i as u8 + 1));
+                if *has {
+                    da.set_attribution_dataset(
+                        crate::dirauth::attribution::AttributionDataset::parse(DATASET),
+                    );
+                }
+                for d in &descs {
+                    da.submit_descriptor(d, now()).unwrap();
+                }
+                da
+            })
+            .collect()
+    }
+
+    fn consensus_of(das: &[DevAdminDaState], k: usize) -> crate::dirauth::ConsensusDocument {
+        let votes: Vec<_> = das
+            .iter()
+            .map(|d| d.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None))
+            .collect();
+        let ctx = crate::dirauth::AggregateContext {
+            period: 500,
+            k,
+            previous_min_client_version: None,
+            prev_hash: String::new(),
+            previous_shared_random: None,
+            trusted_voters: das.iter().map(|d| d.identity.key_id.clone()).collect(),
+            prior_period_commits: std::collections::BTreeMap::new(),
+            previous_revocations: Vec::new(),
+        };
+        crate::dirauth::aggregate(&votes, &ctx).expect("aggregate")
+    }
+
+    #[test]
+    fn vote_attributes_accepted_relays_from_the_das_own_dataset() {
+        let das = das_with_relays(&[true, false]);
+        let with = das[0].produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
+        let without = das[1].produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None);
+        assert_eq!(with.relays.len(), 3);
+        let na = &with.network_attribution;
+        assert_eq!(
+            na.len(),
+            2,
+            "the relay outside the dataset is unknown, not guessed"
+        );
+        assert!(
+            na.windows(2).all(|w| w[0].fingerprint < w[1].fingerprint),
+            "sorted"
+        );
+        let countries: std::collections::BTreeSet<_> =
+            na.iter().map(|e| e.country.as_str()).collect();
+        assert_eq!(countries, ["DE", "NL"].into_iter().collect());
+        assert!(
+            without.network_attribution.is_empty(),
+            "no dataset: votes nothing"
+        );
+        assert!(
+            with.verify(&das[0].identity.ml_dsa65_pk, &das[0].identity.ed25519_pk),
+            "attribution is covered by the vote signature"
+        );
+    }
+
+    #[test]
+    fn attribution_reaches_consensus_only_with_k_agreeing_das() {
+        let agreed = consensus_of(&das_with_relays(&[true, true, false]), 2);
+        assert_eq!(agreed.network_attribution.len(), 2, "k=2 DAs agree");
+        let short = consensus_of(&das_with_relays(&[true, false, false]), 2);
+        assert!(
+            short.network_attribution.is_empty(),
+            "one DA alone is not enough"
+        );
+        assert_eq!(
+            short.relays.len(),
+            3,
+            "relays stay in consensus either way (ADR 0010 §5)"
+        );
     }
 
     // -----------------------------------------------------------------

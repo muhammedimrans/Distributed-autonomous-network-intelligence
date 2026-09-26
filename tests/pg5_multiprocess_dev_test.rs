@@ -168,6 +168,7 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
@@ -356,6 +357,7 @@ async fn test_admin_da_port_collision_fails_closed() {
     write_toml(
         &cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: vec![admin_authority],
@@ -556,6 +558,7 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
         write_toml(
             &cfg_path,
             &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+                network_attribution_dataset: None,
                 authority_id: format!("admin-da-0{i}"),
                 key_path,
                 admin_roster: admin_roster.clone(),
@@ -775,6 +778,7 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
@@ -999,6 +1003,7 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
@@ -1168,6 +1173,7 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],

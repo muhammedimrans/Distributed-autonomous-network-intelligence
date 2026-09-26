@@ -626,7 +626,17 @@ unset ZERO_V3_TEST_RELAX_NODE_RULES ZERO_V3_TEST_ALLOW_SAME_SUBNET \
 ```
 
 Only the client reads them (relays and authorities never do). Fingerprint
-uniqueness and operator-family exclusion cannot be relaxed. Each bypass prints
+uniqueness and operator-family exclusion cannot be relaxed.
+
+The AS / provider / country rules only bite when the consensus carries
+`network_attribution`, which the Admin DAs publish from a local dataset set
+with `network_attribution_dataset = "/path/to/attribution.csv"` in the Admin
+DA config (format and converter: `src/dirauth/attribution.rs`,
+`scripts/build_attribution_dataset.py`). Each Admin DA logs
+`network_attribution: N network(s) loaded` (or `no dataset configured`) at
+startup. With a dataset on this testnet, Mix1/Mix2/Exit in one hosting network
+need `ZERO_V3_TEST_ALLOW_SAME_AS=1` and `ZERO_V3_TEST_ALLOW_SAME_PROVIDER=1`
+(or `ZERO_V3_TEST_RELAX_NODE_RULES=1`) as well as the subnet switch. Each bypass prints
 a `[security] ERROR: <VARIABLE> — bypassing the <rule> ...` line. See ADR 0035
 (update of 2026-09-26) and `path_selection::DiversityTestOverride`.
 

@@ -192,6 +192,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
