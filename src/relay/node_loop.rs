@@ -42,6 +42,75 @@ use tokio::sync::RwLock;
 /// forward arm for the full rationale.
 const V3_MIX_QUEUE_MAX: usize = 4096;
 
+/// How long an EXTEND waits for its next hop's CREATED (ADR 0028).
+const PENDING_EXTEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// EXTENDs awaiting CREATED at once (bounded; oldest dropped first).
+const MAX_PENDING_EXTENDS: usize = 1024;
+
+/// One EXTEND this relay forwarded as a CREATE and is waiting on.
+#[derive(Clone, Debug)]
+struct PendingExtend {
+    upstream_cid: [u8; 8],
+    next_hop_addr: SocketAddr,
+    next_hop_fingerprint: [u8; 32],
+    next_hop_x25519: [u8; 32],
+    epoch: u16,
+    bwd_seq: u64,
+    deadline: Instant,
+}
+
+/// Pending EXTENDs keyed by the downstream CID this relay chose for them.
+#[derive(Default)]
+struct PendingExtends {
+    by_cid: HashMap<[u8; 8], PendingExtend>,
+}
+
+impl PendingExtends {
+    fn expire(&mut self, now: Instant) {
+        self.by_cid.retain(|_, p| now < p.deadline);
+    }
+
+    fn insert(&mut self, downstream_cid: [u8; 8], p: PendingExtend, now: Instant) {
+        self.expire(now);
+        if self.by_cid.len() >= MAX_PENDING_EXTENDS {
+            if let Some(oldest) = self
+                .by_cid
+                .iter()
+                .min_by_key(|(_, p)| p.deadline)
+                .map(|(k, _)| *k)
+            {
+                self.by_cid.remove(&oldest);
+            }
+        }
+        self.by_cid.insert(downstream_cid, p);
+    }
+
+    /// The pending EXTEND a CREATED on `cid` from `from` completes, if any:
+    /// the cid must be one this relay chose, the sender the next hop it
+    /// sent the CREATE to, and the entry unexpired.
+    fn take(&mut self, cid: &[u8; 8], from: SocketAddr, now: Instant) -> Option<PendingExtend> {
+        self.expire(now);
+        match self.by_cid.get(cid) {
+            Some(p) if p.next_hop_addr == from => self.by_cid.remove(cid),
+            _ => None,
+        }
+    }
+
+    /// A circuit extends one hop at a time: is an EXTEND for `upstream_cid`
+    /// already waiting on its CREATED?
+    fn in_flight_for(&mut self, upstream_cid: &[u8; 8], now: Instant) -> bool {
+        self.expire(now);
+        self.by_cid
+            .values()
+            .any(|p| &p.upstream_cid == upstream_cid)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_cid.len()
+    }
+}
+
 /// ADR 0027 — 1:1 mapping from the composed acceptance path's outcome to
 /// the frozen §5.6 wire status set. `RejectedUnknownStream` has no wire
 /// counterpart: it is structurally unreachable through
@@ -1438,6 +1507,9 @@ pub async fn run_node_typed_with_monitor(
     let mut downstream_cid_index: HashMap<[u8; 8], [u8; 8]> = HashMap::new();
     // ADR 0008 §3: per-peer limit on answering CONSENSUS_REQ.
     let mut consensus_serve_limiter = crate::consensus_fetch::ServeRateLimiter::default();
+    // ADR 0028: EXTENDs waiting for their next hop's CREATED (never waited
+    // for inline — the loop keeps serving every other circuit).
+    let mut pending_extends = PendingExtends::default();
     // P2-6 — RETRY stateless DoS defence (spec/handshake.md §8): per-slot
     // relay-local cookie keys and the first-attempt CREATE load gate.
     let mut retry_keys = crate::retry::RetryCookieKeys::new(
@@ -2097,6 +2169,13 @@ pub async fn run_node_typed_with_monitor(
                                 continue;
                             }
                         };
+                        // One EXTEND in flight per circuit: a second one
+                        // before the first completes would create duplicate
+                        // downstream state. Silent discard.
+                        if pending_extends.in_flight_for(&sess.cid, Instant::now()) {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                            continue;
+                        }
 
                         let now_unix = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -2198,120 +2277,105 @@ pub async fn run_node_typed_with_monitor(
                             continue;
                         }
 
-                        let mut recv_buf = [0u8; 65536];
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                        let created_cell = loop {
-                            let remaining =
-                                deadline.saturating_duration_since(tokio::time::Instant::now());
-                            if remaining.is_zero() {
-                                break None;
-                            }
-                            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf))
-                                .await
-                            {
-                                Ok(Ok((n, resp_from)))
-                                    if resp_from == next_hop_addr
-                                        && n == crate::wire_cell::CELL_TOTAL_LEN
-                                        && recv_buf[0] == crate::wire_cell::PROTOCOL_VERSION
-                                        && recv_buf[1]
-                                            == crate::wire_cell::WirePacketType::Created
-                                                .as_u8() =>
-                                {
-                                    match crate::wire_cell::WireCell::parse(&recv_buf[..n]) {
-                                        Ok(c) if c.routing.cid == downstream_cid => break Some(c),
-                                        _ => continue,
-                                    }
-                                }
-                                Ok(Ok(_)) => continue,
-                                _ => break None,
-                            }
-                        };
-                        let Some(created_cell) = created_cell else {
-                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
-                            continue;
-                        };
-
-                        // The next hop replied with msg_type=CREATED (0x81) —
-                        // it processed this as an ordinary CREATE and has no
-                        // notion of telescoping. Re-tag the SAME CreatedPayload
-                        // fields as EXTENDED (0x82) before relaying it back;
-                        // the client's client_complete() only reads the typed
-                        // fields (relay_x25519_pk/relay_mlkem_ct/auth_tag),
-                        // never the msg_type byte, so this changes no crypto,
-                        // only the wire framing the client's parse() expects.
-                        let created_payload =
-                            match crate::handshake_codec::parse(&created_cell.payload) {
-                                Ok(crate::handshake_codec::HandshakeMessage::Created(p)) => p,
-                                _ => {
-                                    crate::obs::event_handshake_failed(
-                                        crate::obs::HandshakeKind::V3,
-                                    );
-                                    continue;
-                                }
-                            };
-                        let extended_payload = crate::handshake_codec::serialize(
-                            &crate::handshake_codec::HandshakeMessage::Extended(created_payload),
+                        // Do NOT wait here: the relay loop must keep serving
+                        // every other circuit while the next hop answers.
+                        // The CREATED reply completes this EXTEND in the
+                        // CREATED branch below (matched by downstream_cid and
+                        // the next hop's address); unanswered entries expire.
+                        let _ = sess_hop_index;
+                        pending_extends.insert(
+                            downstream_cid,
+                            PendingExtend {
+                                upstream_cid: sess_cid,
+                                next_hop_addr,
+                                next_hop_fingerprint: extend_msg.next_hop_fingerprint,
+                                next_hop_x25519,
+                                epoch,
+                                bwd_seq,
+                                deadline: Instant::now() + PENDING_EXTEND_TIMEOUT,
+                            },
+                            Instant::now(),
                         );
-
-                        // Link key: static-ECDH between this relay and the
-                        // next hop — never the next hop's client-shared
-                        // session secrets (ADR 0028: "Guard never learns
-                        // Mix1 session secrets").
-                        let Some(downstream_k_hdr) = crate::handshake_runtime::derive_link_hdr_key(
-                            &node_sk,
-                            &next_hop_x25519,
-                            &relay_fingerprint,
-                            &extend_msg.next_hop_fingerprint,
-                        ) else {
-                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
-                            continue;
-                        };
-
-                        if let Some(sess) = v3_relay_sessions.get_mut(&cell.routing.cid) {
-                            sess.downstream = Some(next_hop_addr);
-                            sess.downstream_cid = Some(downstream_cid);
-                            sess.downstream_k_hdr = Some(downstream_k_hdr);
-                        }
-                        // Reverse index: cells this relay later receives from
-                        // next_hop_addr on downstream_cid (Data or Extended,
-                        // backward-transiting) must resolve back to this
-                        // session's own cid — see resolve_relay_session_cid.
-                        downstream_cid_index.insert(downstream_cid, sess_cid);
-
-                        // Never MAC with a substitute key: if the session is
-                        // gone there is no hdr key to authenticate EXTENDED
-                        // with, so drop silently (spec §9.7) instead of
-                        // falling back to an all-zero, publicly known key.
-                        let Some(sess_hdr) =
-                            v3_relay_sessions.get(&cell.routing.cid).map(|s| s.keys.hdr)
-                        else {
-                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
-                            continue;
-                        };
-                        let Some(upstream_link_key) = resolve_hop_hdr_key(
-                            &consensus_index,
-                            &node_sk,
-                            &relay_fingerprint,
-                            sess_upstream,
-                            &sess_hdr,
-                        )
-                        .await
-                        else {
-                            continue;
-                        };
-                        let extended_cell = crate::onion_bwd::build_extended_return_cell(
-                            &upstream_link_key,
-                            sess_cid,
-                            epoch,
-                            bwd_seq,
-                            &extended_payload,
-                        );
-                        let _ = socket
-                            .send_to(&extended_cell.serialize(), sess_upstream)
-                            .await;
-                        let _ = sess_hop_index; // documents which hop this EXTEND was processed at
-                        crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
                     }
+                    continue;
+                }
+
+                // ── ADR 0028: CREATED from a next hop completes a pending EXTEND ──
+                // Accepted only for a downstream_cid this relay itself chose,
+                // only from the next hop it sent that CREATE to, and only
+                // before the entry expires. Anything else: silent discard.
+                if cell.transport.packet_type == crate::wire_cell::WirePacketType::Created {
+                    let Some(pending) =
+                        pending_extends.take(&cell.routing.cid, from, Instant::now())
+                    else {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                        continue;
+                    };
+                    let created_payload = match crate::handshake_codec::parse(&cell.payload) {
+                        Ok(crate::handshake_codec::HandshakeMessage::Created(p)) => p,
+                        _ => {
+                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            continue;
+                        }
+                    };
+                    let extended_payload = crate::handshake_codec::serialize(
+                        &crate::handshake_codec::HandshakeMessage::Extended(created_payload),
+                    );
+
+                    // Link key: static-ECDH between this relay and the
+                    // next hop — never the next hop's client-shared
+                    // session secrets (ADR 0028: "Guard never learns
+                    // Mix1 session secrets").
+                    let Some(downstream_k_hdr) = crate::handshake_runtime::derive_link_hdr_key(
+                        &node_sk,
+                        &pending.next_hop_x25519,
+                        &relay_fingerprint,
+                        &pending.next_hop_fingerprint,
+                    ) else {
+                        crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                        continue;
+                    };
+
+                    // Never MAC with a substitute key: if the session is gone
+                    // (evicted while the next hop answered) there is no hdr
+                    // key to authenticate EXTENDED with — drop silently.
+                    let Some(sess) = v3_relay_sessions.get_mut(&pending.upstream_cid) else {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                        continue;
+                    };
+                    sess.downstream = Some(pending.next_hop_addr);
+                    sess.downstream_cid = Some(cell.routing.cid);
+                    sess.downstream_k_hdr = Some(downstream_k_hdr);
+                    let sess_hdr = sess.keys.hdr;
+                    let sess_upstream = sess.upstream;
+                    // Reverse index: cells this relay later receives from the
+                    // next hop on downstream_cid (Data or Extended, backward)
+                    // must resolve back to this session's own cid — see
+                    // resolve_relay_session_cid.
+                    downstream_cid_index.insert(cell.routing.cid, pending.upstream_cid);
+
+                    let Some(upstream_link_key) = resolve_hop_hdr_key(
+                        &consensus_index,
+                        &node_sk,
+                        &relay_fingerprint,
+                        sess_upstream,
+                        &sess_hdr,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let extended_cell = crate::onion_bwd::build_extended_return_cell(
+                        &upstream_link_key,
+                        pending.upstream_cid,
+                        pending.epoch,
+                        pending.bwd_seq,
+                        &extended_payload,
+                    );
+                    let _ = socket
+                        .send_to(&extended_cell.serialize(), sess_upstream)
+                        .await;
+                    crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
                     continue;
                 }
 
@@ -4898,5 +4962,105 @@ mod bprime_wire_tests {
             BPrimeAckStatus::Accepted,
             "re-announcing the credential must recover acceptance on the same Guard state"
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_extend_tests {
+    use super::*;
+
+    fn pe(addr: &str, now: Instant) -> PendingExtend {
+        PendingExtend {
+            upstream_cid: [1; 8],
+            next_hop_addr: addr.parse().unwrap(),
+            next_hop_fingerprint: [2; 32],
+            next_hop_x25519: [3; 32],
+            epoch: 0,
+            bwd_seq: 9,
+            deadline: now + PENDING_EXTEND_TIMEOUT,
+        }
+    }
+
+    #[test]
+    fn created_completes_only_its_own_extend_from_the_right_next_hop() {
+        let t = Instant::now();
+        let mut p = PendingExtends::default();
+        p.insert([7; 8], pe("198.51.100.2:1", t), t);
+        p.insert([8; 8], pe("203.0.113.2:1", t), t);
+        let wrong_sender: SocketAddr = "203.0.113.2:1".parse().unwrap();
+        assert!(p.take(&[7; 8], wrong_sender, t).is_none(), "spoofed sender");
+        assert_eq!(p.len(), 2, "a spoofed CREATED does not consume the entry");
+        assert!(p.take(&[9; 8], wrong_sender, t).is_none(), "unknown cid");
+        let got = p
+            .take(&[7; 8], "198.51.100.2:1".parse().unwrap(), t)
+            .unwrap();
+        assert_eq!(got.bwd_seq, 9);
+        assert!(
+            p.take(&[7; 8], "198.51.100.2:1".parse().unwrap(), t)
+                .is_none(),
+            "once only"
+        );
+        assert!(
+            p.take(&[8; 8], wrong_sender, t).is_some(),
+            "concurrent EXTENDs are independent"
+        );
+    }
+
+    #[test]
+    fn one_extend_in_flight_per_circuit() {
+        let t = Instant::now();
+        let mut p = PendingExtends::default();
+        assert!(!p.in_flight_for(&[1; 8], t));
+        p.insert([7; 8], pe("198.51.100.2:1", t), t);
+        assert!(
+            p.in_flight_for(&[1; 8], t),
+            "same circuit: a second EXTEND is refused"
+        );
+        assert!(
+            !p.in_flight_for(&[2; 8], t),
+            "other circuits are unaffected"
+        );
+        assert!(
+            !p.in_flight_for(&[1; 8], t + PENDING_EXTEND_TIMEOUT),
+            "until it expires"
+        );
+    }
+
+    #[test]
+    fn unanswered_extends_expire() {
+        let t = Instant::now();
+        let mut p = PendingExtends::default();
+        p.insert([7; 8], pe("198.51.100.2:1", t), t);
+        let late = t + PENDING_EXTEND_TIMEOUT;
+        assert!(p
+            .take(&[7; 8], "198.51.100.2:1".parse().unwrap(), late)
+            .is_none());
+        assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn pending_extends_are_bounded() {
+        let t = Instant::now();
+        let mut p = PendingExtends::default();
+        for i in 0..(MAX_PENDING_EXTENDS as u64 + 10) {
+            p.insert(i.to_be_bytes(), pe("198.51.100.2:1", t), t);
+        }
+        assert_eq!(p.len(), MAX_PENDING_EXTENDS);
+    }
+
+    #[test]
+    fn extend_handler_never_waits_inline_for_created() {
+        // Source guard: the relay loop must not block on the next hop.
+        let src = include_str!("node_loop.rs");
+        let start = src
+            .find("if cell.transport.packet_type == crate::wire_cell::WirePacketType::Extend {")
+            .unwrap();
+        let end = start + src[start..].find("WirePacketType::Created {").unwrap();
+        let body = &src[start..end];
+        assert!(
+            !body.contains("recv_from("),
+            "EXTEND must not read the socket itself"
+        );
+        assert!(body.contains("pending_extends.insert("));
     }
 }
