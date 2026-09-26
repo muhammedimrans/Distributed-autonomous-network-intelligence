@@ -279,6 +279,9 @@ enum AfterFirstRoundTrip {
     /// ADR 0038 §4 / §5.10: an L3 client with loop cells at 60/min must get
     /// loops echoed by the real exit, with none lost.
     Loops,
+    /// ADR 0008 / P2-7: the directory goes away mid-session; the client's
+    /// consensus refresh must succeed in-network through its guard.
+    InNetworkConsensus,
 }
 
 async fn metric(port: u16, name: &str) -> Option<u64> {
@@ -509,7 +512,7 @@ async fn run_traffic_pass_with(
             reconstruct_from_url: None,
         },
     );
-    let _merge_child = KillOnDrop(spawn_logged(
+    let mut merge_child = Some(KillOnDrop(spawn_logged(
         &bin,
         &[
             "trust-anchor",
@@ -522,7 +525,7 @@ async fn run_traffic_pass_with(
         &logs.join("merger.log"),
         None,
         &[],
-    ));
+    )));
     let dir_url = format!("http://127.0.0.1:{merger_pub_port}");
     let consensus_url = format!("{dir_url}/api/v1/consensus");
     assert!(
@@ -624,6 +627,9 @@ async fn run_traffic_pass_with(
     if let Some(ref secs) = lifetime_secs {
         client_env.push(("ZERO_V3_CIRCUIT_LIFETIME_S", secs.as_str()));
     }
+    if let AfterFirstRoundTrip::InNetworkConsensus = after {
+        client_env.push(("ZERO_V3_CONSENSUS_REFRESH_S", "10"));
+    }
     if let AfterFirstRoundTrip::Loops = after {
         client_env.push(("ZERO_LOOP_CELLS", "1"));
         client_env.push(("ZERO_V3_LOOP_RATE_PER_MIN", "60"));
@@ -709,6 +715,28 @@ async fn run_traffic_pass_with(
             "[{run_label}] V3 relay sessions before={before:?} after disconnect={after_counts:?}"
         );
         after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
+    }
+
+    if let (AfterFirstRoundTrip::InNetworkConsensus, true) =
+        (after, http_ok && response_contains_marker)
+    {
+        // Take the directory away: only the guard can answer now.
+        drop(merge_child.take());
+        let log = logs.join("client.log");
+        let refreshed = wait_for_log_line(
+            &log,
+            "refreshed in-network via guard (directory unreachable)",
+            25 * 4,
+        )
+        .await;
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let second_ok =
+            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        eprintln!(
+            "[{run_label}] in-network consensus: refreshed={refreshed} traffic_after={second_ok}"
+        );
+        after_ok = refreshed && second_ok;
     }
 
     if let (AfterFirstRoundTrip::Loops, true) = (after, http_ok && response_contains_marker) {
@@ -959,4 +987,19 @@ async fn test_real_l3_loop_cells_return() {
         loops_ok,
         "loop cells must be echoed by the exit with none lost"
     );
+}
+
+/// ADR 0008 / P2-7: with the directory gone, the client keeps its consensus
+/// fresh through its guard (CONSENSUS_REQ/RESP), and traffic keeps working.
+#[tokio::test]
+async fn test_real_in_network_consensus_refresh_via_guard() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, ok) =
+        run_traffic_pass_with("innet", AfterFirstRoundTrip::InNetworkConsensus).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(
+        http_ok && marker,
+        "traffic must work before the directory goes away"
+    );
+    assert!(ok, "consensus must refresh in-network via the guard");
 }

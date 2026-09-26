@@ -33,7 +33,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 1 |
-| [D — Decisions needed](#d--decisions-needed) | 13 | 3 |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 6 |
 
 Update the **Done** column when you tick items.
 
@@ -400,15 +400,15 @@ Record the decision, who made it and the date, then tick.
 - [ ] **D-P1** Merge PR #23, and later remove `require_v3 = false` entirely? **Decision:**
 - [ ] **D-P2** Keep or retire `zero vpn`, `zero client`, `zero demo`, `zero sphinx`? **Decision:**
 - [ ] **D-P3** Should relays keep serving classical clients? Is there a known deployed classical client population? **Decision:**
-- [ ] **D-P4** Are ZDIL, QUIC/bridges, in-network consensus fetch and B′ payments shipping features? **Decision:**
+- [x] **D-P4** Are ZDIL, QUIC/bridges, in-network consensus fetch and B′ payments shipping features? **Decision:** 2026-09-26, under owner delegation: in-network consensus fetch — ship (P2-7, censorship resilience when DirAuths are blocked); ZDIL — ship and wire (P5); B′ payments — keep, feature-gated (`payments_bprime`), not default; QUIC/bridges — keep as-is, not on the V3 critical path, revisit after P3.
 - [ ] **D-P5** Keep hidden services classical for now, or block V3-only on migrating them? **Decision:**
 
 ### Architecture decisions
 - [ ] **D-A1** Hidden-service V3 cell payloads (INTRO/RENDEZVOUS). **Decision:**
 - [x] **D-A2** Relay-key provenance for DHT/seed/gossip-discovered nodes vs the consensus-only rule. **Decision:** Under require_v3, relay keys come only from the verified consensus; DHT/gossip/seed are discovery hints only. Implemented in P0-4.
 - [x] **D-A3** Guard persistence under `require_v3`. **Decision:** Reuse the persisted guard set, restricted to V3-capable guards in the current consensus with keys refreshed from it. Implemented in P0-5.
-- [ ] **D-A4** V3 padding / cover / LOOP design that is actually wired. **Decision:**
-- [ ] **D-A5** KEY_UPDATE ratchet and V3 circuit rotation details. **Decision:**
+- [x] **D-A4** V3 padding / cover / LOOP design that is actually wired. **Decision:** ADR 0038 §4–5 (2026-09-26, under owner delegation): PADDING and LOOP are DATA-identical (0x03) cells recognised by keyed checks; client top-up link padding at step 0 with guard mirrored return padding; L3 loops echoed by the exit; switches ZERO_LINK_PADDING / ZERO_LOOP_CELLS. Implemented in P2-4, P2-5.
+- [x] **D-A5** KEY_UPDATE ratchet and V3 circuit rotation details. **Decision:** ADR 0038 §2–3 (2026-09-26, under owner delegation): rekey signalled by the routing-header epoch (no KEY_UPDATE/ACK), 10 s previous-epoch grace, rekey at rekey_interval_s / 2^20 cells / before 2^32; rotation at circuit_max_lifetime_s with fresh handshake then DESTROY. Implemented in P2-2, P2-3.
 - [ ] **D-A6** ADR 0035 (diversity override) and ADRs 0029–0033 (admission/probation). **Decision:**
 - [ ] **D-A7** Reconcile architecture §6/§16 with retired ADRs 0015/0017 and B′. **Decision:**
 - [x] **D-A8** Inner MTU: 1220 (spec) vs 1420 (code). **Decision:** 1220 B, per spec.
@@ -551,6 +551,9 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — D-P4 — Decision recorded: D-P4 feature scope
+- 2026-09-26 — D-A5 — Decision recorded: rekey/rotation = ADR 0038 §2–3
+- 2026-09-26 — D-A4 — Decision recorded: V3 padding/LOOP design = ADR 0038 §4–5
 - 2026-09-26 — P1-7 — Regression anchors truthful + egress chokepoint security fix + random exit ports — e97f4e9
 - 2026-09-26 — P2-5 — V3 L3 loop cells + ZERO_LOOP_CELLS switch, unit + multi-process tests — 106d4f3
 - 2026-09-26 — P2-4 — V3 link padding + ZERO_LINK_PADDING switch, unit + multi-process tests — 5afec0c

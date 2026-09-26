@@ -103,7 +103,7 @@ impl CircuitCore {
     }
 
     /// Send one serialized cell to the guard over the circuit's transport.
-    async fn send_to_guard(&self, bytes: &[u8]) {
+    pub(crate) async fn send_to_guard(&self, bytes: &[u8]) {
         if let Some(tw) = &self.tls_write {
             let mut w = tw.lock().await;
             let _ = crate::tls_transport::send_cell_to_write_half(&mut *w, bytes).await;
@@ -809,6 +809,84 @@ fn is_verification_rejection_stopgap(start_vpn_err: &str) -> bool {
     start_vpn_err.contains("network identity could not be verified")
 }
 
+/// ADR 0008: fetch the consensus through the guard of the first V3
+/// circuit (CONSENSUS_REQ / RESP), for when the HTTP directory is
+/// unreachable. The result goes through exactly the same verify-then-load
+/// path as an HTTP fetch; silence or a bad answer is an error.
+async fn fetch_consensus_in_network(
+    core: &Arc<RwLock<MultiCircuit>>,
+    dir: &crate::directory::DirectoryClient,
+) -> Result<crate::directory::NodeList, crate::directory::DirectoryFetchError> {
+    let held = dir.held_for_request();
+    let (period, hash) = held.unwrap_or((0, [0u8; 32]));
+    let req = crate::wire_cell::encode_consensus_req_cell(period, &hash);
+    if let Ok(mut col) = crate::consensus_fetch::resp_collector().lock() {
+        col.begin();
+    }
+    {
+        let c = core.read().await;
+        if let Some(circ) = c.circuits.iter().find(|c| c.is_v3_ready()) {
+            circ.send_to_guard(&req).await;
+        }
+    }
+    let deadline = tokio::time::Instant::now() + crate::consensus_fetch::FETCH_TIMEOUT;
+    let mut body = None;
+    while tokio::time::Instant::now() < deadline {
+        body = crate::consensus_fetch::resp_collector()
+            .lock()
+            .ok()
+            .and_then(|c| c.body());
+        if body.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if let Ok(mut col) = crate::consensus_fetch::resp_collector().lock() {
+        col.end();
+    }
+    dir.accept_in_network(body.as_ref(), held)
+}
+
+/// ADR 0008: keep the consensus fresh for the life of the session. Every
+/// 10 minutes the client refetches over HTTP; if the directory is
+/// unreachable it asks its guard in-network instead. A verification failure
+/// is never followed by a fallback (fail closed).
+fn spawn_consensus_refresh(
+    core: Arc<RwLock<MultiCircuit>>,
+    cancel: CancellationToken,
+    dir_url: String,
+) {
+    // 600 s; `ZERO_V3_CONSENSUS_REFRESH_S` may shorten it (≥ 10 s) for testing.
+    let secs = std::env::var("ZERO_V3_CONSENSUS_REFRESH_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| (10..600).contains(v))
+        .unwrap_or(600);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let dir = crate::directory::DirectoryClient::new(&dir_url);
+            match dir.fetch_nodes().await {
+                Ok(_) => {}
+                Err(e) if e.is_verification_failure() => {
+                    eprintln!("[consensus] refresh rejected: {e}");
+                }
+                Err(_) => match fetch_consensus_in_network(&core, &dir).await {
+                    Ok(_) => eprintln!(
+                        "[consensus] refreshed in-network via guard (directory unreachable)"
+                    ),
+                    Err(e) => eprintln!("[consensus] in-network refresh failed: {e}"),
+                },
+            }
+        }
+    });
+}
+
 /// ADR 0038 §4: every rate-ladder step-0 slot (20 ms), each V3 circuit that
 /// sent no forward cell during the slot sends one PADDING cell to its guard,
 /// so the client→guard link never drops below 50 cells/s per circuit. The
@@ -1125,6 +1203,16 @@ fn spawn_health_monitor(
                             }
                         } else {
                             None
+                        };
+                        // ADR 0008: directory unreachable — under require_v3
+                        // ask a live circuit's guard in-network (verified the
+                        // same way) rather than giving up on the rebuild.
+                        let node_list = match node_list {
+                            Some(nl) => Some(nl),
+                            None if require_v3 => {
+                                fetch_consensus_in_network(&core, &dir).await.ok()
+                            }
+                            None => None,
                         };
 
                         if require_v3 {
@@ -3130,6 +3218,8 @@ async fn start_vpn(
             HEALTH_CHECK_INTERVAL_SECS, MAX_MISSED_PINGS
         );
     }
+    // ADR 0008: keep the consensus fresh; in-network fallback via the guard.
+    spawn_consensus_refresh(core.clone(), cancel.clone(), dir_url.to_string());
     // ADR 0038 §4–5: client↔guard link padding on V3 circuits. Always an
     // explicit, logged decision — never silently off.
     if zero_cfg.link_padding {
@@ -3704,11 +3794,14 @@ async fn start_vpn(
                 // We try each socket once per iteration; the outer loop keeps us
                 // from busy-spinning when all sockets are idle.
                 let mut recv_result: Option<(Vec<u8>, usize)> = None;
+                // Sender of a UDP-received cell (None for the TLS channel).
+                let mut recv_from_addr: Option<std::net::SocketAddr> = None;
                 'poll: for (cidx, sock) in sockets.iter().enumerate() {
                     let mut tmp = [0u8; 65536];
                     match sock.try_recv_from(&mut tmp) {
-                        Ok((n, _from_addr)) => {
+                        Ok((n, from_addr)) => {
                             crate::obs::event_inbound_poll_received();
+                            recv_from_addr = Some(from_addr);
                             recv_result = Some((tmp[..n].to_vec(), cidx));
                             break 'poll;
                         }
@@ -3800,6 +3893,22 @@ async fn start_vpn(
                     && (raw[0] == 0x03 || raw[0] == 0x30)
                 {
                     if let Ok(cell) = crate::wire_cell::WireCell::parse(raw) {
+                        // ADR 0008: CONSENSUS_RESP from this circuit's guard
+                        // goes to a waiting in-network fetch (and nowhere
+                        // else); it is verified there before any use.
+                        if cell.transport.packet_type
+                            == crate::wire_cell::WirePacketType::ConsensusResp
+                        {
+                            let c = core.read().await;
+                            let guard = c.get(recv_cidx).path.hops.first().map(|h| h.address);
+                            if recv_from_addr.is_none() || recv_from_addr == guard {
+                                if let Ok(mut col) = crate::consensus_fetch::resp_collector().lock()
+                                {
+                                    let _ = col.push(raw);
+                                }
+                            }
+                            continue;
+                        }
                         // ADR 0038 §1 / spec/wire.md §5.7: the guard tore the
                         // circuit down. Verified under the guard hdr key of
                         // the cell's epoch and the backward replay window;

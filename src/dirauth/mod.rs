@@ -39,9 +39,9 @@ pub use consensus::{
 };
 pub use intake::{ingest_relay_descriptor, IntakeError};
 pub use observation::{
-    fresh_consensus_hash, live_consensus_freshness, live_consensus_tip, new_consensus_freshness,
-    new_consensus_tip, ConsensusFreshness, ConsensusTip, EquivocationDetected, ObservationSource,
-    ObservedConsensusHashes,
+    fresh_consensus_hash, fresh_consensus_tip, live_consensus_freshness, live_consensus_tip,
+    new_consensus_freshness, new_consensus_tip, ConsensusFreshness, ConsensusTip,
+    EquivocationDetected, ObservationSource, ObservedConsensusHashes,
 };
 pub use sr::{
     aggregate_shared_random, commit_reveal_from_rn, SrCommit, SrReveal,

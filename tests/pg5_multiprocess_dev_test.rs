@@ -346,10 +346,11 @@ async fn test_admin_da_port_collision_fails_closed() {
     .save(&key_path)
     .unwrap();
 
-    let held_port = free_port();
-    // Hold the port open for real, so the spawned process's bind()
-    // genuinely collides.
-    let _holder = std::net::TcpListener::bind(format!("127.0.0.1:{held_port}")).expect("hold port");
+    // Hold a port open for real, so the spawned process's bind() genuinely
+    // collides. Bound directly on port 0 — a free_port()-then-bind pair can
+    // lose the port to a parallel test in between.
+    let _holder = std::net::TcpListener::bind("127.0.0.1:0").expect("hold port");
+    let held_port = _holder.local_addr().unwrap().port();
 
     let cfg_path = dir.join("admin.toml");
     write_toml(

@@ -207,6 +207,28 @@ fn cached_nodelist_for_unchanged_doc(
     }
 }
 
+/// ADR 0008 §3: the raw bytes of the last consensus this process verified
+/// itself, which is what a relay may serve to CONSENSUS_REQ. Written only
+/// after a full `verify_consensus_raw` success — never from a peer's claim.
+type VerifiedDocumentStore = std::sync::Mutex<Option<crate::wire_cell::ConsensusServeCache>>;
+
+fn verified_document_store() -> &'static VerifiedDocumentStore {
+    static STORE: std::sync::OnceLock<VerifiedDocumentStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// The serve cache for CONSENSUS_REQ, only while this process's own
+/// verified consensus is still fresh (ADR 0008 §3 "fresh, locally
+/// verified"); `None` means the relay must silently discard the REQ.
+pub fn fresh_serve_cache(now_unix: u64) -> Option<crate::wire_cell::ConsensusServeCache> {
+    let (period, hash) = crate::dirauth::fresh_consensus_tip(now_unix)?;
+    let store = verified_document_store().lock().ok()?;
+    store
+        .as_ref()
+        .filter(|c| c.period == period && c.hash == hash)
+        .cloned()
+}
+
 /// Resolve DirAuth trust roots for a live client.
 ///
 /// Fail closed (F-019): no silent fallback to test keys. Optional
@@ -266,6 +288,8 @@ pub enum DirectoryFetchError {
     /// of 8 construction sites) but the variant exists now so F-029's
     /// eventual fix doesn't have to touch this enum again later.
     Equivocation(crate::dirauth::EquivocationDetected),
+    /// ADR 0008: an in-network CONSENSUS_RESP was silent or not acceptable.
+    InNetwork(crate::consensus_fetch::ConsensusFetchAcceptError),
 }
 
 impl DirectoryFetchError {
@@ -273,7 +297,12 @@ impl DirectoryFetchError {
     /// unverified path); false for a network-class failure (fallback to
     /// a lower-trust path is legitimate resilience — see type doc).
     pub fn is_verification_failure(&self) -> bool {
-        matches!(self, Self::Rejected(_) | Self::Equivocation(_))
+        matches!(
+            self,
+            Self::Rejected(_)
+                | Self::Equivocation(_)
+                | Self::InNetwork(crate::consensus_fetch::ConsensusFetchAcceptError::Verify(_))
+        )
     }
 }
 
@@ -285,6 +314,7 @@ impl std::fmt::Display for DirectoryFetchError {
             Self::ReadFailure(e) => write!(f, "directory response read failure: {e}"),
             Self::Rejected(e) => write!(f, "consensus rejected: {e}"),
             Self::Equivocation(e) => write!(f, "{e}"),
+            Self::InNetwork(e) => write!(f, "in-network consensus fetch: {e}"),
         }
     }
 }
@@ -293,7 +323,10 @@ impl std::error::Error for DirectoryFetchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unreachable(e) | Self::ReadFailure(e) => Some(e),
-            Self::ServerError { .. } | Self::Rejected(_) | Self::Equivocation(_) => None,
+            Self::ServerError { .. }
+            | Self::Rejected(_)
+            | Self::Equivocation(_)
+            | Self::InNetwork(_) => None,
         }
     }
 }
@@ -501,116 +534,186 @@ impl DirectoryClient {
         match resp {
             Ok(r) if r.status().is_success() => {
                 let body = r.bytes().await.map_err(DirectoryFetchError::ReadFailure)?;
-
-                // current_period and prev_hash MUST come from the same
-                // (period, hash) read — see the `tip` field's doc comment
-                // for why deriving them from two independent stores would
-                // be wrong.
-                let held = self.tip.read().ok().and_then(|g| *g);
-                let current_period = held.map(|(p, _)| p).unwrap_or(0);
-                let prev_hash = held.map(|(_, h)| h);
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-
-                let doc = match crate::dirauth::verify_consensus_raw(
-                    &body,
-                    &self.trusted,
-                    current_period,
-                    prev_hash.as_ref(),
-                    now_unix,
-                ) {
-                    Ok(doc) => doc,
-                    Err(crate::dirauth::ConsensusVerifyError::PeriodRollback { doc, current })
-                        if doc == current =>
-                    {
-                        // Same period re-served: only an identical document
-                        // (already verified, still inside its validity
-                        // window) is answered from the cache.
-                        let fresh = crate::dirauth::fresh_consensus_hash(now_unix).is_some();
-                        return match cached_nodelist_for_unchanged_doc(&body, held) {
-                            Some(nl) if fresh => Ok(nl),
-                            _ => Err(DirectoryFetchError::Rejected(
-                                crate::dirauth::ConsensusVerifyError::PeriodRollback {
-                                    doc,
-                                    current,
-                                },
-                            )),
-                        };
-                    }
-                    Err(e) => return Err(DirectoryFetchError::Rejected(e)),
-                };
-
-                // Observability: verify_consensus_raw() returning Ok(doc) is
-                // the ONLY way to reach this line — it means the dual
-                // (ML-DSA-65 + Ed25519) signature check already found >= k
-                // distinct trusted authorities valid (dirauth/verify.rs
-                // count_dual_valid_authorities), plus period/prev_hash/
-                // validity-window checks all passed. Purely an observability
-                // line; does not alter verification behavior.
-                println!(
-                    "[directory] ✓ consensus verified & accepted: period={} valid_until={} trust_k={} (ML-DSA-65 + Ed25519 dual-verified against >= k distinct trust anchors)",
-                    doc.period, doc.valid_until, self.trusted.k
-                );
-
-                // Update chain state after successful verify (step 8 "load").
-                // Hash computation delegates to `ConsensusDocument::chain_hash_bytes()`
-                // (single source of truth shared with any Authority-side
-                // `prev_hash` assignment — see that method's doc comment) rather
-                // than re-implementing BLAKE2b-over-canonical-bytes here.
-                if let Some(out) = doc.chain_hash_bytes() {
-                    if let Ok(mut tip) = self.tip.write() {
-                        *tip = Some((doc.period, out));
-                    }
-                    // Consensus freshness fix: store this document's own
-                    // authorized expiry alongside the tip, using the
-                    // exact same boundary verify_consensus step 6 just
-                    // checked (`valid_until` + MAX_CLOCK_SKEW_SECS) —
-                    // never a newly invented duration. Written only on
-                    // this same successful-fetch path as `tip`, so a
-                    // rejected replacement (malformed, bad signature,
-                    // rollback) never touches it either. A parse
-                    // failure here cannot happen for a document that
-                    // just passed verify_consensus_raw (which parses
-                    // this same field via the same helper); skip the
-                    // write rather than panic if it somehow did — no
-                    // panics on consensus-derived input, per CLAUDE.md.
-                    if let Ok(valid_until_unix) =
-                        crate::dirauth::verify::parse_rfc3339_z(&doc.valid_until)
-                    {
-                        let latest_unix =
-                            valid_until_unix.saturating_add(crate::dirauth::MAX_CLOCK_SKEW_SECS);
-                        if let Ok(mut fresh) = crate::dirauth::live_consensus_freshness().write() {
-                            *fresh = Some((doc.period, out, latest_unix));
-                        }
-                    }
-                    if let Ok(mut obs) = self.observations.lock() {
-                        if let Err(e) = obs.observe(
-                            doc.period,
-                            out,
-                            crate::dirauth::ObservationSource::DirectoryHttp,
-                        ) {
-                            return Err(DirectoryFetchError::Equivocation(e));
-                        }
-                    }
-                }
-
-                crate::consensus_params::apply_verified_params(&doc.params);
-
-                let nl = nodelist_from_consensus(&doc);
-                if let (Some(hash), Ok(mut cache)) =
-                    (doc.chain_hash_bytes(), verified_nodelist_cache().lock())
-                {
-                    *cache = Some((doc.period, hash, nl.clone()));
-                }
-                Ok(nl)
+                self.load_verified_raw(&body, crate::dirauth::ObservationSource::DirectoryHttp)
             }
             Ok(r) => Err(DirectoryFetchError::ServerError {
                 status: r.status().as_u16(),
             }),
             Err(e) => Err(DirectoryFetchError::Unreachable(e)),
         }
+    }
+
+    /// Verify raw consensus bytes (from any source) and, only on success,
+    /// load them: tip, freshness, observation, params, node list and the
+    /// ADR 0008 serve store. The single verify-then-load path for both the
+    /// HTTP directory and in-network CONSENSUS_RESP.
+    fn load_verified_raw(
+        &self,
+        body: &[u8],
+        source: crate::dirauth::ObservationSource,
+    ) -> Result<NodeList, DirectoryFetchError> {
+        // current_period and prev_hash MUST come from the same
+        // (period, hash) read — see the `tip` field's doc comment
+        // for why deriving them from two independent stores would
+        // be wrong.
+        let held = self.tip.read().ok().and_then(|g| *g);
+        let current_period = held.map(|(p, _)| p).unwrap_or(0);
+        let prev_hash = held.map(|(_, h)| h);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let doc = match crate::dirauth::verify_consensus_raw(
+            body,
+            &self.trusted,
+            current_period,
+            prev_hash.as_ref(),
+            now_unix,
+        ) {
+            Ok(doc) => doc,
+            Err(crate::dirauth::ConsensusVerifyError::PeriodRollback { doc, current })
+                if doc == current =>
+            {
+                // Same period re-served: only an identical document
+                // (already verified, still inside its validity
+                // window) is answered from the cache.
+                let fresh = crate::dirauth::fresh_consensus_hash(now_unix).is_some();
+                return match cached_nodelist_for_unchanged_doc(body, held) {
+                    Some(nl) if fresh => Ok(nl),
+                    _ => Err(DirectoryFetchError::Rejected(
+                        crate::dirauth::ConsensusVerifyError::PeriodRollback { doc, current },
+                    )),
+                };
+            }
+            Err(e) => return Err(DirectoryFetchError::Rejected(e)),
+        };
+
+        // Observability: verify_consensus_raw() returning Ok(doc) is
+        // the ONLY way to reach this line — it means the dual
+        // (ML-DSA-65 + Ed25519) signature check already found >= k
+        // distinct trusted authorities valid (dirauth/verify.rs
+        // count_dual_valid_authorities), plus period/prev_hash/
+        // validity-window checks all passed. Purely an observability
+        // line; does not alter verification behavior.
+        println!(
+            "[directory] ✓ consensus verified & accepted: period={} valid_until={} trust_k={} (ML-DSA-65 + Ed25519 dual-verified against >= k distinct trust anchors)",
+            doc.period, doc.valid_until, self.trusted.k
+        );
+
+        // Update chain state after successful verify (step 8 "load").
+        // Hash computation delegates to `ConsensusDocument::chain_hash_bytes()`
+        // (single source of truth shared with any Authority-side
+        // `prev_hash` assignment — see that method's doc comment) rather
+        // than re-implementing BLAKE2b-over-canonical-bytes here.
+        if let Some(out) = doc.chain_hash_bytes() {
+            if let Ok(mut tip) = self.tip.write() {
+                *tip = Some((doc.period, out));
+            }
+            // Consensus freshness fix: store this document's own
+            // authorized expiry alongside the tip, using the
+            // exact same boundary verify_consensus step 6 just
+            // checked (`valid_until` + MAX_CLOCK_SKEW_SECS) —
+            // never a newly invented duration. Written only on
+            // this same successful-fetch path as `tip`, so a
+            // rejected replacement (malformed, bad signature,
+            // rollback) never touches it either. A parse
+            // failure here cannot happen for a document that
+            // just passed verify_consensus_raw (which parses
+            // this same field via the same helper); skip the
+            // write rather than panic if it somehow did — no
+            // panics on consensus-derived input, per CLAUDE.md.
+            if let Ok(valid_until_unix) = crate::dirauth::verify::parse_rfc3339_z(&doc.valid_until)
+            {
+                let latest_unix =
+                    valid_until_unix.saturating_add(crate::dirauth::MAX_CLOCK_SKEW_SECS);
+                if let Ok(mut fresh) = crate::dirauth::live_consensus_freshness().write() {
+                    *fresh = Some((doc.period, out, latest_unix));
+                }
+            }
+            if let Ok(mut obs) = self.observations.lock() {
+                if let Err(e) = obs.observe(doc.period, out, source.clone()) {
+                    return Err(DirectoryFetchError::Equivocation(e));
+                }
+            }
+        }
+
+        crate::consensus_params::apply_verified_params(&doc.params);
+
+        let nl = nodelist_from_consensus(&doc);
+        if let (Some(hash), Ok(mut cache)) =
+            (doc.chain_hash_bytes(), verified_nodelist_cache().lock())
+        {
+            *cache = Some((doc.period, hash, nl.clone()));
+            if let Ok(mut store) = verified_document_store().lock() {
+                *store = Some(crate::wire_cell::ConsensusServeCache {
+                    period: doc.period,
+                    hash,
+                    document: body.to_vec(),
+                });
+            }
+        }
+        Ok(nl)
+    }
+
+    /// ADR 0008 §4: accept a reassembled CONSENSUS_RESP for a REQ that
+    /// carried this process's held `(period, hash)`. `FULL_DOCUMENT` goes
+    /// through the same verify-then-load path as HTTP; `UNCHANGED` is
+    /// accepted only against the document this process already verified
+    /// and only while it is fresh; silence is a non-answer.
+    pub fn accept_in_network(
+        &self,
+        body: Option<&crate::wire_cell::ConsensusRespBody>,
+        req_held: Option<(u64, [u8; 32])>,
+    ) -> Result<NodeList, DirectoryFetchError> {
+        let (req_period, req_hash) = req_held.unwrap_or((0, [0u8; 32]));
+        match body {
+            None => Err(DirectoryFetchError::InNetwork(
+                crate::consensus_fetch::ConsensusFetchAcceptError::Silence,
+            )),
+            Some(crate::wire_cell::ConsensusRespBody::FullDocument(raw)) => {
+                self.load_verified_raw(raw, crate::dirauth::ObservationSource::InNetwork)
+            }
+            Some(crate::wire_cell::ConsensusRespBody::Unchanged) => {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let held = crate::dirauth::fresh_consensus_tip(now_unix).map(|(period, hash)| {
+                    crate::consensus_fetch::HeldVerifiedConsensus { period, hash }
+                });
+                let cached = verified_nodelist_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|(p, h, _)| Some((*p, *h)) == req_held && req_held.is_some());
+                match crate::consensus_fetch::accept_consensus_resp(
+                    body,
+                    held.as_ref(),
+                    req_period,
+                    &req_hash,
+                    &self.trusted,
+                    req_period,
+                    None,
+                    now_unix,
+                ) {
+                    Ok(_) => cached.map(|(_, _, nl)| nl).ok_or(DirectoryFetchError::InNetwork(
+                        crate::consensus_fetch::ConsensusFetchAcceptError::UnchangedWithoutHeldDocument,
+                    )),
+                    Err(e) => Err(DirectoryFetchError::InNetwork(e)),
+                }
+            }
+        }
+    }
+
+    /// The `(period, hash)` to put in a CONSENSUS_REQ: the fresh verified
+    /// tip, or zeros when none is held (ADR 0008 §2).
+    pub fn held_for_request(&self) -> Option<(u64, [u8; 32])> {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        crate::dirauth::fresh_consensus_tip(now_unix)
     }
 
     /// Check if the directory is reachable.
@@ -2352,6 +2455,123 @@ mod consensus_hash_singleton_tests {
         if let Ok(mut f) = crate::dirauth::live_consensus_freshness().write() {
             *f = None;
         }
+        if let Ok(mut c) = verified_nodelist_cache().lock() {
+            *c = None;
+        }
+        if let Ok(mut d) = verified_document_store().lock() {
+            *d = None;
+        }
+    }
+
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    // ── ADR 0008 in-network consensus fetch (P2-7) ─────────────────────
+
+    #[tokio::test]
+    async fn in_network_round_trip_relay_serves_client_verifies_and_loads() {
+        let _env_guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _tip_guard = LIVE_TIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(crate::dirauth::DEV_DIRAUTH_ENV, "1");
+        reset_shared_consensus_state();
+
+        // "Relay": verified the document over HTTP, so it may serve it.
+        let doc = signed_bootstrap_document();
+        let body = serde_json::to_vec(&doc).expect("serialize");
+        let relay = DirectoryClient::new(&spawn_once(body.clone()).await);
+        assert!(relay.fetch_nodes().await.is_ok());
+        let cache = fresh_serve_cache(now_unix()).expect("fresh verified document is servable");
+        assert_eq!(cache.document, body);
+        assert_eq!(Some((cache.period, cache.hash)), relay.held_for_request());
+
+        // A client that holds nothing asks: FULL_DOCUMENT, fragmented.
+        let cells =
+            crate::wire_cell::serve_consensus_req(Some(&cache), 0, &[0u8; 32], 99).expect("answer");
+        assert!(cells.len() > 1, "a real consensus spans several cells");
+        let mut col = crate::consensus_fetch::RespCollector::default();
+        col.begin();
+        for c in &cells {
+            assert!(col.push(c));
+        }
+        let resp = col.body().expect("reassembled");
+        reset_shared_consensus_state(); // the client is a different process
+        let client = DirectoryClient::new("http://127.0.0.1:1");
+        let nl = client
+            .accept_in_network(Some(&resp), None)
+            .expect("verified and loaded");
+        assert_eq!(nl.total_nodes, nodelist_from_consensus(&doc).total_nodes);
+        let held = client.held_for_request().expect("tip loaded");
+        assert_eq!(held, (cache.period, cache.hash));
+
+        // Asking again with that tip: UNCHANGED, one cell, accepted.
+        let cells = crate::wire_cell::serve_consensus_req(
+            fresh_serve_cache(now_unix()).as_ref(),
+            held.0,
+            &held.1,
+            100,
+        )
+        .expect("answer");
+        assert_eq!(cells.len(), 1);
+        let resp = crate::wire_cell::reassemble_consensus_resp(&cells).expect("parsed");
+        assert_eq!(resp, crate::wire_cell::ConsensusRespBody::Unchanged);
+        assert!(client.accept_in_network(Some(&resp), Some(held)).is_ok());
+        std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
+    }
+
+    #[tokio::test]
+    async fn in_network_unchanged_silence_and_tampering_are_refused() {
+        let _env_guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _tip_guard = LIVE_TIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(crate::dirauth::DEV_DIRAUTH_ENV, "1");
+        reset_shared_consensus_state();
+        let client = DirectoryClient::new("http://127.0.0.1:1");
+        let unchanged = crate::wire_cell::ConsensusRespBody::Unchanged;
+
+        // UNCHANGED while holding nothing: never invents a consensus.
+        assert!(client.accept_in_network(Some(&unchanged), None).is_err());
+        // Silence is a non-answer, not "unchanged".
+        assert!(matches!(
+            client.accept_in_network(None, None),
+            Err(DirectoryFetchError::InNetwork(
+                crate::consensus_fetch::ConsensusFetchAcceptError::Silence
+            ))
+        ));
+
+        // A tampered document is a verification failure and loads nothing.
+        let doc = signed_bootstrap_document();
+        let mut tampered = doc.clone();
+        tampered.valid_until = "2999-01-01T00:00:00Z".to_string();
+        let raw = serde_json::to_vec(&tampered).unwrap();
+        let err = client
+            .accept_in_network(
+                Some(&crate::wire_cell::ConsensusRespBody::FullDocument(raw)),
+                None,
+            )
+            .unwrap_err();
+        assert!(err.is_verification_failure(), "got {err:?}");
+        assert!(client.held_for_request().is_none());
+        assert!(
+            fresh_serve_cache(now_unix()).is_none(),
+            "nothing becomes servable"
+        );
+
+        // Load the real one; then UNCHANGED for a *different* held pair fails.
+        let raw = serde_json::to_vec(&doc).unwrap();
+        assert!(client
+            .accept_in_network(
+                Some(&crate::wire_cell::ConsensusRespBody::FullDocument(raw)),
+                None
+            )
+            .is_ok());
+        let (p, _) = client.held_for_request().unwrap();
+        assert!(client
+            .accept_in_network(Some(&unchanged), Some((p, [9u8; 32])))
+            .is_err());
+        std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
     }
 
     /// TASK 10 item 5 — failed re-fetch while an old tip is still valid

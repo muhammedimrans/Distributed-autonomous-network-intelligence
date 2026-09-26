@@ -4,7 +4,8 @@
 //! is the client accept path only: verify on `FULL_DOCUMENT`, refuse to trust
 //! `UNCHANGED` without a locally held verified `(period, hash)` pair.
 //!
-//! Not wired into `bootstrap.rs` yet (additive primitive).
+//! Also holds the two pieces of runtime state the wiring needs: the
+//! relay's per-peer serve limiter and the client's inbound RESP collector.
 
 use crate::dirauth::{
     verify_consensus_raw, ConsensusDocument, ConsensusVerifyError, TrustedAuthoritySet,
@@ -90,6 +91,92 @@ pub fn accept_consensus_resp(
             Ok(ConsensusFetchOutcome::Accepted(Box::new(doc)))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state (relay serving, client collecting)
+// ---------------------------------------------------------------------------
+
+/// A relay answers one peer at most this often: a `FULL_DOCUMENT` is many
+/// cells for one request cell.
+pub const SERVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+/// Peers remembered by the limiter (bounded; oldest forgotten first).
+pub const SERVE_LIMITER_CAPACITY: usize = 4096;
+/// Most RESP cells a client will buffer for one fetch (~300 KB document).
+pub const MAX_RESP_CELLS: usize = 256;
+/// How long a client waits for a RESP before treating it as silence.
+pub const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Relay side: at most one answer per peer per [`SERVE_INTERVAL`].
+#[derive(Debug, Default)]
+pub struct ServeRateLimiter {
+    last: std::collections::HashMap<std::net::SocketAddr, std::time::Instant>,
+}
+
+impl ServeRateLimiter {
+    /// `true` (and record the answer) if `peer` may be answered now.
+    pub fn allow(&mut self, peer: std::net::SocketAddr, now: std::time::Instant) -> bool {
+        if let Some(t) = self.last.get(&peer) {
+            if now.saturating_duration_since(*t) < SERVE_INTERVAL {
+                return false;
+            }
+        }
+        if self.last.len() >= SERVE_LIMITER_CAPACITY {
+            self.last
+                .retain(|_, t| now.saturating_duration_since(*t) < SERVE_INTERVAL);
+            if self.last.len() >= SERVE_LIMITER_CAPACITY {
+                return false;
+            }
+        }
+        self.last.insert(peer, now);
+        true
+    }
+}
+
+/// Client side: CONSENSUS_RESP cells arrive on a circuit's socket, which
+/// the daemon's inbound task owns; it hands them here while a fetch waits.
+#[derive(Debug, Default)]
+pub struct RespCollector {
+    cells: Option<Vec<[u8; crate::wire_cell::CELL_TOTAL_LEN]>>,
+}
+
+impl RespCollector {
+    /// Start collecting (drops anything left from an earlier fetch).
+    pub fn begin(&mut self) {
+        self.cells = Some(Vec::new());
+    }
+
+    /// Offer one cell; ignored when no fetch is waiting or the buffer is
+    /// full (bounded — never grows from network input without limit).
+    pub fn push(&mut self, cell: &[u8]) -> bool {
+        let Some(cells) = self.cells.as_mut() else {
+            return false;
+        };
+        let Ok(c) = <[u8; crate::wire_cell::CELL_TOTAL_LEN]>::try_from(cell) else {
+            return false;
+        };
+        if cells.len() >= MAX_RESP_CELLS {
+            return false;
+        }
+        cells.push(c);
+        true
+    }
+
+    /// The body, once the collected cells reassemble to one.
+    pub fn body(&self) -> Option<ConsensusRespBody> {
+        crate::wire_cell::reassemble_consensus_resp(self.cells.as_deref()?)
+    }
+
+    /// Stop collecting.
+    pub fn end(&mut self) {
+        self.cells = None;
+    }
+}
+
+/// The process-wide collector the daemon's inbound task feeds.
+pub fn resp_collector() -> &'static std::sync::Mutex<RespCollector> {
+    static C: std::sync::OnceLock<std::sync::Mutex<RespCollector>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(RespCollector::default()))
 }
 
 #[cfg(test)]
@@ -281,5 +368,75 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ConsensusFetchAcceptError::Verify(_)));
+    }
+
+    #[test]
+    fn serve_limiter_answers_each_peer_once_per_interval() {
+        let mut l = ServeRateLimiter::default();
+        let t = std::time::Instant::now();
+        let a: std::net::SocketAddr = "192.0.2.1:1".parse().unwrap();
+        let b: std::net::SocketAddr = "192.0.2.2:1".parse().unwrap();
+        assert!(l.allow(a, t));
+        assert!(!l.allow(a, t + std::time::Duration::from_secs(9)));
+        assert!(l.allow(b, t), "other peers are independent");
+        assert!(l.allow(a, t + SERVE_INTERVAL));
+    }
+
+    #[test]
+    fn serve_limiter_is_bounded() {
+        let mut l = ServeRateLimiter::default();
+        let t = std::time::Instant::now();
+        for i in 0..SERVE_LIMITER_CAPACITY as u32 {
+            let peer =
+                std::net::SocketAddr::from(([10, (i >> 16) as u8, (i >> 8) as u8, i as u8], 1));
+            assert!(l.allow(peer, t));
+        }
+        let extra: std::net::SocketAddr = "203.0.113.9:1".parse().unwrap();
+        assert!(
+            !l.allow(extra, t),
+            "full of fresh entries: refuse, never grow"
+        );
+        assert!(
+            l.allow(extra, t + SERVE_INTERVAL),
+            "stale entries are swept"
+        );
+        assert!(l.last.len() <= SERVE_LIMITER_CAPACITY);
+    }
+
+    #[test]
+    fn collector_reassembles_full_document_and_unchanged() {
+        let doc = vec![7u8; 5000];
+        let cells = crate::wire_cell::encode_consensus_resp_full_document(&doc, 42).unwrap();
+        let mut c = RespCollector::default();
+        assert!(
+            !c.push(&cells[0]),
+            "nothing collected without a waiting fetch"
+        );
+        c.begin();
+        for (i, cell) in cells.iter().enumerate() {
+            assert!(
+                c.body().is_none() || i == cells.len(),
+                "incomplete until the last fragment"
+            );
+            assert!(c.push(cell));
+        }
+        assert_eq!(c.body(), Some(ConsensusRespBody::FullDocument(doc)));
+        c.begin();
+        assert!(c.push(&encode_consensus_resp_unchanged_cell()));
+        assert_eq!(c.body(), Some(ConsensusRespBody::Unchanged));
+        c.end();
+        assert!(c.body().is_none());
+    }
+
+    #[test]
+    fn collector_is_bounded_and_rejects_wrong_sizes() {
+        let mut c = RespCollector::default();
+        c.begin();
+        assert!(!c.push(&[0u8; 10]));
+        let cell = encode_consensus_resp_unchanged_cell();
+        for _ in 0..MAX_RESP_CELLS {
+            assert!(c.push(&cell));
+        }
+        assert!(!c.push(&cell));
     }
 }

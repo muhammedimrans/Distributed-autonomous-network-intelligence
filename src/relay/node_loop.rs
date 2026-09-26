@@ -1481,6 +1481,8 @@ pub async fn run_node_typed_with_monitor(
     // ADR 0028: reverse index (downstream_cid -> own cid) for cells arriving
     // on a telescoped circuit's downstream leg — see resolve_relay_session_cid.
     let mut downstream_cid_index: HashMap<[u8; 8], [u8; 8]> = HashMap::new();
+    // ADR 0008 §3: per-peer limit on answering CONSENSUS_REQ.
+    let mut consensus_serve_limiter = crate::consensus_fetch::ServeRateLimiter::default();
     // P2-6 — RETRY stateless DoS defence (spec/handshake.md §8): per-slot
     // relay-local cookie keys and the first-attempt CREATE load gate.
     let mut retry_keys = crate::retry::RetryCookieKeys::new(
@@ -1827,6 +1829,37 @@ pub async fn run_node_typed_with_monitor(
             if let Some((p, h)) = reply {
                 let cell = crate::wire_cell::encode_consensus_keepalive_cell(p, &h);
                 let _ = socket.send_to(&cell, from).await;
+            }
+            continue;
+        }
+
+        // ── ADR 0008 / spec/wire.md §5.2–5.3: CONSENSUS_REQ ────────────────
+        // Answered only from this relay's own fresh, verified consensus, and
+        // only to a peer holding a live V3 session with it (its address was
+        // validated by the handshake) at most once per SERVE_INTERVAL — a
+        // FULL_DOCUMENT is many cells for one, so answering arbitrary
+        // sources would make this a UDP amplifier. Anything else: silence.
+        if let Some((held_period, held_hash)) =
+            crate::wire_cell::try_parse_consensus_req(&buf[..len])
+        {
+            if v3_sessions.contains_key(&from)
+                && consensus_serve_limiter.allow(from, Instant::now())
+            {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let cache = crate::directory::fresh_serve_cache(now_unix);
+                if let Some(cells) = crate::wire_cell::serve_consensus_req(
+                    cache.as_ref(),
+                    held_period,
+                    &held_hash,
+                    rand::random(),
+                ) {
+                    for cell in cells {
+                        let _ = socket.send_to(&cell, from).await;
+                    }
+                }
             }
             continue;
         }
