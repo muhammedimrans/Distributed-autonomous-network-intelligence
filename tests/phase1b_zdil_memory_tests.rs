@@ -222,10 +222,42 @@ fn test_privacy_schema_guardrails() {
     };
 
     let json = serde_json::to_string(&obs).unwrap();
-    // Guardrail assertions: no IP, port, circuit, or packet-level payload
-    assert!(!json.contains("ip"));
-    assert!(!json.contains("port"));
-    assert!(!json.contains("circuit"));
-    assert!(!json.contains("payload"));
-    assert!(!json.contains("timestamp"));
+    // Guardrail: no field *name* identifies an IP, port, circuit, payload or
+    // per-packet timestamp. Checked on parsed keys, not raw substrings —
+    // "transport_id" legitimately contains the letters "port".
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    fn keys(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, v) in m {
+                    out.push(k.clone());
+                    keys(v, out);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    keys(&value, &mut all);
+    for k in &all {
+        // Coarse, bucketed values (e.g. the hourly `timestamp_bucket`) are
+        // the approved aggregate form, not per-packet data.
+        if k.ends_with("_bucket") {
+            continue;
+        }
+        let parts: Vec<&str> = k.split('_').collect();
+        for bad in [
+            "ip",
+            "port",
+            "circuit",
+            "payload",
+            "timestamp",
+            "addr",
+            "sni",
+            "domain",
+        ] {
+            assert!(!parts.contains(&bad), "forbidden field name `{k}`");
+        }
+    }
 }

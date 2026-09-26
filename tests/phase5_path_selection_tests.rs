@@ -455,18 +455,27 @@ fn test_client_asn_isolation() {
 
 #[test]
 fn test_sublinear_stake_curve() {
-    // doubling stake buys sqrt(2)x weight, capped at 1.0
+    // weight = min(1, sqrt(stake / s_min)): quartering stake halves weight,
+    // meeting s_min gives full weight, anything above is capped (§4.2).
+    // s_min comes from the consensus parameter (guard default 300 = 3x
+    // base, §16.3), not a hard-coded constant.
+    let s_min = zero_protocol::consensus_params::min_stake_guard() as f64;
     let factor_0 = SublinearWeightCalculator::stake_factor("0", "guard");
     assert_eq!(factor_0, 0.0);
 
-    let factor_250 = SublinearWeightCalculator::stake_factor("250", "guard");
-    assert!((factor_250 - 0.5).abs() < 0.01);
+    let quarter = format!("{}", s_min / 4.0);
+    let factor_quarter = SublinearWeightCalculator::stake_factor(&quarter, "guard");
+    assert!((factor_quarter - 0.5).abs() < 0.01, "got {factor_quarter}");
 
-    let factor_1000 = SublinearWeightCalculator::stake_factor("1000", "guard");
-    assert_eq!(factor_1000, 1.0);
+    let full = format!("{s_min}");
+    assert_eq!(SublinearWeightCalculator::stake_factor(&full, "guard"), 1.0);
 
-    let factor_4000 = SublinearWeightCalculator::stake_factor("4000", "guard");
-    assert_eq!(factor_4000, 1.0); // Capped at 1.0
+    let four_x = format!("{}", s_min * 4.0);
+    assert_eq!(
+        SublinearWeightCalculator::stake_factor(&four_x, "guard"),
+        1.0,
+        "capped at 1.0"
+    );
 }
 
 #[test]
@@ -615,7 +624,18 @@ fn test_guard_manager_mutual_diversity_generation() {
         candidate4_diverse,
     ];
 
+    // Isolated HOME: get_or_create_guard_set() returns any guard set already
+    // persisted under $HOME, so a set left by another test or a real run
+    // would otherwise be returned instead of the freshly built one.
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp_home = tempfile::tempdir().unwrap();
+    let prior_home = std::env::var("HOME").ok();
+    std::env::set_var("HOME", tmp_home.path());
     let guard_set = GuardManager::get_or_create_guard_set(&candidates, 1700000000);
+    match prior_home {
+        Some(h) => std::env::set_var("HOME", h),
+        None => std::env::remove_var("HOME"),
+    }
     assert_eq!(guard_set.members.len(), 4);
     // Ensure the colliding candidate was rejected and candidate2_diverse was chosen instead
     assert_eq!(guard_set.members[0].fingerprint, "b2:g1");

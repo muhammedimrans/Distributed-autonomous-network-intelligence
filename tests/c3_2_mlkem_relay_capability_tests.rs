@@ -40,8 +40,18 @@ fn sample_config(identity: NodeIdentity) -> NodeConfig {
 // 1. ML-KEM key generation
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Every test here either sets `HOME` or generates/reads keys whose
+/// at-rest protection is resolved under `HOME`, so all of them serialise on
+/// one lock instead of relying on `--test-threads=1` (CI and plain
+/// `cargo test` run tests in parallel).
+fn home_lock() -> std::sync::MutexGuard<'static, ()> {
+    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn ml_kem_key_generation_produces_correct_length_real_keys() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Guard, "203.0.113.30:9001".to_string());
     let ek = hex::decode(&identity.ml_kem_768_pk).expect("ek must be valid hex");
     assert_eq!(ek.len(), MLKEM768_EK_SIZE);
@@ -58,6 +68,7 @@ fn ml_kem_key_generation_produces_correct_length_real_keys() {
 
 #[test]
 fn ml_kem_key_generation_is_fresh_every_call() {
+    let _home = home_lock();
     let a = generate_identity(NodeRole::Mix, "203.0.113.31:9002".to_string());
     let b = generate_identity(NodeRole::Mix, "203.0.113.31:9002".to_string());
     assert_ne!(
@@ -68,6 +79,7 @@ fn ml_kem_key_generation_is_fresh_every_call() {
 
 #[test]
 fn ml_kem_secret_key_is_protected_at_rest_when_passphrase_set() {
+    let _home = home_lock();
     // SAFETY: single-threaded within this test's own env mutation window;
     // run this binary with --test-threads=1.
     let prior = std::env::var("ZERO_KEY_PASSPHRASE").ok();
@@ -95,6 +107,7 @@ fn ml_kem_secret_key_is_protected_at_rest_when_passphrase_set() {
 
 #[test]
 fn key_persistence_and_reload_preserve_the_same_identity() {
+    let _home = home_lock();
     let tmp = tempfile::tempdir().unwrap();
     let prior = std::env::var("HOME").ok();
     unsafe {
@@ -128,6 +141,7 @@ fn key_persistence_and_reload_preserve_the_same_identity() {
 
 #[test]
 fn pre_c3_2_node_toml_without_ml_kem_fields_still_loads() {
+    let _home = home_lock();
     // A node.toml written before C3-2 has no ml_kem_768_pk/sk keys at all.
     // #[serde(default)] must let it still parse (backward compat — same
     // treatment as the pre-dual-sign ml_dsa65_pk/sk fields already get).
@@ -158,6 +172,7 @@ created_at = 1755000000
 
 #[test]
 fn corrupted_toml_node_config_is_rejected_not_panicked() {
+    let _home = home_lock();
     let bad = "this is not valid toml {{{";
     let result: Result<NodeConfig, _> = toml::from_str(bad);
     assert!(
@@ -168,6 +183,7 @@ fn corrupted_toml_node_config_is_rejected_not_panicked() {
 
 #[test]
 fn invalid_ml_kem_length_is_rejected_at_descriptor_build_not_panicked() {
+    let _home = home_lock();
     let mut identity = generate_identity(NodeRole::Guard, "203.0.113.35:9006".to_string());
     // Simulate a corrupted/truncated on-disk value.
     identity.ml_kem_768_pk = hex::encode(vec![0x11u8; 100]); // wrong length
@@ -180,6 +196,7 @@ fn invalid_ml_kem_length_is_rejected_at_descriptor_build_not_panicked() {
 
 #[test]
 fn missing_ml_kem_key_is_detected_not_silently_defaulted() {
+    let _home = home_lock();
     let mut identity = generate_identity(NodeRole::Mix, "203.0.113.36:9007".to_string());
     identity.ml_kem_768_pk.clear();
     let err = build_self_descriptor(&identity).unwrap_err();
@@ -192,6 +209,7 @@ fn missing_ml_kem_key_is_detected_not_silently_defaulted() {
 
 #[test]
 fn descriptor_contains_real_ml_kem_768_capability() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Exit, "203.0.113.37:9008".to_string());
     let desc = build_self_descriptor(&identity).expect("build");
     assert_eq!(desc.onion_keys.ml_kem_768, identity.ml_kem_768_pk);
@@ -210,6 +228,7 @@ fn descriptor_contains_real_ml_kem_768_capability() {
 
 #[test]
 fn descriptor_signature_covers_the_ml_kem_field() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Guard, "203.0.113.38:9009".to_string());
     let mut desc = build_self_descriptor(&identity).expect("build");
     assert!(desc.verify());
@@ -224,6 +243,7 @@ fn descriptor_signature_covers_the_ml_kem_field() {
 
 #[test]
 fn ingest_rejects_a_descriptor_whose_ml_kem_key_was_swapped_after_signing() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Mix, "203.0.113.39:9010".to_string());
     let mut desc = build_self_descriptor(&identity).expect("build");
     desc.onion_keys.ml_kem_768 = hex::encode(vec![0x88u8; MLKEM768_EK_SIZE]);
@@ -233,6 +253,7 @@ fn ingest_rejects_a_descriptor_whose_ml_kem_key_was_swapped_after_signing() {
 
 #[test]
 fn ingest_accepts_a_genuinely_valid_descriptor() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Exit, "203.0.113.40:9011".to_string());
     let desc = build_self_descriptor(&identity).expect("build");
     let listing = ingest_relay_descriptor(&desc).expect("valid descriptor must ingest");
@@ -245,6 +266,7 @@ fn ingest_accepts_a_genuinely_valid_descriptor() {
 
 #[test]
 fn empty_ml_kem_field_means_no_capability_not_a_default_key() {
+    let _home = home_lock();
     let mut identity = generate_identity(NodeRole::Guard, "203.0.113.41:9012".to_string());
     identity.ml_kem_768_pk.clear();
     identity.ml_dsa65_pk = "aa".repeat(1952); // keep dual-sign satisfiable for this check
@@ -259,6 +281,7 @@ fn empty_ml_kem_field_means_no_capability_not_a_default_key() {
 
 #[test]
 fn descriptor_json_round_trip_preserves_ml_kem_768() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Mix, "203.0.113.42:9013".to_string());
     let desc = build_self_descriptor(&identity).expect("build");
     let json = desc.to_json().expect("to_json");
@@ -270,6 +293,7 @@ fn descriptor_json_round_trip_preserves_ml_kem_768() {
 
 #[test]
 fn canonical_bytes_are_deterministic_and_contain_the_real_key() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Exit, "203.0.113.43:9014".to_string());
     let desc = build_self_descriptor(&identity).expect("build");
     let c1 = desc.canonical_bytes().expect("jcs 1");
@@ -285,6 +309,7 @@ fn canonical_bytes_are_deterministic_and_contain_the_real_key() {
 
 #[test]
 fn legacy_ed25519_x25519_identity_shape_is_unaffected() {
+    let _home = home_lock();
     let identity = generate_identity(NodeRole::Guard, "203.0.113.44:9015".to_string());
     let ed_pk = hex::decode(&identity.signing_pk).expect("ed25519 pk hex");
     assert_eq!(ed_pk.len(), 32);
@@ -304,6 +329,7 @@ fn legacy_ed25519_x25519_identity_shape_is_unaffected() {
 
 #[test]
 fn write_then_read_self_descriptor_round_trips_the_real_key() {
+    let _home = home_lock();
     let tmp = tempfile::tempdir().unwrap();
     let prior = std::env::var("HOME").ok();
     unsafe {
@@ -340,6 +366,7 @@ fn write_then_read_self_descriptor_round_trips_the_real_key() {
 
 #[test]
 fn independent_verification_full_lifecycle_byte_exact() {
+    let _home = home_lock();
     use zero_protocol::crypto::{dual_verify, pq_generate_keypair, DualSignature};
     use zero_protocol::descriptor::{
         Bandwidth, ExitPolicy, OnionKeys, RelayDescriptorContent, Stake,

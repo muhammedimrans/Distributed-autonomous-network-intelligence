@@ -53,11 +53,12 @@ fn test_forbidden_field_rejection_and_zeroization() {
         1
     );
 
-    // Verify zeroization on dropped structs
+    // zeroize crate semantics: Vec<u8>/String::zeroize() overwrite the
+    // contents and then clear the container (length 0).
     secret_payload.zeroize();
     secret_domain.zeroize();
-    assert_eq!(secret_payload, vec![0, 0, 0, 0]);
-    assert!(secret_domain.chars().all(|c| c == '\0'));
+    assert!(secret_payload.is_empty());
+    assert!(secret_domain.is_empty());
 }
 
 #[test]
@@ -275,8 +276,42 @@ fn test_canonical_delta_generation_from_approved_record() {
 
     // Verify key RFC 8785 lexicographical ordering and schema invariant
     assert!(canonical_str.starts_with(r#"{"epoch":1,"node_id":"node-alpha-12345"#));
-    assert!(!canonical_str.contains("ip"));
-    assert!(!canonical_str.contains("port"));
-    assert!(!canonical_str.contains("circuit"));
-    assert!(!canonical_str.contains("payload"));
+    // Guardrail: no field *name* identifies an IP, port, circuit, payload or
+    // per-packet timestamp. Checked on parsed keys, not raw substrings —
+    // "transport_id" legitimately contains the letters "port".
+    let value: serde_json::Value = serde_json::from_str(&canonical_str).unwrap();
+    fn keys(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, v) in m {
+                    out.push(k.clone());
+                    keys(v, out);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    keys(&value, &mut all);
+    for k in &all {
+        // Coarse, bucketed values (e.g. the hourly `timestamp_bucket`) are
+        // the approved aggregate form, not per-packet data.
+        if k.ends_with("_bucket") {
+            continue;
+        }
+        let parts: Vec<&str> = k.split('_').collect();
+        for bad in [
+            "ip",
+            "port",
+            "circuit",
+            "payload",
+            "timestamp",
+            "addr",
+            "sni",
+            "domain",
+        ] {
+            assert!(!parts.contains(&bad), "forbidden field name `{k}`");
+        }
+    }
 }

@@ -301,6 +301,7 @@ async fn r18_full_ops_assessment_returns_eight_reports() {
 }
 
 #[tokio::test]
+#[ignore = "live network: probes the deployed Hetzner nodes; run with `cargo test --test release18_operations_tests -- --ignored` when they are up"]
 async fn r18_full_ops_assessment_overall_ready() {
     let assessment = run_ops_assessment().await;
     assert!(
@@ -311,6 +312,7 @@ async fn r18_full_ops_assessment_overall_ready() {
 }
 
 #[tokio::test]
+#[ignore = "live network: probes the deployed Hetzner nodes; run with `cargo test --test release18_operations_tests -- --ignored` when they are up"]
 async fn r18_full_ops_assessment_no_fail_subsystems() {
     let assessment = run_ops_assessment().await;
     let fail_reports: Vec<_> = assessment

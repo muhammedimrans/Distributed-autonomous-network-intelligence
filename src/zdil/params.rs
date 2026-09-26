@@ -26,7 +26,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dirauth::trust::MAX_PERIOD_JUMP;
+/// Maximum age, in consensus epochs, of ZDIL knowledge that may still drive
+/// parameters. Matches ADR 0021's 24-epoch (24-hour) Tier 2 retention
+/// window. Deliberately separate from `dirauth::trust::MAX_PERIOD_JUMP`
+/// (720 periods): that bound is how far a *consensus document* may jump,
+/// not how old tuning knowledge may be.
+pub const MAX_KNOWLEDGE_STALENESS_EPOCHS: u64 = 24;
 use crate::transport::TransportId;
 use crate::zdil::aggregation::KnowledgeMerkleTree;
 use crate::zdil::types::{
@@ -282,12 +287,13 @@ impl ActiveZdilParameters {
 
         // Staleness verification
         if let Some(consensus_period) = current_consensus_period {
-            if consensus_period > state.epoch && (consensus_period - state.epoch) > MAX_PERIOD_JUMP
+            if consensus_period > state.epoch
+                && (consensus_period - state.epoch) > MAX_KNOWLEDGE_STALENESS_EPOCHS
             {
                 return Err(ParameterExtractionError::StaleKnowledge {
                     state_epoch: state.epoch,
                     active_consensus_period: consensus_period,
-                    max_stale: MAX_PERIOD_JUMP,
+                    max_stale: MAX_KNOWLEDGE_STALENESS_EPOCHS,
                 });
             }
         }

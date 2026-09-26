@@ -2213,6 +2213,16 @@ mod consensus_hash_singleton_tests {
     /// that fixture's signature, per this task's "do not modify unrelated
     /// tests" instruction.
     fn signed_document_at_period(period: u64) -> crate::dirauth::ConsensusDocument {
+        signed_document_at_period_with_revocations(period, vec![])
+    }
+
+    /// Same as `signed_document_at_period`, with content that differs from
+    /// the plain fixture (extra revocation entries) — a genuinely different
+    /// document for the same period, signed by the same k authorities.
+    fn signed_document_at_period_with_revocations(
+        period: u64,
+        revocations: Vec<String>,
+    ) -> crate::dirauth::ConsensusDocument {
         use crate::descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
         let (valid_from, valid_until) = crate::dirauth::consensus::validity_window(period);
         let mut doc = crate::dirauth::ConsensusDocument {
@@ -2229,7 +2239,7 @@ mod consensus_hash_singleton_tests {
             families: vec![],
             bandwidth_weights: Default::default(),
             shared_random: String::new(),
-            revocations: vec![],
+            revocations,
             network_attribution: vec![],
             // Pre-existing gap unrelated to this task's freshness fix: ADR
             // 0023 added this field after this fixture was written; fixed
@@ -2307,6 +2317,34 @@ mod consensus_hash_singleton_tests {
     /// test — and any test that runs after this one — in turn), so this
     /// file's four new fetch-semantics tests can coexist with each other
     /// and with that unmodified pre-existing test in any execution order.
+    /// P1-4: the directory re-serving the exact document this process
+    /// already verified (same period, same content) is not a rollback — it
+    /// is answered from the verified cache and leaves the tip unchanged.
+    #[tokio::test]
+    async fn identical_same_period_reserve_is_served_from_cache() {
+        let _env_guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _tip_guard = LIVE_TIP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(crate::dirauth::DEV_DIRAUTH_ENV, "1");
+        reset_shared_consensus_state();
+
+        let doc = signed_bootstrap_document();
+        let body = serde_json::to_vec(&doc).expect("serialize");
+        let client = DirectoryClient::new(&spawn_once(body.clone()).await);
+        assert!(
+            client.fetch_nodes().await.is_ok(),
+            "first fetch must succeed"
+        );
+        let tip = client.consensus_hash();
+
+        let client_2 = DirectoryClient::new(&spawn_once(body).await);
+        assert!(
+            client_2.fetch_nodes().await.is_ok(),
+            "an identical same-period document must be served from the cache"
+        );
+        assert_eq!(client.consensus_hash(), tip, "tip unchanged");
+        std::env::remove_var(crate::dirauth::DEV_DIRAUTH_ENV);
+    }
+
     fn reset_shared_consensus_state() {
         if let Ok(mut t) = crate::dirauth::live_consensus_tip().write() {
             *t = None;
@@ -2446,7 +2484,12 @@ mod consensus_hash_singleton_tests {
         // A genuinely, fully valid k=3 signature — but at the SAME period
         // as the one just accepted, which is a rollback (period must be
         // strictly greater than the currently-held one).
-        let rollback_doc = signed_document_at_period(doc.period);
+        // Different content (P1-4: an identical re-serve is answered from
+        // the verified cache, see the test below).
+        let rollback_doc = signed_document_at_period_with_revocations(
+            doc.period,
+            vec!["da-rollback-marker".to_string()],
+        );
         let rollback_body = serde_json::to_vec(&rollback_doc).expect("serialize");
         let base_url_2 = spawn_once(rollback_body).await;
         let client_2 = DirectoryClient::new(&base_url_2);

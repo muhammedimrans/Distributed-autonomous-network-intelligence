@@ -62,13 +62,14 @@ fn r19_1_select_path_none_vs_some_produces_different_weights() {
 
     // L3 requires 4 distinct hops — provide 4 nodes (guard + 2 mixes + exit)
     let nodes = NodeList {
-        guards: vec![make_node("127.0.0.1:9001", "guard")],
+        // Distinct IPv4 /16 per hop (ADR 0013 §4.1 Rule 3).
+        guards: vec![make_node("1.1.0.1:9001", "guard")],
         relays: vec![],
         mix_nodes: vec![
-            make_node("127.0.0.1:9002", "mix"),
-            make_node("127.0.0.1:9005", "mix"),
+            make_node("2.2.0.1:9002", "mix"),
+            make_node("5.5.0.1:9005", "mix"),
         ],
-        exits: vec![make_node("127.0.0.1:9003", "exit")],
+        exits: vec![make_node("3.3.0.1:9003", "exit")],
         online_nodes: 4,
         total_nodes: 4,
     };
@@ -79,7 +80,7 @@ fn r19_1_select_path_none_vs_some_produces_different_weights() {
 
     // With rep that has non-zero scores: path is also selected
     let mut rep = ReputationStore::new_in_memory();
-    rep.record_circuit_success("127.0.0.1:9002");
+    rep.record_circuit_success("2.2.0.1:9002");
     let path_with_rep = select_path(&nodes, 3, true, Some(&rep));
     assert!(path_with_rep.is_some(), "path must be selectable with rep");
 }
