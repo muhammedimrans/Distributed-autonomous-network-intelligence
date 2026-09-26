@@ -162,6 +162,38 @@ pub fn decrypt_sc(k_sc: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8
     cipher.decrypt(&XNonce::from(nb), data).ok()
 }
 
+/// Decrypt client→service application data using `k_cs` (the service side
+/// of `encrypt_cs`).
+pub fn decrypt_cs(k_cs: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
+    use blake2::{digest::VariableOutput, Blake2bVar};
+    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
+    use std::io::Write;
+    let mut nh = Blake2bVar::new(24).ok()?;
+    nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();
+    nh.write_all(k_cs).unwrap();
+    nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
+    let mut nb = [0u8; 24];
+    nh.finalize_variable(&mut nb).ok()?;
+    let cipher = XChaCha20Poly1305::new(&Key::from(*k_cs));
+    cipher.decrypt(&XNonce::from(nb), data).ok()
+}
+
+/// Encrypt service→client application data using `k_sc` (the service side
+/// of `decrypt_sc`).
+pub fn encrypt_sc(k_sc: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
+    use blake2::{digest::VariableOutput, Blake2bVar};
+    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
+    use std::io::Write;
+    let mut nh = Blake2bVar::new(24).ok()?;
+    nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();
+    nh.write_all(k_sc).unwrap();
+    nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
+    let mut nb = [0u8; 24];
+    nh.finalize_variable(&mut nb).ok()?;
+    let cipher = XChaCha20Poly1305::new(&Key::from(*k_sc));
+    cipher.encrypt(&XNonce::from(nb), data).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

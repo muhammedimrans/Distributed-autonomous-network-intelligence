@@ -351,6 +351,39 @@ impl HiddenService {
         h.finalize().into()
     }
 
+    /// Derive the shared rendezvous session keys (service perspective):
+    /// `dh1 = X25519(service_dh_secret, client_eph_pk)`,
+    /// `dh2 = X25519(svc_eph_sk, client_eph_pk)`, then the frozen
+    /// `zero-hs-v1-handshake`/`-cs`/`-sc` schedule. Mirrors the client
+    /// `derive_session_keys` and produces the identical `(k_cs, k_sc)`.
+    pub fn derive_session_keys_service(
+        service_dh_secret: &x25519_dalek::StaticSecret,
+        svc_eph_sk: &x25519_dalek::StaticSecret,
+        client_eph_pk: &[u8; 32],
+        cookie: &RendezvousCookie,
+    ) -> ([u8; 32], [u8; 32]) {
+        use blake2::{Blake2b, Digest};
+        type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
+        let client_pk = x25519_dalek::PublicKey::from(*client_eph_pk);
+        let dh1 = service_dh_secret.diffie_hellman(&client_pk);
+        let dh2 = svc_eph_sk.diffie_hellman(&client_pk);
+        let mut mh = Blake2b256::new();
+        mh.update(b"zero-hs-v1-handshake");
+        mh.update(dh1.as_bytes());
+        mh.update(dh2.as_bytes());
+        mh.update(&cookie.0);
+        let master: [u8; 32] = mh.finalize().into();
+        let mut ch = Blake2b256::new();
+        ch.update(b"zero-hs-v1-cs");
+        ch.update(&master);
+        let k_cs: [u8; 32] = ch.finalize().into();
+        let mut sh = Blake2b256::new();
+        sh.update(b"zero-hs-v1-sc");
+        sh.update(&master);
+        let k_sc: [u8; 32] = sh.finalize().into();
+        (k_cs, k_sc)
+    }
+
     /// Derive the shared rendezvous session keys (client perspective).
     /// Returns (k_cs, k_sc) = (client→service key, service→client key)
     pub fn derive_session_keys(
