@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 6 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 4 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 5 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -193,12 +193,12 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Depends on:** P2-1.
 - **Completed:** 2026-09-26 — Rotation at consensus `circuit_max_lifetime_s` with ≤10 % jitter, build-then-DESTROY soft handover, no penalty (ADR 0038 §3). `ZERO_V3_CIRCUIT_LIFETIME_S` test switch. 4 unit tests + multi-process `test_real_circuit_rotation_at_lifetime`. Commit e0a93f3.
 
-### [ ] P2-4 — Link padding / PADDING cells / emission scheduler
+### [x] P2-4 — Link padding / PADDING cells / emission scheduler
 - **Evidence:** V3 cover traffic is deliberately suppressed (`daemon.rs:3289-3302`) and nothing replaces it. `traffic_shaping.rs` (rate ladder) is unwired. Regression anchor EDS-006-T02.
 - **Spec:** architecture §12.1–12.3.
 - **Done when:** each shaped link sends constant-rate cells from the ladder, PADDING wire-identical to DATA.
 - **Depends on:** D-A4.
-- **Completed:**
+- **Completed:** 2026-09-26 — Spec §5.9 PADDING (DATA-identical, keyed check), client top-up at step 0 (50 cells/s/circuit), guard mirrored backward padding, separate client padding replay window, `zero_link_padding_cells` counter. Switch `link_padding` / `ZERO_LINK_PADDING=0|1` (default on). 14 unit tests + multi-process on/off tests. Commit 5afec0c.
 
 ### [ ] P2-5 — LOOP cells (L3)
 - **Evidence:** no LOOP implementation; the health monitor uses ICMP echo instead (`daemon.rs:759-765`).
@@ -535,6 +535,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P2-4 — V3 link padding + ZERO_LINK_PADDING switch, unit + multi-process tests — 5afec0c
 - 2026-09-26 — P2-3 — V3 circuit rotation by lifetime, unit + multi-process tests — e0a93f3
 - 2026-09-26 — P2-1 — V3 DESTROY teardown, relay + client, unit + multi-process tests — 2ab9e46
 - 2026-09-26 — P2-2 — V3 epoch rekey runtime (client + relay), unit + multi-process tests — fe2eee8, cb77538
