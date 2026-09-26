@@ -27,7 +27,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done |
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 6 |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 9 | 6 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 5 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
@@ -165,6 +165,12 @@ These affect V3 as it runs today and should come first.
 - **Evidence:** `testing.readme.md` §31 records ping and TUN HTTP only; TUN HTTPS, SOCKS HTTP and SOCKS HTTPS are marked "re-verify live". CLAUDE.md's proof test (capture two consecutive links, payload must differ in >99% of positions) exists only in-process (`onion_fwd.rs:821`).
 - **Done when:** a recorded live run shows TUN HTTPS, SOCKS HTTP and SOCKS HTTPS passing, plus a real packet capture of two consecutive links meeting the >99% rule.
 - **Depends on:** P0-1, P0-3.
+- **Completed:**
+
+### [ ] P1-9 — Intermittent first-handshake `AuthTagMismatch` in multi-process tests
+- **Evidence:** 2026-09-26, one full `scripts/run_integration_tests.sh multiprocess` run: `test_real_forward_and_return_traffic_three_runs` run 3 failed its first CREATE to the guard with `AuthTagMismatch` three times in a row (runs 1–2 passed; 6/6 passed on immediate re-runs; every other run of the suite that day was green). Not in code touched by P2 work.
+- **Hypothesis:** the transcript binds the *client's* consensus hash (`spec/handshake.md` §5) and each relay uses its own `fresh_consensus_hash()`. Relays refetch every 60 s (`node_loop.rs` consensus-index task), and the test's merger republishes every 2 s, so a relay can briefly hold a different document than a client that fetched later. Mismatch → fail closed, by design.
+- **Done when:** the root cause is confirmed (log both hashes' first bytes on mismatch in a debug build, or reproduce by pausing a relay's refresh), and either the test waits for all relays to hold the published hash, or — if production can hit it at every consensus rollover — an ADR decides the fix (e.g. client refetch + retry, or relay refresh on new-period announcement).
 - **Completed:**
 
 ---

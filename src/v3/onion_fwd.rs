@@ -268,6 +268,18 @@ pub fn build_client_forward_payload(
     sequence: u64,
     ip_packet: &[u8],
 ) -> Result<[u8; CELL_PAYLOAD_LEN], RedundancyError> {
+    build_client_forward_payload_with_flags(v3_sessions, epoch, sequence, ip_packet, 0)
+}
+
+/// As `build_client_forward_payload`, with §9.4 redundancy-header `flags`
+/// on the exit layer (e.g. `FLAG_LOOP` for an ADR 0038 loop cell).
+pub fn build_client_forward_payload_with_flags(
+    v3_sessions: &[V3SessionKeys],
+    epoch: u16,
+    sequence: u64,
+    ip_packet: &[u8],
+    flags: u16,
+) -> Result<[u8; CELL_PAYLOAD_LEN], RedundancyError> {
     if v3_sessions.is_empty() {
         return Err(RedundancyError::Invalid);
     }
@@ -286,7 +298,7 @@ pub fn build_client_forward_payload(
 
     let hdr = RedundancyHeader {
         inner_len: ip_packet.len() as u16,
-        flags: 0,
+        flags,
         segment_id: 0,
         check,
     };

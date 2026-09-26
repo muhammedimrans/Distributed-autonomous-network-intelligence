@@ -47,6 +47,16 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Last `max` bytes of `s`, moved forward to a char boundary so a
+/// multi-byte character (the logs contain ✓/⚠) is never split.
+fn log_tail(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 fn zero_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_zero"))
 }
@@ -491,11 +501,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
     // test's timeout.
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
         eprintln!("=== client.log (last 4000 bytes) ===");
-        let tail = if content.len() > 4000 {
-            &content[content.len() - 4000..]
-        } else {
-            &content[..]
-        };
+        let tail = log_tail(&content, 4000);
         eprintln!("{tail}");
     }
 

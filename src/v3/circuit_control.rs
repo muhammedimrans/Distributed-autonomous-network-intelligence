@@ -1,5 +1,5 @@
-//! ADR 0038 circuit-control cells: `DESTROY` (`spec/wire.md` §5.7) and
-//! link `PADDING` (§5.9).
+//! ADR 0038 circuit-control cells: `DESTROY` (`spec/wire.md` §5.7), link
+//! `PADDING` (§5.9) and L3 `LOOP` (§5.10).
 //!
 //! Pure builders and checks — no I/O, no session state — so client and
 //! relay share one implementation and the vectors in
@@ -133,6 +133,146 @@ pub fn is_backward_padding(guard: &V3SessionKeys, cell: &WireCell) -> bool {
     }
     let tweak = build_tweak(DIRECTION_BACKWARD, 0, epoch, seq);
     is_padding_plaintext(&guard.pad, &tweak, &p)
+}
+
+// ---------------------------------------------------------------------------
+// LOOP (§5.10) — an ordinary DATA cell to the exit, echoed back
+// ---------------------------------------------------------------------------
+
+/// Loop body length (`loop_id`).
+pub const LOOP_ID_LEN: usize = 16;
+/// A loop not back within this long is lost (§5.10).
+pub const LOOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Outstanding loops remembered per circuit (bounded; oldest dropped as lost).
+pub const MAX_PENDING_LOOPS: usize = 64;
+/// Consecutive lost loops after which the circuit is treated as under
+/// active attack (architecture §12.4) and replaced.
+pub const LOST_LOOPS_BEFORE_REBUILD: u32 = 3;
+
+/// Loop cells per minute: consensus `loop_rate_l3` (capped at its bound,
+/// 60), optionally *raised* for testing by `ZERO_V3_LOOP_RATE_PER_MIN` —
+/// more loops cost bandwidth but never weaken anything, fewer would.
+pub fn loop_rate_with_override(consensus_per_min: u64, override_per_min: Option<&str>) -> u32 {
+    let base = consensus_per_min.min(60);
+    let rate = match override_per_min.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(v) if v > base && v <= 60 => v,
+        _ => base,
+    };
+    rate as u32
+}
+
+/// `loop_id = BLAKE2b-128-MAC(key = K_loop[h-1], u64(counter))`.
+pub fn loop_id(k_loop: &[u8; 32], counter: u64) -> [u8; LOOP_ID_LEN] {
+    use blake2::digest::{consts::U16, Mac};
+    let mut mac = match blake2::Blake2bMac::<U16>::new_from_slice(k_loop) {
+        Ok(m) => m,
+        Err(_) => return [0u8; LOOP_ID_LEN], // unreachable: 32-byte key
+    };
+    mac.update(&counter.to_be_bytes());
+    let mut id = [0u8; LOOP_ID_LEN];
+    id.copy_from_slice(&mac.finalize().into_bytes());
+    id
+}
+
+/// Forward loop cell: all h layers, exit-layer flags `FLAG_LOOP`, body
+/// `loop_id` (§5.10).
+pub fn build_loop_cell(
+    hops: &[V3SessionKeys],
+    cid: [u8; 8],
+    epoch: u16,
+    sequence: u64,
+    id: &[u8; LOOP_ID_LEN],
+) -> Result<WireCell, crate::onion_fwd::RedundancyError> {
+    let guard = hops
+        .first()
+        .ok_or(crate::onion_fwd::RedundancyError::Invalid)?;
+    let payload = crate::onion_fwd::build_client_forward_payload_with_flags(
+        hops,
+        epoch,
+        sequence,
+        id,
+        crate::onion_fwd::FLAG_LOOP,
+    )?;
+    Ok(crate::onion_fwd::build_forward_data_cell(
+        guard, cid, epoch, sequence, payload,
+    ))
+}
+
+/// Exit side: is a recovered forward payload a loop to echo? (Its body is
+/// never injected anywhere.)
+pub fn is_loop(flags: u16, body: &[u8]) -> bool {
+    flags & crate::onion_fwd::FLAG_LOOP != 0 && body.len() == LOOP_ID_LEN
+}
+
+/// Client-side loop bookkeeping for one circuit.
+#[derive(Debug, Default)]
+pub struct LoopTracker {
+    counter: u64,
+    pending: std::collections::VecDeque<([u8; LOOP_ID_LEN], std::time::Instant)>,
+    pub sent: u64,
+    pub returned: u64,
+    pub lost: u64,
+    consecutive_lost: u32,
+}
+
+impl LoopTracker {
+    /// Allocate the next `loop_id` (under the exit's current `loop` key)
+    /// and remember it as outstanding.
+    pub fn next(&mut self, k_loop: &[u8; 32], now: std::time::Instant) -> [u8; LOOP_ID_LEN] {
+        let id = loop_id(k_loop, self.counter);
+        self.counter = self.counter.wrapping_add(1);
+        if self.pending.len() >= MAX_PENDING_LOOPS {
+            self.pending.pop_front();
+            self.record_lost(1);
+        }
+        self.pending.push_back((id, now));
+        self.sent += 1;
+        id
+    }
+
+    /// A loop came back. `true` if it matched an outstanding id (compared
+    /// in constant time); unknown or duplicate ids are ignored.
+    pub fn on_return(&mut self, body: &[u8]) -> bool {
+        let mut hit = None;
+        for (i, (id, _)) in self.pending.iter().enumerate() {
+            if bool::from(id[..].ct_eq(body)) {
+                hit = Some(i);
+            }
+        }
+        match hit {
+            Some(i) => {
+                self.pending.remove(i);
+                self.returned += 1;
+                self.consecutive_lost = 0;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Expire loops older than `LOOP_TIMEOUT`; returns how many were lost.
+    pub fn expire(&mut self, now: std::time::Instant) -> u32 {
+        let mut n = 0;
+        while let Some((_, sent)) = self.pending.front() {
+            if now.saturating_duration_since(*sent) < LOOP_TIMEOUT {
+                break;
+            }
+            self.pending.pop_front();
+            n += 1;
+        }
+        self.record_lost(n);
+        n
+    }
+
+    fn record_lost(&mut self, n: u32) {
+        self.lost += u64::from(n);
+        self.consecutive_lost = self.consecutive_lost.saturating_add(n);
+    }
+
+    /// Too many consecutive losses: replace the circuit.
+    pub fn should_rebuild(&self) -> bool {
+        self.consecutive_lost >= LOST_LOOPS_BEFORE_REBUILD
+    }
 }
 
 #[cfg(test)]
@@ -303,5 +443,139 @@ mod tests {
             let zeros = c.payload.iter().filter(|x| **x == 0).count();
             assert!(zeros < 40, "ciphertext has {zeros} zero bytes");
         }
+    }
+
+    #[test]
+    fn loop_ids_match_spec_vector() {
+        let v = &vector()["loop"];
+        let k = arr::<32>(&v["K_loop"]);
+        for c in ["counter_0", "counter_1"] {
+            let e = &v[c];
+            assert_eq!(
+                loop_id(&k, e["counter"].as_u64().unwrap()),
+                arr::<16>(&e["loop_id"]),
+                "{c}"
+            );
+        }
+    }
+
+    fn three_hops() -> Vec<V3SessionKeys> {
+        (0..3u8)
+            .map(|h| V3SessionKeys::derive(&[h + 1; 64], &[h + 9; 32], h, 0))
+            .collect()
+    }
+
+    #[test]
+    fn loop_cell_is_a_data_cell_the_exit_recognises_after_all_layers() {
+        let hops = three_hops();
+        let id = loop_id(&hops[2].r#loop, 0);
+        let mut cell = build_loop_cell(&hops, [5; 8], 0, 9, &id).unwrap();
+        assert_eq!(cell.transport.packet_type, WirePacketType::Data);
+        assert_eq!(cell.transport.flags, 0);
+        for (h, k) in hops.iter().enumerate().take(2) {
+            crate::onion_fwd::peel_forward_layer(k, h as u8, &mut cell).unwrap();
+            assert!(
+                crate::onion_fwd::recover_exit_payload(k, h as u8, &cell).is_err(),
+                "hop {h} cannot read it"
+            );
+        }
+        crate::onion_fwd::peel_forward_layer(&hops[2], 2, &mut cell).unwrap();
+        let (hdr, body) = crate::onion_fwd::recover_exit_payload(&hops[2], 2, &cell).unwrap();
+        assert!(is_loop(hdr.flags, &body));
+        assert_eq!(body, id);
+        assert!(!is_loop(0, &body), "ordinary data is not a loop");
+    }
+
+    #[test]
+    fn exit_echo_opens_at_the_client_with_the_loop_flag() {
+        let hops = three_hops();
+        let id = loop_id(&hops[2].r#loop, 3);
+        let mut back = crate::onion_bwd::build_exit_return_cell_segment(
+            &hops[2],
+            &hops[0].hdr,
+            2,
+            [5; 8],
+            0,
+            77,
+            &id,
+            crate::onion_fwd::FLAG_LOOP,
+            0,
+        )
+        .unwrap();
+        for h in (0..2).rev() {
+            crate::onion_bwd::apply_relay_backward_layer(&hops[h], h as u8, &mut back).unwrap();
+        }
+        let (hdr, body) = crate::onion_bwd::client_peel_and_open_return_cell(&hops, &back).unwrap();
+        assert!(hdr.flags & crate::onion_fwd::FLAG_LOOP != 0);
+        let mut t = LoopTracker::default();
+        let now = std::time::Instant::now();
+        t.counter = 3;
+        let sent = t.next(&hops[2].r#loop, now);
+        assert_eq!(sent, id);
+        assert!(t.on_return(&body));
+        assert_eq!((t.sent, t.returned, t.lost), (1, 1, 0));
+    }
+
+    #[test]
+    fn tracker_ignores_unknown_and_duplicate_returns() {
+        let mut t = LoopTracker::default();
+        let now = std::time::Instant::now();
+        let id = t.next(&[1; 32], now);
+        assert!(!t.on_return(&[0u8; 16]));
+        assert!(!t.on_return(&id[..8]), "short body never matches");
+        assert!(t.on_return(&id));
+        assert!(!t.on_return(&id), "a loop is matched once");
+    }
+
+    #[test]
+    fn tracker_counts_losses_and_asks_for_rebuild_after_three_in_a_row() {
+        let mut t = LoopTracker::default();
+        let t0 = std::time::Instant::now();
+        let a = t.next(&[1; 32], t0);
+        assert_eq!(t.expire(t0 + std::time::Duration::from_secs(9)), 0);
+        assert!(t.on_return(&a));
+        for _ in 0..2 {
+            t.next(&[1; 32], t0);
+        }
+        assert_eq!(t.expire(t0 + LOOP_TIMEOUT), 2);
+        assert!(!t.should_rebuild());
+        let b = t.next(&[1; 32], t0 + LOOP_TIMEOUT);
+        assert!(t.on_return(&b), "a success resets the streak");
+        for _ in 0..3 {
+            t.next(&[1; 32], t0);
+        }
+        assert_eq!(t.expire(t0 + LOOP_TIMEOUT * 2), 3);
+        assert!(t.should_rebuild());
+        assert_eq!(t.lost, 5);
+    }
+
+    #[test]
+    fn loop_rate_override_only_raises() {
+        assert_eq!(loop_rate_with_override(4, None), 4);
+        assert_eq!(loop_rate_with_override(4, Some("60")), 60);
+        assert_eq!(loop_rate_with_override(4, Some("2")), 4, "never lowers");
+        assert_eq!(
+            loop_rate_with_override(4, Some("61")),
+            4,
+            "never above the bound"
+        );
+        assert_eq!(loop_rate_with_override(4, Some("x")), 4);
+        assert_eq!(loop_rate_with_override(500, None), 60);
+        assert_eq!(
+            loop_rate_with_override(0, None),
+            0,
+            "consensus may turn loops off"
+        );
+    }
+
+    #[test]
+    fn tracker_memory_is_bounded() {
+        let mut t = LoopTracker::default();
+        let now = std::time::Instant::now();
+        for _ in 0..(MAX_PENDING_LOOPS + 10) {
+            t.next(&[1; 32], now);
+        }
+        assert_eq!(t.pending.len(), MAX_PENDING_LOOPS);
+        assert_eq!(t.lost, 10);
     }
 }

@@ -2678,7 +2678,44 @@ pub async fn run_node_typed_with_monitor(
 
                         // 4. Try exit payload recovery
                         match crate::onion_fwd::recover_exit_payload(&keys, sess.hop_index, &cell) {
-                            Ok((_hdr, ip_pkt)) => {
+                            Ok((rhdr, ip_pkt)) => {
+                                // ADR 0038 §4 / spec/wire.md §5.10: an L3 loop
+                                // cell is echoed to the client as a backward
+                                // DATA cell with the loop flag and the same
+                                // body. It is NEVER injected into the TUN or
+                                // the internet — a malformed one is dropped.
+                                if rhdr.flags & crate::onion_fwd::FLAG_LOOP != 0 {
+                                    if crate::circuit_control::is_loop(rhdr.flags, &ip_pkt) {
+                                        let loop_key = resolve_hop_hdr_key(
+                                            &consensus_index,
+                                            &node_sk,
+                                            &relay_fingerprint,
+                                            sess.upstream,
+                                            &keys.hdr,
+                                        )
+                                        .await
+                                        .unwrap_or(keys.hdr);
+                                        let seq = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
+                                        if let Ok(echo) =
+                                            crate::onion_bwd::build_exit_return_cell_segment(
+                                                &keys,
+                                                &loop_key,
+                                                sess.hop_index,
+                                                sess.cid,
+                                                keys.epoch,
+                                                seq,
+                                                &ip_pkt,
+                                                crate::onion_fwd::FLAG_LOOP,
+                                                0,
+                                            )
+                                        {
+                                            let _ = socket
+                                                .send_to(&echo.serialize(), sess.upstream)
+                                                .await;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 node_metrics
                                     .relay_cells_forwarded
                                     .fetch_add(1, Ordering::Relaxed);

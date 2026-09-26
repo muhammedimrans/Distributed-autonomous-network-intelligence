@@ -47,6 +47,16 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Last `max` bytes of `s`, moved forward to a char boundary so a
+/// multi-byte character (the logs contain ✓/⚠) is never split.
+fn log_tail(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 fn zero_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_zero"))
 }
@@ -266,6 +276,9 @@ enum AfterFirstRoundTrip {
     /// the client is idle the guard's padding counter must climb at about
     /// 50 cells/s (on) or stay at 0 (off).
     Padding(bool),
+    /// ADR 0038 §4 / §5.10: an L3 client with loop cells at 60/min must get
+    /// loops echoed by the real exit, with none lost.
+    Loops,
 }
 
 async fn metric(port: u16, name: &str) -> Option<u64> {
@@ -593,6 +606,12 @@ async fn run_traffic_pass_with(
             .join("dirauth_roots.toml"),
         &roster_toml,
     );
+    // Loop cells are an L3 feature; every other mode runs at L2.
+    let level = if matches!(after, AfterFirstRoundTrip::Loops) {
+        "3"
+    } else {
+        "2"
+    };
     let rekey_secs = rekey_after.map(|d| d.as_secs().to_string());
     let lifetime_secs = match after {
         AfterFirstRoundTrip::Rotate(d) => Some(d.as_secs().to_string()),
@@ -605,19 +624,23 @@ async fn run_traffic_pass_with(
     if let Some(ref secs) = lifetime_secs {
         client_env.push(("ZERO_V3_CIRCUIT_LIFETIME_S", secs.as_str()));
     }
+    if let AfterFirstRoundTrip::Loops = after {
+        client_env.push(("ZERO_LOOP_CELLS", "1"));
+        client_env.push(("ZERO_V3_LOOP_RATE_PER_MIN", "60"));
+    }
     if let AfterFirstRoundTrip::Padding(on) = after {
         client_env.push(("ZERO_LINK_PADDING", if on { "1" } else { "0" }));
     }
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
-        &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"],
+        &["daemon", "--no-local-nodes", "--dir", &dir_url, level],
         &logs.join("client.log"),
         Some(&client_home),
         &client_env,
     ));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let connect_out = Command::new(&bin)
-        .args(["daemon", "--connect", "2"])
+        .args(["daemon", "--connect", level])
         .env("HOME", &client_home)
         .output();
     if let Ok(out) = connect_out {
@@ -686,6 +709,19 @@ async fn run_traffic_pass_with(
             "[{run_label}] V3 relay sessions before={before:?} after disconnect={after_counts:?}"
         );
         after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
+    }
+
+    if let (AfterFirstRoundTrip::Loops, true) = (after, http_ok && response_contains_marker) {
+        let log = logs.join("client.log");
+        let on = wait_for_log_line(&log, "[v3] loop cells: on (60/min", 4).await;
+        let returned = wait_for_log_line(&log, "first loop returned from the exit", 25 * 4).await;
+        // Loops sent before now have had time to come back or be declared lost.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let lost = std::fs::read_to_string(&log)
+            .map(|c| c.contains("[v3] loop cells lost"))
+            .unwrap_or(true);
+        eprintln!("[{run_label}] loops: on={on} returned={returned} any_lost={lost}");
+        after_ok = on && returned && !lost;
     }
 
     if let (AfterFirstRoundTrip::Padding(on), true) = (after, http_ok && response_contains_marker) {
@@ -763,19 +799,11 @@ async fn run_traffic_pass_with(
     }
 
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
-        let tail = if content.len() > 4000 {
-            &content[content.len() - 4000..]
-        } else {
-            &content[..]
-        };
+        let tail = log_tail(&content, 4000);
         eprintln!("[{run_label}] === client.log (last 4000 bytes) ===\n{tail}");
     }
     if let Ok(content) = std::fs::read_to_string(logs.join("exit.log")) {
-        let tail = if content.len() > 3000 {
-            &content[content.len() - 3000..]
-        } else {
-            &content[..]
-        };
+        let tail = log_tail(&content, 3000);
         eprintln!("[{run_label}] === exit.log (last 3000 bytes) ===\n{tail}");
     }
 
@@ -802,7 +830,7 @@ async fn run_traffic_pass_with(
 /// run" requirement.
 #[tokio::test]
 async fn test_real_forward_and_return_traffic_three_runs() {
-    let _guard = SINGLETON_LOCK.lock().unwrap();
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut results = Vec::new();
     for i in 1..=3 {
         let label = format!("run{i}");
@@ -915,5 +943,20 @@ async fn test_real_link_padding_off_switch() {
     assert!(
         silent,
         "no padding may reach the guard with ZERO_LINK_PADDING=0"
+    );
+}
+
+/// ADR 0038 §4 / P2-5: an L3 client's loop cells travel all four real hops
+/// to the exit and back, and none is lost.
+#[tokio::test]
+async fn test_real_l3_loop_cells_return() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, loops_ok) =
+        run_traffic_pass_with("loops", AfterFirstRoundTrip::Loops).await;
+    assert!(built && vpn, "L3 circuit must build");
+    assert!(http_ok && marker, "L3 traffic must work");
+    assert!(
+        loops_ok,
+        "loop cells must be echoed by the exit with none lost"
     );
 }

@@ -835,6 +835,60 @@ fn spawn_link_padding(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken
     });
 }
 
+/// ADR 0038 §4: L3 loop cells. Each V3 circuit sends loop cells at the
+/// consensus `loop_rate_l3` (per minute) with memoryless (Poisson) spacing;
+/// the exit echoes them. A loop not back in 10 s is lost; three losses in a
+/// row mark the circuit for replacement (the health monitor rebuilds it).
+/// Only aggregate counts are logged — never a circuit identifier.
+fn spawn_loop_cells(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken, per_minute: u32) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut schedulers: Vec<crate::traffic_shaping::LoopScheduler> = Vec::new();
+        let mut first_return_logged = false;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let now = std::time::Instant::now();
+            let c = core.read().await;
+            while schedulers.len() < c.circuits.len() {
+                schedulers.push(crate::traffic_shaping::LoopScheduler::new(per_minute, now));
+            }
+            for (i, circ) in c.circuits.iter().enumerate() {
+                let Some(e) = circ.v3_epochs.as_ref().filter(|_| circ.is_v3_ready()) else {
+                    continue;
+                };
+                let (lost_now, sent, returned, lost) = e.expire_loops(now);
+                if returned > 0 && !first_return_logged {
+                    first_return_logged = true;
+                    eprintln!("[v3] loop cells: first loop returned from the exit");
+                }
+                if lost_now > 0 {
+                    eprintln!(
+                        "[v3] loop cells lost: {lost_now} (totals: sent {sent}, returned {returned}, lost {lost})"
+                    );
+                }
+                if !schedulers[i].check_and_trigger(now) {
+                    continue;
+                }
+                if let Some((slot, id)) = e.next_loop(now) {
+                    if let Ok(cell) = crate::circuit_control::build_loop_cell(
+                        &slot.keys,
+                        circ.v3_cid,
+                        slot.epoch,
+                        slot.sequence,
+                        &id,
+                    ) {
+                        circ.send_to_guard(&cell.serialize()).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Spawn a health monitor for the multipath circuit pool.
 /// Sends RELAY_PING on each circuit every HEALTH_CHECK_INTERVAL_SECS.
 /// If a circuit misses MAX_MISSED_PINGS consecutive pings it is rebuilt
@@ -3087,6 +3141,23 @@ async fn start_vpn(
     } else {
         eprintln!("[v3] link padding: OFF (link_padding=false / ZERO_LINK_PADDING=0)");
     }
+    // ADR 0038 §4–5: L3 loop cells on V3 circuits, same explicit logging.
+    if level_u8 >= 3 {
+        let per_minute = crate::circuit_control::loop_rate_with_override(
+            crate::consensus_params::loop_rate_l3(),
+            std::env::var("ZERO_V3_LOOP_RATE_PER_MIN").ok().as_deref(),
+        );
+        if zero_cfg.loop_cells && per_minute > 0 {
+            spawn_loop_cells(core.clone(), cancel.clone(), per_minute);
+            eprintln!(
+                "[v3] loop cells: on ({per_minute}/min per V3 circuit; ZERO_LOOP_CELLS=0 turns them off)"
+            );
+        } else {
+            eprintln!(
+                "[v3] loop cells: OFF (loop_cells=false / ZERO_LOOP_CELLS=0 / loop_rate_l3=0)"
+            );
+        }
+    }
     // ──────────────────────────────────────────────────────────────────────
     // Extract cid and path from circuit 0 for logging and rotation task
     let (_cid, path_arc) = {
@@ -3826,6 +3897,15 @@ async fn start_vpn(
                                         v3_sess, &cell,
                                     ) {
                                         Ok((hdr, chunk)) => {
+                                            // ADR 0038 §4 / §5.10: an echoed L3 loop
+                                            // cell is bookkeeping only — matched,
+                                            // never reassembled or written to TUN.
+                                            if hdr.flags & crate::onion_fwd::FLAG_LOOP != 0 {
+                                                if let Some(e) = &circ.v3_epochs {
+                                                    let _ = e.loop_returned(&chunk);
+                                                }
+                                                continue;
+                                            }
                                             // Runtime-4: architecture §10.3 — a response too large
                                             // for one backward cell arrives as multiple segments
                                             // (RedundancyHeader.segment_id/flags, already parsed

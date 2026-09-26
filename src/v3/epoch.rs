@@ -125,6 +125,8 @@ struct State {
     /// draws those sequences from its own counter, a different space from
     /// the exit's return traffic, so they must not share a window.
     pad_replay: crate::replay::SlidingReplayWindow,
+    /// L3 loop cells in flight on this circuit (ADR 0038 §4).
+    loops: crate::circuit_control::LoopTracker,
 }
 
 impl State {
@@ -212,6 +214,7 @@ impl ClientEpochs {
                 rotate_at: None,
                 sends_total: 0,
                 pad_replay: crate::replay::SlidingReplayWindow::new(),
+                loops: crate::circuit_control::LoopTracker::default(),
             }),
         }
     }
@@ -330,7 +333,28 @@ impl ClientEpochs {
     /// circuit (and `DESTROY` this one if it is not closed yet).
     pub fn needs_replacement(&self) -> bool {
         let s = self.lock();
-        s.closed || s.exhausted
+        s.closed || s.exhausted || s.loops.should_rebuild()
+    }
+
+    /// Allocate a slot and a fresh `loop_id` (keyed with the exit's current
+    /// `loop` key) for one L3 loop cell. `None` when the circuit can't send.
+    pub fn next_loop(&self, now: Instant) -> Option<(SendSlot, [u8; 16])> {
+        let slot = self.next_send(now)?;
+        let k = slot.keys.last()?.r#loop;
+        let id = self.lock().loops.next(&k, now);
+        Some((slot, id))
+    }
+
+    /// A loop body came back from the exit: `true` if it was one of ours.
+    pub fn loop_returned(&self, body: &[u8]) -> bool {
+        self.lock().loops.on_return(body)
+    }
+
+    /// Expire overdue loops; returns `(newly lost, sent, returned, lost)`.
+    pub fn expire_loops(&self, now: Instant) -> (u32, u64, u64, u64) {
+        let mut s = self.lock();
+        let n = s.loops.expire(now);
+        (n, s.loops.sent, s.loops.returned, s.loops.lost)
     }
 }
 
@@ -559,6 +583,22 @@ mod tests {
         assert!(e.check_padding_replay(u64::MAX / 2));
         assert!(!e.check_padding_replay(u64::MAX / 2));
         assert!(e.check_padding_replay(u64::MAX / 2 + 1));
+    }
+
+    #[test]
+    fn loops_use_the_exit_loop_key_and_lost_streak_forces_replacement() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(3, 0), 1, policy(600, REKEY_CELLS), t);
+        let (slot, id) = e.next_loop(t).unwrap();
+        assert_eq!(id, crate::circuit_control::loop_id(&slot.keys[2].r#loop, 0));
+        assert!(e.loop_returned(&id));
+        assert!(!e.needs_replacement());
+        for _ in 0..3 {
+            e.next_loop(t).unwrap();
+        }
+        let (n, sent, returned, lost) = e.expire_loops(t + crate::circuit_control::LOOP_TIMEOUT);
+        assert_eq!((n, sent, returned, lost), (3, 4, 1, 3));
+        assert!(e.needs_replacement(), "three lost loops in a row: rebuild");
     }
 
     #[test]

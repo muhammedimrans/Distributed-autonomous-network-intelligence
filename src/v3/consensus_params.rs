@@ -63,6 +63,10 @@ pub fn circuit_max_lifetime_s() -> u64 {
     read_or("circuit_max_lifetime_s", 3600)
 }
 
+pub fn loop_rate_l3() -> u64 {
+    read_or("loop_rate_l3", 4)
+}
+
 pub fn path_len_l2() -> u64 {
     read_or("path_len_l2", 3)
 }
