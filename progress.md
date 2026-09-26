@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 9 | 7 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 6 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 7 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -218,11 +218,11 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Done when:** relays can reply RETRY before any KEM work and verify the echoed cookie; vector test passes.
 - **Completed:** 2026-09-26 — commit a9db564. src/retry.rs (cookie per spec §8 + cookie.json, per-slot keys, load gate); relay verifies/issues before KEM; client retries once with fresh ephemerals. Tests: 7 unit + 2 end-to-end UDP; multi-process suite passes.
 
-### [ ] P2-7 — Wire in-network consensus fetch (CONSENSUS_REQ/RESP)
+### [x] P2-7 — Wire in-network consensus fetch (CONSENSUS_REQ/RESP)
 - **Evidence:** `src/consensus_fetch.rs` has accept rules and vectors but no callers.
 - **Spec:** ADR 0008, `spec/wire.md` §5.2–5.3. **Vector:** `consensus_fetch.json`.
 - **Depends on:** D-P4 (or remove under P5-2).
-- **Completed:**
+- **Completed:** 2026-09-26 — Relay serves CONSENSUS_REQ from its own fresh verified document, V3-session peers only, rate-limited (anti-amplification). Client: single verify-then-load path, ADR 0008 §4 accept rules, guard fallback when the directory is unreachable (refresh task + require_v3 rebuild). `ZERO_V3_CONSENSUS_REFRESH_S` test switch. 6 unit tests + multi-process `test_real_in_network_consensus_refresh_via_guard`. Commit 2061e8c.
 
 ### [ ] P2-8 — Populate `network_attribution` so diversity Rules 4/5 are real
 - **Evidence:** AS and hosting-provider isolation is vacuous: `network_attribution` is hard-coded empty (`src/dirauth/dev_pg5_process.rs:4438`, `vote.rs:215`); ADR 0010 §3's DirAuth-side lookup was never implemented.
@@ -551,6 +551,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P2-7 — In-network consensus fetch wired, unit + multi-process tests — 2061e8c
 - 2026-09-26 — D-P4 — Decision recorded: D-P4 feature scope
 - 2026-09-26 — D-A5 — Decision recorded: rekey/rotation = ADR 0038 §2–3
 - 2026-09-26 — D-A4 — Decision recorded: V3 padding/LOOP design = ADR 0038 §4–5
