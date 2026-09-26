@@ -34,8 +34,16 @@ pub(crate) async fn forward(
     if policy.mixing_enabled {
         // Exponential (Poisson) delay — memoryless property prevents
         // timing correlation attacks. Mean delay = 1/lambda ms.
-        let delay_ms = if policy.lambda_ms > 0.0 {
-            let exp = Exp::new(policy.lambda_ms).unwrap();
+        // P0-6: no panics on the forward path. `Exp::new` only rejects a
+        // non-positive/NaN rate, which the `> 0.0` guard already excludes
+        // (NaN compares false), but a malformed policy must degrade to the
+        // uniform fallback below, never abort the relay's forward loop.
+        let exp = if policy.lambda_ms > 0.0 {
+            Exp::new(policy.lambda_ms).ok()
+        } else {
+            None
+        };
+        let delay_ms = if let Some(exp) = exp {
             let sample_ms = exp.sample(&mut rand::thread_rng());
             // Cap at 5x mean to prevent extremely long outliers
             // Cap at 1.5x mean — keeps max latency bounded for ping timeouts
@@ -93,4 +101,42 @@ pub(crate) async fn send_reply(
     }
     .serialize();
     forward(socket, mix_queue, policy, relay, upstream, bind, morph).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(lambda_ms: f64) -> MixPolicy {
+        MixPolicy {
+            mixing_enabled: true,
+            max_delay: Duration::from_millis(5),
+            batch_min: usize::MAX,
+            lambda_ms,
+            constant_cover: false,
+            cover_interval_ms: 0,
+        }
+    }
+
+    /// P0-6: a malformed (non-finite) mixing rate must degrade to the
+    /// uniform delay, never panic inside the relay forward loop.
+    #[tokio::test]
+    async fn p0_6_forward_does_not_panic_on_non_finite_lambda() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = socket.local_addr().unwrap();
+        for lambda in [f64::INFINITY, f64::NAN, 0.0, -1.0] {
+            let mut q = VecDeque::new();
+            forward(
+                &socket,
+                &mut q,
+                &policy(lambda),
+                vec![1, 2, 3],
+                dest,
+                "t",
+                false,
+            )
+            .await;
+            assert_eq!(q.len(), 1, "packet must be queued for lambda={lambda}");
+        }
+    }
 }
