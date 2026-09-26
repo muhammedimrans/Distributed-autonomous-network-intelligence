@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 7 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 8 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -241,10 +241,10 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Depends on:** D-A6.
 - **Completed:**
 
-### [ ] P2-10 — Universal fragmentation
+### [x] P2-10 — Universal fragmentation
 - **Evidence:** `wire_cell::fragment_message` exists but is used only for B′ close messages (feature-gated).
 - **Spec:** architecture §8.5, `spec/wire.md` §6.
-- **Completed:**
+- **Completed:** 2026-09-26 — `wire_cell::FragmentReassembler`: §6 bounds (16 cells/frag_id, 64 sets, 5 s), silent discard of inconsistent sets, per-sender frag_id scope. B′ CLOSE and CONSENSUS_RESP moved onto it (old code deleted). 7 unit tests + B′ suite. Commit 6960fff.
 
 ### [ ] P2-11 — SLH-DSA-128s offline root key
 - **Evidence:** no SLH-DSA anywhere in `src`.
@@ -557,6 +557,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P2-10 — Universal §6 reassembler, both endpoints migrated — 6960fff
 - 2026-09-26 — P2-8 — network_attribution populated (Rules 4/5 real), unit + multi-process tests; padding scheduler fix — 8b5d866
 - 2026-09-26 — P2-7 — In-network consensus fetch wired, unit + multi-process tests — 2061e8c
 - 2026-09-26 — D-P4 — Decision recorded: D-P4 feature scope
