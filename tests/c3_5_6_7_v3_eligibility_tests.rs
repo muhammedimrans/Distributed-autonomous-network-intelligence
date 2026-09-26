@@ -44,7 +44,20 @@ fn real_ek_hex() -> String {
     hex::encode(vec![0xABu8; 1184])
 }
 
+/// Consensus-form fingerprint (`b2:` + 64 hex) derived deterministically
+/// from a readable test label. P0-4: `select_path_require_v3` only accepts
+/// nodes with a consensus identity, exactly as `nodelist_from_consensus`
+/// produces them.
+fn cfp(label: &str) -> String {
+    let mut b = [0u8; 32];
+    for (i, c) in label.bytes().enumerate().take(32) {
+        b[i] = c;
+    }
+    format!("b2:{}", hex::encode(b))
+}
+
 fn node(fingerprint: &str, addr: &str, node_type: &str, ml_kem_768: &str) -> RemoteNode {
+    let fingerprint = &cfp(fingerprint);
     RemoteNode {
         public_key: format!("pk-{fingerprint}"),
         address: addr.to_string(),
@@ -161,7 +174,7 @@ fn item5_tampered_capability_excluded_with_reason() {
     let report = v3_eligibility_report(&nl);
     assert!(report.eligible.is_empty());
     assert_eq!(report.excluded.len(), 1);
-    assert_eq!(report.excluded[0].0, "fp:tampered");
+    assert_eq!(report.excluded[0].0, cfp("fp:tampered"));
     assert_eq!(report.excluded[0].1, V3ExclusionReason::MalformedCapability);
 }
 
@@ -198,19 +211,20 @@ fn item6_and_step9_mixed_pool_produces_exact_eligible_and_excluded_sets() {
 
     let mut eligible = report.eligible.clone();
     eligible.sort();
-    assert_eq!(
-        eligible,
-        vec!["fp:v3-exit".to_string(), "fp:v3-guard".to_string()]
-    );
+    assert_eq!(eligible, {
+        let mut v = vec![cfp("fp:v3-exit"), cfp("fp:v3-guard")];
+        v.sort();
+        v
+    });
 
     let excluded: std::collections::HashMap<String, V3ExclusionReason> =
         report.excluded.into_iter().collect();
     assert_eq!(
-        excluded.get("fp:non-v3-relay"),
+        excluded.get(&cfp("fp:non-v3-relay")),
         Some(&V3ExclusionReason::MissingCapability)
     );
     assert_eq!(
-        excluded.get("fp:malformed-mix"),
+        excluded.get(&cfp("fp:malformed-mix")),
         Some(&V3ExclusionReason::MalformedCapability)
     );
 }
@@ -279,7 +293,8 @@ fn item10_non_v3_hop_in_pool_is_never_selected() {
         let path = select_path_require_v3(&nl, 1, None).expect("must select a path");
         for hop in &path.hops {
             assert_ne!(
-                hop.fingerprint, "fp:non-v3-exit",
+                hop.fingerprint,
+                cfp("fp:non-v3-exit"),
                 "the non-V3 exit must never be selected under require_v3, across repeated draws"
             );
             assert!(hop.is_v3_capable());
@@ -362,7 +377,7 @@ fn require_v3_l3_selects_a_full_four_hop_v3_only_path() {
     let path = select_path_require_v3(&nl, 3, None).expect("L3 must select a 4-hop path");
     assert_eq!(path.hops.len(), 4);
     let fps: Vec<&str> = path.hops.iter().map(|h| h.fingerprint.as_str()).collect();
-    assert!(!fps.contains(&"fp:l3-decoy"));
+    assert!(!fps.contains(&cfp("fp:l3-decoy").as_str()));
     for hop in &path.hops {
         assert!(hop.is_v3_capable());
     }
@@ -402,8 +417,8 @@ fn integration_authenticated_pool_to_eligible_v3_path() {
     // Step 2: path selection consumes the same authenticated pool.
     let path = select_path_require_v3(&nl, 1, None).expect("select");
     assert_eq!(path.hops.len(), 2);
-    assert_eq!(path.hops[0].fingerprint, "fp:int-guard");
-    assert_eq!(path.hops[1].fingerprint, "fp:int-exit");
+    assert_eq!(path.hops[0].fingerprint, cfp("fp:int-guard"));
+    assert_eq!(path.hops[1].fingerprint, cfp("fp:int-exit"));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -473,27 +488,22 @@ fn item14_circuit_rotation_preserves_require_v3_semantics() {
 }
 
 #[test]
-fn item15_require_v3_path_selection_never_consults_persisted_guard_set() {
+fn item15_require_v3_reuses_only_v3_consensus_guards_from_the_persisted_set() {
+    // P0-5 (supersedes the original "never consult the guard set" rule,
+    // written when GuardSetMember had no ml_kem_768 field). The persisted
+    // set is now reused, but only through `v3_guard_set_from`, which keeps
+    // members that are V3-capable guards in the current verified consensus
+    // and re-binds their keys from it. Behaviour is unit-tested in
+    // directory.rs `p0_4_p0_5_consensus_binding_tests`.
     let src = read_src("directory.rs");
     let fn_start = src.find("pub fn select_path_require_v3").unwrap();
     let fn_end = src[fn_start..]
-        .find("\npub(crate) fn apply_rep_filter")
+        .find("\npub(crate) fn select_path_require_v3_with_guard_set")
         .map(|i| fn_start + i)
-        .unwrap_or(src.len());
+        .unwrap();
     let body = &src[fn_start..fn_end];
-    // Doc-comment prose is allowed to explain *why* (and does, at length —
-    // it names `guard::load_set()`/`GuardSet` to justify the decision);
-    // what must be absent is a live *call* to it.
-    assert!(
-        !body.contains("guard::load_set()") && !body.contains("crate::guard::"),
-        "select_path_require_v3 must never call into the guard module — \
-         GuardSetMember has no ml_kem_768 field, so its V3 capability can \
-         never be verified (Step 7: missing capability -> ineligible)"
-    );
-    assert!(
-        body.contains("None, // never trust a persisted GuardSet for require_v3"),
-        "select_path_require_v3 must pass guard_set: None to PathSelector::select_path"
-    );
+    assert!(body.contains("v3_guard_set_from(crate::guard::load_set(), &v3_guards, now_ts)"));
+    assert!(body.contains("let v3_guards = v3_pool(&nodes.guards);"));
 }
 
 #[test]
@@ -584,4 +594,16 @@ fn step11_runtime_call_graph_links_exist_in_source() {
         handshake_runtime_src.contains("V3SessionKeys")
             || read_src("handshake_engine.rs").contains("pub struct V3SessionKeys")
     );
+}
+
+#[test]
+fn p0_4_v3_capable_node_without_consensus_identity_is_excluded_with_reason() {
+    let mut nl = empty_node_list();
+    let mut n = node("fp:dht-only", "203.0.113.60:9001", "guard", &real_ek_hex());
+    n.fingerprint.clear();
+    n.x25519_pk.clear();
+    nl.guards.push(n);
+    let report = v3_eligibility_report(&nl);
+    assert!(report.eligible.is_empty());
+    assert_eq!(report.excluded[0].1, V3ExclusionReason::NoConsensusIdentity);
 }

@@ -2300,17 +2300,25 @@ async fn start_vpn(
         }
     };
 
-    // Fetch path for circuit[0] — guard node is pinned across sessions
+    // P0-4 / D-A2: under require_v3 the ONLY node list used for path
+    // selection is the verified consensus. DHT NodeAds, gossip peers and
+    // seed nodes are discovery hints, not key sources (CLAUDE.md "Relay key
+    // handling"). No verified consensus means no V3 circuit — fail closed.
+    let node_list = if zero_cfg.require_v3 {
+        dir.fetch_nodes()
+            .await
+            .map_err(|e| format!("require_v3: no verified consensus available: {e}"))?
+    } else {
+        node_list
+    };
+
+    // Fetch path for circuit[0] — guard node is pinned across sessions.
     //
-    // C3-5/C3-6/C3-7: require_v3 bypasses guard pinning entirely.
-    // `GuardSetMember` (the persisted-guard-set record type) has no
-    // `ml_kem_768` field — C3-2 deliberately did not add one (no
-    // persisted-schema migration, per this task's Step 7) — so a pinned
-    // guard's V3 capability can never be verified. Every require_v3
-    // circuit[0] therefore re-selects fresh from `select_path_require_v3`,
-    // which filters to only authenticated, capability-verified candidates
-    // and hard-fails (propagated below) rather than falling back to a
-    // `localhost_fallback` path that could never satisfy require_v3 either.
+    // require_v3: `select_path_require_v3` reuses the persisted guard set
+    // restricted to V3-capable consensus guards (P0-5), filters every pool
+    // to consensus-identity, V3-capable relays, re-binds every hop's keys
+    // from its consensus record (P0-4) and hard-fails (propagated below)
+    // rather than falling back to any non-V3 path.
     let path = if zero_cfg.require_v3 {
         crate::directory::select_path_require_v3(&node_list, level_u8, Some(&rep))
             .map_err(|e| format!("require_v3: no eligible V3 path for circuit[0]: {e}"))?
@@ -5036,8 +5044,10 @@ pub async fn build_one_circuit_v3(
     // the prior direct-dial-every-hop implementation violated. The Guard
     // leg itself is unchanged: a real CREATE, exactly as before.
     let guard_addr = path.hops[0].address;
+    // P0-4: keys must be the hop's consensus record, never a fallback.
     let (guard_x25519, guard_mlkem, guard_fp) =
-        crate::handshake_runtime::extract_hop_v3_keys(&path.hops[0]);
+        crate::handshake_runtime::extract_hop_v3_keys_strict(&path.hops[0])
+            .map_err(|e| format!("V3 handshake fail-closed for hop 1: {e}"))?;
     let guard_cid: [u8; 8] = (rand::random::<u64>()).to_be_bytes();
     let network_id = 1u32;
     let epoch = 0u16;
@@ -5080,7 +5090,9 @@ pub async fn build_one_circuit_v3(
     for i in 1..path.hops.len() {
         let hop = &path.hops[i];
         let hop_addr_str = hop.address.to_string();
-        let (static_x25519, static_mlkem, fp) = crate::handshake_runtime::extract_hop_v3_keys(hop);
+        let (static_x25519, static_mlkem, fp) =
+            crate::handshake_runtime::extract_hop_v3_keys_strict(hop)
+                .map_err(|e| format!("V3 handshake fail-closed for hop {}: {e}", i + 1))?;
 
         let (mut create_payload, pending) = crate::handshake_engine::client_initiate(
             network_id,

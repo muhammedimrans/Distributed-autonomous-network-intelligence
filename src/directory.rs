@@ -119,6 +119,15 @@ impl RemoteNode {
         ml_kem_768_hex_is_valid(&self.ml_kem_768)
     }
 
+    /// P0-4 / D-A2: true only when this node carries a consensus-shaped
+    /// identity — a `b2:` + 64-hex fingerprint and a 32-byte static X25519
+    /// key. Only `nodelist_from_consensus` (verified consensus) produces
+    /// such records; DHT NodeAds, gossip peers and hard-coded seeds never
+    /// do, so they can never be selected for a V3 circuit.
+    pub fn has_consensus_identity(&self) -> bool {
+        is_consensus_fingerprint(&self.fingerprint) && is_hex_of_len(&self.x25519_pk, 32)
+    }
+
     pub fn from_dht(desc: &crate::dht::NodeDescriptor) -> Self {
         RemoteNode {
             address: desc.address.clone(),
@@ -589,6 +598,18 @@ fn ml_kem_768_hex_is_valid(raw: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// `b2:` followed by exactly 64 hex characters — the consensus fingerprint
+/// format (`fingerprint_from_ml_dsa65_pk`).
+pub(crate) fn is_consensus_fingerprint(fp: &str) -> bool {
+    fp.strip_prefix("b2:")
+        .map(|h| is_hex_of_len(h, 32))
+        .unwrap_or(false)
+}
+
+fn is_hex_of_len(s: &str, bytes: usize) -> bool {
+    s.len() == bytes * 2 && hex::decode(s).is_ok()
+}
+
 fn nodelist_from_consensus(doc: &crate::dirauth::ConsensusDocument) -> NodeList {
     let mut nl = NodeList {
         guards: vec![],
@@ -790,6 +811,10 @@ pub enum V3ExclusionReason {
     /// pipeline (`relay_publish`) never produces this; seeing it means the
     /// value did not survive the authenticated path intact.
     MalformedCapability,
+    /// P0-4: V3-capable key present, but the node has no consensus identity
+    /// (`b2:` fingerprint + static X25519 key) — it came from DHT, gossip or
+    /// seed data, which are never a key source for V3 circuits.
+    NoConsensusIdentity,
 }
 
 impl std::fmt::Display for V3ExclusionReason {
@@ -799,6 +824,7 @@ impl std::fmt::Display for V3ExclusionReason {
             Self::MalformedCapability => {
                 write!(f, "malformed/invalid-length ml_kem_768 capability")
             }
+            Self::NoConsensusIdentity => write!(f, "no verified consensus identity"),
         }
     }
 }
@@ -823,8 +849,11 @@ impl V3EligibilityReport {
         } else {
             n.address.clone()
         };
-        if n.is_v3_capable() {
+        if n.is_v3_capable() && n.has_consensus_identity() {
             self.eligible.push(id);
+        } else if n.is_v3_capable() {
+            self.excluded
+                .push((id, V3ExclusionReason::NoConsensusIdentity));
         } else if n.ml_kem_768.is_empty() {
             self.excluded
                 .push((id, V3ExclusionReason::MissingCapability));
@@ -879,6 +908,9 @@ pub enum V3PathError {
     /// error rather than silently accepted if it is ever hit (Step 4:
     /// "Do NOT select a non-V3 hop and defer failure to the handshake").
     NonV3HopSelected { fingerprint_or_address: String },
+    /// P0-4: a selected hop could not be re-bound to its verified consensus
+    /// record (its keys would otherwise come from a non-consensus source).
+    HopNotInConsensus { fingerprint_or_address: String },
 }
 
 impl std::fmt::Display for V3PathError {
@@ -895,69 +927,72 @@ impl std::fmt::Display for V3PathError {
                 "internal error: selected hop {fingerprint_or_address} is not V3-capable \
                  despite pre-filtering — refusing to return this path"
             ),
+            Self::HopNotInConsensus { fingerprint_or_address } => write!(
+                f,
+                "selected hop {fingerprint_or_address} has no verified consensus record — \
+                 refusing to use keys from any other source"
+            ),
         }
     }
 }
 
 impl std::error::Error for V3PathError {}
 
-/// `require_v3` path selection (C3-5/C3-6). Identical diversity/weighting
-/// engine as `select_path` (`PathSelector::select_path`, ADR 0013,
-/// unchanged), but:
+/// `require_v3` path selection (C3-5/C3-6, P0-4, P0-5).
 ///
-/// 1. Every candidate pool (guards/relays/mixes/exits) is filtered to only
-///    `is_v3_capable()` entries *before* selection — a non-V3 hop can
-///    never be chosen, not merely rejected after the fact (Step 4).
-/// 2. The persisted guard set (`guard::load_set()`/`GuardSet`) is never
-///    consulted — `GuardSetMember` has no `ml_kem_768` field (C3-2 did not
-///    add one, and this function does not invent a persisted-schema
-///    migration, per this task's Step 7 instruction), so a persisted
-///    guard's V3 capability can never be verified. Every `require_v3`
-///    call re-selects fresh from the filtered pool instead.
-/// 3. Failure is a `Result`, not `Option` — the caller gets a real reason
-///    (`V3PathError`), never a silent `None` that invites a
-///    `localhost_fallback`-style downgrade.
-/// 4. The chosen path is re-verified hop-by-hop after selection
-///    (defense in depth against a future change to `PathSelector`).
+/// Uses the same diversity/weighting engine as `select_path`
+/// (`PathSelector::select_path`, ADR 0013), with these V3 guarantees:
 ///
-/// `rep` is optional exactly as in `select_path` — reputation weighting
-/// still applies on top of the capability filter, it does not replace it.
+/// 1. **Consensus-only candidates (P0-4, D-A2).** Every pool is filtered to
+///    nodes that are `is_v3_capable()` *and* `has_consensus_identity()`.
+///    DHT NodeAds, gossip peers and seed nodes carry no consensus identity
+///    and can never be chosen.
+/// 2. **Keys re-bound from the consensus record (P0-4).** After selection
+///    every hop's static keys and fingerprint are copied from its verified
+///    record, so nothing (e.g. a persisted guard entry) can inject keys.
+/// 3. **Persisted guard set (P0-5).** The on-disk guard set is reused,
+///    restricted to members that are V3-capable guards in this consensus.
+///    If none remain, a fresh set is built from the V3 guard pool and saved.
+///    If no mutually diverse set can be built (small testnets), the guard is
+///    picked fresh from the pool, as before.
+/// 4. Failure is a `Result`, never a silent downgrade.
 pub fn select_path_require_v3(
     nodes: &NodeList,
     level: u8,
     rep: Option<&crate::reputation::ReputationStore>,
+) -> Result<CircuitPath, V3PathError> {
+    let now_ts = chrono::Utc::now().timestamp();
+    let guard_set = {
+        let v3_guards = v3_pool(&nodes.guards);
+        v3_guard_set_from(crate::guard::load_set(), &v3_guards, now_ts).or_else(|| {
+            let excluded = crate::guard::load_excluded();
+            let set = crate::guard::construct_set(&v3_guards, &excluded.fingerprints)?;
+            crate::guard::save_set(&set);
+            Some(set)
+        })
+    };
+    select_path_require_v3_with_guard_set(nodes, level, rep, guard_set.as_ref(), now_ts)
+}
+
+/// Pure core of [`select_path_require_v3`] — no disk access, so it can be
+/// tested with an explicit guard set.
+pub(crate) fn select_path_require_v3_with_guard_set(
+    nodes: &NodeList,
+    level: u8,
+    rep: Option<&crate::reputation::ReputationStore>,
+    guard_set: Option<&crate::guard::GuardSet>,
+    now_ts: i64,
 ) -> Result<CircuitPath, V3PathError> {
     let profile = crate::path_selection::PathProfile::from_level(level).ok_or(
         V3PathError::Selection(crate::path_selection::PathSelectionError::EmptyPool {
             role: format!("invalid privacy level {level}"),
         }),
     )?;
-    let now_ts = chrono::Utc::now().timestamp();
 
-    let v3_guards: Vec<RemoteNode> = nodes
-        .guards
-        .iter()
-        .filter(|n| n.is_v3_capable())
-        .cloned()
-        .collect();
-    let v3_relays: Vec<RemoteNode> = nodes
-        .relays
-        .iter()
-        .filter(|n| n.is_v3_capable())
-        .cloned()
-        .collect();
-    let v3_mixes: Vec<RemoteNode> = nodes
-        .mix_nodes
-        .iter()
-        .filter(|n| n.is_v3_capable())
-        .cloned()
-        .collect();
-    let v3_exits: Vec<RemoteNode> = nodes
-        .exits
-        .iter()
-        .filter(|n| n.is_v3_capable())
-        .cloned()
-        .collect();
+    let v3_guards = v3_pool(&nodes.guards);
+    let v3_relays = v3_pool(&nodes.relays);
+    let v3_mixes = v3_pool(&nodes.mix_nodes);
+    let v3_exits = v3_pool(&nodes.exits);
 
     // L1 is a 2-hop (guard -> exit) profile and never consults the
     // relay/mix pool at all (see PathSelector::select_path's
@@ -976,26 +1011,97 @@ pub fn select_path_require_v3(
     }
 
     let hops = crate::path_selection::PathSelector::select_path(
-        profile, &v3_guards, &v3_relays, &v3_mixes, &v3_exits,
-        None, // never trust a persisted GuardSet for require_v3 — see doc comment
-        rep, None, now_ts,
+        profile, &v3_guards, &v3_relays, &v3_mixes, &v3_exits, guard_set, rep, None, now_ts,
     )
     .map_err(V3PathError::Selection)?;
 
-    for hop in &hops {
-        if !hop.is_v3_capable() {
-            let id = if !hop.fingerprint.is_empty() {
-                hop.fingerprint.clone()
-            } else {
-                hop.address.to_string()
-            };
+    let records: std::collections::HashMap<&str, &RemoteNode> = v3_guards
+        .iter()
+        .chain(v3_relays.iter())
+        .chain(v3_mixes.iter())
+        .chain(v3_exits.iter())
+        .map(|n| (n.fingerprint.as_str(), n))
+        .collect();
+
+    let mut bound = Vec::with_capacity(hops.len());
+    for hop in hops {
+        let id = if !hop.fingerprint.is_empty() {
+            hop.fingerprint.clone()
+        } else {
+            hop.address.to_string()
+        };
+        let Some(rec) = records.get(hop.fingerprint.as_str()) else {
+            return Err(V3PathError::HopNotInConsensus {
+                fingerprint_or_address: id,
+            });
+        };
+        let Ok(address) = rec.address.parse::<SocketAddr>() else {
+            return Err(V3PathError::HopNotInConsensus {
+                fingerprint_or_address: id,
+            });
+        };
+        let rebound = HopInfo {
+            address,
+            public_key: rec.x25519_pk.clone(),
+            node_type: rec.node_type.clone(),
+            ed25519_pk: rec.ed25519_pk.clone(),
+            ml_dsa65_pk: rec.ml_dsa65_pk.clone(),
+            x25519_pk: rec.x25519_pk.clone(),
+            ml_kem_768: rec.ml_kem_768.clone(),
+            fingerprint: rec.fingerprint.clone(),
+        };
+        if !rebound.is_v3_capable() {
             return Err(V3PathError::NonV3HopSelected {
                 fingerprint_or_address: id,
             });
         }
+        bound.push(rebound);
     }
 
-    Ok(CircuitPath { hops })
+    Ok(CircuitPath { hops: bound })
+}
+
+/// Candidates eligible for a V3 circuit: V3-capable, consensus identity,
+/// online and not revoked.
+fn v3_pool(nodes: &[RemoteNode]) -> Vec<RemoteNode> {
+    nodes
+        .iter()
+        .filter(|n| n.online && !n.revoked && n.is_v3_capable() && n.has_consensus_identity())
+        .cloned()
+        .collect()
+}
+
+/// P0-5: restrict a persisted guard set to members that are V3-capable
+/// guards in the current verified consensus, refreshing their keys from
+/// the consensus record. Returns `None` when no connectable (Primary)
+/// member remains, so the caller builds a fresh set.
+pub(crate) fn v3_guard_set_from(
+    persisted: Option<crate::guard::GuardSet>,
+    v3_guards: &[RemoteNode],
+    now_ts: i64,
+) -> Option<crate::guard::GuardSet> {
+    let mut set = persisted?;
+    set.members.retain_mut(|m| {
+        let Some(rec) = v3_guards
+            .iter()
+            .find(|g| !m.fingerprint.is_empty() && g.fingerprint == m.fingerprint)
+        else {
+            return false;
+        };
+        m.address = rec.address.clone();
+        m.public_key = rec.x25519_pk.clone();
+        m.ml_kem_768 = rec.ml_kem_768.clone();
+        m.ml_dsa65_pk = rec.ml_dsa65_pk.clone();
+        m.ed25519_pk = rec.ed25519_pk.clone();
+        m.family = rec.family.clone();
+        m.network_attribution = rec.network_attribution.clone();
+        true
+    });
+    if set.connection_order(now_ts).is_empty() {
+        None
+    } else {
+        Some(set)
+    }
 }
 
 // The §4.2 stake/bandwidth weighting formulas and the RemoteNode -> HopInfo
@@ -2446,5 +2552,194 @@ mod stake_weighting_tests {
         // negative operand (NaN).
         let n = node_with_stake("mix", "-50");
         assert_eq!(stake_factor(&n), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod p0_4_p0_5_consensus_binding_tests {
+    use super::*;
+    use crate::guard::{GuardSet, GuardSetMember, GuardSetRole};
+
+    fn fp(i: u8) -> String {
+        format!("b2:{}", hex::encode([i; 32]))
+    }
+
+    /// A node exactly as `nodelist_from_consensus` produces it.
+    fn consensus_node(i: u8, role: &str) -> RemoteNode {
+        RemoteNode {
+            public_key: hex::encode([i; 32]),
+            address: format!("{i}.{i}.0.1:9001"),
+            node_type: role.to_string(),
+            bandwidth: 100,
+            uptime: 1.0,
+            weight: 100,
+            online: true,
+            ed25519_pk: hex::encode([i.wrapping_add(100); 32]),
+            ml_dsa65_pk: String::new(),
+            x25519_pk: hex::encode([i; 32]),
+            ml_kem_768: hex::encode(vec![i; crate::crypto::MLKEM768_EK_SIZE]),
+            fingerprint: fp(i),
+            family: vec![],
+            stake: crate::descriptor::Stake::default(),
+            revoked: false,
+            network_attribution: None,
+        }
+    }
+
+    /// A node as DHT NodeAds / gossip / seeds produce it: V3 key present,
+    /// but no consensus identity.
+    fn dht_node(i: u8, role: &str) -> RemoteNode {
+        RemoteNode {
+            fingerprint: String::new(),
+            x25519_pk: String::new(),
+            ..consensus_node(i, role)
+        }
+    }
+
+    fn list(nodes: Vec<RemoteNode>) -> NodeList {
+        let mut nl = NodeList {
+            guards: vec![],
+            relays: vec![],
+            mix_nodes: vec![],
+            exits: vec![],
+            online_nodes: 0,
+            total_nodes: 0,
+        };
+        for n in nodes {
+            match n.node_type.as_str() {
+                "guard" => nl.guards.push(n),
+                "exit" => nl.exits.push(n),
+                "mix" => nl.mix_nodes.push(n),
+                _ => nl.relays.push(n),
+            }
+        }
+        nl
+    }
+
+    fn member(n: &RemoteNode, role: GuardSetRole) -> GuardSetMember {
+        GuardSetMember {
+            address: "203.0.113.99:1".to_string(), // stale address
+            public_key: hex::encode([0xEE; 32]),   // stale key
+            node_type: "guard".to_string(),
+            fingerprint: n.fingerprint.clone(),
+            family: vec![],
+            network_attribution: None,
+            ml_kem_768: String::new(), // stale: capability unknown
+            ml_dsa65_pk: String::new(),
+            ed25519_pk: String::new(),
+            chosen_at: 0,
+            last_seen: 0,
+            role,
+            settle_until: None,
+        }
+    }
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn consensus_identity_is_required_and_dht_records_never_have_it() {
+        assert!(consensus_node(1, "guard").has_consensus_identity());
+        assert!(!dht_node(1, "guard").has_consensus_identity());
+        assert!(!is_consensus_fingerprint("b2:abcd"));
+        assert!(!is_consensus_fingerprint(&hex::encode([1u8; 32])));
+    }
+
+    #[test]
+    fn dht_seed_or_gossip_nodes_are_never_selected_for_v3() {
+        let nl = list(vec![
+            dht_node(1, "guard"),
+            dht_node(2, "mix"),
+            dht_node(3, "mix"),
+            dht_node(4, "exit"),
+        ]);
+        let err = select_path_require_v3_with_guard_set(&nl, 3, None, None, NOW).unwrap_err();
+        assert!(
+            matches!(err, V3PathError::InsufficientV3Relays { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn every_selected_hop_carries_its_consensus_keys() {
+        let nodes = vec![
+            consensus_node(1, "guard"),
+            consensus_node(2, "mix"),
+            consensus_node(3, "mix"),
+            consensus_node(4, "exit"),
+        ];
+        let nl = list(nodes.clone());
+        let path = select_path_require_v3_with_guard_set(&nl, 3, None, None, NOW).unwrap();
+        assert_eq!(path.hops.len(), 4);
+        for hop in &path.hops {
+            let rec = nodes
+                .iter()
+                .find(|n| n.fingerprint == hop.fingerprint)
+                .unwrap();
+            assert_eq!(hop.x25519_pk, rec.x25519_pk);
+            assert_eq!(hop.public_key, rec.x25519_pk);
+            assert_eq!(hop.ml_kem_768, rec.ml_kem_768);
+            assert_eq!(hop.address.to_string(), rec.address);
+            assert!(crate::handshake_runtime::extract_hop_v3_keys_strict(hop).is_ok());
+        }
+    }
+
+    #[test]
+    fn persisted_guard_is_reused_with_keys_rebound_from_consensus() {
+        let g1 = consensus_node(1, "guard");
+        let g5 = consensus_node(5, "guard");
+        let nl = list(vec![
+            g1.clone(),
+            g5.clone(),
+            consensus_node(2, "mix"),
+            consensus_node(3, "mix"),
+            consensus_node(4, "exit"),
+        ]);
+        let persisted = GuardSet {
+            members: vec![member(&g5, GuardSetRole::Primary)],
+        };
+        let set = v3_guard_set_from(Some(persisted), &v3_pool(&nl.guards), NOW).unwrap();
+        assert_eq!(set.members[0].ml_kem_768, g5.ml_kem_768, "keys refreshed");
+        assert_eq!(set.members[0].address, g5.address, "address refreshed");
+
+        for _ in 0..10 {
+            let path =
+                select_path_require_v3_with_guard_set(&nl, 3, None, Some(&set), NOW).unwrap();
+            assert_eq!(
+                path.hops[0].fingerprint, g5.fingerprint,
+                "pinned guard reused"
+            );
+            assert_eq!(path.hops[0].x25519_pk, g5.x25519_pk, "stale key replaced");
+            assert_eq!(path.hops[0].address.to_string(), g5.address);
+        }
+    }
+
+    #[test]
+    fn persisted_guards_absent_from_consensus_are_dropped() {
+        let gone = consensus_node(9, "guard");
+        let persisted = GuardSet {
+            members: vec![member(&gone, GuardSetRole::Primary)],
+        };
+        let pool = vec![consensus_node(1, "guard")];
+        assert!(v3_guard_set_from(Some(persisted), &pool, NOW).is_none());
+        assert!(v3_guard_set_from(None, &pool, NOW).is_none());
+    }
+
+    #[test]
+    fn persisted_guard_that_lost_v3_capability_is_dropped() {
+        let mut g = consensus_node(1, "guard");
+        let persisted = GuardSet {
+            members: vec![member(&g, GuardSetRole::Primary)],
+        };
+        g.ml_kem_768.clear();
+        assert!(v3_guard_set_from(Some(persisted), &v3_pool(&[g]), NOW).is_none());
+    }
+
+    #[test]
+    fn revoked_or_offline_nodes_are_not_v3_candidates() {
+        let mut revoked = consensus_node(1, "guard");
+        revoked.revoked = true;
+        let mut offline = consensus_node(2, "guard");
+        offline.online = false;
+        assert!(v3_pool(&[revoked, offline]).is_empty());
     }
 }

@@ -101,6 +101,58 @@ pub fn extract_hop_v3_keys(hop: &crate::directory::HopInfo) -> ([u8; 32], [u8; 1
     (static_x25519, static_mlkem, fingerprint)
 }
 
+/// Why a hop's V3 keys could not be taken from its consensus record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HopKeyError {
+    /// `x25519_pk` absent or not exactly 32 bytes of hex.
+    StaticX25519,
+    /// `ml_kem_768` absent or not exactly 1184 bytes of hex.
+    MlKem768,
+    /// `fingerprint` not in consensus form (`b2:` + 64 hex).
+    Fingerprint,
+}
+
+impl std::fmt::Display for HopKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaticX25519 => write!(f, "hop has no consensus static X25519 key"),
+            Self::MlKem768 => write!(f, "hop has no consensus ML-KEM-768 key"),
+            Self::Fingerprint => write!(f, "hop has no consensus fingerprint"),
+        }
+    }
+}
+
+/// `(static_x25519, static_ml_kem_768, fingerprint)` of one hop.
+pub type HopV3Keys = ([u8; 32], [u8; 1184], [u8; 32]);
+
+/// P0-4 / D-A2: strict V3 key extraction for `build_one_circuit_v3`.
+///
+/// Every value must come from the hop's consensus record exactly as
+/// published: `x25519_pk` (never the legacy `public_key` field), the
+/// 1184-byte ML-KEM key, and the `b2:` consensus fingerprint (never a
+/// locally derived substitute). Any missing or malformed field is an error
+/// — the circuit build fails closed instead of binding the transcript to
+/// zeroed or guessed values.
+pub fn extract_hop_v3_keys_strict(
+    hop: &crate::directory::HopInfo,
+) -> Result<HopV3Keys, HopKeyError> {
+    let x: [u8; 32] = hex::decode(&hop.x25519_pk)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(HopKeyError::StaticX25519)?;
+    let mlkem: [u8; 1184] = hex::decode(&hop.ml_kem_768)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(HopKeyError::MlKem768)?;
+    let fp: [u8; 32] = hop
+        .fingerprint
+        .strip_prefix("b2:")
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| b.try_into().ok())
+        .ok_or(HopKeyError::Fingerprint)?;
+    Ok((x, mlkem, fp))
+}
+
 /// ADR 0028 follow-on: derives the per-link `K_hdr` two ADJACENT RELAYS use
 /// to authenticate `header_mac` on cells one forwards to the other.
 ///
@@ -739,5 +791,63 @@ mod tests {
 
         let relay_keys = relay_task.await.unwrap();
         assert_eq!(client_keys, relay_keys);
+    }
+}
+
+#[cfg(test)]
+mod strict_hop_key_tests {
+    use super::*;
+
+    fn hop() -> crate::directory::HopInfo {
+        crate::directory::HopInfo {
+            address: "1.1.0.1:9001".parse().unwrap(),
+            public_key: hex::encode([7u8; 32]),
+            node_type: "guard".into(),
+            ed25519_pk: hex::encode([8u8; 32]),
+            ml_dsa65_pk: String::new(),
+            x25519_pk: hex::encode([1u8; 32]),
+            ml_kem_768: hex::encode(vec![2u8; 1184]),
+            fingerprint: format!("b2:{}", hex::encode([3u8; 32])),
+        }
+    }
+
+    #[test]
+    fn full_consensus_record_is_accepted_verbatim() {
+        let (x, k, fp) = extract_hop_v3_keys_strict(&hop()).unwrap();
+        assert_eq!(x, [1u8; 32]);
+        assert_eq!(k, [2u8; 1184]);
+        assert_eq!(fp, [3u8; 32]);
+    }
+
+    #[test]
+    fn legacy_public_key_is_never_used_as_the_static_x25519_key() {
+        let mut h = hop();
+        h.x25519_pk.clear();
+        assert_eq!(
+            extract_hop_v3_keys_strict(&h),
+            Err(HopKeyError::StaticX25519)
+        );
+    }
+
+    #[test]
+    fn missing_or_short_mlkem_key_fails() {
+        let mut h = hop();
+        h.ml_kem_768 = hex::encode(vec![2u8; 1183]);
+        assert_eq!(extract_hop_v3_keys_strict(&h), Err(HopKeyError::MlKem768));
+    }
+
+    #[test]
+    fn fingerprint_is_never_derived_locally() {
+        let mut h = hop();
+        h.fingerprint.clear();
+        assert_eq!(
+            extract_hop_v3_keys_strict(&h),
+            Err(HopKeyError::Fingerprint)
+        );
+        h.fingerprint = hex::encode([3u8; 32]); // no b2: prefix
+        assert_eq!(
+            extract_hop_v3_keys_strict(&h),
+            Err(HopKeyError::Fingerprint)
+        );
     }
 }
