@@ -419,7 +419,7 @@ mod unix_tun {
         println!("║  Zero Protocol VPN — Interface Ready                 ║");
         println!("╠══════════════════════════════════════════════════════╣");
         println!("║  Interface : {:<44} ║", iface);
-        println!("║  Client IP : {:<44} ║", client_ip);
+        println!("║  Client IP : {:<44} ║", client_ip); // privacy-ok: fixed local TUN interface address, not a real client IP
         println!("║  Exit IP   : {:<44} ║", EXIT_TUN_IP);
         println!("╚══════════════════════════════════════════════════════╝");
         println!();

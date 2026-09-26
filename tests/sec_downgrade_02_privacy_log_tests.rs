@@ -357,3 +357,63 @@ fn ci_privacy_scan_detects_injected_forbidden_pattern_in_fixture() {
         String::from_utf8_lossy(&clean_out.stderr)
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// P0-2: positional destination arguments (the SOCKS5 `CONNECT {}:{}` class)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn run_scan_on(fixture: &str) -> std::process::Output {
+    let script = crate_root().join("scripts/check_privacy_log_fields.sh");
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fixture.rs"), fixture).unwrap();
+    Command::new("bash")
+        .arg(&script)
+        .arg(dir.path())
+        .output()
+        .expect("failed to run check_privacy_log_fields.sh")
+}
+
+#[test]
+fn ci_privacy_scan_detects_positional_destination_host_and_port() {
+    let out = run_scan_on(
+        r#"fn f(host: &str, port: u16) { println!("[socks5] CONNECT {}:{}", host, port); }"#,
+    );
+    assert!(
+        !out.status.success(),
+        "a log line interpolating the destination host positionally must fail the scan"
+    );
+}
+
+#[test]
+fn ci_privacy_scan_detects_positional_destination_ip() {
+    let out = run_scan_on(r#"fn f(dst_ip: u32) { eprintln!("[icmp] no reply from {}", dst_ip); }"#);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn ci_privacy_scan_honours_privacy_ok_exemption() {
+    let out = run_scan_on(
+        "fn f(domain: &str) { println!(\"started {}\", domain); // privacy-ok: operator's own service\n}",
+    );
+    assert!(
+        out.status.success(),
+        "an explicitly justified line must pass: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn socks5_no_longer_logs_destination_host_or_port() {
+    let src = read_src("socks5.rs");
+    for needle in [
+        "\"[socks5] CONNECT {}:{}\", host, port",
+        "\"[socks5] tunnel open {}:{}\", host, port",
+        "\"[socks5] tunnel closed {}:{}\", host, port",
+        "connected -> {}\", connect_addr",
+    ] {
+        assert!(
+            !src.contains(needle),
+            "socks5.rs still logs a destination: {needle}"
+        );
+    }
+}

@@ -354,7 +354,7 @@ async fn handle_socks5(
         }
     };
 
-    println!("[socks5] CONNECT {}:{}", host, port);
+    println!("[socks5] CONNECT request received");
 
     // .zero domain interception: bypass normal DNS and route through DHT.
     // Full circuit integration is pending Release 4C (intro+rendezvous circuits).
@@ -408,14 +408,14 @@ async fn handle_socks5(
         .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
         .await
         .map_err(|e| e.to_string())?;
-    println!("[socks5] tunnel open {}:{}", host, port);
+    println!("[socks5] tunnel open");
 
     let (mut cr, mut cw) = client.into_split();
     let (mut er, mut ew) = exit.into_split();
     let t1 = tokio::spawn(async move { tokio::io::copy(&mut cr, &mut ew).await });
     let t2 = tokio::spawn(async move { tokio::io::copy(&mut er, &mut cw).await });
     let _ = tokio::join!(t1, t2);
-    println!("[socks5] tunnel closed {}:{}", host, port);
+    println!("[socks5] tunnel closed");
     Ok(())
 }
 
@@ -635,7 +635,7 @@ async fn handle_zero_domain(
         }
     };
 
-    eprintln!("[socks5] .zero domain: {} — DHT lookup", domain);
+    eprintln!("[socks5] .zero: DHT lookup");
 
     // ── Step 1: two-step DHT lookup ───────────────────────────────────────────
     let (desc, intro_points) = match tokio::time::timeout(
@@ -646,12 +646,12 @@ async fn handle_zero_domain(
     {
         Ok(Some(r)) => r,
         Ok(None) => {
-            eprintln!("[socks5] .zero: no descriptor for {}", domain);
+            eprintln!("[socks5] .zero: no descriptor found");
             let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             return Err(format!("[socks5] host unreachable: {}", domain));
         }
         Err(_) => {
-            eprintln!("[socks5] .zero: DHT lookup timed out for {}", domain);
+            eprintln!("[socks5] .zero: DHT lookup timed out");
             let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             return Err(format!("[socks5] DHT timeout: {}", domain));
         }
@@ -659,7 +659,7 @@ async fn handle_zero_domain(
 
     // ── Step 2: pick an intro point ───────────────────────────────────────────
     let ip = &intro_points[0];
-    eprintln!("[socks5] .zero: intro point {} for {}", ip.address, domain);
+    eprintln!("[socks5] .zero: intro point selected");
 
     // ── Step 3: discover relay nodes for circuit building ─────────────────────
     let guards = crate::node_ads::discover_nodes_with_fallback(dht, "guard").await;
@@ -667,7 +667,7 @@ async fn handle_zero_domain(
     let exits = crate::node_ads::discover_nodes_with_fallback(dht, "exit").await;
 
     if guards.is_empty() || mixes.is_empty() {
-        eprintln!("[socks5] .zero: no relay nodes available for {}", domain);
+        eprintln!("[socks5] .zero: no relay nodes available");
         let _ = client.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await;
         return Err(format!("[socks5] .zero: no relay nodes for {}", domain));
     }
@@ -680,7 +680,7 @@ async fn handle_zero_domain(
     {
         Some(r) => r.clone(),
         None => {
-            eprintln!("[socks5] .zero: no RP relay available for {}", domain);
+            eprintln!("[socks5] .zero: no RP relay available");
             let _ = client.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             return Err(format!("[socks5] .zero: no RP relay for {}", domain));
         }
@@ -859,10 +859,7 @@ async fn handle_zero_domain(
         }
     };
 
-    eprintln!(
-        "[socks5] .zero: circuit handshake complete for {} — starting proxy",
-        domain
-    );
+    eprintln!("[socks5] .zero: circuit handshake complete — starting proxy");
 
     // ── Step 12: send SOCKS5 success ──────────────────────────────────────────
     client
@@ -966,7 +963,7 @@ pub async fn handle_proxy_connection(mut stream: TcpStream) {
             return;
         }
         let _ = stream.write_all(b"OK\r\n").await;
-        eprintln!("[icmp] ZERO_ICMP request to {}", dst_ip);
+        eprintln!("[icmp] ZERO_ICMP request");
         handle_icmp_proxy(stream, dst_ip).await;
         return;
     }
@@ -1042,7 +1039,7 @@ pub async fn handle_proxy_connection(mut stream: TcpStream) {
         }
     };
 
-    println!("[proxy] connected -> {}", connect_addr);
+    println!("[proxy] connected");
     let _ = stream.write_all(b"OK\r\n").await;
 
     let (mut sr, mut sw) = stream.into_split();
@@ -1050,7 +1047,7 @@ pub async fn handle_proxy_connection(mut stream: TcpStream) {
     let t1 = tokio::spawn(async move { tokio::io::copy(&mut sr, &mut uw).await });
     let t2 = tokio::spawn(async move { tokio::io::copy(&mut ur, &mut sw).await });
     let _ = tokio::join!(t1, t2);
-    println!("[proxy] closed {}", connect_addr);
+    println!("[proxy] closed");
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,9 +1086,9 @@ async fn handle_icmp_proxy(mut stream: TcpStream, dst_ip: Ipv4Addr) {
             let len_be = (reply.len() as u16).to_be_bytes();
             let _ = stream.write_all(&len_be).await;
             let _ = stream.write_all(&reply).await;
-            eprintln!("[icmp] replied {} bytes -> {}", reply.len(), dst_ip);
+            eprintln!("[icmp] reply received");
         }
-        _ => eprintln!("[icmp] no reply from {}", dst_ip),
+        _ => eprintln!("[icmp] no reply"),
     }
 }
 
@@ -1100,10 +1097,8 @@ async fn handle_icmp_proxy(mut stream: TcpStream, dst_ip: Ipv4Addr) {
     let _ = stream
         .write_all(b"ERR icmp not supported on windows exit\r\n")
         .await;
-    eprintln!(
-        "[icmp] ZERO_ICMP unsupported on windows exit for {}",
-        dst_ip
-    );
+    let _ = dst_ip;
+    eprintln!("[icmp] ZERO_ICMP unsupported on windows exit");
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1180,7 +1175,7 @@ fn icmp_send_recv(
     }
 
     if rn <= 0 {
-        eprintln!("[icmp] recv() timed out or failed for {}", dst_ip);
+        eprintln!("[icmp] recv() timed out or failed");
         return None;
     }
     let rn = rn as usize;

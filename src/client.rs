@@ -268,7 +268,7 @@ pub async fn run_client_with_directory(level_str: &str, dir_url: &str) {
     .await
     {
         Ok(Ok((len, from))) => {
-            println!("Reply from {} ({} bytes, type=0x{:02x})", from, len, buf[0]);
+            println!("Reply from {} ({} bytes, type=0x{:02x})", from, len, buf[0]); // privacy-ok: legacy demo CLI output, relay address only
             decrypt_reply(&buf[..len], &sessions, circuit_id);
         }
         Ok(Err(e)) => eprintln!("recv error: {}", e),

@@ -99,23 +99,23 @@ pub async fn run_hs_listener(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                eprintln!("[hs_listener] shutting down listener for {}", domain);
+                eprintln!("[hs_listener] shutting down listener for {}", domain); // privacy-ok: operator's own hidden-service domain
                 return;
             }
             accept_result = listener.accept() => {
                 match accept_result {
-                    Ok((stream, peer)) => {
-                        eprintln!("[hs_listener] connection from {} on {}", peer, domain);
+                    Ok((stream, _peer)) => {
+                        eprintln!("[hs_listener] local connection accepted");
                         let identity_clone = identity.clone();
                         let metrics_clone = acct_metrics.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_hs_connection(stream, identity_clone, local_port, metrics_clone).await {
-                                eprintln!("[hs_listener] connection error from {}: {}", peer, e);
+                                eprintln!("[hs_listener] connection error: {}", e);
                             }
                         });
                     }
                     Err(e) => {
-                        eprintln!("[hs_listener] accept error on {}: {}", domain, e);
+                        eprintln!("[hs_listener] accept error on {}: {}", domain, e); // privacy-ok: operator's own hidden-service domain
                     }
                 }
             }

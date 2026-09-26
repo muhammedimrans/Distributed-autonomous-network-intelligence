@@ -937,7 +937,7 @@ pub fn print_setup_instructions(iface: &str, client_ip: Ipv4Addr) {
     println!();
     println!("Zero Protocol VPN — Windows Interface Ready");
     println!("  Adapter  : {}", iface);
-    println!("  Client IP: {}", client_ip);
+    println!("  Client IP: {}", client_ip); // privacy-ok: fixed local TUN interface address, not a real client IP
     println!("  Exit IP  : {}", EXIT_TUN_IP);
     println!();
 }

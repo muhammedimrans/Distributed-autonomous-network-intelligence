@@ -925,10 +925,10 @@ async fn main() {
                                     domain, s.onion_address, s.status
                                 );
                             } else {
-                                println!("✓ Service started: {}", domain);
+                                println!("✓ Service started: {}", domain); // privacy-ok: interactive CLI output of the operator's own service
                             }
                         } else {
-                            println!("✓ Service started: {}", domain);
+                            println!("✓ Service started: {}", domain); // privacy-ok: interactive CLI output of the operator's own service
                         }
                     }
                     Ok(r) => eprintln!("✗ {}", r.error.unwrap_or_default()),
@@ -948,7 +948,7 @@ async fn main() {
                 })
                 .await
                 {
-                    Ok(r) if r.ok => println!("✓ Service stopped: {}", domain),
+                    Ok(r) if r.ok => println!("✓ Service stopped: {}", domain), // privacy-ok: interactive CLI output of the operator's own service
                     Ok(r) => eprintln!("✗ {}", r.error.unwrap_or_default()),
                     Err(e) => eprintln!("✗ {}", e),
                 }
@@ -1935,7 +1935,7 @@ async fn dns_lookup(args: &[String]) {
         Ok(r) if r.ok => {
             let records = r.records.unwrap_or_default();
             if records.is_empty() {
-                println!("no records found for {}", domain);
+                println!("no records found for {}", domain); // privacy-ok: interactive CLI answer to the user's own lookup
             } else {
                 for rec in &records {
                     println!(

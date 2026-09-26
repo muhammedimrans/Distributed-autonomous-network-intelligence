@@ -703,7 +703,7 @@ pub async fn lookup_descriptor(
     let raw = hex::decode(&rec.value).ok()?;
     let desc = HiddenServiceDescriptor::from_bytes(&raw)?;
     if !desc.verify() {
-        eprintln!("[hs] descriptor signature invalid for {}", domain);
+        eprintln!("[hs] descriptor signature invalid");
         return None;
     }
     let ips = desc.open()?;

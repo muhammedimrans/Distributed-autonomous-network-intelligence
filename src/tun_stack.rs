@@ -263,7 +263,7 @@ async fn proxy_conn_v4(
         if let Some(fin) = make_fin(dst_ip, dst_port, src_ip, src_port, seq, ack_num) {
             let _ = inject.send(fin).await;
         }
-        println!("[tun_stack] tunnel closed {}:{}", dst_ip, dst_port);
+        println!("[tun_stack] tunnel closed");
     });
 
     let _ = tokio::join!(write_task, read_task);
