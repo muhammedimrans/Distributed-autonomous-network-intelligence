@@ -27,7 +27,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done |
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 4 |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 6 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 0 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
@@ -103,17 +103,17 @@ These affect V3 as it runs today and should come first.
 - **Depends on:** none.
 - **Completed:** 2026-09-26 — commit fe7cd1c. 8 test files gated on dev-fixtures; `cargo test --no-run` compiles all targets with default and dev features.
 
-### [ ] P1-2 — Run bin unit tests in CI
+### [x] P1-2 — Run bin unit tests in CI
 - **Evidence:** `.github/workflows/ci.yml` runs only `cargo test --lib` (three feature sets). Bin-only modules (`daemon`, `node_loop`, `forwarder`, `socks5`, `hs_relay`, `tun_stack`, `vpn`, `client`, `reply`, `mix_local`, `deep_tests`, `level_tests`) have 1206 tests that CI never runs.
 - **Done when:** CI runs `cargo test --bin zero` (default and dev-fixtures) and it is green.
 - **Depends on:** none.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit 87aa283. CI test-linux runs cargo test --bin zero (default + dev-fixtures,payments_bprime).
 
-### [ ] P1-3 — Run integration tests in CI
+### [x] P1-3 — Run integration tests in CI
 - **Evidence:** none of the 122 `tests/*.rs` files run in CI.
 - **Done when:** CI runs `cargo test --tests` for the relevant feature sets; known failures are fixed or tracked here, not ignored silently.
 - **Depends on:** P1-1, P1-5.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit 87aa283. CI jobs test-integration (unprivileged) and test-multiprocess (root + IP aliases) via scripts/run_integration_tests.sh; pull_request trigger added. Red on regression_anchors until P1-7.
 
 ### [x] P1-4 — Make multi-process tests runnable (IP aliases)
 - **Evidence:** six tests spawn real relays on RFC 5737/2544 addresses (`198.51.100.2`, `203.0.113.2`, `198.18.0.2`); the sandbox only had `192.0.2.2`, so all six failed with "mix1 did not register": `adr0028_extend_fail_closed_tests`, `authority_outage_valid_cache_test`, `guard_pinning_v3_capability_test`, `l3_nat_punch_real_traffic_test`, `pg5_v3_node_environment_test`, `pg5_v3_real_traffic_test`.
@@ -535,6 +535,8 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P1-3 — integration + multi-process tests in CI — 87aa283
+- 2026-09-26 — P1-2 — bin unit tests in CI — 87aa283
 - 2026-09-26 — P1-6 — remaining pre-existing failures resolved — fee4466
 - 2026-09-26 — P1-5 — stale source tests updated; zero-key EXTENDED fallback fixed — dae89db
 - 2026-09-26 — P1-4 — multi-process V3 tests pass; same-period refetch bug fixed — 6b610cc
