@@ -26,14 +26,14 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 
 | Workstream | Items | Done |
 |---|---:|---:|
-| [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 4 |
+| [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 0 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 0 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
-| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 0 |
-| [D — Decisions needed](#d--decisions-needed) | 13 | 1 |
+| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 1 |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 3 |
 
 Update the **Done** column when you tick items.
 
@@ -75,17 +75,17 @@ These affect V3 as it runs today and should come first.
 - **Notes:** Possibly related to earlier live TCP delivery failures; not established.
 - **Completed:** 2026-09-26 — commit 9c5dbbd. TUN_MTU=1220 (both platforms); mtu::enforce_outbound_inner_mtu() clamps SYN MSS and answers oversize packets with ICMP Packet Too Big; wired into the daemon splitter. Tests: 4 in mtu::tests, 1 in daemon::tun_mtu_tests.
 
-### [?] P0-4 — Source V3 hop keys only from the verified consensus
+### [x] P0-4 — Source V3 hop keys only from the verified consensus
 - **Evidence:** In `start_vpn` the node list can come from DHT NodeAds, `DirectoryClient::fetch_nodes`, hard-coded seed nodes or gossip (`daemon.rs` ~2100–2270). `extract_hop_v3_keys` (`src/handshake_runtime.rs:55-131`) silently falls back to `public_key` when `x25519_pk` is empty and derives a non-spec fingerprint from ed25519+x25519 when `fingerprint` is empty. No client-side cross-check against the consensus relay list was found. CLAUDE.md: "Relay public keys come from the verified consensus." Status G (needs confirmation).
 - **Done when:** under `require_v3`, every hop's static keys and fingerprint are taken from, or checked against, the verified consensus; missing or mismatched keys fail the path, not fall back.
 - **Depends on:** D-A2.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit 8390f11. require_v3 path selection uses only the verified consensus node list (start_vpn fails closed without it); pools require has_consensus_identity(); hops re-bound to consensus records; build_one_circuit_v3 uses extract_hop_v3_keys_strict. Tests: directory::p0_4_p0_5_consensus_binding_tests (7), handshake_runtime::strict_hop_key_tests (4), c3_5_6_7 + dht_v3 integration tests updated.
 
-### [ ] P0-5 — Guard persistence under require_v3
+### [x] P0-5 — Guard persistence under require_v3
 - **Evidence:** `select_path_require_v3` passes `None` for the persisted GuardSet (`src/directory.rs:980`), so V3 clients pick a fresh guard on every build (architecture §4.3 wants a pinned guard set). The doc comment at `directory.rs:908-915` justifies this by saying `GuardSetMember` has no `ml_kem_768`, but it does now (`src/guard.rs:118`, commit `9c6956d`).
 - **Done when:** V3 path selection uses the persisted guard set, filtered for V3 capability and re-validated for diversity; a test shows the same guard across rebuilds.
 - **Depends on:** D-A3.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit 8390f11. select_path_require_v3 reuses the persisted guard set via v3_guard_set_from() (V3 consensus guards only, keys refreshed) or builds and saves a new one; falls back to a fresh pick only when no diverse set can be built.
 
 ### [x] P0-6 — Remove hot-path `.unwrap()` calls found during the audit
 - **Evidence:** `src/reply.rs` `forward()` calls `Exp::new(policy.lambda_ms).unwrap()` on the relay forward path, which now carries V3 cells. `daemon.rs` classical Sphinx branch uses `circ.sphinx_reply_keys.lock().unwrap()`. CLAUDE.md forbids `.unwrap()` in forwarding.
@@ -369,7 +369,7 @@ These have zero production callers today. Tests and ADRs still reference several
 - [ ] **P6-2** Architecture §6 still describes Blind-RSA credentials (retired by ADR 0015) and §16.4–16.5 proof-of-relay/payout (retired by ADR 0017) without a retirement note. **Completed:**
 - [ ] **P6-3** Architecture §13 intro says HS "a working implementation exists" as if V3; record that HS runs on the classical plane (the ADR 0036 correction covers only the MAC helpers). **Completed:**
 - [ ] **P6-4** Regenerate `document/migration/INVENTORY.md` with `scripts/v3_inventory.py` (it still lists `node.rs`, `pq_sphinx.rs`, `mixnet.rs`, `router.rs`). **Completed:**
-- [ ] **P6-5** Fix the stale comment at `src/directory.rs:908-915` (says `GuardSetMember` lacks `ml_kem_768`). **Completed:**
+- [x] **P6-5** Fix the stale comment at `src/directory.rs:908-915` (says `GuardSetMember` lacks `ml_kem_768`). **Completed:** commit 8390f11 (select_path_require_v3 doc comment rewritten).
 - [ ] **P6-6** Update ADR 0035 status (implemented but still "Proposed") and record decisions on ADRs 0029–0033. **Completed:**
 - [ ] **P6-7** Decide on one documentation root (`docs/migration/` has 85 reports; `document/` has architecture, ADRs and more). **Completed:**
 - [ ] **P6-8** `privacy.rs` still has `L1Direct` with `hop_roles` = `[Exit]` and `vpn::localhost_fallback` L1 = 1 hop, while V3 L1 is 2 hops. Align or remove with P3-8. **Completed:**
@@ -389,8 +389,8 @@ Record the decision, who made it and the date, then tick.
 
 ### Architecture decisions
 - [ ] **D-A1** Hidden-service V3 cell payloads (INTRO/RENDEZVOUS). **Decision:**
-- [ ] **D-A2** Relay-key provenance for DHT/seed/gossip-discovered nodes vs the consensus-only rule. **Decision:**
-- [ ] **D-A3** Guard persistence under `require_v3`. **Decision:**
+- [x] **D-A2** Relay-key provenance for DHT/seed/gossip-discovered nodes vs the consensus-only rule. **Decision:** Under require_v3, relay keys come only from the verified consensus; DHT/gossip/seed are discovery hints only. Implemented in P0-4.
+- [x] **D-A3** Guard persistence under `require_v3`. **Decision:** Reuse the persisted guard set, restricted to V3-capable guards in the current consensus with keys refreshed from it. Implemented in P0-5.
 - [ ] **D-A4** V3 padding / cover / LOOP design that is actually wired. **Decision:**
 - [ ] **D-A5** KEY_UPDATE ratchet and V3 circuit rotation details. **Decision:**
 - [ ] **D-A6** ADR 0035 (diversity override) and ADRs 0029–0033 (admission/probation). **Decision:**
@@ -535,6 +535,11 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P6-5 — stale GuardSetMember comment removed — 8390f11
+- 2026-09-26 — D-A3 — guard persistence under V3 decided
+- 2026-09-26 — D-A2 — relay-key provenance decided: consensus only
+- 2026-09-26 — P0-5 — persisted V3 guard set reused — 8390f11
+- 2026-09-26 — P0-4 — V3 relays and keys come only from the verified consensus — 8390f11
 - 2026-09-26 — D-A8 — inner MTU decided: 1220 B
 - 2026-09-26 — P0-6 — forward-path unwraps removed — 5bb57aa
 - 2026-09-26 — P0-3 — inner MTU 1220 enforced on the client — 9c5dbbd
