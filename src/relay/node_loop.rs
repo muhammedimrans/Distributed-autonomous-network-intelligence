@@ -1510,6 +1510,10 @@ pub async fn run_node_typed_with_monitor(
     // ADR 0028: EXTENDs waiting for their next hop's CREATED (never waited
     // for inline — the loop keeps serving every other circuit).
     let mut pending_extends = PendingExtends::default();
+    // ADR 0039: hidden-service terminal-hop state (intro registrations,
+    // rendezvous cookies, spliced pairs) when this relay is chosen as an
+    // introduction or rendezvous point.
+    let mut hs_relay = crate::hs_relay_v3::HsRelayState::new();
     // P2-6 — RETRY stateless DoS defence (spec/handshake.md §8): per-slot
     // relay-local cookie keys and the first-attempt CREATE load gate.
     let mut retry_keys = crate::retry::RetryCookieKeys::new(
@@ -2054,6 +2058,11 @@ pub async fn run_node_typed_with_monitor(
                                 &mut downstream_cid_index,
                                 Instant::now(),
                             );
+                            // ADR 0039: forget any HS state (registrations,
+                            // cookies, splices) an evicted circuit held.
+                            for ev in &evicted {
+                                hs_relay.on_teardown(&ev.cid);
+                            }
                             destroy_evicted_v3_sessions(
                                 evicted,
                                 &socket,
@@ -2572,6 +2581,31 @@ pub async fn run_node_typed_with_monitor(
                         let _ = socket.send_to(&out.serialize(), addr).await;
                     }
                     sess.close();
+                    // ADR 0039 §5: if this circuit was a spliced rendezvous
+                    // half, forget the pairing and tear the peer half down too.
+                    if let Some(peer_cid) = hs_relay.on_teardown(&lookup_cid) {
+                        if let Some(mut peer) = remove_v3_relay_session(
+                            &peer_cid,
+                            &mut v3_relay_sessions,
+                            &mut v3_sessions,
+                            &mut v3_sessions_cid,
+                            &mut downstream_cid_index,
+                        ) {
+                            if let Some(k) = resolve_hop_hdr_key(
+                                &consensus_index,
+                                &node_sk,
+                                &relay_fingerprint,
+                                peer.upstream,
+                                &peer.keys.hdr,
+                            )
+                            .await
+                            {
+                                let out = peer.destroy_toward_upstream(&k);
+                                let _ = socket.send_to(&out.serialize(), peer.upstream).await;
+                            }
+                            peer.close();
+                        }
+                    }
                     node_metrics
                         .circuits_active
                         .store(v3_relay_sessions.len() as u64, Ordering::Relaxed);
@@ -2780,6 +2814,68 @@ pub async fn run_node_typed_with_monitor(
                                             let _ = socket
                                                 .send_to(&echo.serialize(), sess.upstream)
                                                 .await;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // ADR 0039 §3-5: HS control (INTRO/RENDEZVOUS)
+                                // and the rendezvous splice. An INTRO/
+                                // RENDEZVOUS-flagged cell, or an application
+                                // cell on a circuit spliced at this rendezvous
+                                // point, is handled here — not sent to the
+                                // internet. Backward cells go on the target
+                                // circuits (this one, the registered service,
+                                // or the spliced peer); the RP never opens the
+                                // e2e-sealed application body.
+                                let hs_flag = rhdr.flags
+                                    & (crate::onion_fwd::FLAG_INTRO
+                                        | crate::onion_fwd::FLAG_RENDEZVOUS);
+                                if hs_flag != 0 || hs_relay.spliced_peer(&lookup_cid).is_some() {
+                                    let now = Instant::now();
+                                    let sends = if rhdr.flags & crate::onion_fwd::FLAG_INTRO != 0 {
+                                        hs_relay.on_intro(lookup_cid, &ip_pkt, now)
+                                    } else if rhdr.flags & crate::onion_fwd::FLAG_RENDEZVOUS != 0 {
+                                        hs_relay.on_rendezvous(lookup_cid, &ip_pkt, now)
+                                    } else {
+                                        hs_relay
+                                            .splice_forward(&lookup_cid, &ip_pkt)
+                                            .into_iter()
+                                            .collect()
+                                    };
+                                    for send in sends {
+                                        let Some(target) = v3_relay_sessions.get(&send.cid) else {
+                                            continue;
+                                        };
+                                        let Some(tkeys) =
+                                            crate::circuit::current_keys(&target.key_cell)
+                                        else {
+                                            continue;
+                                        };
+                                        let hdr_key = resolve_hop_hdr_key(
+                                            &consensus_index,
+                                            &node_sk,
+                                            &relay_fingerprint,
+                                            target.upstream,
+                                            &tkeys.hdr,
+                                        )
+                                        .await
+                                        .unwrap_or(tkeys.hdr);
+                                        let seq =
+                                            target.bwd_sequence.fetch_add(1, Ordering::Relaxed);
+                                        if let Some(out) = crate::hs_relay_v3::build_backward(
+                                            &tkeys,
+                                            &hdr_key,
+                                            target.hop_index,
+                                            target.cid,
+                                            seq,
+                                            &send,
+                                        ) {
+                                            let _ = socket
+                                                .send_to(&out.serialize(), target.upstream)
+                                                .await;
+                                            node_metrics
+                                                .relay_cells_forwarded
+                                                .fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                     continue;

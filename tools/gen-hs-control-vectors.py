@@ -34,7 +34,10 @@ def main() -> None:
         "register": h(bytes([0x01]) + service_pk + intro_auth_pk),
         "register_ack": h(bytes([0x02]) + service_pk),
         "introduce": h(
-            bytes([0x03]) + struct.pack(">H", len(introduce_payload)) + introduce_payload
+            bytes([0x03])
+            + service_pk
+            + struct.pack(">H", len(introduce_payload))
+            + introduce_payload
         ),
         "introduce_payload_len": len(introduce_payload),
     }

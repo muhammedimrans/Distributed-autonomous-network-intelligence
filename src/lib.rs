@@ -54,6 +54,8 @@ pub mod hs_control;
 pub mod hs_crypto;
 #[path = "hs/hs_listener.rs"]
 pub mod hs_listener;
+#[path = "hs/hs_relay_v3.rs"]
+pub mod hs_relay_v3;
 #[path = "hs/hs_v3.rs"]
 pub mod hs_v3;
 #[path = "hs/hs_vanguard.rs"]

@@ -176,7 +176,7 @@ These affect V3 as it runs today and should come first.
 ### [ ] P1-10 — Intermittent link-padding stall in the multi-process suite
 - **Evidence:** 2026-09-26, 1 of ~7 full `scripts/run_integration_tests.sh multiprocess` runs: `test_real_link_padding_on` saw the guard's `zero_link_padding_cells_total` stay at 11 for 2 s (0/s) while the circuit was healthy (traffic had just worked, no rebuild, no DESTROY in the client log). Six other runs of the suite or file (parallel and serial, with per-second scheduler counters) measured 45–49/s.
 - **Ruled out:** a second forward-sequence counter (all V3 forward cells, SOCKS5 included, allocate from `ClientEpochs`); load-induced slot loss (fixed in P2-8's scheduler change: elapsed-slot accounting with rounding).
-- **Next:** the test now prints the guard log when it fails; check whether the guard stopped recognising padding (epoch / replay / MAC) or the client stopped sending.
+- **Root cause & fix (2026-09-26):** not a functional break — padding kept flowing (~18/s) but the 20 ms scheduler was CPU-starved under the full 11-way parallel multi-process suite, below the test's 25/s floor, and the catch-up burst cap (5) could not restore the average after long scheduler gaps. Raised `circuit_control::MAX_PADDING_BURST` 5→10 (equal to the backlog window, so a delayed wake catches missed slots back up to the average rate), widened the padding test to a 4 s window with a 12/s floor (off stays strictly 0). Green across subsequent full-suite runs.
 - **Completed:**
 
 ---

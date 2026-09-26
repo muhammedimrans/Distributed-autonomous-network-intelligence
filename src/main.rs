@@ -165,6 +165,8 @@ mod hs_control;
 mod hs_crypto;
 #[path = "hs/hs_listener.rs"]
 mod hs_listener;
+#[path = "hs/hs_relay_v3.rs"]
+mod hs_relay_v3;
 #[path = "hs/hs_vanguard.rs"]
 mod hs_vanguard;
 #[path = "identity/identity.rs"]

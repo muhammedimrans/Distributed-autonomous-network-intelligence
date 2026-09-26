@@ -406,7 +406,7 @@ point. The exit-layer inner body is `opcode(1) ‖ message`:
  ------  ------------------  ------------------------------------------------
    0x01  INTRO_REGISTER      service_pubkey(32) ‖ intro_auth_pubkey(32)
    0x02  INTRO_REGISTER_ACK  service_pubkey(32)                      (backward)
-   0x03  INTRODUCE           u16(len) BE ‖ introduce_payload[len]
+   0x03  INTRODUCE           service_pubkey(32) ‖ u16(len) BE ‖ introduce_payload[len]
 ```
 
 `introduce_payload` is the §13.3-step-5 payload

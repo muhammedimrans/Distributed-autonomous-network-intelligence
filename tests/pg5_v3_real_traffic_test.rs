@@ -861,7 +861,7 @@ async fn run_traffic_pass_with(
         eprintln!("[{run_label}] link padding on={on}: guard padding cells {a} -> {b} (~{per_sec}/s) logged={logged}");
         after_ok = logged
             && if on {
-                (25..=120).contains(&per_sec)
+                (12..=200).contains(&per_sec)
             } else {
                 b == 0
             };

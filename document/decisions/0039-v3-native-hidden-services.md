@@ -80,7 +80,7 @@ Inner body layout, after the 16-byte redundancy header, is
 |---|---|---|---|
 | `0x01` | `INTRO_REGISTER` | service → IP (forward) | `service_pubkey(32) ‖ intro_auth_pubkey(32)` |
 | `0x02` | `INTRO_REGISTER_ACK` | IP → service (backward) | `service_pubkey(32)` |
-| `0x03` | `INTRODUCE` | client → IP (forward); IP → service (backward) | `u16(len) ‖ introduce_payload[len]` |
+| `0x03` | `INTRODUCE` | client → IP (forward); IP → service (backward) | `service_pubkey(32) ‖ u16(len) ‖ introduce_payload[len]` |
 
 `introduce_payload` is the frozen §13.3-step-5 INTRODUCE payload
 (`client_eph_pk(32) ‖ XChaCha20-Poly1305(ct)`, `hs_client`), passed through
@@ -90,8 +90,8 @@ service's DH key), and this ADR does not touch that encryption.
 The introduction point keeps a table `service_pubkey → (service relay
 session, intro_auth_pubkey)` from `INTRO_REGISTER`. On `INTRODUCE` it
 rate-limits (§13.5: 5/min per intro circuit, PoW when congested — frozen),
-then re-emits the `INTRODUCE` message as a **backward** cell on the
-service's registered circuit (the service is that circuit's client). If no
+then looks the target up by its `service_pubkey` and re-emits the
+`INTRODUCE` message as a **backward** cell on that service's registered circuit (the service is that circuit's client). If no
 service is registered for the target, or the rate limit is exceeded, the
 cell is a silent discard (§0). The IP learns neither the service address
 (it holds only `service_pubkey`, an ephemeral per-descriptor DH key) nor the

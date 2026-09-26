@@ -79,8 +79,10 @@ pub fn build_forward_padding_cell(
     ))
 }
 
-/// Most padding cells sent in one scheduler wake-up.
-pub const MAX_PADDING_BURST: u64 = 5;
+/// Most padding cells sent in one scheduler wake-up. Equal to the backlog
+/// window so a delayed wake (a CPU-starved runtime) can catch the link's
+/// missed slots back up to the average rate, not merely one.
+pub const MAX_PADDING_BURST: u64 = 10;
 /// Missed slots remembered after a stall; older ones are forgiven rather
 /// than paid back in one long burst.
 pub const MAX_PADDING_BACKLOG_SLOTS: u64 = 10;
@@ -458,7 +460,7 @@ mod tests {
             3,
             "late wake-up: pay back missed slots"
         );
-        assert_eq!(padding_shortfall(8, 0), MAX_PADDING_BURST, "bounded burst");
+        assert_eq!(padding_shortfall(20, 0), MAX_PADDING_BURST, "bounded burst");
         assert_eq!(
             padding_shortfall(1000, 0),
             MAX_PADDING_BURST,

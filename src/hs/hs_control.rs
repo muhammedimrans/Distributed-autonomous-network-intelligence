@@ -38,8 +38,12 @@ pub enum IntroControl {
     },
     /// intro point → service: registration acknowledged.
     RegisterAck { service_pubkey: [u8; 32] },
-    /// client → intro point → service: the opaque §13.3 INTRODUCE payload.
-    Introduce { payload: Vec<u8> },
+    /// client → intro point → service: the opaque §13.3 INTRODUCE payload,
+    /// demuxed at the intro point by `service_pubkey`.
+    Introduce {
+        service_pubkey: [u8; 32],
+        payload: Vec<u8>,
+    },
 }
 
 /// A RENDEZVOUS-flagged control message (§5.12).
@@ -84,9 +88,13 @@ impl IntroControl {
                 v.extend_from_slice(service_pubkey);
                 v
             }
-            Self::Introduce { payload } => {
-                let mut v = Vec::with_capacity(3 + payload.len());
+            Self::Introduce {
+                service_pubkey,
+                payload,
+            } => {
+                let mut v = Vec::with_capacity(35 + payload.len());
                 v.push(OP_INTRODUCE);
+                v.extend_from_slice(service_pubkey);
                 v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 v.extend_from_slice(payload);
                 v
@@ -109,12 +117,17 @@ impl IntroControl {
                 service_pubkey: one_key(rest)?,
             }),
             OP_INTRODUCE => {
-                let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?) as usize;
-                let payload = rest.get(2..2 + len)?;
+                let service_pubkey: [u8; 32] = rest.get(..32)?.try_into().ok()?;
+                let len = u16::from_be_bytes(rest.get(32..34)?.try_into().ok()?) as usize;
                 if len > MAX_CONTROL_BODY {
                     return None;
                 }
+                let payload = rest.get(34..34 + len)?;
+                if 34 + len != rest.len() {
+                    return None;
+                }
                 Some(Self::Introduce {
+                    service_pubkey,
                     payload: payload.to_vec(),
                 })
             }
@@ -258,6 +271,7 @@ mod tests {
             ),
             (
                 IntroControl::Introduce {
+                    service_pubkey: arr(&f["service_pubkey"]),
                     payload: hexb(&f["introduce_payload"]),
                 },
                 &v["intro"]["introduce"],
@@ -339,13 +353,11 @@ mod tests {
 
     #[test]
     fn introduce_payload_is_bounded() {
-        let huge = IntroControl::Introduce {
-            payload: vec![0u8; MAX_CONTROL_BODY + 1],
-        };
-        // encode is fine; decode of an over-long declared length is refused.
+        // A declared length past the bound is refused before allocation.
         let mut body = vec![OP_INTRODUCE];
+        body.extend_from_slice(&[0u8; 32]);
         body.extend_from_slice(&((MAX_CONTROL_BODY + 1) as u16).to_be_bytes());
-        body.extend_from_slice(&huge.encode()[3..]);
+        body.extend_from_slice(&[0u8; 4]);
         assert!(IntroControl::decode(&body).is_none());
     }
 }
