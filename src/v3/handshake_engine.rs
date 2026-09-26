@@ -62,7 +62,7 @@ pub enum HandshakeError {
 /// consumed during the handshake and not retained as session key material.
 /// `r#loop` uses a raw identifier because `loop` is a Rust reserved word;
 /// the semantic field name is `loop`.
-#[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct V3SessionKeys {
     pub fwd: [u8; 32],
     pub bwd: [u8; 32],
@@ -73,6 +73,59 @@ pub struct V3SessionKeys {
     pub pad: [u8; 32],
     pub r#loop: [u8; 32],
     pub ratchet: [u8; 32],
+    /// `MS` for this epoch — retained only to feed the §6.1 ratchet
+    /// (HKDF-Expand), zeroized with the struct (ADR 0038).
+    pub ms: [u8; 64],
+    /// Transcript hash — salt/INFO input of every derivation.
+    pub th: [u8; 32],
+    /// Hop this session belongs to (0 = guard).
+    pub hop_index: u8,
+    /// Epoch these keys belong to.
+    pub epoch: u16,
+}
+
+/// Never print key material.
+impl std::fmt::Debug for V3SessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V3SessionKeys")
+            .field("hop_index", &self.hop_index)
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl V3SessionKeys {
+    /// All spec/handshake.md §6 session keys for `(MS, TH, hop, epoch)`.
+    pub fn derive(ms: &[u8; 64], th: &[u8; 32], hop_index: u8, epoch: u16) -> Self {
+        let k = |label: &str| *derive_key(ms, label, hop_index, epoch, th);
+        Self {
+            fwd: k("fwd"),
+            bwd: k("bwd"),
+            hdr: k("hdr"),
+            replay: k("replay"),
+            keepalive: k("keepalive"),
+            e2e: k("e2e"),
+            pad: k("pad"),
+            r#loop: k("loop"),
+            ratchet: k("ratchet"),
+            ms: *ms,
+            th: *th,
+            hop_index,
+            epoch,
+        }
+    }
+
+    /// §6.1 epoch ratchet: the session keys for `epoch + 1`.
+    ///
+    /// `IKM = HKDF-Expand(MS_e, INFO("ratchet", epoch = e+1), 32)`,
+    /// `MS_{e+1} = HKDF-Extract(salt = TH ‖ u16(e+1), IKM)`. `None` when the
+    /// epoch counter would wrap (the circuit must be destroyed, never reuse
+    /// an epoch).
+    pub fn next_epoch(&self) -> Option<Self> {
+        let next = self.epoch.checked_add(1)?;
+        let ms_next = crate::kdf::ratchet_master_secret(&self.ms, &self.th, self.hop_index, next);
+        Some(Self::derive(&ms_next, &self.th, self.hop_index, next))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -288,18 +341,8 @@ pub fn client_complete(
         return Err(HandshakeError::AuthTagMismatch);
     }
 
-    // Auth tag verified — derive all 9 session keys (spec §6 label table).
-    let session_keys = V3SessionKeys {
-        fwd: *derive_key(&ms, "fwd", pending.hop_index, pending.epoch, &th),
-        bwd: *derive_key(&ms, "bwd", pending.hop_index, pending.epoch, &th),
-        hdr: *derive_key(&ms, "hdr", pending.hop_index, pending.epoch, &th),
-        replay: *derive_key(&ms, "replay", pending.hop_index, pending.epoch, &th),
-        keepalive: *derive_key(&ms, "keepalive", pending.hop_index, pending.epoch, &th),
-        e2e: *derive_key(&ms, "e2e", pending.hop_index, pending.epoch, &th),
-        pad: *derive_key(&ms, "pad", pending.hop_index, pending.epoch, &th),
-        r#loop: *derive_key(&ms, "loop", pending.hop_index, pending.epoch, &th),
-        ratchet: *derive_key(&ms, "ratchet", pending.hop_index, pending.epoch, &th),
-    };
+    // Auth tag verified — derive all session keys (spec §6 label table).
+    let session_keys = V3SessionKeys::derive(&ms, &th, pending.hop_index, pending.epoch);
 
     Ok(session_keys)
 }
@@ -453,18 +496,8 @@ pub(crate) fn relay_process_create_inner(
     // auth_tag — sent in CREATED; NOT retained in V3SessionKeys.
     let auth_tag = derive_key(&ms, "auth", hop_index, epoch, &th);
 
-    // Derive all 9 V3SessionKeys fields — spec §6 label table, minus auth.
-    let session_keys = V3SessionKeys {
-        fwd: *derive_key(&ms, "fwd", hop_index, epoch, &th),
-        bwd: *derive_key(&ms, "bwd", hop_index, epoch, &th),
-        hdr: *derive_key(&ms, "hdr", hop_index, epoch, &th),
-        replay: *derive_key(&ms, "replay", hop_index, epoch, &th),
-        keepalive: *derive_key(&ms, "keepalive", hop_index, epoch, &th),
-        e2e: *derive_key(&ms, "e2e", hop_index, epoch, &th),
-        pad: *derive_key(&ms, "pad", hop_index, epoch, &th),
-        r#loop: *derive_key(&ms, "loop", hop_index, epoch, &th),
-        ratchet: *derive_key(&ms, "ratchet", hop_index, epoch, &th),
-    };
+    // Derive all V3SessionKeys fields — spec §6 label table, minus auth.
+    let session_keys = V3SessionKeys::derive(&ms, &th, hop_index, epoch);
 
     let created = CreatedPayload {
         protocol_version: create.protocol_version,
@@ -854,5 +887,98 @@ mod tests {
             matches!(result, Err(HandshakeError::AuthTagMismatch)),
             "expected Err(HandshakeError::AuthTagMismatch)",
         );
+    }
+}
+
+#[cfg(test)]
+mod ratchet_tests {
+    use super::*;
+
+    fn keys_at(epoch: u16) -> V3SessionKeys {
+        V3SessionKeys::derive(&[0x11u8; 64], &[0xA5u8; 32], 2, epoch)
+    }
+
+    /// spec/handshake.md §6.1 against spec/vectors/ratchet.json.
+    #[test]
+    fn ratchet_master_secret_matches_spec_vector() {
+        let raw = include_str!("../../spec/vectors/ratchet.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let ms: [u8; 64] = hex::decode(v["MS_e"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let th: [u8; 32] = hex::decode(v["TH"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let hop = v["hop_index"].as_u64().unwrap() as u8;
+        let next = v["next_epoch"].as_u64().unwrap() as u16;
+        let got = crate::kdf::ratchet_master_secret(&ms, &th, hop, next);
+        assert_eq!(hex::encode(*got), v["MS_e_plus_1"].as_str().unwrap());
+    }
+
+    #[test]
+    fn next_epoch_is_deterministic_on_both_sides_and_changes_every_key() {
+        let client = keys_at(0);
+        let relay = keys_at(0);
+        let c1 = client.next_epoch().unwrap();
+        let r1 = relay.next_epoch().unwrap();
+        assert_eq!(c1, r1, "client and relay derive identical epoch-1 keys");
+        assert_eq!(c1.epoch, 1);
+        for (a, b) in [
+            (client.fwd, c1.fwd),
+            (client.bwd, c1.bwd),
+            (client.hdr, c1.hdr),
+            (client.e2e, c1.e2e),
+            (client.pad, c1.pad),
+            (client.r#loop, c1.r#loop),
+        ] {
+            assert_ne!(a, b, "no key is reused across epochs");
+        }
+        assert_ne!(client.ms, c1.ms);
+    }
+
+    #[test]
+    fn next_epoch_equals_ratcheting_the_master_secret_explicitly() {
+        let k0 = keys_at(4);
+        let ms5 = crate::kdf::ratchet_master_secret(&k0.ms, &k0.th, 2, 5);
+        assert_eq!(
+            k0.next_epoch().unwrap(),
+            V3SessionKeys::derive(&ms5, &k0.th, 2, 5)
+        );
+    }
+
+    #[test]
+    fn epoch_counter_never_wraps() {
+        assert!(keys_at(u16::MAX).next_epoch().is_none());
+    }
+
+    #[test]
+    fn debug_output_never_contains_key_material() {
+        let k = keys_at(0);
+        let s = format!("{k:?}");
+        assert!(!s.contains(&format!("{:?}", k.fwd[0..4].to_vec())));
+        assert!(s.contains("hop_index") && !s.contains("fwd"));
+    }
+
+    #[test]
+    fn handshake_derived_keys_carry_ms_th_and_can_ratchet() {
+        let (create, pending) = client_initiate(
+            1,
+            crate::handshake_codec::PROTOCOL_VERSION_ZP3,
+            crate::handshake_codec::SUITE_ZP3_A,
+            0,
+            1,
+            0,
+        );
+        let (pk, sk) = crate::crypto::generate_keypair();
+        let kp = crate::crypto::pq_generate_keypair();
+        let ek: [u8; 1184] = kp.ek.clone().try_into().unwrap();
+        let (created, relay) =
+            relay_process_create(&create, &sk, &pk, &ek, &[7u8; 32], 1, &[9u8; 32], 1, 0).unwrap();
+        let client = client_complete(pending, &created, &[7u8; 32], &pk, &ek, &[9u8; 32]).unwrap();
+        assert_eq!(client, relay);
+        assert_eq!(client.hop_index, 1);
+        assert_eq!(client.next_epoch().unwrap(), relay.next_epoch().unwrap());
     }
 }

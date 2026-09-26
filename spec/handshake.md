@@ -178,6 +178,19 @@ Every `INFO()` call includes `hop_index`, `epoch`, and `TH`. This guarantees no 
 
 `MS` MUST NOT be used directly for anything other than `HKDF-Expand`. It MUST be zeroized on circuit teardown, alongside every key derived from it (architecture §9.7 invariant 5, invariant on zeroization).
 
+### 6.1 Epoch ratchet — FROZEN (ADR 0038)
+
+```
+IKM_{e+1} = HKDF-Expand(MS_e, INFO("ratchet") with epoch field = e+1, 32)
+MS_{e+1}  = HKDF-Extract(salt = TH ‖ u16(e+1), IKM = IKM_{e+1})
+K_x(e+1)  = HKDF-Expand(MS_{e+1}, INFO(label) with epoch field = e+1, len)
+```
+
+`INFO`'s epoch field is the epoch being derived (`e+1`), matching the salt.
+`MS_e` is retained only to feed this derivation and MUST be zeroized once
+`MS_{e+1}` is committed, and on teardown. Vector: `spec/vectors/ratchet.json`.
+When and how a rollover is signalled on the wire: `spec/wire.md` §5.8.
+
 ---
 
 ## 7. Handshake validation — ordered, normative

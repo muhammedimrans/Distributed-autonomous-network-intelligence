@@ -116,6 +116,23 @@ pub fn make_info(label: &str, hop_index: u8, epoch: u16, th: &[u8; 32]) -> Vec<u
     info
 }
 
+/// spec/handshake.md §6.1 epoch ratchet (ADR 0038):
+/// `MS_{e+1} = HKDF-Extract(salt = TH ‖ u16(e+1),
+///                          IKM  = HKDF-Expand(MS_e, INFO("ratchet", e+1), 32))`.
+/// `next_epoch` is `e+1` — the epoch being derived, used in both INFO and salt.
+pub fn ratchet_master_secret(
+    ms_e: &[u8; 64],
+    th: &[u8; 32],
+    hop_index: u8,
+    next_epoch: u16,
+) -> Zeroizing<[u8; 64]> {
+    let ikm = derive_key(ms_e, "ratchet", hop_index, next_epoch, th);
+    let mut salt = [0u8; 34];
+    salt[..32].copy_from_slice(th);
+    salt[32..].copy_from_slice(&next_epoch.to_be_bytes());
+    hkdf_extract_raw(&salt, &*ikm)
+}
+
 /// Derives one 32-byte session key from MS for the given label.
 ///
 /// Returns a Zeroizing wrapper that wipes the key bytes on drop.

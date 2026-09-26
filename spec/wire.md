@@ -313,6 +313,86 @@ Vectors: `spec/vectors/bprime_increment_ack.json`.
 
 ---
 
+### 5.7 `DESTROY` (`0x05`) — link-level teardown — FROZEN (ADR 0038)
+
+Sent on one link at a time (client↔guard or relay↔relay).
+
+```
+ transport.packet_type  0x05
+ transport.header_mac   BLAKE2b-64 under that link's K_hdr (§2):
+                          client↔guard: the guard hop's session `hdr` key;
+                          relay↔relay:  the ADR 0028 static-ECDH link key.
+ routing.cid            the circuit's CID on this link.
+ routing.sequence       sender's next sequence on this link direction.
+ routing.epoch          sender's current epoch for the circuit.
+ payload                1280 bytes, MUST be all zero on send, MUST NOT be
+                        checked on receive. No reason code (§0).
+```
+
+Receiver: §7 steps 1–5 (size, version, MAC, lookup, replay); on success it
+tears down and zeroizes its session for the CID and sends its own `DESTROY`
+on the circuit's other link, if any. Nothing is sent on the arrival link. A
+relay dropping a session for its own reasons sends `DESTROY` on both links.
+Any failure is a silent discard.
+
+### 5.8 Epoch rollover — FROZEN (ADR 0038)
+
+`KEY_UPDATE` (`0x09`) and `KEY_UPDATE_ACK` (`0x0A`) are registered but MUST
+NOT be sent in v3.0. The rollover signal is the routing header `epoch`:
+
+1. The client ratchets every hop from epoch `e` to `e+1`
+   (`spec/handshake.md` §6.1), derives all §6 keys for `e+1`, and sends all
+   subsequent forward cells with `epoch = e+1`; `sequence` restarts at 1.
+2. A relay receiving a cell for a known CID with `epoch = current + 1`
+   derives the `e+1` keys from its retained `MS_e`. The guard commits only if
+   `header_mac` verifies under the `e+1` `hdr` key; later hops commit on the
+   epoch value (end-to-end integrity is the exit's §9.4 check). Commit =
+   replace keys, fresh replay windows, retain the epoch-`e` keys for 10 s
+   for in-flight cells, then zeroize them.
+3. Any epoch other than `current` or `current + 1` (or `current − 1` within
+   the 10 s grace) is a silent discard.
+4. Backward cells use the most recently committed epoch; the client accepts
+   its current and previous epoch within the same grace window.
+5. A circuit MUST roll over before `sequence` reaches 2³² in either
+   direction; a circuit that cannot MUST be destroyed (§5.7).
+
+### 5.9 `PADDING` — FROZEN (ADR 0038)
+
+`PADDING` MUST be wire-identical to `DATA`, so cover cells are sent with
+`packet_type = 0x03` and transport flags bits 1–2 zero; `0x06` is never
+sent. Link padding runs between client and guard only.
+
+```
+ P = redundancy header ‖ 1264 zero bytes
+     inner_len  = 0
+     flags      = 0x0001 (cover)
+     segment_id = 0
+     check      = BLAKE2b-64-MAC(key = K_pad[0], T ‖ u16(0))     (keyed, as §9.4)
+
+ client → guard:  C = Adiantum-Enc(K_fwd[0], T(0), P)    T = tweak(0x00, 0, epoch, seq)
+ guard → client:  L = ChaCha20(K_bwd[0], N(0)) ⊕ P       T = N(0) = tweak(0x01, 0, epoch, seq)
+```
+
+The guard (forward) or client (backward) recognises padding when, after
+removing layer 0, `check` verifies under `K_pad[0]` in constant time and the
+remaining 1264 bytes are zero; it then discards the cell (the sequence number
+is consumed by the replay window). Otherwise the cell is processed as DATA.
+
+### 5.10 `LOOP` — FROZEN (ADR 0038)
+
+L3 loop cells are also sent as `packet_type = 0x03`; `0x07` is never sent.
+
+```
+ forward (client → exit): an ordinary DATA cell, all h layers, whose
+   exit-layer redundancy header has flags = 0x0002 (loop), inner_len = 16,
+   body = loop_id = BLAKE2b-128-MAC(key = K_loop[h-1], u64(counter)).
+ backward (exit → client): an ordinary backward DATA cell (e2e AEAD) whose
+   inner redundancy header has flags = 0x0002 and the same 16-byte body.
+```
+
+The exit MUST NOT inject a loop cell into its TUN or the internet. The
+client matches `loop_id`; a loop not returned within 10 s is counted as lost.
+
 ## 6. Fragmentation header — FROZEN, universal
 
 Applies to **every** packet type that exceeds one cell. There is no per-type exemption. This uniformity is itself a security property: if only handshakes fragmented, multi-cell bursts would be a reliable circuit-setup fingerprint for a passive DPI classifier.
@@ -371,6 +451,7 @@ This pipeline, applied uniformly, is what makes onion routing real rather than n
 | `spec/vectors/fragmentation.json` | A multi-fragment message split and reassembled, with expected `frag_id`/`frag_index`/`frag_count`/`total_len` values at each step. |
 | `spec/vectors/consensus_keepalive.json` | §5.1 KEEPALIVE payload / cell encode (ADR 0006). |
 | `spec/vectors/consensus_fetch.json` | §5.2 / §5.3 `CONSENSUS_REQ` / `CONSENSUS_RESP` including `UNCHANGED`, fragmented `FULL_DOCUMENT`, and silent discard on no cache (ADR 0008). |
+| `spec/vectors/circuit_control.json` | §5.7 DESTROY header MAC, §5.9 padding check (both directions), §5.10 loop id (ADR 0038). |
 
 `fragmentation.json` is still outstanding as a standalone §6 vector file;
 `consensus_fetch.json` exercises §6 reassembly on the `FULL_DOCUMENT` path.

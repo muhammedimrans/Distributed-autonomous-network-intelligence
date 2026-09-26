@@ -3902,6 +3902,10 @@ mod bprime_wire_tests {
             pad: [7u8; 32],
             r#loop: [8u8; 32],
             ratchet: [9u8; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
         V3RelaySession {
             keys: Arc::new(keys),

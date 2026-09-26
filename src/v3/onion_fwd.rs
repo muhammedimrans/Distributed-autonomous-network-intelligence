@@ -717,6 +717,10 @@ mod tests {
             pad: [0x16; 32],
             r#loop: [0x17; 32],
             ratchet: [0x18; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
         let keys_hop1 = V3SessionKeys {
             fwd: [0x20; 32],
@@ -728,6 +732,10 @@ mod tests {
             pad: [0x26; 32],
             r#loop: [0x27; 32],
             ratchet: [0x28; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
         let keys_hop2 = V3SessionKeys {
             fwd: [0x30; 32],
@@ -739,6 +747,10 @@ mod tests {
             pad: [0x36; 32],
             r#loop: [0x37; 32],
             ratchet: [0x38; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
         let keys_hop3 = V3SessionKeys {
             fwd: [0x40; 32],
@@ -750,6 +762,10 @@ mod tests {
             pad: [0x46; 32],
             r#loop: [0x47; 32],
             ratchet: [0x48; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
 
         let session_keys = vec![
@@ -831,6 +847,10 @@ mod tests {
             pad: [0x56; 32],
             r#loop: [0x57; 32],
             ratchet: [0x58; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
         let keys_hop1 = V3SessionKeys {
             fwd: [0x60; 32],
@@ -842,6 +862,10 @@ mod tests {
             pad: [0x66; 32],
             r#loop: [0x67; 32],
             ratchet: [0x68; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
         let keys_hop2 = V3SessionKeys {
             fwd: [0x70; 32],
@@ -853,6 +877,10 @@ mod tests {
             pad: [0x76; 32],
             r#loop: [0x77; 32],
             ratchet: [0x78; 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         };
 
         let session_keys = vec![keys_hop0.clone(), keys_hop1.clone(), keys_hop2.clone()];

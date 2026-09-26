@@ -1,0 +1,39 @@
+{
+  "_meta": {
+    "spec": "spec/wire.md \u00a75.7, \u00a75.9, \u00a75.10 (ADR 0038)",
+    "generator": "tools/gen-circuit-control-vectors.py",
+    "backends": [
+      "hashlib.blake2b"
+    ]
+  },
+  "destroy": {
+    "K_hdr": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "cid": "0102030405060708",
+    "sequence": 7,
+    "epoch": 3,
+    "mac_input": "3005000000000000010203040506070800000000000000070003000000000000",
+    "header_mac": "7107dc0e0639b6a2"
+  },
+  "padding": {
+    "K_pad": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "epoch": 2,
+    "sequence": 41,
+    "forward_tweak": "000000020000000000000029",
+    "forward_check": "2c22bd3398aaa7a1",
+    "forward_plaintext_prefix": "00000001000000002c22bd3398aaa7a1",
+    "backward_tweak": "010000020000000000000029",
+    "backward_check": "0613f2215a46258b",
+    "plaintext_len": 1280
+  },
+  "loop": {
+    "K_loop": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "counter_0": {
+      "counter": 0,
+      "loop_id": "6e1da2db7f35fc6cdb82a6b57ab5f25e"
+    },
+    "counter_1": {
+      "counter": 1,
+      "loop_id": "1990f4196b9196313e546c32070df17a"
+    }
+  }
+}

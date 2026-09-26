@@ -664,6 +664,10 @@ mod tests {
             pad: [seed.wrapping_add(6); 32],
             r#loop: [seed.wrapping_add(7); 32],
             ratchet: [seed.wrapping_add(8); 32],
+            ms: [0u8; 64],
+            th: [0u8; 32],
+            hop_index: 0,
+            epoch: 0,
         }
     }
 
