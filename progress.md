@@ -344,17 +344,17 @@ Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circ
 - **Depends on:** D-A1.
 - **Completed:** 2026-09-26 — ADR 0039 settles D-A1: HS control rides V3 DATA cells with FLAG_INTRO/FLAG_RENDEZVOUS exit-layer flags (0x0D/0x0E registered, unsent); RP splices two V3 circuits. spec/wire.md §5.11-5.12, spec/vectors/hs_control.json (hand-verified), src/hs/hs_control.rs codec with 5 vector tests. Commit 000b9d4.
 
-### [ ] P4-2 — Build intro and rendezvous circuits with the telescoping V3 builder
+### [~] P4-2 — Build intro and rendezvous circuits with the telescoping V3 builder
 - **Depends on:** P4-1, P0-4.
-- **Completed:**
+- **Completed:** 2026-09-26 — Protocol proven in process: introduce/rendezvous over V3 circuits + control (`tests/hs_v3_e2e_test.rs`). Frozen key agreement reused; e2e helpers `decrypt_cs`/`encrypt_sc` + `derive_session_keys_service` added. Remaining: daemon/socks5 wiring to build real HS circuits (with P4-7). Commit e411929.
 
 ### [x] P4-3 — Relay-side splice of two V3 circuits at the rendezvous point
 - **Depends on:** P4-1.
 - **Completed:** 2026-09-26 — Relay-side HS terminal-hop control + rendezvous splice (`src/hs/hs_relay_v3.rs`, ADR 0039 §3-5) wired into node_loop; INTRODUCE gains service_pubkey demux; DESTROY/eviction unsplice + tear down the peer. 9 unit tests incl. real-crypto splice round trip (RP never sees plaintext); mp suite green.
 
-### [ ] P4-4 — Replace HS reply MAC and classical sessions with V3 backward layers + e2e AEAD
+### [~] P4-4 — Replace HS reply MAC and classical sessions with V3 backward layers + e2e AEAD
 - **Depends on:** P4-2, P4-3.
-- **Completed:**
+- **Completed:** 2026-09-26 — V3 backward-layer + e2e AEAD reply path proven end to end over the RP splice (`tests/hs_v3_e2e_test.rs`): both sides agree (k_cs,k_sc), RP never sees plaintext. Remaining: replace the classical hs_listener/hs_relay usage in the daemon. Commit e411929.
 
 ### [ ] P4-5 — Wire intro-point proof-of-work and v3 addressing (`hs_v3.rs`)
 - **Evidence:** `hs_v3.rs` has no callers.
@@ -557,6 +557,8 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P4-4 — V3 backward-layer + e2e HS reply path proven (P4-4 protocol) — e411929
+- 2026-09-26 — P4-2 — V3 HS introduce/rendezvous flow proven in process (P4-2 protocol) — e411929
 - 2026-09-26 — P1-10 — Link-padding stall root-caused and fixed — 4200bcd
 - 2026-09-26 — P4-3 — Rendezvous splice + HS relay control wired (P4-3); P1-10 padding stall fixed — 4200bcd
 - 2026-09-26 — D-A1 — Decision recorded: D-A1 = ADR 0039 (HS on V3 DATA cells)
