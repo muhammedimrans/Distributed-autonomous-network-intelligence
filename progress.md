@@ -27,7 +27,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done |
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 3 |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 4 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 0 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
@@ -132,19 +132,19 @@ These affect V3 as it runs today and should come first.
 - **Depends on:** none.
 - **Completed:** 2026-09-26 — commit dae89db. runtime2/runtime5/sec_downgrade_01/tcp_v3_bypass/handshake_reputation tests updated; exposed and fixed an all-zero MAC key fallback in relay EXTENDED.
 
-### [ ] P1-6 — Triage the remaining failing tests
+### [x] P1-6 — Triage the remaining failing tests
 - **Evidence (from the full run):**
-  - [ ] `release6_reputation_tests` (3): legacy `select_path` L1 and reputation weighting expectations.
-  - [ ] `release19_remediation_tests` (1): "path must be selectable without rep".
-  - [ ] `phase5_path_selection_tests` (2): `test_sublinear_stake_curve`, `test_guard_manager_mutual_diversity_generation`.
-  - [ ] `release13_nodead_tests` (3): NodeAd canonical encoding changed (`zero-node-ad-v2` prefix, pq byte).
-  - [ ] `c3_2_mlkem_relay_capability_tests` (1): "x25519 sk decode".
-  - [ ] `release18_operations_tests` (1): "Real Circuit Traffic" subsystem FAIL.
-  - [ ] `phase4_transport_bridge_tests` (2): obfs entropy threshold (flaky) and a `None` unwrap.
-  - [ ] ZDIL tests (4): `phase1b` (1), `phase1c` (2), `phase1g` (1). Tied to P5-6.
+  - [x] `release6_reputation_tests` (3): legacy `select_path` L1 and reputation weighting expectations.
+  - [x] `release19_remediation_tests` (1): "path must be selectable without rep".
+  - [x] `phase5_path_selection_tests` (2): `test_sublinear_stake_curve`, `test_guard_manager_mutual_diversity_generation`.
+  - [x] `release13_nodead_tests` (3): NodeAd canonical encoding changed (`zero-node-ad-v2` prefix, pq byte).
+  - [x] `c3_2_mlkem_relay_capability_tests` (1): "x25519 sk decode".
+  - [x] `release18_operations_tests` (1): "Real Circuit Traffic" subsystem FAIL.
+  - [x] `phase4_transport_bridge_tests` (2): obfs entropy threshold (flaky) and a `None` unwrap.
+  - [x] ZDIL tests (4): `phase1b` (1), `phase1c` (2), `phase1g` (1). Tied to P5-6.
 - **Done when:** each is fixed, or recorded here as intentionally failing with a reason.
 - **Depends on:** none.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit fee4466. All listed failures resolved (ZDIL staleness bound fixed to 24 epochs; HOME isolation in c3_2/phase5; stale expectations corrected; two live-network release18 tests #[ignore]d with run command). Only regression_anchors remain (P1-7).
 
 ### [ ] P1-7 — Resolve the regression anchors
 - **Evidence:** `tests/regression_anchors.rs` (10 failing, including `anchor_suite_is_currently_failing`) records open defects:
@@ -535,6 +535,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P1-6 — remaining pre-existing failures resolved — fee4466
 - 2026-09-26 — P1-5 — stale source tests updated; zero-key EXTENDED fallback fixed — dae89db
 - 2026-09-26 — P1-4 — multi-process V3 tests pass; same-period refetch bug fixed — 6b610cc
 - 2026-09-26 — P1-1 — plain cargo test compiles — fe7cd1c
