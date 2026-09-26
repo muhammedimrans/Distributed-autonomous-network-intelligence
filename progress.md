@@ -27,7 +27,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done |
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 9 | 7 |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 7 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 8 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
@@ -171,6 +171,12 @@ These affect V3 as it runs today and should come first.
 - **Evidence:** 2026-09-26, one full `scripts/run_integration_tests.sh multiprocess` run: `test_real_forward_and_return_traffic_three_runs` run 3 failed its first CREATE to the guard with `AuthTagMismatch` three times in a row (runs 1–2 passed; 6/6 passed on immediate re-runs; every other run of the suite that day was green). Not in code touched by P2 work.
 - **Hypothesis:** the transcript binds the *client's* consensus hash (`spec/handshake.md` §5) and each relay uses its own `fresh_consensus_hash()`. Relays refetch every 60 s (`node_loop.rs` consensus-index task), and the test's merger republishes every 2 s, so a relay can briefly hold a different document than a client that fetched later. Mismatch → fail closed, by design.
 - **Done when:** the root cause is confirmed (log both hashes' first bytes on mismatch in a debug build, or reproduce by pausing a relay's refresh), and either the test waits for all relays to hold the published hash, or — if production can hit it at every consensus rollover — an ADR decides the fix (e.g. client refetch + retry, or relay refresh on new-period announcement).
+- **Completed:**
+
+### [ ] P1-10 — Intermittent link-padding stall in the multi-process suite
+- **Evidence:** 2026-09-26, 1 of ~7 full `scripts/run_integration_tests.sh multiprocess` runs: `test_real_link_padding_on` saw the guard's `zero_link_padding_cells_total` stay at 11 for 2 s (0/s) while the circuit was healthy (traffic had just worked, no rebuild, no DESTROY in the client log). Six other runs of the suite or file (parallel and serial, with per-second scheduler counters) measured 45–49/s.
+- **Ruled out:** a second forward-sequence counter (all V3 forward cells, SOCKS5 included, allocate from `ClientEpochs`); load-induced slot loss (fixed in P2-8's scheduler change: elapsed-slot accounting with rounding).
+- **Next:** the test now prints the guard log when it fails; check whether the guard stopped recognising padding (epoch / replay / MAC) or the client stopped sending.
 - **Completed:**
 
 ---

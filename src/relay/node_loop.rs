@@ -42,20 +42,6 @@ use tokio::sync::RwLock;
 /// forward arm for the full rationale.
 const V3_MIX_QUEUE_MAX: usize = 4096;
 
-/// ADR 0027 §6/§7 — bounded, per-circuit reassembly state for
-/// `BPRIME_INCREMENT_CLOSE`, the one fragmented message type this relay
-/// ever reassembles (see the module doc's "Only endpoints reassemble").
-/// `cells` holds raw, already authenticated (`verify_header_mac` +
-/// replay-checked) wire bytes for the fragment set currently in progress;
-/// `frag_id` pins it to one logical message so a stray fragment from a
-/// different attempt cannot silently merge into it.
-#[cfg(feature = "payments_bprime")]
-struct BPrimeCloseReassembly {
-    frag_id: u32,
-    cells: Vec<[u8; crate::wire_cell::CELL_TOTAL_LEN]>,
-    started_at: Instant,
-}
-
 /// ADR 0027 — 1:1 mapping from the composed acceptance path's outcome to
 /// the frozen §5.6 wire status set. `RejectedUnknownStream` has no wire
 /// counterpart: it is structurally unreachable through
@@ -96,7 +82,7 @@ async fn bprime_handle_increment_close(
     cell: &crate::wire_cell::WireCell,
     raw: &[u8],
     v3_relay_sessions: &mut HashMap<[u8; 8], crate::circuit::V3RelaySession>,
-    reassembly: &mut HashMap<[u8; 8], BPrimeCloseReassembly>,
+    reassembly: &mut crate::wire_cell::FragmentReassembler<[u8; 8]>,
     credential_by_cid: &mut HashMap<
         [u8; 8],
         crate::payments_bprime::guard_binding::ClientCredentialId,
@@ -137,49 +123,18 @@ async fn bprime_handle_increment_close(
         return;
     };
 
-    // §6 fragment reassembly, bounded per spec/wire.md §6's RECOMMENDED
-    // bounds (16 cells / 5 seconds per `frag_id`).
-    const MAX_REASSEMBLY_CELLS: usize = 16;
-    const REASSEMBLY_TTL: Duration = Duration::from_secs(5);
-
-    let this_frag_id = if (cell.transport.flags & crate::wire_cell::FLAG_FRAGMENT) != 0 {
-        crate::wire_cell::FragHeader::parse(&cell.payload[..crate::wire_cell::FRAG_HEADER_LEN])
-            .ok()
-            .map(|fh| fh.frag_id)
-    } else {
-        None
+    // §6 fragment reassembly — the shared bounded, expiring reassembler,
+    // scoped to this circuit (frag_ids are unique per sender).
+    let cells = match reassembly.feed(cid, &raw_cell, Instant::now()) {
+        crate::wire_cell::FragFeed::Complete(cells) => cells,
+        // Incomplete so far, or dropped as inconsistent: no response
+        // either way (§6/§7 fail-closed silence).
+        _ => return,
     };
-
-    let entry = reassembly
-        .entry(cid)
-        .or_insert_with(|| BPrimeCloseReassembly {
-            frag_id: this_frag_id.unwrap_or(0),
-            cells: Vec::new(),
-            started_at: Instant::now(),
-        });
-    let stale = entry.started_at.elapsed() > REASSEMBLY_TTL;
-    let mismatched = this_frag_id
-        .map(|id| id != entry.frag_id)
-        .unwrap_or(!entry.cells.is_empty());
-    if stale || mismatched {
-        *entry = BPrimeCloseReassembly {
-            frag_id: this_frag_id.unwrap_or(0),
-            cells: Vec::new(),
-            started_at: Instant::now(),
-        };
-    }
-    if entry.cells.len() < MAX_REASSEMBLY_CELLS {
-        entry.cells.push(raw_cell);
-    }
-
-    let fields = match crate::wire_cell::decode_bprime_increment_close_cells(&entry.cells) {
+    let fields = match crate::wire_cell::decode_bprime_increment_close_cells(&cells) {
         Ok(f) => f,
-        // Incomplete fragment set so far, or genuinely malformed — either
-        // way, wait for more fragments (or the TTL above) rather than
-        // guessing. No response either way (§6/§7 fail-closed silence).
         Err(_) => return,
     };
-    reassembly.remove(&cid);
 
     // First-use CLOSE self-announces the credential; a later
     // credential-omitting CLOSE on the same circuit reuses whatever this
@@ -1534,7 +1489,8 @@ pub async fn run_node_typed_with_monitor(
     // reassemble"); this Guard is the endpoint for CLOSE specifically,
     // since CLOSE always terminates at hop_index==0 (ADR 0027 §15).
     #[cfg(feature = "payments_bprime")]
-    let mut bprime_close_reassembly: HashMap<[u8; 8], BPrimeCloseReassembly> = HashMap::new();
+    let mut bprime_close_reassembly: crate::wire_cell::FragmentReassembler<[u8; 8]> =
+        crate::wire_cell::FragmentReassembler::default();
     // Remembers the credential a client announced on its first CLOSE for a
     // given circuit, so a later credential-omitting CLOSE on the same cid
     // (ADR 0027 §5) can still be attributed. Cleared implicitly by relay
@@ -4094,7 +4050,7 @@ mod tests {
 // identity-key bug this session's first fix addressed.
 #[cfg(all(test, feature = "payments_bprime"))]
 mod bprime_wire_tests {
-    use super::{bprime_handle_increment_close, BPrimeCloseReassembly};
+    use super::bprime_handle_increment_close;
     use crate::bprime_bridge::{ClientBridge, GuardBridge};
     use crate::circuit::V3RelaySession;
     use crate::handshake_codec::CELL_PAYLOAD_LEN;
@@ -4208,7 +4164,7 @@ mod bprime_wire_tests {
         guard_socket: Arc<UdpSocket>,
         client_socket: UdpSocket,
         v3_relay_sessions: HashMap<[u8; 8], V3RelaySession>,
-        reassembly: HashMap<[u8; 8], BPrimeCloseReassembly>,
+        reassembly: crate::wire_cell::FragmentReassembler<[u8; 8]>,
         credential_by_cid: HashMap<[u8; 8], ClientCredentialId>,
         guard_bprime: Option<(GuardBridge, LoadedNodeIdentity)>,
         cid: [u8; 8],
@@ -4242,7 +4198,7 @@ mod bprime_wire_tests {
                 guard_socket,
                 client_socket,
                 v3_relay_sessions,
-                reassembly: HashMap::new(),
+                reassembly: crate::wire_cell::FragmentReassembler::default(),
                 credential_by_cid: HashMap::new(),
                 guard_bprime: Some((bridge, identity)),
                 cid,
@@ -4841,7 +4797,7 @@ mod bprime_wire_tests {
         )
         .unwrap();
         h.guard_bprime = Some((restarted_bridge, identity));
-        h.reassembly.clear();
+        h.reassembly = crate::wire_cell::FragmentReassembler::default();
         h.credential_by_cid.clear(); // the transient per-cid credential cache is wiped
 
         // Client, still believing it's confirmed, sends the next CLOSE

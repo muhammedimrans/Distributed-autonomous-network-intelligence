@@ -135,41 +135,75 @@ impl ServeRateLimiter {
 
 /// Client side: CONSENSUS_RESP cells arrive on a circuit's socket, which
 /// the daemon's inbound task owns; it hands them here while a fetch waits.
-#[derive(Debug, Default)]
+/// Reassembly is the shared §6 [`crate::wire_cell::FragmentReassembler`],
+/// with the cell bound widened to [`MAX_RESP_CELLS`] because a consensus
+/// document is larger than §6's 16-cell recommendation (ADR 0008).
 pub struct RespCollector {
-    cells: Option<Vec<[u8; crate::wire_cell::CELL_TOTAL_LEN]>>,
+    waiting: bool,
+    reassembler: crate::wire_cell::FragmentReassembler<()>,
+    body: Option<ConsensusRespBody>,
+}
+
+impl Default for RespCollector {
+    fn default() -> Self {
+        Self {
+            waiting: false,
+            reassembler: crate::wire_cell::FragmentReassembler::new(MAX_RESP_CELLS),
+            body: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RespCollector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RespCollector")
+            .field("waiting", &self.waiting)
+            .field("complete", &self.body.is_some())
+            .finish()
+    }
 }
 
 impl RespCollector {
     /// Start collecting (drops anything left from an earlier fetch).
     pub fn begin(&mut self) {
-        self.cells = Some(Vec::new());
+        *self = Self {
+            waiting: true,
+            ..Self::default()
+        };
     }
 
-    /// Offer one cell; ignored when no fetch is waiting or the buffer is
-    /// full (bounded — never grows from network input without limit).
+    /// Offer one cell. `false` when no fetch is waiting, a body is already
+    /// complete, or the cell is not an acceptable CONSENSUS_RESP fragment.
     pub fn push(&mut self, cell: &[u8]) -> bool {
-        let Some(cells) = self.cells.as_mut() else {
-            return false;
-        };
-        let Ok(c) = <[u8; crate::wire_cell::CELL_TOTAL_LEN]>::try_from(cell) else {
-            return false;
-        };
-        if cells.len() >= MAX_RESP_CELLS {
+        if !self.waiting || self.body.is_some() {
             return false;
         }
-        cells.push(c);
-        true
+        let Ok(raw) = <[u8; crate::wire_cell::CELL_TOTAL_LEN]>::try_from(cell) else {
+            return false;
+        };
+        if crate::wire_cell::WirePacketType::from_u8(raw[1])
+            != Some(crate::wire_cell::WirePacketType::ConsensusResp)
+        {
+            return false;
+        }
+        match self.reassembler.feed((), &raw, std::time::Instant::now()) {
+            crate::wire_cell::FragFeed::Complete(cells) => {
+                self.body = crate::wire_cell::reassemble_consensus_resp(&cells);
+                true
+            }
+            crate::wire_cell::FragFeed::Pending => true,
+            crate::wire_cell::FragFeed::Discarded => false,
+        }
     }
 
     /// The body, once the collected cells reassemble to one.
     pub fn body(&self) -> Option<ConsensusRespBody> {
-        crate::wire_cell::reassemble_consensus_resp(self.cells.as_deref()?)
+        self.body.clone()
     }
 
     /// Stop collecting.
     pub fn end(&mut self) {
-        self.cells = None;
+        *self = Self::default();
     }
 }
 
@@ -433,10 +467,15 @@ mod tests {
         let mut c = RespCollector::default();
         c.begin();
         assert!(!c.push(&[0u8; 10]));
-        let cell = encode_consensus_resp_unchanged_cell();
-        for _ in 0..MAX_RESP_CELLS {
-            assert!(c.push(&cell));
-        }
-        assert!(!c.push(&cell));
+        let too_big = vec![1u8; MAX_RESP_CELLS * crate::wire_cell::FRAG_CONTENT_LEN + 1];
+        let cells = crate::wire_cell::encode_consensus_resp_full_document(&too_big, 1).unwrap();
+        assert!(cells.len() > MAX_RESP_CELLS);
+        assert!(
+            !c.push(&cells[0]),
+            "a document over the bound is refused outright"
+        );
+        assert!(c.body().is_none());
+        let other = crate::wire_cell::encode_consensus_req_cell(0, &[0u8; 32]);
+        assert!(!c.push(&other), "only CONSENSUS_RESP cells are collected");
     }
 }

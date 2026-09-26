@@ -828,6 +828,15 @@ async fn run_traffic_pass_with(
             } else {
                 b == 0
             };
+        if !after_ok {
+            // Diagnosis for progress item P1-10 (intermittent padding stall).
+            if let Ok(g) = std::fs::read_to_string(logs.join("guard.log")) {
+                eprintln!(
+                    "[{run_label}] === guard.log (last 3000 bytes) ===\n{}",
+                    log_tail(&g, 3000)
+                );
+            }
+        }
     }
 
     if let (AfterFirstRoundTrip::Rotate(d), true) = (after, http_ok && response_contains_marker) {

@@ -642,6 +642,147 @@ pub fn reassemble_message(cells: &[[u8; CELL_TOTAL_LEN]]) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
+// Endpoint reassembly state (§6 "Reassembly rules")
+// ---------------------------------------------------------------------------
+
+/// §6 RECOMMENDED bound: cells per `frag_id`.
+pub const FRAG_MAX_CELLS: usize = 16;
+/// §6 RECOMMENDED expiry for an incomplete set.
+pub const FRAG_EXPIRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Incomplete sets held at once per reassembler (oldest evicted first).
+pub const FRAG_MAX_SETS: usize = 64;
+
+/// Result of feeding one cell to a [`FragmentReassembler`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum FragFeed {
+    /// A whole message: its cells in `frag_index` order (one cell when the
+    /// message was not fragmented). Decode with [`reassemble_message`] or a
+    /// type-specific decoder.
+    Complete(Vec<[u8; CELL_TOTAL_LEN]>),
+    /// Stored; more fragments needed.
+    Pending,
+    /// Violates §6 (too many cells, inconsistent headers, ...); dropped
+    /// silently, together with any set it contradicted.
+    Discarded,
+}
+
+struct FragSet {
+    packet_type: WirePacketType,
+    frag_count: u16,
+    total_len: u32,
+    cells: Vec<Option<[u8; CELL_TOTAL_LEN]>>,
+    received: u16,
+    started: std::time::Instant,
+}
+
+/// The one §6 endpoint reassembler: bounded cells per `frag_id`, bounded
+/// number of open sets, 5 s expiry, silent discard of anything
+/// inconsistent. `K` scopes `frag_id`s to their sender (a circuit, a peer),
+/// since ids are only unique per (link, sender).
+pub struct FragmentReassembler<K> {
+    sets: std::collections::HashMap<(K, u32), FragSet>,
+    max_cells: usize,
+    max_sets: usize,
+    expiry: std::time::Duration,
+}
+
+impl<K: std::hash::Hash + Eq + Clone> Default for FragmentReassembler<K> {
+    fn default() -> Self {
+        Self::new(FRAG_MAX_CELLS)
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> FragmentReassembler<K> {
+    /// A reassembler accepting messages of at most `max_cells` fragments.
+    /// Use [`FRAG_MAX_CELLS`] unless a message type is specified larger
+    /// (a consensus document, ADR 0008).
+    pub fn new(max_cells: usize) -> Self {
+        Self {
+            sets: std::collections::HashMap::new(),
+            max_cells: max_cells.clamp(1, u16::MAX as usize),
+            max_sets: FRAG_MAX_SETS,
+            expiry: FRAG_EXPIRY,
+        }
+    }
+
+    /// Open (incomplete) sets.
+    pub fn open_sets(&self) -> usize {
+        self.sets.len()
+    }
+
+    /// Drop every set older than the expiry.
+    pub fn expire(&mut self, now: std::time::Instant) {
+        let expiry = self.expiry;
+        self.sets
+            .retain(|_, s| now.saturating_duration_since(s.started) < expiry);
+    }
+
+    /// Feed one received cell from `sender`.
+    pub fn feed(
+        &mut self,
+        sender: K,
+        raw: &[u8; CELL_TOTAL_LEN],
+        now: std::time::Instant,
+    ) -> FragFeed {
+        self.expire(now);
+        let Ok(cell) = WireCell::parse(raw) else {
+            return FragFeed::Discarded;
+        };
+        if cell.transport.flags & FLAG_FRAGMENT == 0 {
+            return FragFeed::Complete(vec![*raw]);
+        }
+        let Ok(fh) = FragHeader::parse(&cell.payload[..FRAG_HEADER_LEN]) else {
+            return FragFeed::Discarded;
+        };
+        let count = fh.frag_count as usize;
+        let total = fh.total_len as usize;
+        let fits = total > (count - 1) * FRAG_CONTENT_LEN && total <= count * FRAG_CONTENT_LEN;
+        let key = (sender, fh.frag_id);
+        if count > self.max_cells || !fits {
+            self.sets.remove(&key);
+            return FragFeed::Discarded;
+        }
+        if !self.sets.contains_key(&key) && self.sets.len() >= self.max_sets {
+            if let Some(oldest) = self
+                .sets
+                .iter()
+                .min_by_key(|(_, s)| s.started)
+                .map(|(k, _)| k.clone())
+            {
+                self.sets.remove(&oldest);
+            }
+        }
+        let set = self.sets.entry(key.clone()).or_insert_with(|| FragSet {
+            packet_type: cell.transport.packet_type,
+            frag_count: fh.frag_count,
+            total_len: fh.total_len,
+            cells: vec![None; count],
+            received: 0,
+            started: now,
+        });
+        if set.packet_type != cell.transport.packet_type
+            || set.frag_count != fh.frag_count
+            || set.total_len != fh.total_len
+        {
+            self.sets.remove(&key);
+            return FragFeed::Discarded;
+        }
+        let slot = &mut set.cells[fh.frag_index as usize];
+        if slot.is_none() {
+            *slot = Some(*raw);
+            set.received += 1;
+        }
+        if set.received < set.frag_count {
+            return FragFeed::Pending;
+        }
+        match self.sets.remove(&key) {
+            Some(done) => FragFeed::Complete(done.cells.into_iter().flatten().collect()),
+            None => FragFeed::Discarded,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CONSENSUS_REQ / CONSENSUS_RESP — ADR 0008 / spec/wire.md §5.2–§5.3
 // ---------------------------------------------------------------------------
 
@@ -1792,5 +1933,120 @@ mod tests {
             decode_bprime_increment_close_cells(&tampered).is_err(),
             "a duplicate fragment index must never silently reassemble"
         );
+    }
+
+    // ── §6 endpoint reassembler (P2-10) ──────────────────────────────────
+
+    fn frags(len: usize, id: u32) -> Vec<[u8; CELL_TOTAL_LEN]> {
+        let msg: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        fragment_message_forced(WirePacketType::ConsensusResp, &msg, id).unwrap()
+    }
+
+    #[test]
+    fn reassembler_completes_out_of_order_and_ignores_duplicates() {
+        let t = std::time::Instant::now();
+        let cells = frags(3 * FRAG_CONTENT_LEN - 5, 7);
+        let mut r: FragmentReassembler<u8> = FragmentReassembler::default();
+        assert_eq!(r.feed(1, &cells[2], t), FragFeed::Pending);
+        assert_eq!(
+            r.feed(1, &cells[2], t),
+            FragFeed::Pending,
+            "duplicate ignored"
+        );
+        assert_eq!(r.feed(1, &cells[0], t), FragFeed::Pending);
+        let FragFeed::Complete(done) = r.feed(1, &cells[1], t) else {
+            panic!("complete")
+        };
+        assert_eq!(done, cells, "cells returned in frag_index order");
+        assert_eq!(
+            reassemble_message(&done).unwrap().len(),
+            3 * FRAG_CONTENT_LEN - 5
+        );
+        assert_eq!(r.open_sets(), 0);
+    }
+
+    #[test]
+    fn reassembler_passes_unfragmented_cells_through() {
+        let mut r: FragmentReassembler<u8> = FragmentReassembler::default();
+        let c = encode_consensus_resp_unchanged_cell();
+        assert_eq!(
+            r.feed(1, &c, std::time::Instant::now()),
+            FragFeed::Complete(vec![c])
+        );
+    }
+
+    #[test]
+    fn reassembler_enforces_the_cell_bound() {
+        let t = std::time::Instant::now();
+        let big = frags(FRAG_MAX_CELLS * FRAG_CONTENT_LEN + 1, 9);
+        let mut r: FragmentReassembler<u8> = FragmentReassembler::default();
+        assert_eq!(r.feed(1, &big[0], t), FragFeed::Discarded, "17 > 16 cells");
+        let mut wide: FragmentReassembler<u8> = FragmentReassembler::new(64);
+        assert_eq!(
+            wide.feed(1, &big[0], t),
+            FragFeed::Pending,
+            "a wider bound is explicit"
+        );
+    }
+
+    #[test]
+    fn reassembler_expires_incomplete_sets() {
+        let t = std::time::Instant::now();
+        let cells = frags(2 * FRAG_CONTENT_LEN, 3);
+        let mut r: FragmentReassembler<u8> = FragmentReassembler::default();
+        assert_eq!(r.feed(1, &cells[0], t), FragFeed::Pending);
+        assert_eq!(
+            r.feed(1, &cells[1], t + FRAG_EXPIRY),
+            FragFeed::Pending,
+            "old half expired"
+        );
+        assert_eq!(r.open_sets(), 1);
+    }
+
+    #[test]
+    fn reassembler_discards_inconsistent_sets_and_scopes_ids_by_sender() {
+        let t = std::time::Instant::now();
+        let a = frags(2 * FRAG_CONTENT_LEN, 5);
+        let b = frags(3 * FRAG_CONTENT_LEN, 5); // same frag_id, other shape
+        let mut r: FragmentReassembler<u8> = FragmentReassembler::default();
+        assert_eq!(r.feed(1, &a[0], t), FragFeed::Pending);
+        assert_eq!(
+            r.feed(1, &b[1], t),
+            FragFeed::Discarded,
+            "contradicting header"
+        );
+        assert_eq!(r.open_sets(), 0, "the contradicted set is dropped too");
+        assert_eq!(r.feed(1, &a[0], t), FragFeed::Pending);
+        assert_eq!(
+            r.feed(2, &b[0], t),
+            FragFeed::Pending,
+            "another sender, own namespace"
+        );
+        assert!(matches!(r.feed(1, &a[1], t), FragFeed::Complete(_)));
+    }
+
+    #[test]
+    fn reassembler_rejects_a_total_len_that_does_not_fit_the_count() {
+        let t = std::time::Instant::now();
+        let mut cells = frags(2 * FRAG_CONTENT_LEN, 1);
+        // Claim 3 fragments for a 2-fragment length.
+        let mut c = WireCell::parse(&cells[0]).unwrap();
+        let mut fh = FragHeader::parse(&c.payload[..FRAG_HEADER_LEN]).unwrap();
+        fh.frag_count = 3;
+        c.payload[..FRAG_HEADER_LEN].copy_from_slice(&fh.serialize());
+        cells[0] = c.serialize();
+        let mut r: FragmentReassembler<u8> = FragmentReassembler::default();
+        assert_eq!(r.feed(1, &cells[0], t), FragFeed::Discarded);
+    }
+
+    #[test]
+    fn reassembler_bounds_open_sets() {
+        let t = std::time::Instant::now();
+        let mut r: FragmentReassembler<u32> = FragmentReassembler::default();
+        for id in 0..(FRAG_MAX_SETS as u32 + 10) {
+            let c = frags(2 * FRAG_CONTENT_LEN, id);
+            assert_eq!(r.feed(id, &c[0], t), FragFeed::Pending);
+        }
+        assert_eq!(r.open_sets(), FRAG_MAX_SETS);
     }
 }
