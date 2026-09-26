@@ -29,11 +29,11 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 7 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 |
-| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
+| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 1 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 1 |
-| [D — Decisions needed](#d--decisions-needed) | 13 | 6 |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 9 |
 
 Update the **Done** column when you tick items.
 
@@ -272,11 +272,11 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 
 Order matters. Do not delete a layer until everything that depends on it is gone.
 
-### [ ] P3-1 — Merge PR #23 (flip `require_v3` default to true)
+### [x] P3-1 — Merge PR #23 (flip `require_v3` default to true)
 - **Evidence:** PR #23 changes `src/config.rs` defaults, updates two tests, adds ADR 0037. Open, no CI run (CI only runs on `main` pushes).
 - **Done when:** merged with CI green; explicit `require_v3 = false` still works.
 - **Depends on:** D-P1, ideally P0-1.
-- **Completed:**
+- **Completed:** 2026-09-26 — PR #23 (ADR 0037) cherry-picked as 57352c2 with ZERO_REQUIRE_V3 parsed as a 1/0 switch and a [security] WARNING on opt-out. Found and fixed on the way: relay EXTEND blocked the relay loop and dropped other traffic (remote DoS, L3 EXTEND timeouts) — 0c804d4.
 
 ### [?] P3-2 — Decide whether `require_v3 = false` is removed entirely
 - **Depends on:** D-P1, D-P3, P3-1.
@@ -403,9 +403,9 @@ These have zero production callers today. Tests and ADRs still reference several
 Record the decision, who made it and the date, then tick.
 
 ### Product decisions
-- [ ] **D-P1** Merge PR #23, and later remove `require_v3 = false` entirely? **Decision:**
-- [ ] **D-P2** Keep or retire `zero vpn`, `zero client`, `zero demo`, `zero sphinx`? **Decision:**
-- [ ] **D-P3** Should relays keep serving classical clients? Is there a known deployed classical client population? **Decision:**
+- [x] **D-P1** Merge PR #23, and later remove `require_v3 = false` entirely? **Decision:** 2026-09-26, under owner delegation: yes — require_v3 defaults to true now (PR #23 / ADR 0037 cherry-picked, 57352c2); `require_v3 = false` stays as an explicit, loudly logged opt-out (`ZERO_REQUIRE_V3=0`) until hidden services run on V3 (P4), then is removed (P3-2).
+- [x] **D-P2** Keep or retire `zero vpn`, `zero client`, `zero demo`, `zero sphinx`? **Decision:** 2026-09-26, under owner delegation: retire `zero vpn`, `zero client`, `zero demo`, `zero sphinx` with the classical plane (P3-8); they exercise only classical paths.
+- [x] **D-P3** Should relays keep serving classical clients? Is there a known deployed classical client population? **Decision:** 2026-09-26, under owner delegation: relays get an explicit accept-classical switch (1/0). Default stays accept until hidden services are on V3 (P4) — no known deployed classical client population outside HS — then flips to refuse and the classical relay code is removed (P3-3/P3-7).
 - [x] **D-P4** Are ZDIL, QUIC/bridges, in-network consensus fetch and B′ payments shipping features? **Decision:** 2026-09-26, under owner delegation: in-network consensus fetch — ship (P2-7, censorship resilience when DirAuths are blocked); ZDIL — ship and wire (P5); B′ payments — keep, feature-gated (`payments_bprime`), not default; QUIC/bridges — keep as-is, not on the V3 critical path, revisit after P3.
 - [ ] **D-P5** Keep hidden services classical for now, or block V3-only on migrating them? **Decision:**
 
@@ -557,6 +557,10 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P3-1 — require_v3 default flipped; relay EXTEND blocking/drop defect fixed — 57352c2, 0c804d4
+- 2026-09-26 — D-P3 — Decision recorded: D-P3 relay classical switch, default accept until P4
+- 2026-09-26 — D-P2 — Decision recorded: D-P2 retire legacy CLI modes
+- 2026-09-26 — D-P1 — Decision recorded: D-P1 flip default now, remove opt-out after P4
 - 2026-09-26 — P2-10 — Universal §6 reassembler, both endpoints migrated — 6960fff
 - 2026-09-26 — P2-8 — network_attribution populated (Rules 4/5 real), unit + multi-process tests; padding scheduler fix — 8b5d866
 - 2026-09-26 — P2-7 — In-network consensus fetch wired, unit + multi-process tests — 2061e8c
