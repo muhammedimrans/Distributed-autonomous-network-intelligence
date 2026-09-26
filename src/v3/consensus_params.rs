@@ -59,6 +59,10 @@ pub fn rekey_interval_s() -> u64 {
     read_or("rekey_interval_s", 600)
 }
 
+pub fn circuit_max_lifetime_s() -> u64 {
+    read_or("circuit_max_lifetime_s", 3600)
+}
+
 pub fn path_len_l2() -> u64 {
     read_or("path_len_l2", 3)
 }

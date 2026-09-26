@@ -102,6 +102,14 @@ impl CircuitCore {
             .is_some_and(|e| e.needs_replacement())
     }
 
+    /// This V3 circuit reached its lifetime and should be rotated (ADR 0038
+    /// §3). It stays in use until the replacement is built.
+    pub fn v3_rotation_due(&self) -> bool {
+        self.v3_epochs
+            .as_ref()
+            .is_some_and(|e| e.rotation_due(std::time::Instant::now()))
+    }
+
     /// A verified `DESTROY` arrived from the guard: stop using the circuit
     /// and drop its keys (ADR 0038 §1). Nothing is sent back.
     pub fn v3_mark_destroyed(&self) {
@@ -926,27 +934,39 @@ fn spawn_health_monitor(
                     missed[idx] = MAX_MISSED_PINGS;
                 }
 
-                // Dead circuit — rebuild
-                if missed[idx] >= MAX_MISSED_PINGS {
-                    eprintln!(
-                        "[health] Circuit[{}] DEAD after {} misses — rebuilding now",
-                        idx, missed[idx]
-                    );
+                // ADR 0038 §3: lifetime reached — build a replacement with a
+                // fresh handshake, then DESTROY this one (below). Not a
+                // failure, so nothing is penalised; if the rebuild fails the
+                // old circuit simply stays in use and is retried next tick.
+                let rotate =
+                    missed[idx] < MAX_MISSED_PINGS && core.read().await.get(idx).v3_rotation_due();
+                if rotate {
+                    eprintln!("[health] Circuit[{}] reached its lifetime — rotating", idx);
+                }
 
-                    // Penalise only the exit hop — blaming all hops causes rapid
-                    // blacklisting of good mix nodes when a single exit is faulty.
-                    {
-                        let c = core.read().await;
-                        let circ = c.get(idx);
-                        let mut r = rep.lock().await;
-                        if let Some(exit_hop) = circ.path.hops.last() {
-                            r.record_circuit_failure(&exit_hop.address.to_string());
-                            eprintln!(
-                                "[health] Penalised exit hop {} (circuit[{}])",
-                                exit_hop.address, idx
-                            );
+                // Dead circuit — rebuild
+                if missed[idx] >= MAX_MISSED_PINGS || rotate {
+                    if !rotate {
+                        eprintln!(
+                            "[health] Circuit[{}] DEAD after {} misses — rebuilding now",
+                            idx, missed[idx]
+                        );
+
+                        // Penalise only the exit hop — blaming all hops causes rapid
+                        // blacklisting of good mix nodes when a single exit is faulty.
+                        {
+                            let c = core.read().await;
+                            let circ = c.get(idx);
+                            let mut r = rep.lock().await;
+                            if let Some(exit_hop) = circ.path.hops.last() {
+                                r.record_circuit_failure(&exit_hop.address.to_string());
+                                eprintln!(
+                                    "[health] Penalised exit hop {} (circuit[{}])",
+                                    exit_hop.address, idx
+                                );
+                            }
+                            r.save();
                         }
-                        r.save();
                     }
 
                     // Build replacement circuit
@@ -5055,12 +5075,21 @@ async fn build_one_circuit(
 
     let is_v3 = !v3_sessions_vec.is_empty() && v3_sessions_vec.len() == path.hops.len();
     let v3_epochs = if is_v3 {
-        Some(Arc::new(crate::v3_epoch::ClientEpochs::new(
-            v3_sessions_vec,
-            1,
-            crate::v3_epoch::RekeyPolicy::from_consensus(),
-            std::time::Instant::now(),
-        )))
+        Some(Arc::new(
+            crate::v3_epoch::ClientEpochs::new(
+                v3_sessions_vec,
+                1,
+                crate::v3_epoch::RekeyPolicy::from_consensus(),
+                std::time::Instant::now(),
+            )
+            .with_rotation(
+                std::time::Instant::now(),
+                crate::v3_epoch::RotationPolicy::jittered(
+                    crate::v3_epoch::RotationPolicy::lifetime_from_consensus(),
+                    rand::random::<f64>(),
+                ),
+            ),
+        ))
     } else {
         None
     };
@@ -5357,12 +5386,21 @@ pub async fn build_one_circuit_v3(
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         sessions: Arc::new(sessions),
-        v3_epochs: Some(Arc::new(crate::v3_epoch::ClientEpochs::new(
-            v3_sessions_vec,
-            v3_sequence.load(std::sync::atomic::Ordering::SeqCst),
-            crate::v3_epoch::RekeyPolicy::from_consensus(),
-            std::time::Instant::now(),
-        ))),
+        v3_epochs: Some(Arc::new(
+            crate::v3_epoch::ClientEpochs::new(
+                v3_sessions_vec,
+                v3_sequence.load(std::sync::atomic::Ordering::SeqCst),
+                crate::v3_epoch::RekeyPolicy::from_consensus(),
+                std::time::Instant::now(),
+            )
+            .with_rotation(
+                std::time::Instant::now(),
+                crate::v3_epoch::RotationPolicy::jittered(
+                    crate::v3_epoch::RotationPolicy::lifetime_from_consensus(),
+                    rand::random::<f64>(),
+                ),
+            ),
+        )),
         v3_ready: true,
         v3_cid: guard_v3_cid,
         path: path_arc,

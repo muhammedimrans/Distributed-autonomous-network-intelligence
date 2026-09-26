@@ -691,6 +691,7 @@ work in every build. Set them on the **client** daemon.
 | Variable | Values | Effect |
 |---|---|---|
 | `ZERO_V3_REKEY_INTERVAL_S` | integer ≥ 10 | Shortens the epoch rekey interval (consensus `rekey_interval_s`, default 600 s) so a rollover can be watched quickly. It can only shorten: a value ≥ the consensus value, < 10, or not a number is ignored. |
+| `ZERO_V3_CIRCUIT_LIFETIME_S` | integer ≥ 20 | Shortens the circuit lifetime (consensus `circuit_max_lifetime_s`, default 3600 s). At the lifetime (minus up to 10 % jitter) the client builds a fresh circuit, switches to it, and sends DESTROY on the old one; the log shows `reached its lifetime — rotating` then `rebuilt successfully`. Shorten-only, like the rekey switch. |
 
 Each rollover prints `[v3] rekey: epoch N` in the client log. To watch one on
 the testnet:
@@ -699,6 +700,10 @@ export ZERO_V3_REKEY_INTERVAL_S=10
 # start the client (§15), browse for >10 s, then:
 grep "\[v3\] rekey" ~/.zero/daemon.log   # or wherever the daemon logs
 ```
+Circuits are also torn down on the wire (DESTROY) on disconnect, on
+rotation and when a relay drops a session; each relay's
+`zero_circuits_active` gauge on `--monitor-port` counts its live V3 sessions.
+
 Traffic must keep flowing across the rollover; the automated proof is
 `cargo test --features dev-fixtures,payments_bprime --test pg5_v3_real_traffic_test test_real_traffic_survives_epoch_rekey`
 (needs `scripts/setup_test_ip_aliases.sh add lo`, root).

@@ -61,6 +61,43 @@ impl RekeyPolicy {
     }
 }
 
+/// Circuit rotation (ADR 0038 §3): build a fresh circuit, with a fresh
+/// hybrid handshake, once the old one reaches `circuit_max_lifetime_s` —
+/// the ratchet is forward-secret but never re-runs the KEM.
+pub struct RotationPolicy;
+
+impl RotationPolicy {
+    /// Env override for testing: shortens (never lengthens) the lifetime.
+    pub const TEST_LIFETIME_ENV: &'static str = "ZERO_V3_CIRCUIT_LIFETIME_S";
+    /// Shortest lifetime the override accepts.
+    pub const MIN_TEST_LIFETIME_S: u64 = 20;
+
+    /// Consensus `circuit_max_lifetime_s`, optionally shortened.
+    pub fn lifetime_from_consensus() -> Duration {
+        Self::lifetime_with_override(
+            crate::consensus_params::circuit_max_lifetime_s(),
+            std::env::var(Self::TEST_LIFETIME_ENV).ok().as_deref(),
+        )
+    }
+
+    /// `consensus_s`, or a shorter override ≥ `MIN_TEST_LIFETIME_S`.
+    pub fn lifetime_with_override(consensus_s: u64, override_s: Option<&str>) -> Duration {
+        let secs = match override_s.and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(v) if v >= Self::MIN_TEST_LIFETIME_S && v < consensus_s => v,
+            _ => consensus_s,
+        };
+        Duration::from_secs(secs)
+    }
+
+    /// Rotate somewhere in the last tenth of `lifetime` (`jitter_unit` is
+    /// uniform in [0, 1)), so a client's circuits — and different clients'
+    /// circuits — do not all rotate on the same tick.
+    pub fn jittered(lifetime: Duration, jitter_unit: f64) -> Duration {
+        let j = jitter_unit.clamp(0.0, 1.0);
+        lifetime.saturating_sub(lifetime.mul_f64(0.1 * j))
+    }
+}
+
 /// What one forward cell must be built with.
 pub struct SendSlot {
     pub keys: Arc<Vec<V3SessionKeys>>,
@@ -80,6 +117,8 @@ struct State {
     exhausted: bool,
     /// Torn down (DESTROY sent or received): keys are gone.
     closed: bool,
+    /// When to rotate the circuit (`None` = never; see `with_rotation`).
+    rotate_at: Option<Instant>,
 }
 
 impl State {
@@ -164,6 +203,7 @@ impl ClientEpochs {
                 policy,
                 exhausted: false,
                 closed: false,
+                rotate_at: None,
             }),
         }
     }
@@ -251,6 +291,19 @@ impl ClientEpochs {
     /// The guard tore the circuit down (verified `DESTROY` received).
     pub fn close(&self) {
         self.lock().close();
+    }
+
+    /// Rotate `lifetime` after `built` (ADR 0038 §3).
+    pub fn with_rotation(self, built: Instant, lifetime: Duration) -> Self {
+        self.lock().rotate_at = built.checked_add(lifetime);
+        self
+    }
+
+    /// The circuit reached its lifetime: build a replacement, then DESTROY
+    /// this one (soft handover — keep using it until the new one exists).
+    pub fn rotation_due(&self, now: Instant) -> bool {
+        let s = self.lock();
+        !s.closed && s.rotate_at.is_some_and(|at| now >= at)
     }
 
     /// Torn down, or unable to continue: the caller must build a new
@@ -419,6 +472,53 @@ mod tests {
             e.take_destroy_slot().is_some(),
             "exhausted circuit can still be destroyed"
         );
+    }
+
+    #[test]
+    fn rotation_due_at_lifetime_and_never_without_policy() {
+        let t = Instant::now();
+        let plain = ClientEpochs::new(hops(2, 0), 1, policy(600, REKEY_CELLS), t);
+        assert!(!plain.rotation_due(t + Duration::from_secs(1 << 30)));
+        let e = ClientEpochs::new(hops(2, 0), 1, policy(600, REKEY_CELLS), t)
+            .with_rotation(t, Duration::from_secs(3600));
+        assert!(!e.rotation_due(t + Duration::from_secs(3599)));
+        assert!(e.rotation_due(t + Duration::from_secs(3600)));
+        e.close();
+        assert!(
+            !e.rotation_due(t + Duration::from_secs(4000)),
+            "closed circuits are rebuilt, not rotated"
+        );
+    }
+
+    #[test]
+    fn rotation_keeps_the_circuit_usable_until_replaced() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(2, 0), 1, policy(600, REKEY_CELLS), t)
+            .with_rotation(t, Duration::from_secs(60));
+        let later = t + Duration::from_secs(61);
+        assert!(e.rotation_due(later));
+        assert!(!e.needs_replacement());
+        assert!(e.next_send(later).is_some(), "soft handover: still sends");
+    }
+
+    #[test]
+    fn lifetime_override_only_shortens() {
+        let s = |o| RotationPolicy::lifetime_with_override(3600, o).as_secs();
+        assert_eq!(s(None), 3600);
+        assert_eq!(s(Some("30")), 30);
+        assert_eq!(s(Some("20")), 20);
+        assert_eq!(s(Some("19")), 3600);
+        assert_eq!(s(Some("7200")), 3600);
+        assert_eq!(s(Some("x")), 3600);
+    }
+
+    #[test]
+    fn jitter_stays_in_the_last_tenth() {
+        let l = Duration::from_secs(3600);
+        assert_eq!(RotationPolicy::jittered(l, 0.0), l);
+        assert_eq!(RotationPolicy::jittered(l, 0.5), Duration::from_secs(3420));
+        assert_eq!(RotationPolicy::jittered(l, 1.0), Duration::from_secs(3240));
+        assert_eq!(RotationPolicy::jittered(l, 7.0), Duration::from_secs(3240));
     }
 
     #[test]

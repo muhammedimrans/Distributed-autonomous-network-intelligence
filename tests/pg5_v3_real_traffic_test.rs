@@ -258,6 +258,10 @@ enum AfterFirstRoundTrip {
     /// session gauge must fall to 0 (idle eviction is 600 s, so only
     /// DESTROY can do that within the test's few seconds).
     Disconnect,
+    /// ADR 0038 §3: client runs with `ZERO_V3_CIRCUIT_LIFETIME_S` = d; after
+    /// the rotation the relays must hold as many V3 sessions as before (the
+    /// old circuit was destroyed, not leaked) and traffic must still flow.
+    Rotate(Duration),
 }
 
 async fn metric(port: u16, name: &str) -> Option<u64> {
@@ -586,9 +590,16 @@ async fn run_traffic_pass_with(
         &roster_toml,
     );
     let rekey_secs = rekey_after.map(|d| d.as_secs().to_string());
+    let lifetime_secs = match after {
+        AfterFirstRoundTrip::Rotate(d) => Some(d.as_secs().to_string()),
+        _ => None,
+    };
     let mut client_env = vec![("ZERO_REQUIRE_V3", "1")];
     if let Some(ref secs) = rekey_secs {
         client_env.push(("ZERO_V3_REKEY_INTERVAL_S", secs.as_str()));
+    }
+    if let Some(ref secs) = lifetime_secs {
+        client_env.push(("ZERO_V3_CIRCUIT_LIFETIME_S", secs.as_str()));
     }
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
@@ -668,6 +679,37 @@ async fn run_traffic_pass_with(
             "[{run_label}] V3 relay sessions before={before:?} after disconnect={after_counts:?}"
         );
         after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
+    }
+
+    if let (AfterFirstRoundTrip::Rotate(d), true) = (after, http_ok && response_contains_marker) {
+        let mut before = 0u64;
+        for p in &monitor_ports {
+            before += metric(*p, "zero_circuits_active").await.unwrap_or(0);
+        }
+        let log = logs.join("client.log");
+        let rotated = wait_for_log_line(
+            &log,
+            "reached its lifetime — rotating",
+            (d.as_secs() as u32 + 15) * 4,
+        )
+        .await;
+        let rebuilt = rotated && wait_for_log_line(&log, "rebuilt successfully", 120).await;
+        // Let the old circuit's DESTROY propagate.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut now_total = 0u64;
+        for p in &monitor_ports {
+            now_total += metric(*p, "zero_circuits_active")
+                .await
+                .unwrap_or(u64::MAX / 8);
+        }
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let second_ok =
+            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        eprintln!(
+            "[{run_label}] rotation: rotated={rotated} rebuilt={rebuilt} relay_sessions before={before} after={now_total} second_roundtrip={second_ok}"
+        );
+        after_ok = rotated && rebuilt && before > 0 && now_total == before && second_ok;
     }
 
     // ADR 0038 §2: traffic keeps flowing over the same circuit after the
@@ -791,5 +833,23 @@ async fn test_real_disconnect_destroys_every_relay_session() {
     assert!(
         destroyed,
         "every relay must drop its V3 sessions after DESTROY"
+    );
+}
+
+/// ADR 0038 §3 / P2-3: a circuit is rotated at its lifetime — replaced by a
+/// freshly handshaken one, the old one DESTROYed — and traffic continues.
+#[tokio::test]
+async fn test_real_circuit_rotation_at_lifetime() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, rotated) = run_traffic_pass_with(
+        "rotate",
+        AfterFirstRoundTrip::Rotate(Duration::from_secs(20)),
+    )
+    .await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "round trip must work before rotation");
+    assert!(
+        rotated,
+        "rotation must replace the circuit, destroy the old one, and keep traffic flowing"
     );
 }
