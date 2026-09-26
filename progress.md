@@ -26,14 +26,14 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 
 | Workstream | Items | Done |
 |---|---:|---:|
-| [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 0 |
+| [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 4 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 0 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 0 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 0 |
-| [D — Decisions needed](#d--decisions-needed) | 13 | 0 |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 1 |
 
 Update the **Done** column when you tick items.
 
@@ -56,24 +56,24 @@ Update the **Done** column when you tick items.
 
 These affect V3 as it runs today and should come first.
 
-### [ ] P0-1 — Stop classical session rotation from running on V3 circuits
+### [x] P0-1 — Stop classical session rotation from running on V3 circuits
 - **Evidence:** `spawn_session_key_rotation` (`src/daemon.rs:4146`, body at `:4345`) is not gated on `require_v3`. Every 10–20 min it calls `rekey_circuit_sessions` (`:4228`), which sends a classical `MSG_HANDSHAKE_PQ` to every hop's address from the circuit's own socket (`:4250-4258`). On a V3 circuit that puts legacy handshakes on the wire and makes the client contact Mix and Exit directly, breaking ADR 0028's guard-only property (the same property `a42dcfd` enforced for NAT punching). V3 data keys are not replaced. Found by code tracing, not observed live.
 - **Done when:** V3 circuits never trigger a classical rekey; a test shows no classical handshake is sent to any hop of a `v3_ready` circuit.
 - **Depends on:** none. Long-term replacement is P2-2 (V3 KEY_UPDATE).
-- **Completed:**
+- **Completed:** 2026-09-26 — commit e2738b3. Rotation not spawned under require_v3; classical_rekey_targets() skips v3_ready circuits. Tests: daemon::classical_rekey_scope_tests (3).
 
-### [ ] P0-2 — Remove destination host/port from SOCKS5 logs and extend the privacy scan
+### [x] P0-2 — Remove destination host/port from SOCKS5 logs and extend the privacy scan
 - **Evidence:** `src/socks5.rs:357` `println!("[socks5] CONNECT {}:{}", host, port)` runs before the V3 branch, so it logs every destination, V3 included. Same at `:411`, `:418`; also `:662` (`.zero` intro point and domain), `:1045`, `:1053` (`[proxy] connected -> {}`). CLAUDE.md forbids destination addresses/ports in logs. `scripts/check_privacy_log_fields.sh` passes anyway.
 - **Done when:** these lines no longer log destination or domain; the privacy scan fails if they come back.
 - **Depends on:** none.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit f44970e. Destination host/port/IP/.zero domain/peer removed from socks5, tun_stack, node_ads, hs_listener logs; privacy scan gains a positional-argument rule with `// privacy-ok:` exemptions. Tests: 4 new in tests/sec_downgrade_02_privacy_log_tests.rs.
 
-### [ ] P0-3 — Fix the forward MTU mismatch (TUN 1420 vs V3 cap 1264)
+### [x] P0-3 — Fix the forward MTU mismatch (TUN 1420 vs V3 cap 1264)
 - **Evidence:** `TUN_MTU = 1420` (`src/tun.rs:32`, `src/tun_windows.rs:63`). A V3 forward cell carries at most `MAX_IP_PACKET_LEN = 1264` (`src/onion_fwd.rs:31`); larger packets fail `build_client_forward_cell` and are silently dropped (`daemon.rs` "FAIL CLOSED" arm). `src/mtu.rs` (MSS clamping) is not called anywhere. Architecture §10 and CLAUDE.md say inner MTU is 1220.
 - **Done when:** TUN MTU and/or MSS clamping keep forward packets within the V3 cap; a test sends a full-size TCP segment through a V3 circuit without loss.
 - **Depends on:** D-A8 (1220 vs 1420 decision).
 - **Notes:** Possibly related to earlier live TCP delivery failures; not established.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit 9c5dbbd. TUN_MTU=1220 (both platforms); mtu::enforce_outbound_inner_mtu() clamps SYN MSS and answers oversize packets with ICMP Packet Too Big; wired into the daemon splitter. Tests: 4 in mtu::tests, 1 in daemon::tun_mtu_tests.
 
 ### [?] P0-4 — Source V3 hop keys only from the verified consensus
 - **Evidence:** In `start_vpn` the node list can come from DHT NodeAds, `DirectoryClient::fetch_nodes`, hard-coded seed nodes or gossip (`daemon.rs` ~2100–2270). `extract_hop_v3_keys` (`src/handshake_runtime.rs:55-131`) silently falls back to `public_key` when `x25519_pk` is empty and derives a non-spec fingerprint from ed25519+x25519 when `fingerprint` is empty. No client-side cross-check against the consensus relay list was found. CLAUDE.md: "Relay public keys come from the verified consensus." Status G (needs confirmation).
@@ -87,11 +87,11 @@ These affect V3 as it runs today and should come first.
 - **Depends on:** D-A3.
 - **Completed:**
 
-### [ ] P0-6 — Remove hot-path `.unwrap()` calls found during the audit
+### [x] P0-6 — Remove hot-path `.unwrap()` calls found during the audit
 - **Evidence:** `src/reply.rs` `forward()` calls `Exp::new(policy.lambda_ms).unwrap()` on the relay forward path, which now carries V3 cells. `daemon.rs` classical Sphinx branch uses `circ.sphinx_reply_keys.lock().unwrap()`. CLAUDE.md forbids `.unwrap()` in forwarding.
 - **Done when:** no `.unwrap()`/`.expect()` remain in `reply.rs`, `mix_local.rs`, the V3 arms of `node_loop.rs`, or the daemon outbound task.
 - **Depends on:** none.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit 5bb57aa. reply::forward and daemon outbound no longer unwrap. Test: reply::tests::p0_6_forward_does_not_panic_on_non_finite_lambda.
 
 ---
 
@@ -395,7 +395,7 @@ Record the decision, who made it and the date, then tick.
 - [ ] **D-A5** KEY_UPDATE ratchet and V3 circuit rotation details. **Decision:**
 - [ ] **D-A6** ADR 0035 (diversity override) and ADRs 0029–0033 (admission/probation). **Decision:**
 - [ ] **D-A7** Reconcile architecture §6/§16 with retired ADRs 0015/0017 and B′. **Decision:**
-- [ ] **D-A8** Inner MTU: 1220 (spec) vs 1420 (code). **Decision:**
+- [x] **D-A8** Inner MTU: 1220 (spec) vs 1420 (code). **Decision:** 1220 B, per spec.
 
 ---
 
@@ -535,4 +535,9 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — D-A8 — inner MTU decided: 1220 B
+- 2026-09-26 — P0-6 — forward-path unwraps removed — 5bb57aa
+- 2026-09-26 — P0-3 — inner MTU 1220 enforced on the client — 9c5dbbd
+- 2026-09-26 — P0-2 — destination identifiers removed from logs, scan extended — f44970e
+- 2026-09-26 — P0-1 — classical rotation never touches V3 circuits — e2738b3
 - 2026-09-26 — (setup) — progress.md created from the V3 state audit of `d32e17e`.
