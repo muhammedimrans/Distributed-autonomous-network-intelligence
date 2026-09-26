@@ -25,6 +25,9 @@
 //! such in each anchor's documentation; the behavioural form lands with the local test
 //! network (backlog S-C1).
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -34,21 +37,25 @@ fn crate_root() -> PathBuf {
 }
 
 fn read_src(name: &str) -> String {
-    let p: PathBuf = crate_root().join("src").join(name);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {}", p.display(), e))
+    src_path::read_src_file(name)
 }
 
 fn src_files() -> Vec<PathBuf> {
-    let dir = crate_root().join("src");
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-                out.push(p);
+    // Recursive: sources live in subsystem folders (src/v3/, src/relay/, ...).
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
             }
         }
     }
+    let mut out = Vec::new();
+    walk(&crate_root().join("src"), &mut out);
     out.sort();
     out
 }

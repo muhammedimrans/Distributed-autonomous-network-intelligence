@@ -18,13 +18,13 @@
 //! `tests/runtime2_transcript_binding_tests.rs` already use for this exact
 //! reason.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 
 fn read_daemon_src() -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push("daemon.rs");
-    std::fs::read_to_string(&p).expect("src/daemon.rs must exist")
+    src_path::read_src_file("daemon.rs")
 }
 
 /// Extract the cover-traffic task's source block: from its introducing

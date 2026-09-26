@@ -26,7 +26,7 @@ fn ipc_token_comparison_is_constant_time() {
 #[test]
 fn ipc_module_uses_constant_time_eq() {
     // Verify daemon.rs source contains the ct_eq call for IPC token comparison.
-    let daemon_src = include_str!("../src/daemon.rs");
+    let daemon_src = include_str!("../src/client_runtime/daemon.rs");
     assert!(
         daemon_src.contains("ct_eq"),
         "daemon.rs must use ct_eq for constant-time IPC token comparison (AUTH-01)"
@@ -45,7 +45,7 @@ fn ipc_module_uses_constant_time_eq() {
 #[test]
 fn daemon_has_evict_stale() {
     // Verify the evict_stale method is present in daemon.rs source.
-    let daemon_src = include_str!("../src/daemon.rs");
+    let daemon_src = include_str!("../src/client_runtime/daemon.rs");
     assert!(
         daemon_src.contains("evict_stale"),
         "daemon.rs must contain evict_stale() for CRYPTO-08 pending HashMap eviction"
@@ -55,7 +55,7 @@ fn daemon_has_evict_stale() {
 #[test]
 fn daemon_calls_evict_stale_on_pong() {
     // Verify evict_stale is called in the pong handler.
-    let daemon_src = include_str!("../src/daemon.rs");
+    let daemon_src = include_str!("../src/client_runtime/daemon.rs");
     // The evict_stale call should appear before or around the on_pong call.
     assert!(
         daemon_src.contains("ctrl.evict_stale()"),
@@ -69,7 +69,7 @@ fn daemon_calls_evict_stale_on_pong() {
 
 #[test]
 fn forwarder_mutex_is_documented() {
-    let forwarder_src = include_str!("../src/forwarder.rs");
+    let forwarder_src = include_str!("../src/relay/forwarder.rs");
     assert!(
         forwarder_src.contains("std::sync::Mutex intentional"),
         "forwarder.rs must document that std::sync::Mutex is intentional (API-07)"
@@ -81,7 +81,7 @@ fn forwarder_no_await_inside_mutex() {
     // Verify the forwarder doesn't hold table.lock() across .await.
     // This is a structural check: all table.lock().unwrap() are in short
     // synchronous blocks that drop the guard before any await.
-    let forwarder_src = include_str!("../src/forwarder.rs");
+    let forwarder_src = include_str!("../src/relay/forwarder.rs");
     // The table lock is always in a { ... } block followed immediately by
     // releasing before the spawn / await. We verify the file doesn't contain
     // the anti-pattern of .await while holding the guard.
@@ -98,7 +98,7 @@ fn forwarder_no_await_inside_mutex() {
 
 #[test]
 fn socks5_has_password_auth_support() {
-    let socks5_src = include_str!("../src/socks5.rs");
+    let socks5_src = include_str!("../src/client_runtime/socks5.rs");
     assert!(
         socks5_src.contains("ZERO_SOCKS5_PASSWORD"),
         "socks5.rs must check ZERO_SOCKS5_PASSWORD env var for auth"
@@ -107,7 +107,7 @@ fn socks5_has_password_auth_support() {
 
 #[test]
 fn socks5_uses_constant_time_comparison() {
-    let socks5_src = include_str!("../src/socks5.rs");
+    let socks5_src = include_str!("../src/client_runtime/socks5.rs");
     assert!(
         socks5_src.contains("ct_eq"),
         "socks5.rs must use ct_eq for constant-time password comparison"
@@ -116,7 +116,7 @@ fn socks5_uses_constant_time_comparison() {
 
 #[test]
 fn socks5_rejects_no_acceptable_method() {
-    let socks5_src = include_str!("../src/socks5.rs");
+    let socks5_src = include_str!("../src/client_runtime/socks5.rs");
     // 0xFF = no acceptable method
     assert!(
         socks5_src.contains("0xFF"),
@@ -126,7 +126,7 @@ fn socks5_rejects_no_acceptable_method() {
 
 #[test]
 fn socks5_supports_userpass_method_0x02() {
-    let socks5_src = include_str!("../src/socks5.rs");
+    let socks5_src = include_str!("../src/client_runtime/socks5.rs");
     assert!(
         socks5_src.contains("0x02"),
         "socks5.rs must reference auth method 0x02 (username/password)"
@@ -139,7 +139,7 @@ fn socks5_supports_userpass_method_0x02() {
 
 #[test]
 fn dns_proxy_has_semaphore_rate_limit() {
-    let dns_src = include_str!("../src/dns.rs");
+    let dns_src = include_str!("../src/client_runtime/dns.rs");
     assert!(
         dns_src.contains("Semaphore"),
         "dns.rs must use Semaphore for rate limiting (API-02)"
@@ -152,7 +152,7 @@ fn dns_proxy_has_semaphore_rate_limit() {
 
 #[test]
 fn dns_semaphore_is_acquired_per_request() {
-    let dns_src = include_str!("../src/dns.rs");
+    let dns_src = include_str!("../src/client_runtime/dns.rs");
     assert!(
         dns_src.contains("sem.acquire().await"),
         "dns.rs must acquire the semaphore before handling each request"
@@ -163,7 +163,7 @@ fn dns_semaphore_is_acquired_per_request() {
 fn dns_max_inflight_is_reasonable() {
     // MAX_INFLIGHT must be > 0 and ≤ 100 to be a meaningful limit.
     // We check this by parsing the constant from the source.
-    let dns_src = include_str!("../src/dns.rs");
+    let dns_src = include_str!("../src/client_runtime/dns.rs");
     let max_inflight_line = dns_src
         .lines()
         .find(|l| l.contains("MAX_INFLIGHT") && l.contains("=") && !l.contains("//"))

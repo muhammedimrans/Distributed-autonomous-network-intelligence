@@ -15,6 +15,9 @@
 //! 8. concurrent updates (matches daemon.rs's `Arc<tokio::sync::Mutex<ReputationStore>>` usage)
 //! 9. no privacy leakage (structural — `daemon.rs` is bin-only, cannot be linked here)
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -24,10 +27,7 @@ use zero_protocol::reputation::{
 };
 
 fn read_src(name: &str) -> String {
-    let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push(name);
-    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {}", p.display(), e))
+    src_path::read_src_file(name)
 }
 
 // ── Item 1: transport/IO failure — no responder at all, timeout fires ─────

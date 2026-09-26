@@ -12,35 +12,55 @@
 //!   zero daemon --connect 2              ← connect at L2
 //!   zero daemon --disconnect             ← disconnect
 
+#[path = "ops/accounting.rs"]
 mod accounting;
+#[path = "discovery/bootstrap.rs"]
 mod bootstrap;
 #[cfg(feature = "payments_bprime")]
 mod bprime_bridge;
+#[path = "v3/bwd_reassembly.rs"]
 mod bwd_reassembly;
+#[path = "legacy/client.rs"]
 mod client;
 mod config;
 mod crypto;
+#[path = "client_runtime/daemon.rs"]
 mod daemon;
 mod deep_tests;
+#[path = "identity/descriptor.rs"]
 mod descriptor;
 #[cfg(feature = "dev-fixtures")]
+#[path = "dirauth/dev_consensus_service.rs"]
 mod dev_consensus_service;
+#[path = "discovery/dht.rs"]
 mod dht;
 mod dirauth;
+#[path = "path/directory.rs"]
 mod directory;
+#[path = "v3/handshake_codec.rs"]
 mod handshake_codec;
+#[path = "v3/handshake_engine.rs"]
 mod handshake_engine;
+#[path = "v3/handshake_runtime.rs"]
 mod handshake_runtime;
+#[path = "hs/hs_v3.rs"]
 mod hs_v3;
+#[path = "v3/kdf.rs"]
 mod kdf;
+#[path = "v3/mtu.rs"]
 mod mtu;
 mod obs;
+#[path = "legacy/onion_build.rs"]
 mod onion_build;
+#[path = "v3/onion_bwd.rs"]
 mod onion_bwd;
+#[path = "v3/onion_fwd.rs"]
 mod onion_fwd;
 #[cfg(feature = "payments_bprime")]
 mod payments_bprime;
+#[path = "v3/transcript.rs"]
 mod transcript;
+#[path = "v3/wire_cell.rs"]
 mod wire_cell;
 // Referenced only by traffic_shaping.rs's (uncalled, per
 // docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29) dead
@@ -48,72 +68,132 @@ mod wire_cell;
 // signatures. Declaring the module lets that existing, pre-written code
 // type-check; it adds no new call site and wires nothing into any runtime
 // path — R0 is a build-restoration pass only.
+#[path = "relay/circuit.rs"]
 mod circuit;
+#[path = "v3/consensus_fetch.rs"]
 mod consensus_fetch;
+#[path = "v3/consensus_index.rs"]
 mod consensus_index;
+#[path = "v3/consensus_params.rs"]
 mod consensus_params;
+#[path = "client_runtime/dns.rs"]
 mod dns;
+#[path = "relay/forwarder.rs"]
 mod forwarder;
+#[path = "discovery/gossip.rs"]
 mod gossip;
+#[path = "path/guard.rs"]
 mod guard;
+#[path = "hs/hs_relay.rs"]
 mod hs_relay;
 mod ip_pkt;
+#[path = "client_runtime/ipc.rs"]
 mod ipc;
+#[path = "identity/key_protect.rs"]
 mod key_protect;
 mod level_tests;
+#[path = "relay/mix_local.rs"]
 mod mix_local;
+#[path = "transports/morphing.rs"]
 mod morphing;
+#[path = "client_runtime/nat.rs"]
 mod nat;
+#[path = "relay/node_loop.rs"]
 mod node_loop;
 mod packet;
+#[path = "path/path_selection.rs"]
 mod path_selection;
+#[path = "legacy/pq_kdf.rs"]
 mod pq_kdf;
+#[path = "path/privacy.rs"]
 mod privacy;
+#[path = "v3/replay.rs"]
 mod replay;
+#[path = "relay/reply.rs"]
 mod reply;
+#[path = "path/reputation.rs"]
 mod reputation;
+#[path = "v3/retry.rs"]
 mod retry;
+#[path = "client_runtime/socks5.rs"]
 mod socks5;
+#[path = "legacy/sphinx.rs"]
 mod sphinx;
+#[path = "client_runtime/stun.rs"]
 mod stun;
+#[path = "transports/tls_transport.rs"]
 mod tls_transport;
+#[path = "path/traffic_shaping.rs"]
 mod traffic_shaping;
+#[path = "transports/transport.rs"]
 mod transport;
+#[path = "client_runtime/tun.rs"]
 mod tun;
+#[path = "legacy/tun_stack.rs"]
 mod tun_stack;
 #[cfg(target_os = "windows")]
+#[path = "client_runtime/tun_windows.rs"]
 mod tun_windows;
 mod url_validation;
+#[path = "legacy/vpn.rs"]
 mod vpn;
 mod zdil;
+#[path = "discovery/zero_dns.rs"]
 mod zero_dns;
 
+#[path = "identity/admission.rs"]
 mod admission;
+#[path = "ops/alpha_validation.rs"]
 mod alpha_validation;
+#[path = "discovery/bootstrap_registry.rs"]
 mod bootstrap_registry;
+#[path = "identity/cert.rs"]
 mod cert;
+#[path = "hs/hidden_service.rs"]
 mod hidden_service;
+#[path = "hs/hs_circuit.rs"]
 mod hs_circuit;
+#[path = "hs/hs_client.rs"]
 mod hs_client;
+#[path = "hs/hs_crypto.rs"]
 mod hs_crypto;
+#[path = "hs/hs_listener.rs"]
 mod hs_listener;
+#[path = "hs/hs_vanguard.rs"]
 mod hs_vanguard;
+#[path = "identity/identity.rs"]
 mod identity;
+#[path = "hs/intro_circuit.rs"]
 mod intro_circuit;
+#[path = "hs/intro_point.rs"]
 mod intro_point;
+#[path = "ops/metrics.rs"]
 mod metrics;
+#[path = "path/net_prefix.rs"]
 mod net_prefix;
+#[path = "ops/network_status.rs"]
 mod network_status;
+#[path = "ops/network_validation.rs"]
 mod network_validation;
+#[path = "discovery/node_ads.rs"]
 mod node_ads;
+#[path = "ops/node_install.rs"]
 mod node_install;
+#[path = "ops/node_monitor.rs"]
 mod node_monitor;
+#[path = "ops/node_ops.rs"]
 mod node_ops;
+#[path = "ops/operational_monitor.rs"]
 mod operational_monitor;
+#[path = "identity/relay_publish.rs"]
 mod relay_publish;
+#[path = "ops/release_manager.rs"]
 mod release_manager;
+#[path = "ops/release_signing.rs"]
 mod release_signing;
+#[path = "hs/rendezvous.rs"]
 mod rendezvous;
+#[path = "hs/rendezvous_circuit.rs"]
 mod rendezvous_circuit;
 
 use privacy::PrivacyLevel;

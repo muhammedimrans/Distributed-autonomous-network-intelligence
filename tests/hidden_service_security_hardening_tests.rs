@@ -19,6 +19,9 @@
 //! `RendezvousEntry`, `RendezvousTable`) are lib-shared, so those tests run
 //! for real against the compiled `zero_protocol` lib.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 use zero_protocol::obs;
 use zero_protocol::packet::RelayCell;
@@ -26,9 +29,7 @@ use zero_protocol::rendezvous::{CircuitRef, RendezvousTable};
 use zero_protocol::zero_dns::RendezvousCookie;
 
 fn read_src(rel: &str) -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push(rel);
-    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("failed to read {}: {}", rel, e))
+    src_path::read_src_file(rel)
 }
 
 // ── Part A: circuit-ID telemetry suppression ────────────────────────────────

@@ -10,6 +10,9 @@
 //! are lib-shared, so every test runs for real against the compiled
 //! `zero_protocol` lib — no source-text assertions needed in this file.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use zero_protocol::obs;
@@ -325,7 +328,7 @@ fn intro_registry_register_no_longer_logs_a_service_pubkey_prefix() {
     // has no test-visible logging hook, so this is verified the same way
     // Part A verified hs_relay.rs — by reading the source directly.
     let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src/intro_point.rs");
+    p = src_path::src_file("intro_point.rs");
     let src = std::fs::read_to_string(&p).unwrap();
     let start = src.find("pub fn register(").expect("register() must exist");
     let end = src[start..]
@@ -347,7 +350,7 @@ fn intro_registry_register_no_longer_logs_a_service_pubkey_prefix() {
 #[test]
 fn hs_listener_no_longer_debug_dumps_unexpected_hs_message_or_pubkey() {
     let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src/hs_listener.rs");
+    p = src_path::src_file("hs_listener.rs");
     let src = std::fs::read_to_string(&p).unwrap();
 
     let start = src

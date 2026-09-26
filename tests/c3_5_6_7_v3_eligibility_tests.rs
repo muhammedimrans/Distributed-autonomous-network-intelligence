@@ -17,6 +17,9 @@
 //! `tests/c3_1_l4_retirement_tests.rs` already established for this
 //! codebase.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -32,8 +35,7 @@ fn crate_root() -> PathBuf {
 }
 
 fn read_src(name: &str) -> String {
-    let p = crate_root().join("src").join(name);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {}", p.display(), e))
+    src_path::read_src_file(name)
 }
 
 fn real_ek_hex() -> String {

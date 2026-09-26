@@ -20,20 +20,17 @@
 //! for bin-only correctness gates since `daemon.rs` cannot be linked into an
 //! external test binary.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 
 fn read_daemon_src() -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push("daemon.rs");
-    std::fs::read_to_string(&p).expect("src/daemon.rs must exist")
+    src_path::read_src_file("daemon.rs")
 }
 
 fn read_node_loop_src() -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push("node_loop.rs");
-    std::fs::read_to_string(&p).expect("src/node_loop.rs must exist")
+    src_path::read_src_file("node_loop.rs")
 }
 
 // ── Item 1 & 5 & 7: client and relay use identical consensus hash, sourced ─

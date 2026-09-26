@@ -23,6 +23,9 @@
 //! restriction and are exercised for real: `obs` is `pub mod obs;` in `src/lib.rs`,
 //! and the CI script is a real subprocess run against real fixture files.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,8 +35,7 @@ fn crate_root() -> PathBuf {
 }
 
 fn read_src(name: &str) -> String {
-    let p = crate_root().join("src").join(name);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {}", p.display(), e))
+    src_path::read_src_file(name)
 }
 
 /// Mirrors `scripts/check_privacy_log_fields.sh`'s regex

@@ -18,16 +18,16 @@
 //! became blocked. No claim of live packet-loop execution is made
 //! anywhere in this file.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use zero_protocol::replay::SlidingReplayWindow;
 
 fn read_src(file: &str) -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push(file);
-    std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("{file} must exist"))
+    src_path::read_src_file(file)
 }
 
 /// Slice `src` from `marker` (inclusive) to the next occurrence of `end_pat`

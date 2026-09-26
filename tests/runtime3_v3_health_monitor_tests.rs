@@ -23,20 +23,17 @@
 //! No live end-to-end execution of `spawn_health_monitor` itself is claimed
 //! anywhere in this file or the accompanying report.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 
 fn read_daemon_src() -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push("daemon.rs");
-    std::fs::read_to_string(&p).expect("src/daemon.rs must exist")
+    src_path::read_src_file("daemon.rs")
 }
 
 fn read_ip_pkt_src() -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push("ip_pkt.rs");
-    std::fs::read_to_string(&p).expect("src/ip_pkt.rs must exist")
+    src_path::read_src_file("ip_pkt.rs")
 }
 
 /// Extracts the `spawn_health_monitor` function body (start-of-function to

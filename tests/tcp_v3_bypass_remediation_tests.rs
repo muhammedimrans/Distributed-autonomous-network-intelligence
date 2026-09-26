@@ -48,13 +48,13 @@
 //! any unit test could. What follows here is the structural layer:
 //! confirming the exact wiring the live testnet then exercises.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 
 fn read_src(file: &str) -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push(file);
-    std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("{file} must exist"))
+    src_path::read_src_file(file)
 }
 
 // ── Item 1: TUN TCP enters the V3 forward path when require_v3 ────────────

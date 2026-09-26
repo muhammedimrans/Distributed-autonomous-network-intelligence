@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn matches_spec_vectors_cookie_json() {
-        let raw = include_str!("../spec/vectors/cookie.json");
+        let raw = include_str!("../../spec/vectors/cookie.json");
         let v: serde_json::Value = serde_json::from_str(raw).unwrap();
         let k: [u8; 32] = vec_hex(&v, "K_cookie").try_into().unwrap();
         let ip: Ipv4Addr = v["src_ip"].as_str().unwrap().parse().unwrap();

@@ -17,6 +17,9 @@
 //! file — TCP/UDP servers used below are local, deterministic, and
 //! spawned by the test itself.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -28,10 +31,7 @@ use zero_protocol::onion_fwd::FLAG_SEGMENT_CONTINUES;
 use zero_protocol::wire_cell::{verify_header_mac, CELL_TOTAL_LEN};
 
 fn read_src(file: &str) -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push(file);
-    std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("{file} must exist"))
+    src_path::read_src_file(file)
 }
 
 // ── Test infrastructure: a real client/relay V3 handshake, exactly the ────
