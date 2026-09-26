@@ -29,7 +29,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 7 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 |
-| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 1 |
+| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 2 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 1 |
@@ -282,11 +282,11 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 - **Depends on:** D-P1, D-P3, P3-1.
 - **Completed:**
 
-### [ ] P3-3 — Relay-side switch to refuse classical traffic
+### [x] P3-3 — Relay-side switch to refuse classical traffic
 - **Evidence:** `node_loop.rs` handles `MSG_HANDSHAKE` (0x01, X25519-only), `MSG_HANDSHAKE_WITH_CID` (0x04), `MSG_HANDSHAKE_PQ` (0x30), `MSG_HANDSHAKE_PQ_AUTH` (0x31), `MSG_CELL`, `MSG_RELAY`, `MSG_SPHINX`, `MSG_SPHINX_REPLY` with no opt-out.
 - **Done when:** a relay config option makes the relay drop all classical message types; default decided by D-P3.
 - **Depends on:** D-P3; hidden services still need classical until P4 is done.
-- **Completed:**
+- **Completed:** 2026-09-26 — `relay_accept_classical` / `ZERO_RELAY_ACCEPT_CLASSICAL=0|1` (default 1 until P4 per D-P3): 0 drops every classical message type at one point (counted in `zero_classical_refused_total`) and disables the exit's ZERO_PROXY listener. Unit tests + multi-process `test_real_v3_only_relays_refuse_classical`. Commit 2ff018c.
 
 ### [ ] P3-4 — Retire the direct-to-exit TCP path (`tun_stack.rs`)
 - **Evidence:** with `require_v3=false`, TCP goes to `tun_stack` which opens a direct `TcpStream` to the exit, bypassing Guard and Mixes (`daemon.rs:2992`, `tun_stack.rs:373`).
@@ -557,6 +557,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P3-3 — Relay classical-plane switch, unit + multi-process tests — 2ff018c
 - 2026-09-26 — P3-1 — require_v3 default flipped; relay EXTEND blocking/drop defect fixed — 57352c2, 0c804d4
 - 2026-09-26 — D-P3 — Decision recorded: D-P3 relay classical switch, default accept until P4
 - 2026-09-26 — D-P2 — Decision recorded: D-P2 retire legacy CLI modes
