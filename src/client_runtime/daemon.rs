@@ -102,6 +102,57 @@ impl CircuitCore {
             .is_some_and(|e| e.needs_replacement())
     }
 
+    /// Send one serialized cell to the guard over the circuit's transport.
+    async fn send_to_guard(&self, bytes: &[u8]) {
+        if let Some(tw) = &self.tls_write {
+            let mut w = tw.lock().await;
+            let _ = crate::tls_transport::send_cell_to_write_half(&mut *w, bytes).await;
+        } else if let Some(guard) = self.path.hops.first() {
+            let _ = self.socket.send_to(bytes, guard.address).await;
+        }
+    }
+
+    /// Link padding (ADR 0038 §4): send one PADDING cell to the guard if no
+    /// forward cell left on this circuit since `last_total`; returns the
+    /// new total to compare against next slot.
+    pub async fn v3_pad_if_idle(&self, last_total: u64) -> u64 {
+        let Some(e) = &self.v3_epochs else {
+            return last_total;
+        };
+        if e.sends_total() != last_total {
+            return e.sends_total();
+        }
+        if let Some(slot) = e.next_send(std::time::Instant::now()) {
+            if let Some(guard) = slot.keys.first() {
+                if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
+                    guard,
+                    self.v3_cid,
+                    slot.epoch,
+                    slot.sequence,
+                ) {
+                    self.send_to_guard(&cell.serialize()).await;
+                }
+            }
+        }
+        e.sends_total()
+    }
+
+    /// Recognise guard→client link padding (header MAC already verified):
+    /// `true` means the cell is consumed and must not be processed as DATA.
+    pub fn v3_consume_backward_padding(
+        &self,
+        guard: &crate::handshake_engine::V3SessionKeys,
+        cell: &crate::wire_cell::WireCell,
+    ) -> bool {
+        if !crate::circuit_control::is_backward_padding(guard, cell) {
+            return false;
+        }
+        if let Some(e) = &self.v3_epochs {
+            let _ = e.check_padding_replay(cell.routing.sequence);
+        }
+        true
+    }
+
     /// This V3 circuit reached its lifetime and should be rotated (ADR 0038
     /// §3). It stays in use until the replacement is built.
     pub fn v3_rotation_due(&self) -> bool {
@@ -138,13 +189,7 @@ impl CircuitCore {
         let Some(cell) = self.v3_destroy_cell() else {
             return;
         };
-        let bytes = cell.serialize();
-        if let Some(tw) = &self.tls_write {
-            let mut w = tw.lock().await;
-            let _ = crate::tls_transport::send_cell_to_write_half(&mut *w, &bytes).await;
-        } else if let Some(guard) = self.path.hops.first() {
-            let _ = self.socket.send_to(&bytes, guard.address).await;
-        }
+        self.send_to_guard(&cell.serialize()).await;
     }
 
     /// Runtime-5: check-and-insert `seq` into this circuit's V3
@@ -762,6 +807,32 @@ const MAX_MISSED_PINGS: u32 = 3;
 /// meaningful coverage this stopgap can honestly get.
 fn is_verification_rejection_stopgap(start_vpn_err: &str) -> bool {
     start_vpn_err.contains("network identity could not be verified")
+}
+
+/// ADR 0038 §4: every rate-ladder step-0 slot (20 ms), each V3 circuit that
+/// sent no forward cell during the slot sends one PADDING cell to its guard,
+/// so the client→guard link never drops below 50 cells/s per circuit. The
+/// guard answers with backward padding when its return direction was idle.
+fn spawn_link_padding(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let mut tick =
+            tokio::time::interval(crate::traffic_shaping::RateLadderStep::Step0_50.slot_interval());
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last: Vec<u64> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let c = core.read().await;
+            last.resize(c.circuits.len(), u64::MAX);
+            for (i, circ) in c.circuits.iter().enumerate() {
+                if circ.is_v3_ready() {
+                    last[i] = circ.v3_pad_if_idle(last[i]).await;
+                }
+            }
+        }
+    });
 }
 
 /// Spawn a health monitor for the multipath circuit pool.
@@ -3005,6 +3076,17 @@ async fn start_vpn(
             HEALTH_CHECK_INTERVAL_SECS, MAX_MISSED_PINGS
         );
     }
+    // ADR 0038 §4–5: client↔guard link padding on V3 circuits. Always an
+    // explicit, logged decision — never silently off.
+    if zero_cfg.link_padding {
+        spawn_link_padding(core.clone(), cancel.clone());
+        eprintln!(
+            "[v3] link padding: on ({} cells/s per V3 circuit; ZERO_LINK_PADDING=0 turns it off)",
+            crate::traffic_shaping::RateLadderStep::Step0_50.cells_per_sec()
+        );
+    } else {
+        eprintln!("[v3] link padding: OFF (link_padding=false / ZERO_LINK_PADDING=0)");
+    }
     // ──────────────────────────────────────────────────────────────────────
     // Extract cid and path from circuit 0 for logging and rotation task
     let (_cid, path_arc) = {
@@ -3709,6 +3791,14 @@ async fn start_vpn(
                                         &cell.routing,
                                     ) {
                                         crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                                        continue;
+                                    }
+                                    // ADR 0038 §4 / spec/wire.md §5.9: guard link
+                                    // padding — recognised by its keyed check after
+                                    // layer 0, checked against its own replay window
+                                    // (the guard's sequence space, not the exit's),
+                                    // and dropped. Never reaches the data window.
+                                    if circ.v3_consume_backward_padding(&v3_sess[0], &cell) {
                                         continue;
                                     }
                                     // Runtime-5: client-side backward-direction replay

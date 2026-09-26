@@ -119,6 +119,12 @@ struct State {
     closed: bool,
     /// When to rotate the circuit (`None` = never; see `with_rotation`).
     rotate_at: Option<Instant>,
+    /// Forward slots handed out over the circuit's life (all epochs).
+    sends_total: u64,
+    /// Replay window for the guard's own backward padding (§5.9). The guard
+    /// draws those sequences from its own counter, a different space from
+    /// the exit's return traffic, so they must not share a window.
+    pad_replay: crate::replay::SlidingReplayWindow,
 }
 
 impl State {
@@ -204,6 +210,8 @@ impl ClientEpochs {
                 exhausted: false,
                 closed: false,
                 rotate_at: None,
+                sends_total: 0,
+                pad_replay: crate::replay::SlidingReplayWindow::new(),
             }),
         }
     }
@@ -234,6 +242,7 @@ impl ClientEpochs {
         let sequence = s.next_sequence;
         s.next_sequence += 1;
         s.cells_in_epoch += 1;
+        s.sends_total += 1;
         Some(SendSlot {
             keys: s.current.clone(),
             epoch: s.epoch,
@@ -291,6 +300,17 @@ impl ClientEpochs {
     /// The guard tore the circuit down (verified `DESTROY` received).
     pub fn close(&self) {
         self.lock().close();
+    }
+
+    /// Forward cells allocated so far; link padding compares this across a
+    /// slot to see whether the link carried anything.
+    pub fn sends_total(&self) -> u64 {
+        self.lock().sends_total
+    }
+
+    /// Replay check for a recognised backward padding cell.
+    pub fn check_padding_replay(&self, sequence: u64) -> bool {
+        self.lock().pad_replay.check_and_insert(sequence)
     }
 
     /// Rotate `lifetime` after `built` (ADR 0038 §3).
@@ -519,6 +539,26 @@ mod tests {
         assert_eq!(RotationPolicy::jittered(l, 0.5), Duration::from_secs(3420));
         assert_eq!(RotationPolicy::jittered(l, 1.0), Duration::from_secs(3240));
         assert_eq!(RotationPolicy::jittered(l, 7.0), Duration::from_secs(3240));
+    }
+
+    #[test]
+    fn sends_total_counts_every_slot_across_epochs() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(2, 0), 1, policy(600, 2), t);
+        for _ in 0..5 {
+            e.next_send(t).unwrap();
+        }
+        assert_eq!(e.sends_total(), 5);
+        assert!(e.epoch() >= 2, "rekeys do not reset the total");
+    }
+
+    #[test]
+    fn padding_replay_window_is_separate_from_data() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(2, 0), 1, policy(600, REKEY_CELLS), t);
+        assert!(e.check_padding_replay(u64::MAX / 2));
+        assert!(!e.check_padding_replay(u64::MAX / 2));
+        assert!(e.check_padding_replay(u64::MAX / 2 + 1));
     }
 
     #[test]

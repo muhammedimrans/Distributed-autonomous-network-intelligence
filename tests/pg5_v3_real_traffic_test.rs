@@ -262,6 +262,10 @@ enum AfterFirstRoundTrip {
     /// the rotation the relays must hold as many V3 sessions as before (the
     /// old circuit was destroyed, not leaked) and traffic must still flow.
     Rotate(Duration),
+    /// ADR 0038 §4–5: client runs with `ZERO_LINK_PADDING` = on/off; while
+    /// the client is idle the guard's padding counter must climb at about
+    /// 50 cells/s (on) or stay at 0 (off).
+    Padding(bool),
 }
 
 async fn metric(port: u16, name: &str) -> Option<u64> {
@@ -601,6 +605,9 @@ async fn run_traffic_pass_with(
     if let Some(ref secs) = lifetime_secs {
         client_env.push(("ZERO_V3_CIRCUIT_LIFETIME_S", secs.as_str()));
     }
+    if let AfterFirstRoundTrip::Padding(on) = after {
+        client_env.push(("ZERO_LINK_PADDING", if on { "1" } else { "0" }));
+    }
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
         &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"],
@@ -679,6 +686,34 @@ async fn run_traffic_pass_with(
             "[{run_label}] V3 relay sessions before={before:?} after disconnect={after_counts:?}"
         );
         after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
+    }
+
+    if let (AfterFirstRoundTrip::Padding(on), true) = (after, http_ok && response_contains_marker) {
+        let guard_port = monitor_ports[0];
+        let a = metric(guard_port, "zero_link_padding_cells_total")
+            .await
+            .unwrap_or(0);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let b = metric(guard_port, "zero_link_padding_cells_total")
+            .await
+            .unwrap_or(0);
+        let per_sec = b.saturating_sub(a) / 2;
+        let logged = std::fs::read_to_string(logs.join("client.log"))
+            .map(|c| {
+                c.contains(if on {
+                    "[v3] link padding: on"
+                } else {
+                    "[v3] link padding: OFF"
+                })
+            })
+            .unwrap_or(false);
+        eprintln!("[{run_label}] link padding on={on}: guard padding cells {a} -> {b} (~{per_sec}/s) logged={logged}");
+        after_ok = logged
+            && if on {
+                (25..=120).contains(&per_sec)
+            } else {
+                b == 0
+            };
     }
 
     if let (AfterFirstRoundTrip::Rotate(d), true) = (after, http_ok && response_contains_marker) {
@@ -851,5 +886,34 @@ async fn test_real_circuit_rotation_at_lifetime() {
     assert!(
         rotated,
         "rotation must replace the circuit, destroy the old one, and keep traffic flowing"
+    );
+}
+
+/// ADR 0038 §4–5 / P2-4: link padding flows to the real guard at about the
+/// step-0 rate while the client is idle, and traffic still works with it on.
+#[tokio::test]
+async fn test_real_link_padding_on() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, padded) =
+        run_traffic_pass_with("pad-on", AfterFirstRoundTrip::Padding(true)).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "traffic must work with padding on");
+    assert!(
+        padded,
+        "guard must receive ~50 padding cells/s from an idle client"
+    );
+}
+
+/// `ZERO_LINK_PADDING=0` switches padding off completely (and says so).
+#[tokio::test]
+async fn test_real_link_padding_off_switch() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, silent) =
+        run_traffic_pass_with("pad-off", AfterFirstRoundTrip::Padding(false)).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "traffic must work with padding off");
+    assert!(
+        silent,
+        "no padding may reach the guard with ZERO_LINK_PADDING=0"
     );
 }

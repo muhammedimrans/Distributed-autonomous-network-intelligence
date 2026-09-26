@@ -89,6 +89,15 @@ pub struct ZeroConfig {
     /// circuit. See `docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md`.
     #[serde(default = "default_false")]
     pub require_v3: bool,
+    /// ADR 0038 §5: client↔guard link padding on V3 circuits (PADDING
+    /// cells, rate ladder step 0 = 50 cells/s per circuit). Default on.
+    /// Env override `ZERO_LINK_PADDING=0|1` (session-only).
+    #[serde(default = "default_true")]
+    pub link_padding: bool,
+    /// ADR 0038 §5: L3 loop cells on V3 circuits. Default on.
+    /// Env override `ZERO_LOOP_CELLS=0|1` (session-only).
+    #[serde(default = "default_true")]
+    pub loop_cells: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,7 +129,23 @@ impl Default for ZeroConfig {
             admission_token: None,
             startup_validation: false,
             require_v3: false,
+            link_padding: true,
+            loop_cells: true,
         }
+    }
+}
+
+/// Parse a session-only on/off switch: `1`/`true`/`on` → `Some(true)`,
+/// `0`/`false`/`off` → `Some(false)`, unset or anything else → `None`.
+pub fn env_switch(name: &str) -> Option<bool> {
+    parse_switch(&std::env::var(name).ok()?)
+}
+
+fn parse_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -188,6 +213,14 @@ impl ZeroConfig {
             if v == "1" || v == "true" {
                 cfg.require_v3 = true;
             }
+        }
+        // ADR 0038 §5 cover-traffic switches: `1` turns on, `0` turns off,
+        // anything else leaves the config value alone.
+        if let Some(on) = env_switch("ZERO_LINK_PADDING") {
+            cfg.link_padding = on;
+        }
+        if let Some(on) = env_switch("ZERO_LOOP_CELLS") {
+            cfg.loop_cells = on;
         }
         cfg
     }
@@ -323,4 +356,36 @@ fn config_path() -> Option<std::path::PathBuf> {
             .join(".zero_protocol")
             .join("config.toml"),
     )
+}
+
+#[cfg(test)]
+mod cover_switch_tests {
+    use super::*;
+
+    #[test]
+    fn switch_values() {
+        for on in ["1", "true", "ON", " on "] {
+            assert_eq!(parse_switch(on), Some(true), "{on}");
+        }
+        for off in ["0", "false", "Off"] {
+            assert_eq!(parse_switch(off), Some(false), "{off}");
+        }
+        for other in ["", "2", "yes", "maybe"] {
+            assert_eq!(parse_switch(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn cover_traffic_defaults_on_and_old_config_files_keep_it_on() {
+        let d = ZeroConfig::default();
+        assert!(d.link_padding && d.loop_cells);
+        let mut old = toml::to_string(&d).unwrap();
+        old = old
+            .lines()
+            .filter(|l| !l.starts_with("link_padding") && !l.starts_with("loop_cells"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: ZeroConfig = toml::from_str(&old).unwrap();
+        assert!(parsed.link_padding && parsed.loop_cells);
+    }
 }

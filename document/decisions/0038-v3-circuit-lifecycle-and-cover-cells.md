@@ -117,6 +117,22 @@ loop cells (`loop_cells`, default on for L3) are config options with the
 environment overrides `ZERO_LINK_PADDING=0|1` and `ZERO_LOOP_CELLS=0|1`.
 Turning them off is an explicit, logged choice; it never happens silently.
 
+## Implementation notes (scheduling, not wire format)
+
+- **Client link padding is top-up, not a full shaping queue.** Every
+  step-0 slot (20 ms) a V3 circuit that sent no forward cell in that slot
+  sends one PADDING cell, so the client→guard rate never drops below
+  50 cells/s per circuit; real traffic above that rate is sent unshaped.
+- **The guard pads the return direction only in answer to forward
+  padding**, and only when no real backward cell went to that client in the
+  current slot. This bounds guard padding by the client's own padding rate
+  (and needs no per-session timer on the relay), and stops automatically
+  when the client turns padding off.
+- **Guard padding uses the guard session's own backward counter**, a
+  different sequence space from the exit's return traffic on the same link,
+  so the client recognises it (keyed check) *before* the data replay window
+  and checks it against a separate padding window.
+
 ## Security notes
 
 - No new key labels: `hdr`, `pad`, `loop` and `ratchet` already exist in the

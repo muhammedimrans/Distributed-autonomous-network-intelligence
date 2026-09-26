@@ -691,6 +691,7 @@ work in every build. Set them on the **client** daemon.
 | Variable | Values | Effect |
 |---|---|---|
 | `ZERO_V3_REKEY_INTERVAL_S` | integer ≥ 10 | Shortens the epoch rekey interval (consensus `rekey_interval_s`, default 600 s) so a rollover can be watched quickly. It can only shorten: a value ≥ the consensus value, < 10, or not a number is ignored. |
+| `ZERO_LINK_PADDING` | `1` / `0` | Client↔guard link padding (default **on**, config `link_padding`). On: every idle 20 ms slot each V3 circuit sends one PADDING cell (≈50 cells/s ≈ 0.5 Mbit/s per circuit), and the guard answers with backward padding when its return direction was idle. `0` turns both off. The client log states the choice at connect (`[v3] link padding: on …` / `OFF …`). Check it on a guard with `curl -s 127.0.0.1:<monitor-port>/metrics \| grep zero_link_padding_cells_total` — it climbs ~50/s per idle client when on and stays flat when off. |
 | `ZERO_V3_CIRCUIT_LIFETIME_S` | integer ≥ 20 | Shortens the circuit lifetime (consensus `circuit_max_lifetime_s`, default 3600 s). At the lifetime (minus up to 10 % jitter) the client builds a fresh circuit, switches to it, and sends DESTROY on the old one; the log shows `reached its lifetime — rotating` then `rebuilt successfully`. Shorten-only, like the rekey switch. |
 
 Each rollover prints `[v3] rekey: epoch N` in the client log. To watch one on

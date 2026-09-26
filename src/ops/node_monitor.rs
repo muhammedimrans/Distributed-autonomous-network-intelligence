@@ -40,6 +40,8 @@ pub struct NodeMetrics {
     pub circuits_active: AtomicU64,
     pub bytes_relayed: AtomicU64,
     pub replay_window_hits: AtomicU64,
+    /// ADR 0038 §4: link padding cells received from clients (aggregate).
+    pub link_padding_cells: AtomicU64,
 }
 
 impl NodeMetrics {
@@ -50,6 +52,7 @@ impl NodeMetrics {
             circuits_active: AtomicU64::new(0),
             bytes_relayed: AtomicU64::new(0),
             replay_window_hits: AtomicU64::new(0),
+            link_padding_cells: AtomicU64::new(0),
         })
     }
 
@@ -60,6 +63,7 @@ impl NodeMetrics {
             circuits_active: self.circuits_active.load(Ordering::Relaxed),
             bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
             replay_window_hits: self.replay_window_hits.load(Ordering::Relaxed),
+            link_padding_cells: self.link_padding_cells.load(Ordering::Relaxed),
         }
     }
 }
@@ -71,6 +75,7 @@ pub struct HotPathSnapshot {
     pub circuits_active: u64,
     pub bytes_relayed: u64,
     pub replay_window_hits: u64,
+    pub link_padding_cells: u64,
 }
 
 /// Collect system-level metrics from /proc on Linux; zeros elsewhere.
@@ -243,8 +248,13 @@ pub fn render_prometheus(snap: &MetricsSnapshot, hot: &HotPathSnapshot) -> Strin
     );
     gauge!(
         "zero_circuits_active",
-        "Number of active Sphinx circuits",
+        "Number of live V3 relay circuit sessions",
         hot.circuits_active
+    );
+    counter!(
+        "zero_link_padding_cells",
+        "Total client link padding cells received (V3, ADR 0038)",
+        hot.link_padding_cells
     );
     counter!(
         "zero_relay_cells_forwarded",
@@ -362,8 +372,10 @@ mod tests {
             circuits_active: 3,
             bytes_relayed: 1024 * 1024,
             replay_window_hits: 0,
+            link_padding_cells: 7,
         };
         let output = render_prometheus(&snap, &hot);
+        assert!(output.contains("zero_link_padding_cells_total 7"));
         assert!(output.contains("zero_reputation_entries 5"));
         assert!(output.contains("zero_accounting_earned_units 100"));
         assert!(output.contains("zero_dht_peer_count 3"));

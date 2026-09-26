@@ -74,7 +74,14 @@ pub(crate) struct V3RelaySession {
     /// this circuit so long-lived exit flows seal backward cells under the
     /// epoch in force at send time, not the one of the flow's first packet.
     pub(crate) key_cell: V3KeyCell,
+    /// Guard only (ADR 0038 §4): when a real backward cell last went to the
+    /// client, so link padding tops the return direction up only when the
+    /// link would otherwise be idle.
+    pub(crate) last_backward_sent: Option<Instant>,
 }
+
+/// One link-padding slot at rate ladder step 0 (50 cells/s).
+pub(crate) const LINK_PADDING_SLOT: Duration = Duration::from_millis(20);
 
 /// ADR 0038 §2 `PREVIOUS_EPOCH_GRACE_SECS`.
 pub(crate) const PREVIOUS_EPOCH_GRACE: Duration = Duration::from_secs(10);
@@ -280,6 +287,15 @@ impl V3RelaySession {
         )
     }
 
+    /// Guard: answer a forward padding cell with backward padding unless a
+    /// real backward cell already went to the client in the current slot.
+    pub(crate) fn backward_padding_due(&self, now: Instant) -> bool {
+        self.hop_index == 0
+            && self
+                .last_backward_sent
+                .is_none_or(|t| now.saturating_duration_since(t) >= LINK_PADDING_SLOT)
+    }
+
     /// Tear down: stop every exit flow for this circuit and drop the
     /// retired epoch. Key material zeroizes as the last `Arc` drops.
     pub(crate) fn close(&mut self) {
@@ -321,6 +337,7 @@ mod v3_session_lifecycle_tests {
             created_at: Instant::now(),
             last_active: Instant::now(),
             bwd_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            last_backward_sent: None,
         }
     }
 
@@ -868,6 +885,146 @@ mod v3_session_lifecycle_tests {
         let flow_ctx_keys = s.key_cell.clone();
         s.close();
         assert!(current_keys(&flow_ctx_keys).is_none());
+    }
+
+    // ── Link padding (ADR 0038 §4, spec/wire.md §5.9) ─────────────────
+
+    /// Guard steps for a forward cell: epoch, MAC, replay, peel, then the
+    /// padding check the node_loop handler makes before exit recovery.
+    fn guard_sees_padding(
+        g: &mut V3RelaySession,
+        mut cell: crate::wire_cell::WireCell,
+        now: Instant,
+    ) -> Option<bool> {
+        let choice = g.choose_epoch(cell.routing.epoch, true, now)?;
+        let keys = g.keys_for(&choice);
+        if !crate::wire_cell::verify_header_mac(&keys.hdr, &cell.transport, &cell.routing) {
+            return None;
+        }
+        if !g
+            .forward_replay_for(&choice)
+            .check_and_insert(cell.routing.sequence)
+        {
+            return None;
+        }
+        crate::onion_fwd::peel_forward_layer(&keys, 0, &mut cell).ok()?;
+        Some(crate::circuit_control::is_forward_padding(&keys, &cell))
+    }
+
+    #[test]
+    fn client_padding_ends_at_the_guard_and_data_does_not() {
+        let t = Instant::now();
+        let client = client_epochs(t);
+        let mut rs = chain();
+        let slot = client.next_send(t).unwrap();
+        let pad = crate::circuit_control::build_forward_padding_cell(
+            &slot.keys[0],
+            [7; 8],
+            slot.epoch,
+            slot.sequence,
+        )
+        .unwrap();
+        assert_eq!(guard_sees_padding(&mut rs[0], pad.clone(), t), Some(true));
+        assert_eq!(
+            guard_sees_padding(&mut rs[0], pad, t),
+            None,
+            "a replayed padding cell is rejected"
+        );
+        let pkt = crate::ip_pkt::build_icmp_echo_request(1, 1);
+        assert_eq!(
+            guard_sees_padding(&mut rs[0], send(&client, t, &pkt), t),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn padding_follows_the_epoch_after_rekey() {
+        let t = Instant::now();
+        let client = client_epochs(t);
+        let mut rs = chain();
+        assert!(client.rekey_now(t));
+        let slot = client.next_send(t).unwrap();
+        let pad = crate::circuit_control::build_forward_padding_cell(
+            &slot.keys[0],
+            [7; 8],
+            slot.epoch,
+            slot.sequence,
+        )
+        .unwrap();
+        // First cell of epoch 1 is padding: the guard commits and recognises it.
+        let choice = rs[0].choose_epoch(1, true, t).unwrap();
+        let EpochChoice::Next(k) = choice else {
+            panic!("next epoch expected")
+        };
+        rs[0].commit_next_epoch(Arc::new(*k), t);
+        assert_eq!(guard_sees_padding(&mut rs[0], pad, t), Some(true));
+    }
+
+    #[test]
+    fn guard_tops_up_the_return_direction_only_when_idle() {
+        let t = Instant::now();
+        let mut rs = chain();
+        let g = &mut rs[0];
+        assert!(g.backward_padding_due(t), "nothing sent yet");
+        g.last_backward_sent = Some(t);
+        assert!(!g.backward_padding_due(t + Duration::from_millis(5)));
+        assert!(g.backward_padding_due(t + LINK_PADDING_SLOT));
+        let mid = &rs[1];
+        assert!(
+            !mid.backward_padding_due(t),
+            "only the guard pads the client link"
+        );
+    }
+
+    #[test]
+    fn guard_padding_does_not_disturb_the_exit_data_window_at_the_client() {
+        let t = Instant::now();
+        let client = client_epochs(t);
+        let mut rs = chain();
+        let pkt = crate::ip_pkt::build_icmp_echo_request(1, 1);
+        assert!(forward(&mut rs, send(&client, t, &pkt), t).is_some());
+        // Exit return traffic in its own sequence range.
+        let mut data_window = crate::replay::SlidingReplayWindow::new();
+        assert!(backward(&mut rs, &client, 10, &pkt, t).is_some());
+        assert!(data_window.check_and_insert(10));
+        // Guard padding from the guard's own counter, far away.
+        let g = &rs[0];
+        let gseq = u64::MAX / 3;
+        let pad = crate::circuit_control::build_backward_padding_cell(
+            &g.keys,
+            &g.keys.hdr,
+            g.cid,
+            0,
+            gseq,
+        )
+        .unwrap();
+        let ks = client.keys_for_epoch(pad.routing.epoch, t).unwrap();
+        assert!(crate::wire_cell::verify_header_mac(
+            &ks[0].hdr,
+            &pad.transport,
+            &pad.routing
+        ));
+        assert!(crate::circuit_control::is_backward_padding(&ks[0], &pad));
+        assert!(client.check_padding_replay(gseq));
+        // The exit's next cell is still accepted by the data window.
+        assert!(backward(&mut rs, &client, 11, &pkt, t).is_some());
+        assert!(data_window.check_and_insert(11));
+        // And a real return cell is never taken for padding.
+        let exit_keys = current_keys(&rs[3].key_cell).unwrap();
+        let mut real = crate::onion_bwd::build_exit_return_cell(
+            &exit_keys,
+            &exit_keys.hdr,
+            3,
+            [7; 8],
+            0,
+            12,
+            &pkt,
+        )
+        .unwrap();
+        for h in (0..3).rev() {
+            crate::onion_bwd::apply_relay_backward_layer(&rs[h].keys, h as u8, &mut real).unwrap();
+        }
+        assert!(!crate::circuit_control::is_backward_padding(&ks[0], &real));
     }
 
     #[test]

@@ -1968,6 +1968,7 @@ pub async fn run_node_typed_with_monitor(
                                 bwd_sequence: std::sync::Arc::new(
                                     std::sync::atomic::AtomicU64::new(rand::random::<u64>()),
                                 ),
+                                last_backward_sent: None,
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
                             let evicted = evict_stale_v3_relay_sessions(
@@ -2633,6 +2634,7 @@ pub async fn run_node_typed_with_monitor(
                             );
                             let cell_bytes = cell.serialize();
                             let _ = socket.send_to(&cell_bytes, sess.upstream).await;
+                            sess.last_backward_sent = Some(Instant::now());
                             node_metrics
                                 .relay_cells_forwarded
                                 .fetch_add(1, Ordering::Relaxed);
@@ -2646,6 +2648,31 @@ pub async fn run_node_typed_with_monitor(
                             crate::onion_fwd::peel_forward_layer(&keys, sess.hop_index, &mut cell)
                         {
                             eprintln!("[{}] ⚠ V3 peel_forward_layer failed: {:?}", bind, e);
+                            continue;
+                        }
+
+                        // 3b. ADR 0038 §4 / spec/wire.md §5.9: link padding
+                        // ends at the guard. Recognised only by a keyed check
+                        // under this hop's `pad` key; discarded after its
+                        // sequence was consumed above. The return direction
+                        // is topped up with backward padding unless a real
+                        // backward cell already went to the client this slot.
+                        if sess.hop_index == 0
+                            && crate::circuit_control::is_forward_padding(&keys, &cell)
+                        {
+                            node_metrics
+                                .link_padding_cells
+                                .fetch_add(1, Ordering::Relaxed);
+                            let now = Instant::now();
+                            if sess.backward_padding_due(now) {
+                                let seq = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(pad) = crate::circuit_control::build_backward_padding_cell(
+                                    &keys, &keys.hdr, sess.cid, keys.epoch, seq,
+                                ) {
+                                    let _ = socket.send_to(&pad.serialize(), sess.upstream).await;
+                                    sess.last_backward_sent = Some(now);
+                                }
+                            }
                             continue;
                         }
 
@@ -4095,6 +4122,7 @@ mod bprime_wire_tests {
             created_at: Instant::now(),
             last_active: Instant::now(),
             bwd_sequence: Arc::new(AtomicU64::new(1)),
+            last_backward_sent: None,
         }
     }
 
