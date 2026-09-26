@@ -356,16 +356,32 @@ async fn concurrent_record_handshake_err_calls_lose_no_updates() {
 fn daemon_call_sites_pass_only_the_pre_existing_hop_identifier_and_a_class_tag() {
     let daemon_src = read_src("daemon.rs");
 
-    let call_count = daemon_src
-        .matches("rep.record_handshake_err(&hop_addr_str, e.class)")
-        .count();
-    assert_eq!(
-        call_count, 2,
-        "both V3 handshake failure call sites must pass exactly `&hop_addr_str, e.class` — \
-         the same node identifier record_handshake_ok already uses one line above each site, \
-         plus a closed-enum class tag; no new argument (raw error message, IP octets, port, \
-         circuit ID) was introduced by this change"
+    // Every call passes a hop address identifier (the one
+    // record_handshake_ok uses) and a closed-enum class: either the
+    // error's own `e.class` or an explicit `HandshakeFailureClass` variant.
+    let squashed: String = daemon_src.chars().filter(|c| !c.is_whitespace()).collect();
+    let calls: Vec<&str> = squashed
+        .match_indices("rep.record_handshake_err(")
+        .map(|(i, m)| {
+            let rest = &squashed[i + m.len()..];
+            &rest[..rest.find(");").unwrap()]
+        })
+        .collect();
+    assert!(
+        calls.len() >= 3,
+        "V3 guard, V3 EXTENDED and classical-path call sites expected"
     );
+    for args in &calls {
+        let (ident, class) = args.split_once(',').expect("two arguments");
+        assert!(
+            ident == "&hop_addr_str" || ident == "&guard_addr.to_string()",
+            "unexpected node identifier argument: {ident}"
+        );
+        assert!(
+            class == "e.class" || class.starts_with("crate::reputation::HandshakeFailureClass::"),
+            "unexpected class argument: {class}"
+        );
+    }
 
     // No other call shape (e.g. with the raw error `e` or a formatted string
     // interpolated in) exists anywhere in the file.

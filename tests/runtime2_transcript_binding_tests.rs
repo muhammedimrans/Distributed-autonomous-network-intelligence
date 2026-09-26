@@ -287,17 +287,21 @@ fn both_circuit_builders_fail_closed_on_missing_verified_consensus() {
     let src = read_daemon_src();
 
     // build_one_circuit's V3 opt-in branch and build_one_circuit_v3 both
-    // must read from the real singleton and have a `None` arm that returns
-    // an Err — never falls through to construct a placeholder hash.
-    let live_tip_call_count = src.matches("crate::dirauth::live_consensus_tip()").count();
+    // read the verified consensus through `fresh_consensus_hash()` (the
+    // freshness-checked successor of the raw `live_consensus_tip()` read,
+    // commit f9724d4) and have a `None` arm that returns an Err — never a
+    // placeholder hash.
+    let fresh_reads = src
+        .matches("crate::dirauth::fresh_consensus_hash(now_unix)")
+        .count();
     assert_eq!(
-        live_tip_call_count, 2,
-        "expected exactly one live_consensus_tip() read in build_one_circuit and \
-         one in build_one_circuit_v3 (found {live_tip_call_count})"
+        fresh_reads, 2,
+        "expected exactly one fresh_consensus_hash() read in build_one_circuit and \
+         one in build_one_circuit_v3 (found {fresh_reads})"
     );
 
     let fail_closed_count = src
-        .matches("no verified consensus available (live_consensus_tip is empty)")
+        .matches("no verified, unexpired consensus available")
         .count();
     assert_eq!(
         fail_closed_count, 2,
@@ -379,7 +383,7 @@ fn node_loop_rs_relay_no_longer_substitutes_a_zero_consensus_hash() {
         .find(marker)
         .expect("V3 CREATE handshake handler marker must exist");
     let end = src[start..]
-        .find("// ── Zero Protocol V3 Data Cell")
+        .find("if cell.transport.packet_type == crate::wire_cell::WirePacketType::Extend {")
         .map(|i| start + i)
         .unwrap_or(src.len());
     let handler_body = &src[start..end];
@@ -390,7 +394,8 @@ fn node_loop_rs_relay_no_longer_substitutes_a_zero_consensus_hash() {
          consensus hash when its own consensus_tip is unpopulated"
     );
     assert!(
-        handler_body.contains("let Some(consensus_hash) = consensus_tip.read().ok().and_then(|g| *g).map(|(_, h)| h) else {"),
+        handler_body
+            .contains("let Some(consensus_hash) = crate::dirauth::fresh_consensus_hash(now_unix)"),
         "the relay must fail closed (a `None` arm that refuses to proceed) rather than \
          falling through with a default value"
     );
@@ -410,27 +415,35 @@ fn node_loop_rs_relay_no_longer_substitutes_a_zero_consensus_hash() {
 // shape for reading this singleton, used verbatim on both sides.
 #[test]
 fn client_and_relay_extract_the_consensus_hash_via_the_identical_read_chain() {
+    // Client (daemon.rs) and relay (node_loop.rs) must both obtain the
+    // transcript's consensus hash from the one shared, freshness-checked
+    // accessor over the process-wide tip, so "client hash == relay hash" is
+    // true by construction.
     let daemon_src = read_daemon_src();
     let node_loop_src = read_node_loop_src();
-    let shared_chain = ".read().ok().and_then(|g| *g)";
+    let shared = "crate::dirauth::fresh_consensus_hash(now_unix)";
     assert!(
-        daemon_src.contains(shared_chain),
-        "daemon.rs (client) must extract the tip via the shared read chain"
+        daemon_src.contains(shared),
+        "daemon.rs (client) must read the consensus hash via fresh_consensus_hash()"
     );
     assert!(
-        node_loop_src.contains(shared_chain),
-        "node_loop.rs (relay) must extract the tip via the same shared read chain"
+        node_loop_src.contains(shared),
+        "node_loop.rs (relay) must read the consensus hash via fresh_consensus_hash()"
     );
-    // Both sides must also be reading the same singleton type/shape (a
-    // period+hash pair guarded by a fallible lock), not two independently
-    // shaped structures that merely happen to look similar.
+}
+
+/// Relay EXTEND/EXTENDED handling must never authenticate with a substitute
+/// all-zero header key when the session has disappeared.
+#[test]
+fn relay_v3_handlers_never_mac_with_an_all_zero_key() {
+    let src = read_node_loop_src();
+    let start = src.find("// ── Zero Protocol V3 CREATE Handshake").unwrap();
+    let end = src[start..]
+        .find("// ── Zero Protocol V3 Data Cell")
+        .map(|i| start + i)
+        .unwrap();
     assert!(
-        daemon_src.contains("crate::dirauth::live_consensus_tip()"),
-        "daemon.rs must read the process-wide live_consensus_tip() singleton"
-    );
-    assert!(
-        node_loop_src.contains("consensus_tip.read()"),
-        "node_loop.rs must read its consensus_tip handle, which is seeded from the \
-         same live_consensus_tip() singleton at DirectoryClient::new() (directory.rs)"
+        !src[start..end].contains(".unwrap_or([0u8; 32])"),
+        "no V3 relay handshake path may fall back to an all-zero key"
     );
 }

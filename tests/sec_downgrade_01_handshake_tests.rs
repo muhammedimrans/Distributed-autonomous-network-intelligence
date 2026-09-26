@@ -165,9 +165,22 @@ fn relay_no_longer_invokes_send_fallback_0x30() {
 /// discard (no response, no session), not build a fallback session.
 #[test]
 fn relay_missing_certificate_branch_discards() {
+    // The branch's discard log line was removed with the hot-path logging
+    // cleanup (55049b4); verify the branch structurally instead: the
+    // `own_node_id == None` arm only `continue`s — no response, no session.
     let s = read_src("node_loop.rs");
+    let at = s
+        .find("match &own_node_id {")
+        .expect("0x31 NodeID check exists");
+    let arm: String = s[at..at + 600]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let none_arm = &arm[arm.find("None=>{").unwrap()..arm.find("Some(nid)").unwrap()];
     assert!(
-        s.contains("0x31 no certificate loaded — discard (no fallback)"),
+        none_arm.ends_with("continue;}")
+            && !none_arm.contains("send_to")
+            && !none_arm.contains("insert("),
         "SEC-DOWNGRADE-01: the missing-certificate branch of the 0x31 handler must discard \
          with no fallback session, and should be identifiable by its discard message."
     );
@@ -177,8 +190,16 @@ fn relay_missing_certificate_branch_discards() {
 #[test]
 fn relay_expired_certificate_branch_discards() {
     let s = read_src("node_loop.rs");
+    let at = s
+        .find("if now_ts > expiry_ts {")
+        .expect("0x31 expiry check exists");
+    let block = &s[at..at + 400];
+    let end = block.find('}').unwrap();
+    let body = &block[..end];
     assert!(
-        s.contains("0x31 certificate expired — discard (no fallback)"),
+        body.trim_end().ends_with("continue;")
+            && !body.contains("send_to")
+            && !body.contains("fallback!("),
         "SEC-DOWNGRADE-01: the expired-certificate branch of the 0x31 handler must discard \
          with no fallback session, and should be identifiable by its discard message."
     );

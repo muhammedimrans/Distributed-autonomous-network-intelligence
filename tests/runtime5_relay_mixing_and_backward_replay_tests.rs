@@ -160,9 +160,14 @@ fn v3_mix_queue_overflow_drops_with_discard_telemetry_not_panic() {
     let src = read_src("node_loop.rs");
     let body = slice_from(&src, V3_MIX_MARKER, "Err(e) => {");
     let overflow_start = body.find("mix_queue.len() >= V3_MIX_QUEUE_MAX").unwrap();
-    let overflow_arm = &body[overflow_start..overflow_start + 300];
+    let overflow_arm = &body[overflow_start..(overflow_start + 800).min(body.len())];
+    // Whitespace-insensitive: rustfmt may split the call over lines.
+    let squashed: String = overflow_arm
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     assert!(
-        overflow_arm.contains("crate::obs::event_discard(crate::obs::DiscardReason::Malformed)"),
+        squashed.contains("crate::obs::event_discard(crate::obs::DiscardReason::Malformed"),
         "overflow must be recorded via existing non-identifying discard telemetry"
     );
     assert!(
@@ -384,7 +389,12 @@ fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication()
     let start = src
         .find("Zero Protocol V3 Return WireCell")
         .expect("V3 return block must exist");
-    let body = &src[start..start + 3000];
+    // Whitespace-insensitive: rustfmt may split calls over lines.
+    let body: String = src[start..(start + 9000).min(src.len())]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let body = body.as_str();
 
     // Circuit matching (by v3_cid) and header-MAC authentication must both
     // precede the replay check in source order — a cell for the wrong
@@ -392,7 +402,7 @@ fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication()
     // (keyed to the matched circuit's own session), before any replay
     // state is ever consulted.
     let match_pos = body
-        .find("circ.v3_cid == cell.routing.cid")
+        .find("circ.v3_cid==cell.routing.cid")
         .expect("CID match must exist");
     let auth_pos = body
         .find("verify_header_mac(guard_hdr_key")
@@ -401,7 +411,7 @@ fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication()
         .find("check_v3_bwd_replay(cell.routing.sequence)")
         .expect("replay check must exist");
     let decrypt_pos = body
-        .find("client_peel_and_open_return_cell(v3_sess, &cell)")
+        .find("client_peel_and_open_return_cell(v3_sess,&cell")
         .expect("decrypt call must exist");
 
     assert!(

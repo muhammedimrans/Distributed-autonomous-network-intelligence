@@ -2171,15 +2171,22 @@ pub async fn run_node_typed_with_monitor(
                         // session's own cid — see resolve_relay_session_cid.
                         downstream_cid_index.insert(downstream_cid, sess_cid);
 
+                        // Never MAC with a substitute key: if the session is
+                        // gone there is no hdr key to authenticate EXTENDED
+                        // with, so drop silently (spec §9.7) instead of
+                        // falling back to an all-zero, publicly known key.
+                        let Some(sess_hdr) =
+                            v3_relay_sessions.get(&cell.routing.cid).map(|s| s.keys.hdr)
+                        else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                            continue;
+                        };
                         let Some(upstream_link_key) = resolve_hop_hdr_key(
                             &consensus_index,
                             &node_sk,
                             &relay_fingerprint,
                             sess_upstream,
-                            &v3_relay_sessions
-                                .get(&cell.routing.cid)
-                                .map(|s| s.keys.hdr)
-                                .unwrap_or([0u8; 32]),
+                            &sess_hdr,
                         )
                         .await
                         else {

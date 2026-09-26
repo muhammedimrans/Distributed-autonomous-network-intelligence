@@ -191,12 +191,14 @@ fn v3_tcp_flow_carries_and_checks_a_circuit_id() {
         src.contains("cid: [u8; 8],"),
         "V3TcpFlow must carry the owning circuit's CID"
     );
+    // The flow table is keyed by (5-tuple, CID), so a lookup or removal can
+    // only ever reach the current circuit's own entry.
     assert!(
-        src.contains("tc.get(&flow).filter(|f| f.cid == v3_ctx.cid).cloned()"),
+        src.contains("tc.get(&(flow.clone(), v3_ctx.cid))"),
         "the existing-flow lookup must be scoped to the current circuit's CID"
     );
     assert!(
-        src.contains("if tc.get(&flow).map(|f| f.cid) == Some(v3_ctx.cid) {"),
+        src.contains("tc.remove(&(flow.clone(), v3_ctx.cid))"),
         "FIN/RST-triggered removal must only remove a flow this circuit actually owns"
     );
 }
@@ -247,7 +249,7 @@ fn connection_failure_and_close_propagate_through_the_backward_path() {
         .expect("clean-EOF branch must exist in forward_packet_v3");
     let window = &v3_body[eof_branch..(eof_branch + 1100).min(v3_body.len())];
     assert!(
-        window.contains("tc.remove(&flow_clone);"),
+        window.contains("tc.remove(&(flow_clone.clone(), flow_cid));"),
         "a clean destination close must remove the flow entry"
     );
     assert!(
