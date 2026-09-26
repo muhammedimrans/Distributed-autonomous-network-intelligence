@@ -63,6 +63,10 @@
 //!
 //! Run: `cargo test --test adr0028_extend_fail_closed_tests --features dev-fixtures -- --test-threads=1`
 
+// P1-1: spawns the `zero` binary with PG-5 authority commands, which exist
+// only in `dev-fixtures` builds. Gated so plain `cargo test` compiles.
+#![cfg(feature = "dev-fixtures")]
+
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
