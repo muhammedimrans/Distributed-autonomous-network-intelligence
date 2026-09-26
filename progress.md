@@ -27,7 +27,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done |
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 9 | 6 |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 9 | 7 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 6 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
@@ -146,7 +146,7 @@ These affect V3 as it runs today and should come first.
 - **Depends on:** none.
 - **Completed:** 2026-09-26 — commit fee4466. All listed failures resolved (ZDIL staleness bound fixed to 24 epochs; HOME isolation in c3_2/phase5; stale expectations corrected; two live-network release18 tests #[ignore]d with run command). Only regression_anchors remain (P1-7).
 
-### [ ] P1-7 — Resolve the regression anchors
+### [x] P1-7 — Resolve the regression anchors
 - **Evidence:** `tests/regression_anchors.rs` (10 failing, including `anchor_suite_is_currently_failing`) records open defects:
   - EDS-001-T01: Sphinx per-hop AEAD makes wire length vary with hop count (classical plane).
   - EDS-002-T03: authentication gated on a `use_auth` condition derived from directory contents.
@@ -159,7 +159,7 @@ These affect V3 as it runs today and should come first.
   - The suite also reads `src/node.rs`, which no longer exists.
 - **Done when:** each anchor passes because the defect is fixed, or is explicitly retired with a reason; the missing `src/node.rs` read is removed.
 - **Depends on:** P2-4, P3 items for the classical ones.
-- **Completed:**
+- **Completed:** 2026-09-26 — Anchors re-pointed to current files and rescoped; guard is now `anchor_open_defects_match_register` (explicit OPEN_DEFECTS register, each with its closing item). Closed EDS-009-T01 (single `check_egress`, which also fixed the classical exit path having no exit policy) and EDS-009-T06 (random exit ports). 7 open, owned by P3 / P2-13 / P2-14. CI runs the guard + closed anchors. Commit e97f4e9.
 
 ### [ ] P1-8 — Re-verify V3 end-to-end on the live testnet
 - **Evidence:** `testing.readme.md` §31 records ping and TUN HTTP only; TUN HTTPS, SOCKS HTTP and SOCKS HTTPS are marked "re-verify live". CLAUDE.md's proof test (capture two consecutive links, payload must differ in >99% of positions) exists only in-process (`onion_fwd.rs:821`).
@@ -551,6 +551,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P1-7 — Regression anchors truthful + egress chokepoint security fix + random exit ports — e97f4e9
 - 2026-09-26 — P2-5 — V3 L3 loop cells + ZERO_LOOP_CELLS switch, unit + multi-process tests — 106d4f3
 - 2026-09-26 — P2-4 — V3 link padding + ZERO_LINK_PADDING switch, unit + multi-process tests — 5afec0c
 - 2026-09-26 — P2-3 — V3 circuit rotation by lifetime, unit + multi-process tests — e0a93f3
