@@ -27,7 +27,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done |
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 0 |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 3 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 0 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
@@ -97,11 +97,11 @@ These affect V3 as it runs today and should come first.
 
 ## P1 — Tests and CI
 
-### [ ] P1-1 — Make plain `cargo test` compile
+### [x] P1-1 — Make plain `cargo test` compile
 - **Evidence:** `tests/pg5_multiprocess_dev_test.rs` uses `dirauth::dev_*` modules that only exist under `dev-fixtures`/`authority-live`, without a `#![cfg(feature = ...)]` gate, so default-feature `cargo test` fails with 42 errors.
 - **Done when:** `cargo test` with default features compiles all targets.
 - **Depends on:** none.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit fe7cd1c. 8 test files gated on dev-fixtures; `cargo test --no-run` compiles all targets with default and dev features.
 
 ### [ ] P1-2 — Run bin unit tests in CI
 - **Evidence:** `.github/workflows/ci.yml` runs only `cargo test --lib` (three feature sets). Bin-only modules (`daemon`, `node_loop`, `forwarder`, `socks5`, `hs_relay`, `tun_stack`, `vpn`, `client`, `reply`, `mix_local`, `deep_tests`, `level_tests`) have 1206 tests that CI never runs.
@@ -115,13 +115,13 @@ These affect V3 as it runs today and should come first.
 - **Depends on:** P1-1, P1-5.
 - **Completed:**
 
-### [ ] P1-4 — Make multi-process tests runnable (IP aliases)
+### [x] P1-4 — Make multi-process tests runnable (IP aliases)
 - **Evidence:** six tests spawn real relays on RFC 5737/2544 addresses (`198.51.100.2`, `203.0.113.2`, `198.18.0.2`); the sandbox only had `192.0.2.2`, so all six failed with "mix1 did not register": `adr0028_extend_fail_closed_tests`, `authority_outage_valid_cache_test`, `guard_pinning_v3_capability_test`, `l3_nat_punch_real_traffic_test`, `pg5_v3_node_environment_test`, `pg5_v3_real_traffic_test`.
 - **Done when:** a CI job (or documented script) adds the aliases and these six pass.
 - **Depends on:** P1-1.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit 6b610cc. scripts/setup_test_ip_aliases.sh; all six multi-process tests pass (pg5_v3_real_traffic 3/3 forward+return PASS, l3_nat_punch 4-hop HTTP 200). Found and fixed same-period consensus refetch rejection (cached verified NodeList).
 
-### [ ] P1-5 — Fix or replace stale source-text tests
+### [x] P1-5 — Fix or replace stale source-text tests
 - **Evidence:** these assert on source text that has since been refactored, so they fail without a behaviour change:
   - `runtime2_transcript_binding_tests` (3): expects `live_consensus_tip()` reads; code now uses `fresh_consensus_hash`.
   - `runtime5_relay_mixing_and_backward_replay_tests` (2).
@@ -130,7 +130,7 @@ These affect V3 as it runs today and should come first.
   - `handshake_reputation_policy_tests` (1).
 - **Done when:** each is rewritten as a behavioural test (preferred) or updated to the current code.
 - **Depends on:** none.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit dae89db. runtime2/runtime5/sec_downgrade_01/tcp_v3_bypass/handshake_reputation tests updated; exposed and fixed an all-zero MAC key fallback in relay EXTENDED.
 
 ### [ ] P1-6 — Triage the remaining failing tests
 - **Evidence (from the full run):**
@@ -535,6 +535,9 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P1-5 — stale source tests updated; zero-key EXTENDED fallback fixed — dae89db
+- 2026-09-26 — P1-4 — multi-process V3 tests pass; same-period refetch bug fixed — 6b610cc
+- 2026-09-26 — P1-1 — plain cargo test compiles — fe7cd1c
 - 2026-09-26 — P6-5 — stale GuardSetMember comment removed — 8390f11
 - 2026-09-26 — D-A3 — guard persistence under V3 decided
 - 2026-09-26 — D-A2 — relay-key provenance decided: consensus only
