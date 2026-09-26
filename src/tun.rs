@@ -29,7 +29,10 @@ mod unix_tun {
     use tokio::sync::mpsc;
     use tun2::AbstractDevice;
 
-    pub const TUN_MTU: usize = 1420;
+    /// Inner MTU (architecture §10.1, CLAUDE.md frozen table): 1220 B.
+    /// Must never exceed what one V3 forward cell carries
+    /// (`onion_fwd::MAX_IP_PACKET_LEN` = 1264) — see P0-3.
+    pub const TUN_MTU: usize = 1220;
     pub const CLIENT_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
     pub const EXIT_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 

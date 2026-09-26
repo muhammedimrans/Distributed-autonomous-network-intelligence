@@ -234,6 +234,37 @@ fn update_tcp_checksum_incremental(
 }
 
 // ---------------------------------------------------------------------------
+// Client outbound MTU enforcement (P0-3)
+// ---------------------------------------------------------------------------
+
+/// What the client must do with one packet captured from its TUN device.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OutboundMtuAction {
+    /// Packet fits the inner MTU (TCP SYN MSS already clamped): send it.
+    Forward(Vec<u8>),
+    /// Packet exceeds the inner MTU. It must not be sent; the optional
+    /// ICMP "Fragmentation Needed" / ICMPv6 "Packet Too Big" is injected back
+    /// into the local TUN so the sending application lowers its size.
+    TooBig(Option<Vec<u8>>),
+}
+
+/// Enforce §10.2 on one outbound packet: packets larger than the 1220 B
+/// inner MTU are refused with a locally generated ICMP Packet Too Big
+/// (never silently dropped, never truncated), and TCP SYNs have their MSS
+/// clamped to 1180 (IPv4) / 1160 (IPv6) so full-size segments always fit
+/// a single V3 forward cell.
+pub fn enforce_outbound_inner_mtu(mut packet: Vec<u8>) -> OutboundMtuAction {
+    if packet.len() > INNER_MTU_BYTES {
+        return OutboundMtuAction::TooBig(generate_icmp_packet_too_big(
+            &packet,
+            INNER_MTU_BYTES as u16,
+        ));
+    }
+    clamp_tcp_mss(&mut packet, TrafficDirection::Outbound);
+    OutboundMtuAction::Forward(packet)
+}
+
+// ---------------------------------------------------------------------------
 // ICMP Packet Too Big Generator
 // ---------------------------------------------------------------------------
 
@@ -642,6 +673,69 @@ impl Default for InnerReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn syn_with_mss_1460() -> Vec<u8> {
+        vec![
+            0x45, 0x00, 0x00, 0x30, 0x12, 0x34, 0x40, 0x00, 0x40, 0x06, 0x00, 0x00, 10, 7, 0, 2,
+            93, 184, 216, 34, 0x04, 0xD2, 0x00, 0x50, 0, 0, 0, 1, 0, 0, 0, 0, 0x70, 0x02, 0x72,
+            0x10, 0, 0, 0, 0, 0x02, 0x04, 0x05, 0xB4, 0x01, 0x01, 0x01, 0x01,
+        ]
+    }
+
+    fn udp_v4_of_len(total: usize) -> Vec<u8> {
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[6] = 0x40; // DF
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&[10, 7, 0, 2]);
+        p[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        p
+    }
+
+    #[test]
+    fn p0_3_outbound_syn_is_forwarded_with_mss_clamped() {
+        match enforce_outbound_inner_mtu(syn_with_mss_1460()) {
+            OutboundMtuAction::Forward(p) => {
+                assert_eq!(u16::from_be_bytes([p[42], p[43]]), TCP_MSS_CLAMP_IPV4)
+            }
+            other => panic!("SYN must be forwarded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn p0_3_packet_at_inner_mtu_is_forwarded_unchanged() {
+        let p = udp_v4_of_len(INNER_MTU_BYTES);
+        assert_eq!(
+            enforce_outbound_inner_mtu(p.clone()),
+            OutboundMtuAction::Forward(p)
+        );
+    }
+
+    #[test]
+    fn p0_3_oversize_packet_is_refused_with_icmp_frag_needed_carrying_1220() {
+        let p = udp_v4_of_len(INNER_MTU_BYTES + 1);
+        match enforce_outbound_inner_mtu(p) {
+            OutboundMtuAction::TooBig(Some(icmp)) => {
+                let ihl = (icmp[0] & 0x0F) as usize * 4;
+                assert_eq!(icmp[9], 1, "ICMPv4");
+                assert_eq!(icmp[ihl], 3, "type 3 destination unreachable");
+                assert_eq!(icmp[ihl + 1], 4, "code 4 fragmentation needed");
+                let mtu = u16::from_be_bytes([icmp[ihl + 6], icmp[ihl + 7]]);
+                assert_eq!(mtu as usize, INNER_MTU_BYTES);
+                // Addressed back to the local sender.
+                assert_eq!(&icmp[16..20], &[10, 7, 0, 2]);
+            }
+            other => panic!("oversize packet must be refused with ICMP, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn p0_3_inner_mtu_fits_one_v3_forward_cell() {
+        assert!(INNER_MTU_BYTES <= crate::onion_fwd::MAX_IP_PACKET_LEN);
+        assert_eq!(INNER_MTU_BYTES, 1220);
+    }
 
     #[test]
     fn test_tcp_mss_clamping_ipv4() {

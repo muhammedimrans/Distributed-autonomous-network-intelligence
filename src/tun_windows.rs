@@ -60,7 +60,8 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-pub const TUN_MTU: usize = 1420;
+/// Inner MTU (architecture §10.1, CLAUDE.md frozen table): 1220 B. See P0-3.
+pub const TUN_MTU: usize = 1220;
 pub const CLIENT_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
 pub const EXIT_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 

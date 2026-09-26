@@ -2964,12 +2964,27 @@ async fn start_vpn(
         let ts_tx = tun_stack_tx.clone();
         let sp_tx = sphinx_pkt_tx.clone();
         let require_v3 = zero_cfg.require_v3;
+        let mtu_inject = tun.inject_tx.clone();
         tokio::spawn(async move {
             let mut rx = capture_rx_orig;
             while let Some(pkt) = rx.recv().await {
                 if !crate::ip_pkt::is_ip_packet(&pkt) {
                     continue;
                 }
+                // P0-3 / architecture §10.2: clamp TCP MSS on SYNs and refuse
+                // packets above the 1220 B inner MTU with a local ICMP Packet
+                // Too Big, so nothing larger than one V3 forward cell can
+                // reach the onion layer (which would otherwise drop it).
+                let pkt = match crate::mtu::enforce_outbound_inner_mtu(pkt) {
+                    crate::mtu::OutboundMtuAction::Forward(p) => p,
+                    crate::mtu::OutboundMtuAction::TooBig(icmp) => {
+                        if let Some(icmp) = icmp {
+                            let _ = mtu_inject.send(icmp).await;
+                        }
+                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                        continue;
+                    }
+                };
                 // Drop multicast/broadcast — must never enter Sphinx circuit
                 if let Some(dst) = crate::ip_pkt::dst_ip(&pkt) {
                     match dst {
@@ -3174,7 +3189,7 @@ async fn start_vpn(
                             if let Some((sp, exit_k_reply)) = crate::sphinx::build_sphinx_packet_with_exit_key(&hops, &sphinx_payload) {
                                 // Store k_reply so the inbound path can verify the reply MAC.
                                 {
-                                    let mut win = circ.sphinx_reply_keys.lock().unwrap();
+                                    let mut win = circ.sphinx_reply_keys.lock().unwrap_or_else(|e| e.into_inner());
                                     let evicted = if win.len() >= 256 {
                                         win.pop_front();
                                         true
@@ -6842,5 +6857,15 @@ mod classical_rekey_scope_tests {
             window.contains("if !zero_cfg.require_v3 {"),
             "classical session rotation must only be spawned when require_v3 is false"
         );
+    }
+}
+
+#[cfg(test)]
+mod tun_mtu_tests {
+    #[test]
+    fn p0_3_tun_mtu_matches_the_frozen_inner_mtu() {
+        assert_eq!(crate::tun::TUN_MTU, 1220);
+        assert_eq!(crate::tun::TUN_MTU, crate::mtu::INNER_MTU_BYTES);
+        assert!(crate::tun::TUN_MTU <= crate::onion_fwd::MAX_IP_PACKET_LEN);
     }
 }
