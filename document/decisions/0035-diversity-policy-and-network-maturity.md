@@ -1,7 +1,7 @@
 # 0035 — Diversity Policy and Network Maturity
 
 **Date:** 2026-09-20
-**Status:** Proposed
+**Status:** Accepted — implemented; the compile-time `testnet-unsafe-diversity` feature and the four `ZERO_V3_TEST_*` overrides ship in `src/path_selection.rs::DiversityTestOverride` (see the CLAUDE.md TEMPORARY V3 TEST OVERRIDE section)
 **Affects:** `src/path_selection.rs` (`DiversityValidator::same_subnet_test_override_enabled`, `DiversityValidator::same_subnet`); `src/directory.rs` (`same_subnet`); `src/guard.rs` (`load_set`, new `guard_set_passes_diversity`); new module `src/net_prefix.rs`; new Cargo feature `testnet-unsafe-diversity`; `CLAUDE.md` ("TEMPORARY V3 TEST OVERRIDE" section); `zero_features/14-guard-selection-and-path-diversity.md`
 **Spec sections:** none changed — no wire field, no new signed artifact, no new canonicalization. Rule 3 (IPv4 `/16`/IPv6 `/32` network-prefix isolation, ADR 0013 §2) is unchanged in value and unconditional applicability; only its test-only escape hatch changes shape (env var → compile-time feature).
 **Does not affect:** `dirauth/`, `spec/wire.md`, `spec/handshake.md`, `crypto.rs`'s classical family, `handshake_engine.rs`, `onion_fwd.rs`/`onion_bwd.rs` — none of these are touched by this ADR (per this session's explicit scope boundary). Rules 1, 2, and the Guard-Exit country/AS isolation check (`check_guard_exit_isolation`) — unchanged, unaffected. The persisted `GuardSet`'s own diversity check (`guard::construct_set`/`refill_warm_slot`, via `directory::violates_diversity`) — unchanged in behavior; this ADR records why it was never, and should not be, wired to the same override.

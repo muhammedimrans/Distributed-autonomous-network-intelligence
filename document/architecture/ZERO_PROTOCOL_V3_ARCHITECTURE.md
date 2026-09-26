@@ -363,6 +363,8 @@ Adiantum is unauthenticated by construction. §9.4 supplies the integrity check 
 
 ## 6. Anonymous credentials
 
+> **Retired (ADR 0015, superseded by B′ / ADR 0027).** The Blind-RSA / VOPRF anonymous-credential design in this section is historical. Payment and accounting now use the B′ bilateral increment-closure protocol (ADR 0027, `payments_bprime`), not blind tokens at the guard handshake. This section is kept for rationale; it is not implemented and not on the V3 critical path.
+
 ### 6.1 Requirement
 
 You are selling access and sharing 50 % of revenue. That requires knowing a session is paid for. It MUST NOT require knowing *who* paid, because the guard that checks the credential is the same relay that sees the client IP. A per-user key at the guard is a persistent pseudonym linking every session across every network the user connects from — strictly worse than the IP address you are protecting.
@@ -1001,6 +1003,8 @@ The v2.2 document deferred this. That was correct when nothing existed; it is wr
 
 **Correction (ADR 0036, 2026-09-20):** this section's wire format, descriptor schema, and connection flow (§13.1–13.5) are frozen and unchanged by this correction. What is **not** independent of the classical/Sphinx data plane, contrary to any reading of "frozen" as "self-contained": `src/hs_relay.rs` unconditionally calls `sphinx::derive_relay_reply_key` (`hs_relay.rs:309`) and `sphinx::compute_reply_mac` (`hs_relay.rs:320`) — two helper functions that currently live in `src/sphinx.rs`. This has nothing to do with the Sphinx *packet format* (hidden services do not use `SphinxPacket`, and never consult `require_v3`); it is a reply-MAC construction that happens to be implemented in the same file as the classical data plane, for historical reasons, not structural ones. Practical consequence: `src/sphinx.rs` cannot be deleted while `hs_relay.rs` depends on these two functions, regardless of any decision about the classical (`require_v3=false`) data plane's fate. ADR 0036 (Proposed) records a relocation-only fix — moving these two functions out of `sphinx.rs`, not redesigning hidden services or making them "V3-native." Hidden services also depend throughout on `crypto.rs`'s classical session/onion family (`SessionKeys`, `onion_encrypt`/`onion_decrypt`, `client_session`, `hybrid_derive_keys`) — a separate, larger dependency ADR 0036 does not address.
 
+**Update (ADR 0039, 2026-09-26):** the transport is now moving to V3. ADR 0039 keeps §13.1–13.5 (address, descriptor, PoW, vanguard topology, DoS defences) frozen and unchanged, and replaces only the data plane: introduction and rendezvous ride ordinary telescoped V3 circuits (ADR 0028), the INTRO/RENDEZVOUS control messages travel as V3 DATA cells tagged by exit-layer redundancy-header flags (`spec/wire.md` §5.11–5.12), and the rendezvous point splices two V3 circuits carrying end-to-end-sealed ciphertext it never opens. The frozen introduce/rendezvous key agreement is reused verbatim. When that migration lands in the daemon (progress P4-2/P4-4/P4-7), the `sphinx.rs`/`crypto.rs` classical dependencies described above are removed with the classical plane (progress P3, P4-6).
+
 ### 13.1 Address format (frozen)
 
 ```
@@ -1142,6 +1146,8 @@ Client IP addresses in any form, including hashed, truncated, or bucketed. Desti
 The tension to keep in view: the reward system needs enough measurement to be fair, and every increment of measurement is metadata. §16.4 resolves this by measuring at the coarsest granularity that still supports payout.
 
 ---
+
+> **Partly retired (ADR 0017, superseded by B′ / ADR 0027).** The proof-of-relay and payout mechanics formerly in §16.4–16.5 are historical; settlement is now B′ (ADR 0027). The signed bandwidth `RECEIPT` (`spec/wire.md` §16.4 wire type `0x0F`) remains reserved but unimplemented.
 
 ## 16. Economic layer — community nodes and 50 % revenue share
 

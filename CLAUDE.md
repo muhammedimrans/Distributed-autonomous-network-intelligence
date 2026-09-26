@@ -8,16 +8,16 @@ Keep this file under one page. It holds invariants, not architecture.
 ## Source of truth
 
 - **Wire format, handshake, key schedule, consensus schema:** `spec/` — normative.
-- **Rationale and design:** `docs/architecture/ZERO_PROTOCOL_V3_ARCHITECTURE.md` — explanatory, not normative.
-- **Current module state:** `docs/migration/INVENTORY.md` — generated; do not hand-edit.
-- **Why a decision was made:** `docs/decisions/` — append-only.
+- **Rationale and design:** `document/architecture/ZERO_PROTOCOL_V3_ARCHITECTURE.md` — explanatory, not normative.
+- **Current module state:** `document/migration/INVENTORY.md` — generated; do not hand-edit.
+- **Why a decision was made:** `document/decisions/` — append-only.
 
 If `spec/` and any other document disagree, `spec/` wins and the other document is wrong.
 
 ## Rules for changes
 
 1. **Nothing goes on the wire that is not specified in `spec/`.** No ad-hoc fields, no "temporary" format tweaks.
-2. **No `spec/` change without an ADR** in `docs/decisions/`.
+2. **No `spec/` change without an ADR** in `document/decisions/`.
 3. **Test vectors before implementation.** If `spec/vectors/` has no vector for what you are building, write the vector first and verify one entry by hand.
 4. **One phase task per session.** Cite the spec section and the vector file.
 5. **Delete the path you replaced.** No long-lived dual paths. A fast path that skips a security property is the defect class that produced TCP-bypasses-Sphinx.

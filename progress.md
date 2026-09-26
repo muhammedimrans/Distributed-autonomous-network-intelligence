@@ -32,7 +32,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 2 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 2 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
-| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 1 |
+| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 6 |
 | [D — Decisions needed](#d--decisions-needed) | 13 | 10 |
 
 Update the **Done** column when you tick items.
@@ -387,13 +387,13 @@ These have zero production callers today. Tests and ADRs still reference several
 
 ## P6 — Documentation corrections
 
-- [ ] **P6-1** CLAUDE.md points at `docs/architecture/…`, `docs/decisions/` and `docs/migration/INVENTORY.md`, which do not exist. Real paths are under `document/`. **Completed:**
-- [ ] **P6-2** Architecture §6 still describes Blind-RSA credentials (retired by ADR 0015) and §16.4–16.5 proof-of-relay/payout (retired by ADR 0017) without a retirement note. **Completed:**
-- [ ] **P6-3** Architecture §13 intro says HS "a working implementation exists" as if V3; record that HS runs on the classical plane (the ADR 0036 correction covers only the MAC helpers). **Completed:**
-- [ ] **P6-4** Regenerate `document/migration/INVENTORY.md` with `scripts/v3_inventory.py` (it still lists `node.rs`, `pq_sphinx.rs`, `mixnet.rs`, `router.rs`). **Completed:**
+- [x] **P6-1** CLAUDE.md points at `docs/architecture/…`, `docs/decisions/` and `docs/migration/INVENTORY.md`, which do not exist. Real paths are under `document/`. **Completed:** 2026-09-26 — CLAUDE.md source-of-truth paths repointed docs/→document/ (architecture, decisions, INVENTORY).
+- [x] **P6-2** Architecture §6 still describes Blind-RSA credentials (retired by ADR 0015) and §16.4–16.5 proof-of-relay/payout (retired by ADR 0017) without a retirement note. **Completed:** 2026-09-26 — architecture §6 (Blind-RSA credentials) and §16.4-16.5 (proof-of-relay/payout) now carry retirement notes (superseded by B′/ADR 0027; RECEIPT 0x0F reserved-unimplemented).
+- [x] **P6-3** Architecture §13 intro says HS "a working implementation exists" as if V3; record that HS runs on the classical plane (the ADR 0036 correction covers only the MAC helpers). **Completed:** 2026-09-26 — architecture §13 gained an ADR 0039 note: HS transport moving to V3 DATA cells + rendezvous splice, §13.1-13.5 frozen.
+- [x] **P6-4** Regenerate `document/migration/INVENTORY.md` with `scripts/v3_inventory.py` (it still lists `node.rs`, `pq_sphinx.rs`, `mixnet.rs`, `router.rs`). **Completed:** 2026-09-26 — regenerated with scripts/v3_inventory.py: 149 files, stale node.rs/pq_sphinx.rs/mixnet.rs/router.rs gone.
 - [x] **P6-5** Fix the stale comment at `src/directory.rs:908-915` (says `GuardSetMember` lacks `ml_kem_768`). **Completed:** commit 8390f11 (select_path_require_v3 doc comment rewritten).
-- [ ] **P6-6** Update ADR 0035 status (implemented but still "Proposed") and record decisions on ADRs 0029–0033. **Completed:**
-- [ ] **P6-7** Decide on one documentation root (`docs/migration/` has 85 reports; `document/` has architecture, ADRs and more). **Completed:**
+- [~] **P6-6** ADR 0035 status → Accepted (implemented). **Completed:** 2026-09-26 for ADR 0035; ADRs 0029–0033 (probation/stake) stay Proposed pending D-A6 / P2-9.
+- [x] **P6-7** Decide on one documentation root. **Completed:** 2026-09-26 — `document/` is canonical (architecture, `decisions/`, `migration/INVENTORY.md`, spec vectors referenced from there); CLAUDE.md now points there (P6-1). The `docs/migration/` tree is historical completion reports, left in place as an archive — not a second live root.
 - [ ] **P6-8** `privacy.rs` still has `L1Direct` with `hop_roles` = `[Exit]` and `vpn::localhost_fallback` L1 = 1 hop, while V3 L1 is 2 hops. Align or remove with P3-8. **Completed:**
 
 ---
