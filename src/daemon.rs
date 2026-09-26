@@ -1941,7 +1941,7 @@ async fn handle_command(
                 Some((_, cancel)) => {
                     cancel.cancel();
                     s.intro_managers.remove(&domain);
-                    eprintln!("[service] stopped: domain={}", domain);
+                    eprintln!("[service] stopped: domain={}", domain); // privacy-ok: operator's own hidden-service domain, not a client destination
                     DaemonResponse {
                         ok: true,
                         error: None,
@@ -4142,8 +4142,17 @@ async fn start_vpn(
         });
     }
 
-    // Session-key rotation — re-handshake every 10–20 min on live circuits
-    spawn_session_key_rotation(core.clone(), cancel.clone());
+    // Session-key rotation — re-handshake every 10–20 min on live circuits.
+    //
+    // P0-1: this is a *classical* per-hop re-handshake that dials every hop
+    // directly from the client socket. A require_v3 session must never run
+    // it: it would put legacy handshakes on the wire and make the client a
+    // direct peer of Mix/Exit, breaking ADR 0028's guard-only property.
+    // `classical_rekey_targets` additionally skips any `v3_ready` circuit,
+    // so a V3 circuit built by the mixed classical builder is protected too.
+    if !zero_cfg.require_v3 {
+        spawn_session_key_rotation(core.clone(), cancel.clone());
+    }
 
     // Update state
     // NAT keepalive — clone cancel before it is moved into VpnState
@@ -4359,8 +4368,8 @@ fn spawn_session_key_rotation(core: Arc<RwLock<MultiCircuit>>, cancel: Cancellat
                 _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
             }
 
-            let n = core.read().await.circuits.len();
-            for idx in 0..n {
+            let targets = classical_rekey_targets(&core.read().await.circuits);
+            for idx in targets {
                 let (socket, path, any_cert_verified) = {
                     let c = core.read().await;
                     let circ = c.get(idx);
@@ -4388,6 +4397,21 @@ fn spawn_session_key_rotation(core: Arc<RwLock<MultiCircuit>>, cancel: Cancellat
             }
         }
     });
+}
+
+/// P0-1: indices of circuits the classical session-key rotation may touch.
+///
+/// A `v3_ready` circuit carries all traffic under its V3 per-hop keys and was
+/// built without the client ever dialing Mix/Exit directly (ADR 0028). A
+/// classical re-handshake against it would both emit legacy handshakes and
+/// contact every hop from the client socket, so it is excluded here.
+fn classical_rekey_targets(circuits: &[CircuitCore]) -> Vec<usize> {
+    circuits
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_v3_ready())
+        .map(|(i, _)| i)
+        .collect()
 }
 
 // ── P0 Handshake Auth Helpers (HS-VULN-01 / HS-VULN-03 / HS-VULN-08) ─────────
@@ -6766,6 +6790,57 @@ mod tcp_flow_affinity_tests {
         assert!(
             tcp_flow_key(&pkt).is_none(),
             "a non-TCP packet must never be treated as a TCP flow"
+        );
+    }
+}
+
+#[cfg(test)]
+mod classical_rekey_scope_tests {
+    use super::*;
+
+    async fn core(v3_ready: bool) -> CircuitCore {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        CircuitCore {
+            sessions: Arc::new(Vec::new()),
+            v3_sessions: None,
+            v3_ready,
+            v3_cid: [0u8; 8],
+            v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            v3_epoch: 0,
+            path: Arc::new(crate::directory::CircuitPath { hops: Vec::new() }),
+            socket,
+            tls_write: None,
+            cid: 1,
+            stun_external: None,
+            sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            cert_verified_hops: Vec::new(),
+            v3_bwd_replay: Arc::new(std::sync::Mutex::new(
+                crate::replay::SlidingReplayWindow::new(),
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_ready_circuits_are_never_classically_rekeyed() {
+        let circuits = vec![core(true).await, core(true).await, core(true).await];
+        assert!(classical_rekey_targets(&circuits).is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_classical_circuits_are_rekeyed_in_a_mixed_pool() {
+        let circuits = vec![core(false).await, core(true).await, core(false).await];
+        assert_eq!(classical_rekey_targets(&circuits), vec![0, 2]);
+    }
+
+    #[test]
+    fn start_vpn_gates_rotation_spawn_on_require_v3() {
+        let src = include_str!("daemon.rs");
+        let call = "spawn_session_key_rotation(core.clone(), cancel.clone());";
+        let at = src.find(call).expect("rotation spawn call present");
+        let window = &src[at.saturating_sub(200)..at];
+        assert!(
+            window.contains("if !zero_cfg.require_v3 {"),
+            "classical session rotation must only be spawned when require_v3 is false"
         );
     }
 }
