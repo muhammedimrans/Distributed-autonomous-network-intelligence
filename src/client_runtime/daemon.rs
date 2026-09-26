@@ -31,11 +31,11 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct CircuitCore {
     sessions: Arc<Vec<crate::crypto::SessionKeys>>,
-    pub(crate) v3_sessions: Option<Arc<Vec<crate::handshake_engine::V3SessionKeys>>>,
+    /// Per-hop V3 keys, epoch and forward sequence (ADR 0038): allocated
+    /// together per cell by `ClientEpochs::next_send`, which also rekeys.
+    pub(crate) v3_epochs: Option<Arc<crate::v3_epoch::ClientEpochs>>,
     pub(crate) v3_ready: bool,
     pub(crate) v3_cid: [u8; 8],
-    pub(crate) v3_sequence: Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) v3_epoch: u16,
     path: Arc<crate::directory::CircuitPath>,
     socket: Arc<tokio::net::UdpSocket>,
     /// Optional TLS write-half for a real TLS 1.3 guard connection.
@@ -75,8 +75,24 @@ impl CircuitCore {
         self.v3_ready
     }
 
-    pub fn v3_sessions(&self) -> Option<&[crate::handshake_engine::V3SessionKeys]> {
-        self.v3_sessions.as_deref().map(|v| v.as_slice())
+    /// Keys, epoch and sequence for the next forward cell on this V3
+    /// circuit (rekeying first if due). `None` for a non-V3 circuit or one
+    /// that hit the mandatory rekey limit and must be torn down.
+    pub fn v3_next_send(&self) -> Option<crate::v3_epoch::SendSlot> {
+        self.v3_epochs
+            .as_ref()?
+            .next_send(std::time::Instant::now())
+    }
+
+    /// Keys for a backward cell carrying routing-header `epoch`: current,
+    /// or previous within its grace window (ADR 0038 §2).
+    pub fn v3_keys_for_epoch(
+        &self,
+        epoch: u16,
+    ) -> Option<Arc<Vec<crate::handshake_engine::V3SessionKeys>>> {
+        self.v3_epochs
+            .as_ref()?
+            .keys_for_epoch(epoch, std::time::Instant::now())
     }
 
     /// Runtime-5: check-and-insert `seq` into this circuit's V3
@@ -772,18 +788,15 @@ fn spawn_health_monitor(
                     let first_addr = circ.path.hops[0].address;
 
                     if circ.is_v3_ready() {
-                        match circ.v3_sessions() {
-                            Some(v3_sess) => {
+                        match circ.v3_next_send() {
+                            Some(slot) => {
                                 let icmp_pkt =
                                     crate::ip_pkt::build_icmp_echo_request(idx as u16, seq as u16);
-                                let v3_seq = circ
-                                    .v3_sequence
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 match crate::onion_fwd::build_client_forward_cell(
-                                    v3_sess,
+                                    &slot.keys,
                                     circ.v3_cid,
-                                    circ.v3_epoch,
-                                    v3_seq,
+                                    slot.epoch,
+                                    slot.sequence,
                                     &icmp_pkt,
                                 ) {
                                     Ok(cell) => circ
@@ -1059,17 +1072,19 @@ fn spawn_health_monitor(
                             .iter()
                             .find(|circ| circ.is_v3_ready() && circ.v3_cid == retry_cid)
                         {
-                            if let Some(v3_sess) = circ.v3_sessions() {
+                            {
                                 let first_addr = circ.path.hops[0].address;
                                 for raw in cells {
+                                    let Some(slot) = circ.v3_next_send() else {
+                                        break;
+                                    };
                                     if let Ok(mut cc) = crate::wire_cell::WireCell::parse(&raw) {
                                         cc.routing.cid = retry_cid;
-                                        cc.routing.sequence = circ
-                                            .v3_sequence
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        cc.routing.epoch = slot.epoch;
+                                        cc.routing.sequence = slot.sequence;
                                         cc.transport.header_mac =
                                             crate::wire_cell::compute_header_mac(
-                                                &v3_sess[0].hdr,
+                                                &slot.keys[0].hdr,
                                                 &cc.transport,
                                                 &cc.routing,
                                             );
@@ -3116,11 +3131,9 @@ async fn start_vpn(
 
                         // ── Zero Protocol V3 Forward Data Path ──────────────────────────────
                         if circ.is_v3_ready() {
-                            if let Some(v3_sess) = circ.v3_sessions() {
-                                let seq = circ.v3_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(slot) = circ.v3_next_send() {
                                 let cid = circ.v3_cid;
-                                let epoch = circ.v3_epoch;
-                                match crate::onion_fwd::build_client_forward_cell(v3_sess, cid, epoch, seq, &ip_pkt) {
+                                match crate::onion_fwd::build_client_forward_cell(&slot.keys, cid, slot.epoch, slot.sequence, &ip_pkt) {
                                     Ok(cell) => {
                                         let cell_bytes = cell.serialize();
                                         crate::tun::log_ip_packet("[daemon→v3]", &ip_pkt);
@@ -3157,10 +3170,12 @@ async fn start_vpn(
                                                     if let Some(close_cells) = bridge.observe_forward_cell(&guard_id) {
                                                         drop(g);
                                                         for raw in close_cells {
+                                                            let Some(close_slot) = circ.v3_next_send() else { break };
                                                             if let Ok(mut c) = crate::wire_cell::WireCell::parse(&raw) {
                                                                 c.routing.cid = cid;
-                                                                c.routing.sequence = circ.v3_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                                c.transport.header_mac = crate::wire_cell::compute_header_mac(&v3_sess[0].hdr, &c.transport, &c.routing);
+                                                                c.routing.epoch = close_slot.epoch;
+                                                                c.routing.sequence = close_slot.sequence;
+                                                                c.transport.header_mac = crate::wire_cell::compute_header_mac(&close_slot.keys[0].hdr, &c.transport, &c.routing);
                                                                 let _ = circ.socket.send_to(&c.serialize(), first_addr).await;
                                                             }
                                                         }
@@ -3567,7 +3582,11 @@ async fn start_vpn(
                                 });
 
                             if let Some(circ) = matching_circ {
-                                if let Some(v3_sess) = circ.v3_sessions() {
+                                // ADR 0038 §2: the cell's epoch picks current or
+                                // previous-in-grace keys; any other epoch is a
+                                // silent discard (no key set → falls through).
+                                if let Some(v3_sess) = circ.v3_keys_for_epoch(cell.routing.epoch) {
+                                    let v3_sess = v3_sess.as_slice();
                                     let guard_hdr_key = &v3_sess[0].hdr;
                                     if !crate::wire_cell::verify_header_mac(
                                         guard_hdr_key,
@@ -3675,6 +3694,10 @@ async fn start_vpn(
                                         eprintln!("[health] circuit[{}] V3 return liveness timestamp updated", recv_cidx);
                                     }
                                     continue;
+                                } else {
+                                    // Unknown or expired epoch: silent discard.
+                                    crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                                    continue;
                                 }
                             }
                         }
@@ -3700,7 +3723,7 @@ async fn start_vpn(
                                     circ.is_v3_ready() && circ.v3_cid == cell.routing.cid
                                 });
                                 matching_circ.and_then(|circ| {
-                                    let v3_sess = circ.v3_sessions()?;
+                                    let v3_sess = circ.v3_keys_for_epoch(cell.routing.epoch)?;
                                     let guard_hdr_key = &v3_sess[0].hdr;
                                     if !crate::wire_cell::verify_header_mac(
                                         guard_hdr_key,
@@ -4077,11 +4100,9 @@ async fn start_vpn(
                     let mut mc = core.write().await;
                     mc.circuits[0] = CircuitCore {
                         sessions: std::sync::Arc::new(new_sessions),
-                        v3_sessions: None,
+                        v3_epochs: None,
                         v3_ready: false,
                         v3_cid: [0u8; 8],
-                        v3_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
-                        v3_epoch: 0,
                         path: std::sync::Arc::new(new_path),
                         socket: new_sock,
                         tls_write: None,
@@ -4938,8 +4959,13 @@ async fn build_one_circuit(
     );
 
     let is_v3 = !v3_sessions_vec.is_empty() && v3_sessions_vec.len() == path.hops.len();
-    let v3_sessions_arc = if is_v3 {
-        Some(Arc::new(v3_sessions_vec))
+    let v3_epochs = if is_v3 {
+        Some(Arc::new(crate::v3_epoch::ClientEpochs::new(
+            v3_sessions_vec,
+            1,
+            crate::v3_epoch::RekeyPolicy::from_consensus(),
+            std::time::Instant::now(),
+        )))
     } else {
         None
     };
@@ -4948,11 +4974,9 @@ async fn build_one_circuit(
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         sessions: Arc::new(sessions),
-        v3_sessions: v3_sessions_arc,
+        v3_epochs,
         v3_ready: is_v3,
         v3_cid: guard_v3_cid,
-        v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-        v3_epoch: 0,
         path: path_arc,
         socket,
         tls_write: None,
@@ -5238,11 +5262,14 @@ pub async fn build_one_circuit_v3(
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         sessions: Arc::new(sessions),
-        v3_sessions: Some(Arc::new(v3_sessions_vec)),
+        v3_epochs: Some(Arc::new(crate::v3_epoch::ClientEpochs::new(
+            v3_sessions_vec,
+            v3_sequence.load(std::sync::atomic::Ordering::SeqCst),
+            crate::v3_epoch::RekeyPolicy::from_consensus(),
+            std::time::Instant::now(),
+        ))),
         v3_ready: true,
         v3_cid: guard_v3_cid,
-        v3_sequence,
-        v3_epoch: 0,
         path: path_arc,
         socket,
         tls_write: None,
@@ -5763,11 +5790,9 @@ async fn build_one_circuit_tls(
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         sessions: Arc::new(sessions),
-        v3_sessions: None,
+        v3_epochs: None,
         v3_ready: false,
         v3_cid: [0u8; 8],
-        v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-        v3_epoch: 0,
         path: path_arc,
         socket,
         tls_write: Some(tls_write_arc),
@@ -6829,11 +6854,9 @@ mod classical_rekey_scope_tests {
         let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         CircuitCore {
             sessions: Arc::new(Vec::new()),
-            v3_sessions: None,
+            v3_epochs: None,
             v3_ready,
             v3_cid: [0u8; 8],
-            v3_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            v3_epoch: 0,
             path: Arc::new(crate::directory::CircuitPath { hops: Vec::new() }),
             socket,
             tls_write: None,

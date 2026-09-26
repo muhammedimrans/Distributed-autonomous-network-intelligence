@@ -238,6 +238,19 @@ async fn socks5_connect_and_roundtrip(
 /// `(circuit_built, vpn_connected, http_ok, response_contains_marker)` so
 /// the caller can report per-run PASS/FAIL without panicking mid-run.
 async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
+    let r = run_traffic_pass(run_label, None).await;
+    (r.0, r.1, r.2, r.3)
+}
+
+/// As `run_one_traffic_pass`; with `rekey_after = Some(d)` the client runs
+/// with `ZERO_V3_REKEY_INTERVAL_S` = `d`, and after the first round trip
+/// waits past `d` and does a second round trip over the same circuit. The
+/// fifth value is true when that second round trip succeeded *and* the
+/// client logged the epoch-1 rollover (always true without `rekey_after`).
+async fn run_traffic_pass(
+    run_label: &str,
+    rekey_after: Option<Duration>,
+) -> (bool, bool, bool, bool, bool) {
     let base = std::env::temp_dir().join(format!(
         "zero-v3-traffic-{run_label}-{}-{}",
         std::process::id(),
@@ -518,12 +531,17 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
             .join("dirauth_roots.toml"),
         &roster_toml,
     );
+    let rekey_secs = rekey_after.map(|d| d.as_secs().to_string());
+    let mut client_env = vec![("ZERO_REQUIRE_V3", "1")];
+    if let Some(ref secs) = rekey_secs {
+        client_env.push(("ZERO_V3_REKEY_INTERVAL_S", secs.as_str()));
+    }
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
         &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"],
         &logs.join("client.log"),
         Some(&client_home),
-        &[("ZERO_REQUIRE_V3", "1")],
+        &client_env,
     ));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let connect_out = Command::new(&bin)
@@ -571,6 +589,22 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         }
     }
 
+    // ADR 0038 §2: traffic keeps flowing over the same circuit after the
+    // client rolls every hop to epoch 1.
+    let mut rekey_ok = rekey_after.is_none();
+    if let (Some(d), true) = (rekey_after, http_ok && response_contains_marker) {
+        tokio::time::sleep(d + Duration::from_secs(2)).await;
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let second_ok =
+            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        let rolled = std::fs::read_to_string(logs.join("client.log"))
+            .map(|c| c.contains("[v3] rekey: epoch 1"))
+            .unwrap_or(false);
+        eprintln!("[{run_label}] after rekey interval: second_roundtrip={second_ok} epoch1_logged={rolled}");
+        rekey_ok = second_ok && rolled;
+    }
+
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
         let tail = if content.len() > 4000 {
             &content[content.len() - 4000..]
@@ -601,6 +635,7 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         vpn_connected,
         http_ok,
         response_contains_marker,
+        rekey_ok,
     )
 }
 
@@ -648,4 +683,17 @@ async fn test_real_forward_and_return_traffic_three_runs() {
             "{label}: real 3-hop V3 circuit must build and VPN must connect"
         );
     }
+}
+
+/// ADR 0038 / P2-2: a real client, guard, mixes and exit roll a live
+/// circuit to epoch 1 mid-session, and forward and return traffic keep
+/// working over it. Hard-asserted, unlike the three-run report above.
+#[tokio::test]
+async fn test_real_traffic_survives_epoch_rekey() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, rekey_ok) =
+        run_traffic_pass("rekey", Some(Duration::from_secs(10))).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "epoch-0 round trip must work");
+    assert!(rekey_ok, "round trip after the epoch-1 rollover must work");
 }

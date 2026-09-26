@@ -1278,11 +1278,14 @@ impl ExitForwarder {
 /// trio, carrying real session state instead of a Sphinx reply key.
 #[derive(Clone)]
 pub struct V3ReplyCtx {
-    pub keys: std::sync::Arc<crate::handshake_engine::V3SessionKeys>,
+    /// The owning session's current-epoch keys (ADR 0038 §2). Read at send
+    /// time, so a flow that outlives an epoch rollover seals its later
+    /// backward cells under the new epoch; the cell's `epoch` field is
+    /// taken from the same snapshot, so keys and epoch never disagree.
+    pub keys: crate::circuit::V3KeyCell,
     pub hdr_key: [u8; 32],
     pub hop_index: u8,
     pub cid: [u8; 8],
-    pub epoch: u16,
     /// Independent, monotonically increasing backward-direction sequence
     /// counter — MUST NOT reuse the triggering forward cell's sequence for
     /// more than one backward cell (nonce-reuse hazard: `apply_layer`'s
@@ -1330,12 +1333,13 @@ async fn send_v3_segment(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id:
     let seq = ctx
         .bwd_sequence
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let keys = crate::circuit::current_keys(&ctx.keys);
     if let Ok(cell) = crate::onion_bwd::build_exit_return_cell_segment(
-        &ctx.keys,
+        &keys,
         &ctx.hdr_key,
         ctx.hop_index,
         ctx.cid,
-        ctx.epoch,
+        keys.epoch,
         seq,
         chunk,
         flags,
@@ -1698,11 +1702,10 @@ mod v3_tcp_bridge_tests {
         let upstream_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_sock.local_addr().unwrap();
         let ctx = V3ReplyCtx {
-            keys: std::sync::Arc::new(sess.relay_side.clone()),
+            keys: crate::circuit::new_key_cell(std::sync::Arc::new(sess.relay_side.clone())),
             hdr_key: sess.relay_side.hdr,
             hop_index: 0,
             cid,
-            epoch: 0,
             bwd_sequence: std::sync::Arc::new(AtomicU64::new(1)),
             upstream: upstream_addr,
             socket: exit_sock,

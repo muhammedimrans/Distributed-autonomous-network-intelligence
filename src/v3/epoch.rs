@@ -1,0 +1,361 @@
+//! Client-side V3 epoch state (ADR 0038 §2–§3, `spec/wire.md` §5.8).
+//!
+//! Owns a circuit's per-hop session keys, its current epoch and its forward
+//! sequence counter behind one lock, so that `(keys, epoch, sequence)` are
+//! always allocated together: a rekey can never interleave with a send and
+//! hand out a sequence number that was already used under the same key
+//! (CLAUDE.md invariant 2). Rekeying is lazy — it happens on the send that
+//! finds a trigger due — so there is no background task to race with.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroize;
+
+use crate::handshake_engine::V3SessionKeys;
+
+/// SHOULD rekey after this many cells in one epoch (architecture §9.6).
+pub const REKEY_CELLS: u64 = 1 << 20;
+/// MUST rekey before the sequence reaches this value (architecture §9.3).
+pub const SEQUENCE_LIMIT: u64 = 1 << 32;
+/// ADR 0038 §2 `PREVIOUS_EPOCH_GRACE_SECS`.
+pub const PREVIOUS_EPOCH_GRACE: Duration = Duration::from_secs(10);
+
+/// When a circuit rekeys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RekeyPolicy {
+    /// Rekey once this much time has passed in the current epoch.
+    pub interval: Duration,
+    /// Rekey once this many cells were sent in the current epoch.
+    pub cells: u64,
+}
+
+impl RekeyPolicy {
+    /// Env override for testing: shortens (never lengthens) the rekey
+    /// interval, in seconds, so a rollover can be observed quickly.
+    pub const TEST_INTERVAL_ENV: &'static str = "ZERO_V3_REKEY_INTERVAL_S";
+    /// Shortest interval the override accepts.
+    pub const MIN_TEST_INTERVAL_S: u64 = 10;
+
+    /// Consensus `rekey_interval_s` and the §9.6 cell budget, optionally
+    /// shortened by `ZERO_V3_REKEY_INTERVAL_S`.
+    pub fn from_consensus() -> Self {
+        Self::with_override(
+            crate::consensus_params::rekey_interval_s(),
+            std::env::var(Self::TEST_INTERVAL_ENV).ok().as_deref(),
+        )
+    }
+
+    /// `consensus_s` bounded by an optional override: accepted only when it
+    /// parses, is at least `MIN_TEST_INTERVAL_S` and is shorter than the
+    /// consensus value — a longer interval would weaken forward secrecy.
+    pub fn with_override(consensus_s: u64, override_s: Option<&str>) -> Self {
+        let secs = match override_s.and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(v) if v >= Self::MIN_TEST_INTERVAL_S && v < consensus_s => v,
+            _ => consensus_s,
+        };
+        Self {
+            interval: Duration::from_secs(secs),
+            cells: REKEY_CELLS,
+        }
+    }
+}
+
+/// What one forward cell must be built with.
+pub struct SendSlot {
+    pub keys: Arc<Vec<V3SessionKeys>>,
+    pub epoch: u16,
+    pub sequence: u64,
+}
+
+struct State {
+    current: Arc<Vec<V3SessionKeys>>,
+    epoch: u16,
+    next_sequence: u64,
+    cells_in_epoch: u64,
+    epoch_started: Instant,
+    previous: Option<(Arc<Vec<V3SessionKeys>>, Instant)>,
+    policy: RekeyPolicy,
+}
+
+impl State {
+    fn rekey_due(&self, now: Instant) -> bool {
+        self.cells_in_epoch >= self.policy.cells
+            || now.saturating_duration_since(self.epoch_started) >= self.policy.interval
+            || self.next_sequence >= SEQUENCE_LIMIT
+    }
+
+    /// Ratchet every hop to `epoch + 1`. `false` if any hop cannot (epoch
+    /// counter exhausted) — nothing is changed in that case.
+    fn ratchet(&mut self, now: Instant) -> bool {
+        let Some(next) = self
+            .current
+            .iter()
+            .map(V3SessionKeys::next_epoch)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let Some(next_epoch) = self.epoch.checked_add(1) else {
+            return false;
+        };
+        let old = std::mem::replace(&mut self.current, Arc::new(next));
+        let mut old = Arc::try_unwrap(old).unwrap_or_else(|a| (*a).clone());
+        for k in old.iter_mut() {
+            k.ms.zeroize();
+        }
+        self.previous = Some((Arc::new(old), now + PREVIOUS_EPOCH_GRACE));
+        self.epoch = next_epoch;
+        self.next_sequence = 1;
+        self.cells_in_epoch = 0;
+        self.epoch_started = now;
+        true
+    }
+
+    fn expire_previous(&mut self, now: Instant) {
+        if self.previous.as_ref().is_some_and(|(_, exp)| now >= *exp) {
+            self.previous = None;
+        }
+    }
+}
+
+/// A circuit's V3 key/epoch/sequence state.
+pub struct ClientEpochs {
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for ClientEpochs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientEpochs")
+            .field("epoch", &self.epoch())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientEpochs {
+    /// Epoch-0 state for freshly handshaken `keys`. `next_sequence` carries
+    /// on from the sequence numbers the circuit build already used.
+    pub fn new(
+        keys: Vec<V3SessionKeys>,
+        next_sequence: u64,
+        policy: RekeyPolicy,
+        now: Instant,
+    ) -> Self {
+        let epoch = keys.first().map(|k| k.epoch).unwrap_or(0);
+        Self {
+            state: Mutex::new(State {
+                current: Arc::new(keys),
+                epoch,
+                next_sequence: next_sequence.max(1),
+                cells_in_epoch: 0,
+                epoch_started: now,
+                previous: None,
+                policy,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Allocate the keys, epoch and sequence for the next forward cell,
+    /// rekeying first if a trigger is due. `None` means the circuit reached
+    /// the mandatory limit and could not rekey: it must be destroyed.
+    pub fn next_send(&self, now: Instant) -> Option<SendSlot> {
+        let mut s = self.lock();
+        s.expire_previous(now);
+        if s.rekey_due(now) {
+            if s.ratchet(now) {
+                // Epoch number only — no circuit identifier, no timestamp.
+                eprintln!("[v3] rekey: epoch {}", s.epoch);
+            } else if s.next_sequence >= SEQUENCE_LIMIT {
+                return None;
+            }
+        }
+        let sequence = s.next_sequence;
+        s.next_sequence += 1;
+        s.cells_in_epoch += 1;
+        Some(SendSlot {
+            keys: s.current.clone(),
+            epoch: s.epoch,
+            sequence,
+        })
+    }
+
+    /// Current keys and epoch (no sequence allocated, no rekey).
+    pub fn current(&self) -> (Arc<Vec<V3SessionKeys>>, u16) {
+        let s = self.lock();
+        (s.current.clone(), s.epoch)
+    }
+
+    /// Current epoch.
+    pub fn epoch(&self) -> u16 {
+        self.lock().epoch
+    }
+
+    /// Keys a backward cell carrying `epoch` must be opened with: current,
+    /// or previous inside its grace window. Anything else is a discard.
+    pub fn keys_for_epoch(&self, epoch: u16, now: Instant) -> Option<Arc<Vec<V3SessionKeys>>> {
+        let mut s = self.lock();
+        s.expire_previous(now);
+        if epoch == s.epoch {
+            return Some(s.current.clone());
+        }
+        match &s.previous {
+            Some((keys, _)) if keys.first().map(|k| k.epoch) == Some(epoch) => Some(keys.clone()),
+            _ => None,
+        }
+    }
+
+    /// Force a rekey now (tests and operator tooling). `false` if the
+    /// epoch counter is exhausted.
+    pub fn rekey_now(&self, now: Instant) -> bool {
+        self.lock().ratchet(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hops(n: u8, epoch: u16) -> Vec<V3SessionKeys> {
+        (0..n)
+            .map(|h| V3SessionKeys::derive(&[0x40 + h; 64], &[0x50 + h; 32], h, epoch))
+            .collect()
+    }
+
+    fn policy(secs: u64, cells: u64) -> RekeyPolicy {
+        RekeyPolicy {
+            interval: Duration::from_secs(secs),
+            cells,
+        }
+    }
+
+    #[test]
+    fn rekey_override_only_shortens() {
+        let secs = |o| RekeyPolicy::with_override(600, o).interval.as_secs();
+        assert_eq!(secs(None), 600);
+        assert_eq!(secs(Some("30")), 30);
+        assert_eq!(secs(Some("10")), 10);
+        assert_eq!(secs(Some("9")), 600, "below the floor is ignored");
+        assert_eq!(secs(Some("900")), 600, "never lengthens");
+        assert_eq!(secs(Some("abc")), 600);
+        assert_eq!(RekeyPolicy::with_override(600, None).cells, REKEY_CELLS);
+    }
+
+    #[test]
+    fn sequence_continues_from_build_and_is_unique() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(4, 0), 5, policy(600, REKEY_CELLS), t);
+        let a = e.next_send(t).unwrap();
+        let b = e.next_send(t).unwrap();
+        assert_eq!((a.epoch, a.sequence), (0, 5));
+        assert_eq!((b.epoch, b.sequence), (0, 6));
+    }
+
+    #[test]
+    fn interval_trigger_ratchets_every_hop_and_restarts_sequence() {
+        let t = Instant::now();
+        let k0 = hops(4, 0);
+        let expected: Vec<_> = k0.iter().map(|k| k.next_epoch().unwrap()).collect();
+        let e = ClientEpochs::new(k0, 9, policy(600, REKEY_CELLS), t);
+        let _ = e.next_send(t).unwrap();
+        let s = e.next_send(t + Duration::from_secs(600)).unwrap();
+        assert_eq!((s.epoch, s.sequence), (1, 1));
+        assert_eq!(*s.keys, expected);
+        assert_eq!(e.epoch(), 1);
+    }
+
+    #[test]
+    fn cell_budget_trigger_ratchets() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(3, 0), 1, policy(600, 3), t);
+        for seq in 1..=3 {
+            let s = e.next_send(t).unwrap();
+            assert_eq!((s.epoch, s.sequence), (0, seq));
+        }
+        let s = e.next_send(t).unwrap();
+        assert_eq!((s.epoch, s.sequence), (1, 1));
+    }
+
+    #[test]
+    fn previous_epoch_keys_open_backward_cells_during_grace_only() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(4, 0), 1, policy(600, REKEY_CELLS), t);
+        assert!(e.rekey_now(t));
+        let prev = e.keys_for_epoch(0, t + Duration::from_secs(9)).unwrap();
+        assert_eq!(prev[0].epoch, 0);
+        assert!(
+            prev.iter().all(|k| k.ms == [0u8; 64]),
+            "retired MS zeroized"
+        );
+        assert_eq!(prev[2].bwd, hops(4, 0)[2].bwd, "other keys still usable");
+        assert_eq!(e.keys_for_epoch(1, t).unwrap()[0].epoch, 1);
+        assert!(e.keys_for_epoch(0, t + PREVIOUS_EPOCH_GRACE).is_none());
+        assert!(
+            e.keys_for_epoch(2, t).is_none(),
+            "future epoch is a discard"
+        );
+    }
+
+    #[test]
+    fn exhausted_epoch_counter_destroys_at_sequence_limit() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(
+            hops(2, u16::MAX),
+            SEQUENCE_LIMIT - 1,
+            policy(600, u64::MAX),
+            t,
+        );
+        let last = e.next_send(t).unwrap();
+        assert_eq!(last.sequence, SEQUENCE_LIMIT - 1);
+        assert!(
+            e.next_send(t).is_none(),
+            "cannot rekey at the limit: destroy"
+        );
+    }
+
+    #[test]
+    fn exhausted_epoch_counter_below_limit_keeps_sending() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(2, u16::MAX), 1, policy(0, REKEY_CELLS), t);
+        let s = e.next_send(t).unwrap();
+        assert_eq!((s.epoch, s.sequence), (u16::MAX, 1));
+    }
+
+    #[test]
+    fn sequence_limit_forces_rekey() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(2, 0), SEQUENCE_LIMIT, policy(600, u64::MAX), t);
+        let s = e.next_send(t).unwrap();
+        assert_eq!((s.epoch, s.sequence), (1, 1));
+    }
+
+    #[test]
+    fn concurrent_senders_never_share_a_key_sequence_pair() {
+        let t = Instant::now();
+        let e = Arc::new(ClientEpochs::new(hops(2, 0), 1, policy(600, 7), t));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let e = e.clone();
+                std::thread::spawn(move || {
+                    (0..50)
+                        .map(|_| {
+                            let s = e.next_send(t).unwrap();
+                            (s.epoch, s.sequence)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<_> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n, "every (epoch, sequence) is unique");
+    }
+}

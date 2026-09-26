@@ -1867,8 +1867,11 @@ pub async fn run_node_typed_with_monitor(
                                 .insert(cell.routing.cid, std::sync::Arc::new(v3_keys.clone()));
 
                             let hop_idx = (cell.routing.sequence & 0xFF) as u8;
+                            let v3_keys_arc = std::sync::Arc::new(v3_keys.clone());
                             let v3_relay_sess = crate::circuit::V3RelaySession {
-                                keys: std::sync::Arc::new(v3_keys.clone()),
+                                keys: v3_keys_arc.clone(),
+                                key_cell: crate::circuit::new_key_cell(v3_keys_arc.clone()),
+                                prev_epoch: None,
                                 hop_index: hop_idx,
                                 cid: cell.routing.cid,
                                 upstream: from,
@@ -2371,13 +2374,36 @@ pub async fn run_node_typed_with_monitor(
                         &downstream_cid_index,
                     );
                     if let Some(sess) = v3_relay_sessions.get_mut(&lookup_cid) {
+                        // Direction first, from the physical peer the cell
+                        // arrived from: forward (upstream-originated) and
+                        // backward (downstream-leg return traffic) cells use
+                        // independent sequence spaces — see
+                        // V3RelaySession::bwd_replay.
+                        let is_backward = sess.downstream.map(|d| d == from).unwrap_or(false);
+                        // 0. ADR 0038 §2: the routing-header epoch selects
+                        // current, previous (grace) or next-epoch keys; any
+                        // other value is a silent discard.
+                        let now = Instant::now();
+                        let Some(choice) = sess.choose_epoch(cell.routing.epoch, !is_backward, now)
+                        else {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Replay);
+                            continue;
+                        };
+                        let (keys, commit, choice) = match choice {
+                            crate::circuit::EpochChoice::Next(k) => {
+                                let k = Arc::new(*k);
+                                (k.clone(), Some(k), crate::circuit::EpochChoice::Current)
+                            }
+                            c => (sess.keys_for(&c), None, c),
+                        };
                         // 1. Verify header MAC (spec §9.2 / §9.4). ADR 0028: on
                         // hop 1+, `from` is a relay peer authenticated via the
                         // static-ECDH link key, not this session's own
                         // client-shared `hdr` (which that relay never holds) —
                         // resolve_hop_hdr_key picks the right one; on hop 0
-                        // (real client), it degrades to `sess.keys.hdr`
-                        // unchanged from pre-ADR-0028 behavior. MAC is verified
+                        // (real client), it degrades to the selected epoch's
+                        // `hdr`, so the guard commits a new epoch only if the
+                        // MAC verifies under that epoch's key. MAC is verified
                         // over the cell exactly as received (original wire
                         // cid), matching what the sender computed.
                         let Some(verify_key) = resolve_hop_hdr_key(
@@ -2385,7 +2411,7 @@ pub async fn run_node_typed_with_monitor(
                             &node_sk,
                             &relay_fingerprint,
                             from,
-                            &sess.keys.hdr,
+                            &keys.hdr,
                         )
                         .await
                         else {
@@ -2400,19 +2426,16 @@ pub async fn run_node_typed_with_monitor(
                             crate::obs::event_discard(crate::obs::DiscardReason::Auth);
                             continue;
                         }
-                        // 2. Sliding replay protection (spec §9.5). Forward
-                        // (upstream-originated) and backward (downstream leg
-                        // return traffic) cells are drawn from independent
-                        // sequence-number counters on the wire — see
-                        // V3RelaySession::bwd_replay — so which window is
-                        // checked must match the direction this cell is
-                        // actually travelling in, decided first from the
-                        // physical peer it arrived from.
-                        let is_backward = sess.downstream.map(|d| d == from).unwrap_or(false);
+                        if let Some(k) = commit {
+                            sess.commit_next_epoch(k, now);
+                        }
+                        // 2. Sliding replay protection (spec §9.5), in the
+                        // window matching direction and epoch.
                         let replay_ok = if is_backward {
                             sess.bwd_replay.check_and_insert(cell.routing.sequence)
                         } else {
-                            sess.replay.check_and_insert(cell.routing.sequence)
+                            sess.forward_replay_for(&choice)
+                                .check_and_insert(cell.routing.sequence)
                         };
                         if !replay_ok {
                             crate::obs::event_discard(crate::obs::DiscardReason::Replay);
@@ -2423,7 +2446,7 @@ pub async fn run_node_typed_with_monitor(
                         if is_backward {
                             // BACKWARD RETURN PATH: (Exit -> Mix2 -> Mix1 -> Guard -> Client)
                             if let Err(e) = crate::onion_bwd::apply_relay_backward_layer(
-                                &sess.keys,
+                                &keys,
                                 sess.hop_index,
                                 &mut cell,
                             ) {
@@ -2438,7 +2461,7 @@ pub async fn run_node_typed_with_monitor(
                                 &node_sk,
                                 &relay_fingerprint,
                                 sess.upstream,
-                                &sess.keys.hdr,
+                                &keys.hdr,
                             )
                             .await
                             else {
@@ -2465,21 +2488,15 @@ pub async fn run_node_typed_with_monitor(
 
                         // FORWARD DATA PATH: (Client -> Guard -> Mix1 -> Mix2 -> Exit)
                         // 3. Peel one forward layer
-                        if let Err(e) = crate::onion_fwd::peel_forward_layer(
-                            &sess.keys,
-                            sess.hop_index,
-                            &mut cell,
-                        ) {
+                        if let Err(e) =
+                            crate::onion_fwd::peel_forward_layer(&keys, sess.hop_index, &mut cell)
+                        {
                             eprintln!("[{}] ⚠ V3 peel_forward_layer failed: {:?}", bind, e);
                             continue;
                         }
 
                         // 4. Try exit payload recovery
-                        match crate::onion_fwd::recover_exit_payload(
-                            &sess.keys,
-                            sess.hop_index,
-                            &cell,
-                        ) {
+                        match crate::onion_fwd::recover_exit_payload(&keys, sess.hop_index, &cell) {
                             Ok((_hdr, ip_pkt)) => {
                                 node_metrics
                                     .relay_cells_forwarded
@@ -2500,10 +2517,10 @@ pub async fn run_node_typed_with_monitor(
                                                 &node_sk,
                                                 &relay_fingerprint,
                                                 sess.upstream,
-                                                &sess.keys.hdr,
+                                                &keys.hdr,
                                             )
                                             .await
-                                            .unwrap_or(sess.keys.hdr);
+                                            .unwrap_or(keys.hdr);
                                             // ADR 0028: draw from this session's own
                                             // monotonic bwd_sequence, exactly like the
                                             // TCP/UDP path (V3ReplyCtx::bwd_sequence)
@@ -2520,7 +2537,7 @@ pub async fn run_node_typed_with_monitor(
                                             let icmp_seq =
                                                 sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
                                             match crate::onion_bwd::build_exit_return_cell(
-                                                &sess.keys,
+                                                &keys,
                                                 &icmp_key,
                                                 sess.hop_index,
                                                 sess.cid,
@@ -2574,16 +2591,15 @@ pub async fn run_node_typed_with_monitor(
                                             &node_sk,
                                             &relay_fingerprint,
                                             sess.upstream,
-                                            &sess.keys.hdr,
+                                            &keys.hdr,
                                         )
                                         .await
-                                        .unwrap_or(sess.keys.hdr);
+                                        .unwrap_or(keys.hdr);
                                         let v3_ctx = crate::forwarder::V3ReplyCtx {
-                                            keys: sess.keys.clone(),
+                                            keys: sess.key_cell.clone(),
                                             hdr_key: tcp_udp_hdr_key,
                                             hop_index: sess.hop_index,
                                             cid: sess.cid,
-                                            epoch: cell.routing.epoch,
                                             bwd_sequence: sess.bwd_sequence.clone(),
                                             upstream: sess.upstream,
                                             socket: socket.clone(),
@@ -3908,6 +3924,8 @@ mod bprime_wire_tests {
             epoch: 0,
         };
         V3RelaySession {
+            key_cell: crate::circuit::new_key_cell(Arc::new(keys.clone())),
+            prev_epoch: None,
             keys: Arc::new(keys),
             hop_index,
             cid,

@@ -128,6 +128,8 @@ pub mod transcript;
 pub mod transport;
 #[path = "transports/transport_selector.rs"]
 pub mod transport_selector;
+#[path = "v3/epoch.rs"]
+pub mod v3_epoch;
 #[path = "v3/wire_cell.rs"]
 pub mod wire_cell;
 // ADR 0027 — brings `bprime_bridge::tests` (client/Guard-bridge B′ wire

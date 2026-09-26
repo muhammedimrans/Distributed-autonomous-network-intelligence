@@ -60,6 +60,8 @@ mod onion_fwd;
 mod payments_bprime;
 #[path = "v3/transcript.rs"]
 mod transcript;
+#[path = "v3/epoch.rs"]
+mod v3_epoch;
 #[path = "v3/wire_cell.rs"]
 mod wire_cell;
 // Referenced only by traffic_shaping.rs's (uncalled, per
