@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 6 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 3 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 4 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -186,12 +186,12 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Depends on:** P2-1.
 - **Completed:** 2026-09-26 — Epoch rollover signalled by the routing-header epoch (ADR 0038 §2; KEY_UPDATE/ACK not sent). Client `v3_epoch::ClientEpochs` + relay `V3RelaySession::choose_epoch/commit_next_epoch`; 10 s previous-epoch grace; `ZERO_V3_REKEY_INTERVAL_S` test switch. 20 unit tests + multi-process `test_real_traffic_survives_epoch_rekey`. Commits fe2eee8, cb77538.
 
-### [ ] P2-3 — V3 circuit rotation by lifetime
+### [x] P2-3 — V3 circuit rotation by lifetime
 - **Evidence:** V3 circuits are only rebuilt on failure (`daemon.rs:3856-3874`); no `circuit_max_lifetime_s` rotation.
 - **Spec:** architecture §9.6 (circuit rotation for PQ forward secrecy).
 - **Done when:** V3 circuits are rebuilt at the consensus lifetime with a soft handover.
 - **Depends on:** P2-1.
-- **Completed:**
+- **Completed:** 2026-09-26 — Rotation at consensus `circuit_max_lifetime_s` with ≤10 % jitter, build-then-DESTROY soft handover, no penalty (ADR 0038 §3). `ZERO_V3_CIRCUIT_LIFETIME_S` test switch. 4 unit tests + multi-process `test_real_circuit_rotation_at_lifetime`. Commit e0a93f3.
 
 ### [ ] P2-4 — Link padding / PADDING cells / emission scheduler
 - **Evidence:** V3 cover traffic is deliberately suppressed (`daemon.rs:3289-3302`) and nothing replaces it. `traffic_shaping.rs` (rate ladder) is unwired. Regression anchor EDS-006-T02.
@@ -535,6 +535,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P2-3 — V3 circuit rotation by lifetime, unit + multi-process tests — e0a93f3
 - 2026-09-26 — P2-1 — V3 DESTROY teardown, relay + client, unit + multi-process tests — 2ab9e46
 - 2026-09-26 — P2-2 — V3 epoch rekey runtime (client + relay), unit + multi-process tests — fe2eee8, cb77538
 - 2026-09-26 — P2-6 — RETRY stateless DoS cookie — a9db564
