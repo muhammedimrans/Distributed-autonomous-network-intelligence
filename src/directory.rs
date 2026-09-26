@@ -156,7 +156,7 @@ impl RemoteNode {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct NodeList {
     pub guards: Vec<RemoteNode>,
     pub relays: Vec<RemoteNode>,
@@ -169,6 +169,43 @@ pub struct NodeList {
 // ---------------------------------------------------------------------------
 // DirectoryClient
 // ---------------------------------------------------------------------------
+
+/// P1-4 fix: the last verified consensus as `(period, chain_hash, NodeList)`,
+/// process-wide like `live_consensus_tip()`.
+///
+/// The tip is shared by every `DirectoryClient`, so re-verifying the *same*
+/// document (same period) is rejected as a period rollback. Without this
+/// cache any second fetch in one consensus period failed: `start_vpn`'s own
+/// require_v3 fetch, and every health-monitor V3 rebuild within the hour.
+type VerifiedNodeListCache = std::sync::Mutex<Option<(u64, [u8; 32], NodeList)>>;
+
+fn verified_nodelist_cache() -> &'static VerifiedNodeListCache {
+    static CACHE: std::sync::OnceLock<VerifiedNodeListCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Serve an unchanged document from the verified cache.
+///
+/// Returns the cached `NodeList` only when `raw` parses to a document whose
+/// period AND canonical chain hash equal the already verified tip — i.e. the
+/// directory re-served exactly the document this process already verified.
+/// Same period with a different hash is not served from cache (it stays a
+/// rejection; that is equivocation territory, not a refresh).
+fn cached_nodelist_for_unchanged_doc(
+    raw: &[u8],
+    held: Option<(u64, [u8; 32])>,
+) -> Option<NodeList> {
+    let (period, hash) = held?;
+    let doc: crate::dirauth::ConsensusDocument = serde_json::from_slice(raw).ok()?;
+    if doc.period != period || doc.chain_hash_bytes()? != hash {
+        return None;
+    }
+    let guard = verified_nodelist_cache().lock().ok()?;
+    match guard.as_ref() {
+        Some((p, h, nl)) if *p == period && *h == hash => Some(nl.clone()),
+        _ => None,
+    }
+}
 
 /// Resolve DirAuth trust roots for a live client.
 ///
@@ -477,14 +514,33 @@ impl DirectoryClient {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
 
-                let doc = crate::dirauth::verify_consensus_raw(
+                let doc = match crate::dirauth::verify_consensus_raw(
                     &body,
                     &self.trusted,
                     current_period,
                     prev_hash.as_ref(),
                     now_unix,
-                )
-                .map_err(DirectoryFetchError::Rejected)?;
+                ) {
+                    Ok(doc) => doc,
+                    Err(crate::dirauth::ConsensusVerifyError::PeriodRollback { doc, current })
+                        if doc == current =>
+                    {
+                        // Same period re-served: only an identical document
+                        // (already verified, still inside its validity
+                        // window) is answered from the cache.
+                        let fresh = crate::dirauth::fresh_consensus_hash(now_unix).is_some();
+                        return match cached_nodelist_for_unchanged_doc(&body, held) {
+                            Some(nl) if fresh => Ok(nl),
+                            _ => Err(DirectoryFetchError::Rejected(
+                                crate::dirauth::ConsensusVerifyError::PeriodRollback {
+                                    doc,
+                                    current,
+                                },
+                            )),
+                        };
+                    }
+                    Err(e) => return Err(DirectoryFetchError::Rejected(e)),
+                };
 
                 // Observability: verify_consensus_raw() returning Ok(doc) is
                 // the ONLY way to reach this line — it means the dual
@@ -542,7 +598,13 @@ impl DirectoryClient {
 
                 crate::consensus_params::apply_verified_params(&doc.params);
 
-                Ok(nodelist_from_consensus(&doc))
+                let nl = nodelist_from_consensus(&doc);
+                if let (Some(hash), Ok(mut cache)) =
+                    (doc.chain_hash_bytes(), verified_nodelist_cache().lock())
+                {
+                    *cache = Some((doc.period, hash, nl.clone()));
+                }
+                Ok(nl)
             }
             Ok(r) => Err(DirectoryFetchError::ServerError {
                 status: r.status().as_u16(),
@@ -1690,6 +1752,49 @@ mod f032_ml_kem_768_fingerprint_wiring_tests {
             hop.ml_kem_768, "",
             "empty ml_kem_768 must stay empty through make_hop()"
         );
+    }
+
+    // ── P1-4: same-period refetch served from the verified cache ────────
+
+    /// The cache is process-wide; serialise the tests that write it.
+    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn cache_doc(doc: &ConsensusDocument) -> (Vec<u8>, (u64, [u8; 32])) {
+        let raw = serde_json::to_vec(doc).unwrap();
+        let hash = doc.chain_hash_bytes().unwrap();
+        *verified_nodelist_cache().lock().unwrap() =
+            Some((doc.period, hash, nodelist_from_consensus(doc)));
+        (raw, (doc.period, hash))
+    }
+
+    #[test]
+    fn unchanged_document_is_served_from_the_verified_cache() {
+        let _l = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = doc_with(vec![relay_with_mlkem("b2:unchanged", "")]);
+        let (raw, held) = cache_doc(&doc);
+        let nl = cached_nodelist_for_unchanged_doc(&raw, Some(held)).expect("cache hit");
+        assert_eq!(nl.guards[0].fingerprint, "b2:unchanged");
+    }
+
+    #[test]
+    fn same_period_different_content_is_never_served_from_cache() {
+        let _l = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = doc_with(vec![relay_with_mlkem("b2:original", "")]);
+        let (_, held) = cache_doc(&doc);
+        let other = doc_with(vec![relay_with_mlkem("b2:substituted", "")]);
+        let raw_other = serde_json::to_vec(&other).unwrap();
+        assert!(cached_nodelist_for_unchanged_doc(&raw_other, Some(held)).is_none());
+    }
+
+    #[test]
+    fn no_held_tip_or_garbage_body_is_never_served_from_cache() {
+        let _l = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = doc_with(vec![relay_with_mlkem("b2:x", "")]);
+        let (raw, held) = cache_doc(&doc);
+        assert!(cached_nodelist_for_unchanged_doc(&raw, None).is_none());
+        assert!(cached_nodelist_for_unchanged_doc(b"not json", Some(held)).is_none());
+        let wrong_period = (held.0 + 1, held.1);
+        assert!(cached_nodelist_for_unchanged_doc(&raw, Some(wrong_period)).is_none());
     }
 }
 
