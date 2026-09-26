@@ -1,0 +1,538 @@
+# Zero Protocol V3 — Progress Tracker
+
+Working tracker for everything the V3 state audit (2026-09-26, baseline `d32e17e`) found pending.
+Each item has an ID, a checkbox, the evidence that motivated it, what "done" means, and what it depends on.
+
+Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYcuQvW4
+
+---
+
+## How to use this file
+
+1. Pick an item whose **Depends on** items are all done. CLAUDE.md rule 4 applies: one phase task per session, citing the spec section and vector file.
+2. For anything that touches the wire format, write or verify the vector in `spec/vectors/` first (CLAUDE.md rule 3), and add an ADR in `document/decisions/` for any `spec/` change (rule 2).
+3. When an item is finished:
+   - change `[ ]` to `[x]`;
+   - fill in **Completed:** with the date, commit SHA and PR link;
+   - add one line to the [Completion log](#completion-log) at the bottom.
+4. If an item turns out to be wrong or unnecessary, mark it `[~]` and write why under **Notes**. Do not delete it.
+5. Line numbers below are as of `d32e17e` and will drift; search for the named function if a line no longer matches.
+
+**Status markers:** `[ ]` pending · `[x]` done · `[~]` dropped / superseded (reason recorded) · `[?]` needs a decision before work can start
+
+---
+
+## Dashboard
+
+| Workstream | Items | Done |
+|---|---:|---:|
+| [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 0 |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 0 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 0 |
+| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
+| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
+| [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
+| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 0 |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 0 |
+
+Update the **Done** column when you tick items.
+
+---
+
+## Baseline snapshot (2026-09-26)
+
+- **Branch / HEAD:** `main` = `d32e17e` (PR #22 merged 2026-09-21). Open PR #23 would flip the `require_v3` default (unmerged, no CI run).
+- **Git history:** 117 commits, starting 2026-08-16. Commit `5c5ee6e` imported 470 files / 158,595 lines at once, so V2-era history is not in git.
+- **Source size:** 137 `.rs` files, 98,522 LoC in `src/`; 122 integration-test files (~44.7k LoC). `document/migration/INVENTORY.md` (2026-08-02, stale) listed 82 files / 35,618 LoC.
+- **Default runtime:** `require_v3 = false` (`src/config.rs:91,122`). V3 runs only with `ZERO_REQUIRE_V3=1` or `require_v3 = true`.
+- **Relays:** accept V3 cells and every classical message type unconditionally; there is no switch to turn classical off.
+- **CI:** `cargo test --lib` only, only on pushes to `main`. Bin unit tests and all `tests/*.rs` are not run.
+- **Full test run** (`cargo test --no-fail-fast --features dev-fixtures,payments_bprime`): lib 972/972, bin 1206/1206, 127 targets, **3901 passed / 43 failed**. Plain `cargo test` (default features) does not compile.
+- **Live evidence:** Hetzner testnet (Guard `89.167.84.13`, Mix1 `204.168.177.167`, Mix2 `204.168.174.147`, Exit `204.168.195.49`): 4-hop L3 V3 circuits, ping 8/8, TUN plain HTTP 200. Required `ZERO_REQUIRE_V3=1` and `ZERO_V3_TEST_ALLOW_SAME_SUBNET=1`. HTTPS and SOCKS are recorded as "re-verify live" (`testing.readme.md` §31).
+
+---
+
+## P0 — Fix defects in the current V3 runtime
+
+These affect V3 as it runs today and should come first.
+
+### [ ] P0-1 — Stop classical session rotation from running on V3 circuits
+- **Evidence:** `spawn_session_key_rotation` (`src/daemon.rs:4146`, body at `:4345`) is not gated on `require_v3`. Every 10–20 min it calls `rekey_circuit_sessions` (`:4228`), which sends a classical `MSG_HANDSHAKE_PQ` to every hop's address from the circuit's own socket (`:4250-4258`). On a V3 circuit that puts legacy handshakes on the wire and makes the client contact Mix and Exit directly, breaking ADR 0028's guard-only property (the same property `a42dcfd` enforced for NAT punching). V3 data keys are not replaced. Found by code tracing, not observed live.
+- **Done when:** V3 circuits never trigger a classical rekey; a test shows no classical handshake is sent to any hop of a `v3_ready` circuit.
+- **Depends on:** none. Long-term replacement is P2-2 (V3 KEY_UPDATE).
+- **Completed:**
+
+### [ ] P0-2 — Remove destination host/port from SOCKS5 logs and extend the privacy scan
+- **Evidence:** `src/socks5.rs:357` `println!("[socks5] CONNECT {}:{}", host, port)` runs before the V3 branch, so it logs every destination, V3 included. Same at `:411`, `:418`; also `:662` (`.zero` intro point and domain), `:1045`, `:1053` (`[proxy] connected -> {}`). CLAUDE.md forbids destination addresses/ports in logs. `scripts/check_privacy_log_fields.sh` passes anyway.
+- **Done when:** these lines no longer log destination or domain; the privacy scan fails if they come back.
+- **Depends on:** none.
+- **Completed:**
+
+### [ ] P0-3 — Fix the forward MTU mismatch (TUN 1420 vs V3 cap 1264)
+- **Evidence:** `TUN_MTU = 1420` (`src/tun.rs:32`, `src/tun_windows.rs:63`). A V3 forward cell carries at most `MAX_IP_PACKET_LEN = 1264` (`src/onion_fwd.rs:31`); larger packets fail `build_client_forward_cell` and are silently dropped (`daemon.rs` "FAIL CLOSED" arm). `src/mtu.rs` (MSS clamping) is not called anywhere. Architecture §10 and CLAUDE.md say inner MTU is 1220.
+- **Done when:** TUN MTU and/or MSS clamping keep forward packets within the V3 cap; a test sends a full-size TCP segment through a V3 circuit without loss.
+- **Depends on:** D-A8 (1220 vs 1420 decision).
+- **Notes:** Possibly related to earlier live TCP delivery failures; not established.
+- **Completed:**
+
+### [?] P0-4 — Source V3 hop keys only from the verified consensus
+- **Evidence:** In `start_vpn` the node list can come from DHT NodeAds, `DirectoryClient::fetch_nodes`, hard-coded seed nodes or gossip (`daemon.rs` ~2100–2270). `extract_hop_v3_keys` (`src/handshake_runtime.rs:55-131`) silently falls back to `public_key` when `x25519_pk` is empty and derives a non-spec fingerprint from ed25519+x25519 when `fingerprint` is empty. No client-side cross-check against the consensus relay list was found. CLAUDE.md: "Relay public keys come from the verified consensus." Status G (needs confirmation).
+- **Done when:** under `require_v3`, every hop's static keys and fingerprint are taken from, or checked against, the verified consensus; missing or mismatched keys fail the path, not fall back.
+- **Depends on:** D-A2.
+- **Completed:**
+
+### [ ] P0-5 — Guard persistence under require_v3
+- **Evidence:** `select_path_require_v3` passes `None` for the persisted GuardSet (`src/directory.rs:980`), so V3 clients pick a fresh guard on every build (architecture §4.3 wants a pinned guard set). The doc comment at `directory.rs:908-915` justifies this by saying `GuardSetMember` has no `ml_kem_768`, but it does now (`src/guard.rs:118`, commit `9c6956d`).
+- **Done when:** V3 path selection uses the persisted guard set, filtered for V3 capability and re-validated for diversity; a test shows the same guard across rebuilds.
+- **Depends on:** D-A3.
+- **Completed:**
+
+### [ ] P0-6 — Remove hot-path `.unwrap()` calls found during the audit
+- **Evidence:** `src/reply.rs` `forward()` calls `Exp::new(policy.lambda_ms).unwrap()` on the relay forward path, which now carries V3 cells. `daemon.rs` classical Sphinx branch uses `circ.sphinx_reply_keys.lock().unwrap()`. CLAUDE.md forbids `.unwrap()` in forwarding.
+- **Done when:** no `.unwrap()`/`.expect()` remain in `reply.rs`, `mix_local.rs`, the V3 arms of `node_loop.rs`, or the daemon outbound task.
+- **Depends on:** none.
+- **Completed:**
+
+---
+
+## P1 — Tests and CI
+
+### [ ] P1-1 — Make plain `cargo test` compile
+- **Evidence:** `tests/pg5_multiprocess_dev_test.rs` uses `dirauth::dev_*` modules that only exist under `dev-fixtures`/`authority-live`, without a `#![cfg(feature = ...)]` gate, so default-feature `cargo test` fails with 42 errors.
+- **Done when:** `cargo test` with default features compiles all targets.
+- **Depends on:** none.
+- **Completed:**
+
+### [ ] P1-2 — Run bin unit tests in CI
+- **Evidence:** `.github/workflows/ci.yml` runs only `cargo test --lib` (three feature sets). Bin-only modules (`daemon`, `node_loop`, `forwarder`, `socks5`, `hs_relay`, `tun_stack`, `vpn`, `client`, `reply`, `mix_local`, `deep_tests`, `level_tests`) have 1206 tests that CI never runs.
+- **Done when:** CI runs `cargo test --bin zero` (default and dev-fixtures) and it is green.
+- **Depends on:** none.
+- **Completed:**
+
+### [ ] P1-3 — Run integration tests in CI
+- **Evidence:** none of the 122 `tests/*.rs` files run in CI.
+- **Done when:** CI runs `cargo test --tests` for the relevant feature sets; known failures are fixed or tracked here, not ignored silently.
+- **Depends on:** P1-1, P1-5.
+- **Completed:**
+
+### [ ] P1-4 — Make multi-process tests runnable (IP aliases)
+- **Evidence:** six tests spawn real relays on RFC 5737/2544 addresses (`198.51.100.2`, `203.0.113.2`, `198.18.0.2`); the sandbox only had `192.0.2.2`, so all six failed with "mix1 did not register": `adr0028_extend_fail_closed_tests`, `authority_outage_valid_cache_test`, `guard_pinning_v3_capability_test`, `l3_nat_punch_real_traffic_test`, `pg5_v3_node_environment_test`, `pg5_v3_real_traffic_test`.
+- **Done when:** a CI job (or documented script) adds the aliases and these six pass.
+- **Depends on:** P1-1.
+- **Completed:**
+
+### [ ] P1-5 — Fix or replace stale source-text tests
+- **Evidence:** these assert on source text that has since been refactored, so they fail without a behaviour change:
+  - `runtime2_transcript_binding_tests` (3): expects `live_consensus_tip()` reads; code now uses `fresh_consensus_hash`.
+  - `runtime5_relay_mixing_and_backward_replay_tests` (2).
+  - `sec_downgrade_01_handshake_tests` (2).
+  - `tcp_v3_bypass_remediation_tests` (2).
+  - `handshake_reputation_policy_tests` (1).
+- **Done when:** each is rewritten as a behavioural test (preferred) or updated to the current code.
+- **Depends on:** none.
+- **Completed:**
+
+### [ ] P1-6 — Triage the remaining failing tests
+- **Evidence (from the full run):**
+  - [ ] `release6_reputation_tests` (3): legacy `select_path` L1 and reputation weighting expectations.
+  - [ ] `release19_remediation_tests` (1): "path must be selectable without rep".
+  - [ ] `phase5_path_selection_tests` (2): `test_sublinear_stake_curve`, `test_guard_manager_mutual_diversity_generation`.
+  - [ ] `release13_nodead_tests` (3): NodeAd canonical encoding changed (`zero-node-ad-v2` prefix, pq byte).
+  - [ ] `c3_2_mlkem_relay_capability_tests` (1): "x25519 sk decode".
+  - [ ] `release18_operations_tests` (1): "Real Circuit Traffic" subsystem FAIL.
+  - [ ] `phase4_transport_bridge_tests` (2): obfs entropy threshold (flaky) and a `None` unwrap.
+  - [ ] ZDIL tests (4): `phase1b` (1), `phase1c` (2), `phase1g` (1). Tied to P5-6.
+- **Done when:** each is fixed, or recorded here as intentionally failing with a reason.
+- **Depends on:** none.
+- **Completed:**
+
+### [ ] P1-7 — Resolve the regression anchors
+- **Evidence:** `tests/regression_anchors.rs` (10 failing, including `anchor_suite_is_currently_failing`) records open defects:
+  - EDS-001-T01: Sphinx per-hop AEAD makes wire length vary with hop count (classical plane).
+  - EDS-002-T03: authentication gated on a `use_auth` condition derived from directory contents.
+  - EDS-003-T01: return traffic differs per link.
+  - EDS-006-T02: no emission scheduler (links to P2-4).
+  - EDS-007-T01: no containment that survives process termination.
+  - EDS-008-T01 / T03: relay linkage state, replay memory independence.
+  - EDS-009-T01: no single egress enforcement point.
+  - EDS-009-T06: exit allocates flow ports sequentially (`forwarder.rs` `next_port`).
+  - The suite also reads `src/node.rs`, which no longer exists.
+- **Done when:** each anchor passes because the defect is fixed, or is explicitly retired with a reason; the missing `src/node.rs` read is removed.
+- **Depends on:** P2-4, P3 items for the classical ones.
+- **Completed:**
+
+### [ ] P1-8 — Re-verify V3 end-to-end on the live testnet
+- **Evidence:** `testing.readme.md` §31 records ping and TUN HTTP only; TUN HTTPS, SOCKS HTTP and SOCKS HTTPS are marked "re-verify live". CLAUDE.md's proof test (capture two consecutive links, payload must differ in >99% of positions) exists only in-process (`onion_fwd.rs:821`).
+- **Done when:** a recorded live run shows TUN HTTPS, SOCKS HTTP and SOCKS HTTPS passing, plus a real packet capture of two consecutive links meeting the >99% rule.
+- **Depends on:** P0-1, P0-3.
+- **Completed:**
+
+---
+
+## P2 — Missing V3 protocol features
+
+Spec-first: vector before implementation, ADR for any `spec/` change.
+
+### [ ] P2-1 — DESTROY (0x05) teardown
+- **Evidence:** `WirePacketType::Destroy` has no references outside `wire_cell.rs`. Circuits are never torn down on the wire.
+- **Spec:** architecture §8.4, `spec/wire.md` §5. **Vector:** none yet (write first).
+- **Done when:** client and relays send/handle DESTROY, free state and zeroize keys; tested.
+- **Completed:**
+
+### [ ] P2-2 — KEY_UPDATE / KEY_UPDATE_ACK and the epoch ratchet
+- **Evidence:** no references to `KeyUpdate`/`KeyUpdateAck`; `v3_epoch` is always 0; the `ratchet` key is derived in `handshake_engine.rs` but unused. `crypto::RatchetState` is used only by legacy `vpn.rs`. Spec requires rekey before sequence reaches 2^32.
+- **Spec:** architecture §9.6. **Vector:** `spec/vectors/ratchet.json`.
+- **Done when:** V3 circuits rekey on interval / packet count, old-epoch keys are zeroized, and a circuit that cannot rekey is destroyed.
+- **Depends on:** P2-1.
+- **Completed:**
+
+### [ ] P2-3 — V3 circuit rotation by lifetime
+- **Evidence:** V3 circuits are only rebuilt on failure (`daemon.rs:3856-3874`); no `circuit_max_lifetime_s` rotation.
+- **Spec:** architecture §9.6 (circuit rotation for PQ forward secrecy).
+- **Done when:** V3 circuits are rebuilt at the consensus lifetime with a soft handover.
+- **Depends on:** P2-1.
+- **Completed:**
+
+### [ ] P2-4 — Link padding / PADDING cells / emission scheduler
+- **Evidence:** V3 cover traffic is deliberately suppressed (`daemon.rs:3289-3302`) and nothing replaces it. `traffic_shaping.rs` (rate ladder) is unwired. Regression anchor EDS-006-T02.
+- **Spec:** architecture §12.1–12.3.
+- **Done when:** each shaped link sends constant-rate cells from the ladder, PADDING wire-identical to DATA.
+- **Depends on:** D-A4.
+- **Completed:**
+
+### [ ] P2-5 — LOOP cells (L3)
+- **Evidence:** no LOOP implementation; the health monitor uses ICMP echo instead (`daemon.rs:759-765`).
+- **Spec:** architecture §12.4.
+- **Depends on:** P2-4.
+- **Completed:**
+
+### [ ] P2-6 — RETRY stateless cookie
+- **Evidence:** `spec/vectors/cookie.json` exists (generator `tools/gen-cookie-vectors.py`), but no Rust code implements or consumes it.
+- **Spec:** architecture §7.7, `spec/handshake.md` §8. **Vector:** `spec/vectors/cookie.json`.
+- **Done when:** relays can reply RETRY before any KEM work and verify the echoed cookie; vector test passes.
+- **Completed:**
+
+### [ ] P2-7 — Wire in-network consensus fetch (CONSENSUS_REQ/RESP)
+- **Evidence:** `src/consensus_fetch.rs` has accept rules and vectors but no callers.
+- **Spec:** ADR 0008, `spec/wire.md` §5.2–5.3. **Vector:** `consensus_fetch.json`.
+- **Depends on:** D-P4 (or remove under P5-2).
+- **Completed:**
+
+### [ ] P2-8 — Populate `network_attribution` so diversity Rules 4/5 are real
+- **Evidence:** AS and hosting-provider isolation is vacuous: `network_attribution` is hard-coded empty (`src/dirauth/dev_pg5_process.rs:4438`, `vote.rs:215`); ADR 0010 §3's DirAuth-side lookup was never implemented.
+- **Spec:** ADR 0010, `spec/wire.md` §5.4. **Vector:** `network_attribution_aggregate.json`.
+- **Completed:**
+
+### [ ] P2-9 — Probation, stake and measured-weight admission
+- **Evidence:** no `probation`/`first_seen` in `src`; ADRs 0029–0033 are "Proposed"; DirAuth measurement exists only in dev (`dirauth/dev_measure.rs`).
+- **Spec:** architecture §3.3, §4.2.
+- **Depends on:** D-A6.
+- **Completed:**
+
+### [ ] P2-10 — Universal fragmentation
+- **Evidence:** `wire_cell::fragment_message` exists but is used only for B′ close messages (feature-gated).
+- **Spec:** architecture §8.5, `spec/wire.md` §6.
+- **Completed:**
+
+### [ ] P2-11 — SLH-DSA-128s offline root key
+- **Evidence:** no SLH-DSA anywhere in `src`.
+- **Spec:** architecture §2.2, §5.2.
+- **Completed:**
+
+### [?] P2-12 — Link handshake with credential
+- **Evidence:** no V3 link handshake; `spec/handshake.md` §10 says it is not frozen. Blind-RSA credentials were retired (ADR 0015) in favour of B′.
+- **Depends on:** D-P4 (is B′ shipping?) and an ADR for the link handshake.
+- **Completed:**
+
+---
+
+## P3 — require_v3 flip and legacy retirement
+
+Order matters. Do not delete a layer until everything that depends on it is gone.
+
+### [ ] P3-1 — Merge PR #23 (flip `require_v3` default to true)
+- **Evidence:** PR #23 changes `src/config.rs` defaults, updates two tests, adds ADR 0037. Open, no CI run (CI only runs on `main` pushes).
+- **Done when:** merged with CI green; explicit `require_v3 = false` still works.
+- **Depends on:** D-P1, ideally P0-1.
+- **Completed:**
+
+### [?] P3-2 — Decide whether `require_v3 = false` is removed entirely
+- **Depends on:** D-P1, D-P3, P3-1.
+- **Completed:**
+
+### [ ] P3-3 — Relay-side switch to refuse classical traffic
+- **Evidence:** `node_loop.rs` handles `MSG_HANDSHAKE` (0x01, X25519-only), `MSG_HANDSHAKE_WITH_CID` (0x04), `MSG_HANDSHAKE_PQ` (0x30), `MSG_HANDSHAKE_PQ_AUTH` (0x31), `MSG_CELL`, `MSG_RELAY`, `MSG_SPHINX`, `MSG_SPHINX_REPLY` with no opt-out.
+- **Done when:** a relay config option makes the relay drop all classical message types; default decided by D-P3.
+- **Depends on:** D-P3; hidden services still need classical until P4 is done.
+- **Completed:**
+
+### [ ] P3-4 — Retire the direct-to-exit TCP path (`tun_stack.rs`)
+- **Evidence:** with `require_v3=false`, TCP goes to `tun_stack` which opens a direct `TcpStream` to the exit, bypassing Guard and Mixes (`daemon.rs:2992`, `tun_stack.rs:373`).
+- **Depends on:** P3-2.
+- **Completed:**
+
+### [ ] P3-5 — Retire the SOCKS5 legacy direct path
+- **Evidence:** `socks5.rs:369` onward: direct `ZERO_PROXY` TCP to exit when not in V3 mode.
+- **Depends on:** P3-2.
+- **Completed:**
+
+### [ ] P3-6 — Retire classical circuit builders and related daemon tasks
+- **Evidence:** `build_one_circuit` (`daemon.rs:4471`, also makes non-telescoped per-hop V3 CREATEs), `build_one_circuit_tls` (`:5211`), classical rotation (`:3856`), `spawn_session_key_rotation`/`rekey_circuit_sessions`, classical health ping (`:767-830`), Sphinx cover traffic (`:3280`), `localhost_fallback` use, `store_relay_reply_key`, `verify_pq_auth_confirm`, `pq_auth_derive_circuit_key`.
+- **Depends on:** P3-2.
+- **Completed:**
+
+### [ ] P3-7 — Retire `sphinx.rs`
+- **Evidence:** used by the classical L3 path, relay `MSG_SPHINX` handling and the `zero sphinx` demo. Hidden services no longer depend on it (ADR 0036, `hs_crypto.rs`).
+- **Depends on:** P3-3, P3-6, D-P2.
+- **Completed:**
+
+### [ ] P3-8 — Retire the CLI legacy modules
+- **Evidence:** `vpn.rs` (`zero vpn`, X25519-only `MSG_HANDSHAKE`), `client.rs` (`zero client`/`demo`/`sphinx`, `MSG_HANDSHAKE_WITH_CID`), `onion_build.rs`. `main.rs:802-851`.
+- **Depends on:** D-P2, and `vpn::localhost_fallback`/`build_onion_pub` removed from the daemon (P3-6).
+- **Completed:**
+
+### [ ] P3-9 — Retire `pq_kdf.rs`
+- **Evidence:** only caller is the classical 0x31 path (`daemon.rs:6035`).
+- **Depends on:** P3-6.
+- **Completed:**
+
+### [ ] P3-10 — Split shared files, then remove classical parts
+- **Evidence:**
+  - `crypto.rs`: keep PQ/signature primitives (used by V3 and DirAuth); remove `SessionKeys`, `onion_encrypt/decrypt`, `client_session`/`server_session`, `hybrid_derive_keys`, `encrypt_cell_with_nonce`, `decrypt_cell`, `RatchetState` once HS (P4) and classical builders are gone.
+  - `packet.rs`: keep DHT/gossip constants, move them out; remove `MSG_*` classical framing, `Cell`, `RelayCell`, `RelayPayload` after P4.
+  - `reply.rs`: keep `forward()`; remove `send_reply()`.
+  - `forwarder.rs`: remove classical `forward_packet` (`MSG_SPHINX_REPLY`).
+  - `daemon.rs`: remove the "transitional" `crypto::SessionKeys` filled in V3 builders (`:4589`, `:5023`, `:5163`) and `sphinx_reply_keys`.
+- **Depends on:** P3-6, P4-6.
+- **Completed:**
+
+### [ ] P3-11 — Remove classical tests with their code
+- **Evidence:** `deep_tests.rs`, `level_tests.rs` and many `tests/release*` files exercise classical paths.
+- **Depends on:** the items above as each layer is removed.
+- **Completed:**
+
+---
+
+## P4 — Hidden services onto V3
+
+Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circuit` uses classical `MSG_HANDSHAKE_PQ` (0x30, no cert) to each hop directly; cells are `packet::RelayCell` over `MSG_CELL`/`MSG_RELAY` with `crypto::onion_encrypt/decrypt`; replies are framed with the `MSG_SPHINX_REPLY` byte and a `hs_crypto` BLAKE2b MAC; relay side is `node_loop` → `hs_relay::handle_relay_payload`. No `require_v3`, no WireCell. Never validated end-to-end live.
+
+### [ ] P4-1 — ADR + spec for INTRO (0x0D) and RENDEZVOUS (0x0E) payloads
+- **Evidence:** `spec/wire.md` lists the type numbers but defines no payloads.
+- **Depends on:** D-A1.
+- **Completed:**
+
+### [ ] P4-2 — Build intro and rendezvous circuits with the telescoping V3 builder
+- **Depends on:** P4-1, P0-4.
+- **Completed:**
+
+### [ ] P4-3 — Relay-side splice of two V3 circuits at the rendezvous point
+- **Depends on:** P4-1.
+- **Completed:**
+
+### [ ] P4-4 — Replace HS reply MAC and classical sessions with V3 backward layers + e2e AEAD
+- **Depends on:** P4-2, P4-3.
+- **Completed:**
+
+### [ ] P4-5 — Wire intro-point proof-of-work and v3 addressing (`hs_v3.rs`)
+- **Evidence:** `hs_v3.rs` has no callers.
+- **Spec:** architecture §13.1, §13.5.
+- **Completed:**
+
+### [ ] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
+- **Depends on:** P4-4.
+- **Completed:**
+
+### [ ] P4-7 — Live end-to-end hidden-service test
+- **Depends on:** P4-4.
+- **Completed:**
+
+---
+
+## P5 — Unwired modules: wire or remove
+
+These have zero production callers today. Tests and ADRs still reference several, so each needs a decision (D-P4) before removal.
+
+- [ ] **P5-1** `sphinx::self_test` — only its own unit test calls it. **Completed:**
+- [ ] **P5-2** `consensus_fetch.rs` — no callers (ADR 0008 Accepted). Wire (P2-7) or remove. **Completed:**
+- [ ] **P5-3** `hs_v3.rs` — no `src` callers; one test file. Wire (P4-5) or remove. **Completed:**
+- [ ] **P5-4** `transport_selector.rs`, `quic_transport.rs`, `bridge.rs` — reachable only from each other (ADR 0012 Proposed). **Completed:**
+- [ ] **P5-5** `mtu.rs` — no runtime caller. Wire as part of P0-3 or remove. **Completed:**
+- [ ] **P5-6** `zdil/` (10 files, ~5k LoC) — referenced only by unwired modules; ADRs 0019–0026 Approved. **Completed:**
+- [ ] **P5-7** `traffic_shaping.rs` — only `RateLadderStep` is used, via `privacy.rs` accessors never called at runtime. Wire (P2-4) or remove. **Completed:**
+
+---
+
+## P6 — Documentation corrections
+
+- [ ] **P6-1** CLAUDE.md points at `docs/architecture/…`, `docs/decisions/` and `docs/migration/INVENTORY.md`, which do not exist. Real paths are under `document/`. **Completed:**
+- [ ] **P6-2** Architecture §6 still describes Blind-RSA credentials (retired by ADR 0015) and §16.4–16.5 proof-of-relay/payout (retired by ADR 0017) without a retirement note. **Completed:**
+- [ ] **P6-3** Architecture §13 intro says HS "a working implementation exists" as if V3; record that HS runs on the classical plane (the ADR 0036 correction covers only the MAC helpers). **Completed:**
+- [ ] **P6-4** Regenerate `document/migration/INVENTORY.md` with `scripts/v3_inventory.py` (it still lists `node.rs`, `pq_sphinx.rs`, `mixnet.rs`, `router.rs`). **Completed:**
+- [ ] **P6-5** Fix the stale comment at `src/directory.rs:908-915` (says `GuardSetMember` lacks `ml_kem_768`). **Completed:**
+- [ ] **P6-6** Update ADR 0035 status (implemented but still "Proposed") and record decisions on ADRs 0029–0033. **Completed:**
+- [ ] **P6-7** Decide on one documentation root (`docs/migration/` has 85 reports; `document/` has architecture, ADRs and more). **Completed:**
+- [ ] **P6-8** `privacy.rs` still has `L1Direct` with `hop_roles` = `[Exit]` and `vpn::localhost_fallback` L1 = 1 hop, while V3 L1 is 2 hops. Align or remove with P3-8. **Completed:**
+
+---
+
+## D — Decisions needed
+
+Record the decision, who made it and the date, then tick.
+
+### Product decisions
+- [ ] **D-P1** Merge PR #23, and later remove `require_v3 = false` entirely? **Decision:**
+- [ ] **D-P2** Keep or retire `zero vpn`, `zero client`, `zero demo`, `zero sphinx`? **Decision:**
+- [ ] **D-P3** Should relays keep serving classical clients? Is there a known deployed classical client population? **Decision:**
+- [ ] **D-P4** Are ZDIL, QUIC/bridges, in-network consensus fetch and B′ payments shipping features? **Decision:**
+- [ ] **D-P5** Keep hidden services classical for now, or block V3-only on migrating them? **Decision:**
+
+### Architecture decisions
+- [ ] **D-A1** Hidden-service V3 cell payloads (INTRO/RENDEZVOUS). **Decision:**
+- [ ] **D-A2** Relay-key provenance for DHT/seed/gossip-discovered nodes vs the consensus-only rule. **Decision:**
+- [ ] **D-A3** Guard persistence under `require_v3`. **Decision:**
+- [ ] **D-A4** V3 padding / cover / LOOP design that is actually wired. **Decision:**
+- [ ] **D-A5** KEY_UPDATE ratchet and V3 circuit rotation details. **Decision:**
+- [ ] **D-A6** ADR 0035 (diversity override) and ADRs 0029–0033 (admission/probation). **Decision:**
+- [ ] **D-A7** Reconcile architecture §6/§16 with retired ADRs 0015/0017 and B′. **Decision:**
+- [ ] **D-A8** Inner MTU: 1220 (spec) vs 1420 (code). **Decision:**
+
+---
+
+## Reference: audit details
+
+### What V3 is today (runtime path with `require_v3=true`)
+
+```
+CLIENT      main.rs "daemon" → daemon::run_daemon → start_vpn (daemon.rs:2004); ZeroConfig::load (config.rs; ZERO_REQUIRE_V3=1 env)
+→ DIR/CONS  node list from DHT NodeAds | DirectoryClient::fetch_nodes (dirauth::verify) | seed nodes | gossip (daemon.rs ~2100–2270);
+            consensus hash via dirauth::fresh_consensus_hash
+→ PATH      directory::select_path_require_v3 (directory.rs:925) → path_selection::PathSelector + DiversityValidator
+→ HANDSHAKE build_one_circuit_v3 (daemon.rs:4936): hop0 handshake_runtime::client_handshake_v3 (CREATE);
+            hops≥1 handshake_engine::client_initiate → onion_fwd::build_client_extend_payload → EXTEND
+            → relay node_loop.rs:1921 (consensus_index finds next hop, relay sends CREATE)
+            → EXTENDED → onion_bwd::client_peel_extended_cell → handshake_engine::client_complete
+→ WIRE CELL TUN capture → splitter (daemon.rs:2966) → TcpFlowAffinity → onion_fwd::build_client_forward_cell → UDP/TLS to Guard
+→ GUARD     node_loop.rs:2303 Data: header MAC → session lookup → SlidingReplayWindow → Adiantum peel → CID remap → reply::forward → mix_local
+→ MIX → MIX same code path
+→ EXIT      forwarder::forward_packet_v3 (forwarder.rs:932) → real TCP/UDP/ICMP
+→ RETURN    send_v3_backward_ip → onion_bwd::build_exit_return_cell_segment → relays apply_relay_backward_layer
+            → client daemon.rs:3526: verify MAC → onion_bwd::client_peel_and_open_return_cell → bwd replay → bwd_reassembly → TUN
+            (SOCKS5: socks5::handle_connect_v3)
+```
+
+### Feature status at baseline
+
+A = implemented, runtime, tested · B = implemented, partially tested · C = partial · D = docs only · E = not implemented · F = superseded · G = unclear
+
+| Feature | Status | Tracker item |
+|---|---|---|
+| DirAuth consensus (k-of-n, dual-signed) | B | — |
+| Client consensus verification | A | — |
+| Relay descriptors + authenticated publication | B | — |
+| Relay admission + revocation | B | — |
+| Probation / stake / measurement | C | P2-9 |
+| Transparency / gossip cross-check | C | — |
+| KEEPALIVE consensus advertise | B | — |
+| CONSENSUS_REQ/RESP | C | P2-7, P5-2 |
+| DHT + V3 NodeAds | B | P0-4 |
+| V3 path selection | B | P0-4, P0-5 |
+| Diversity Rules 1–3 | A | — |
+| Diversity Rules 4–5 | C | P2-8 |
+| Guard set under V3 | B (bypassed) | P0-5 |
+| Hop counts 2/3/4 | A | — |
+| Link padding | D/C | P2-4 |
+| LOOP | E | P2-5 |
+| Mix delay | B | — |
+| PQ/classical primitives | A | — |
+| SLH-DSA root | E | P2-11 |
+| Onion layers | A (in-process) / B (live) | P1-8 |
+| Transcript binding | A | — |
+| Telescoping CREATE/EXTEND | B | P1-4 |
+| Fail-closed handshake | A | — |
+| Credential link handshake | E | P2-12 |
+| Blind-RSA credentials | F | P6-2 |
+| RETRY cookie | E | P2-6 |
+| Replay windows | A | — |
+| KEY_UPDATE / ratchet | E | P2-2 |
+| V3 circuit rotation | C | P2-3 |
+| DATA fwd/return | B | P1-8 |
+| DESTROY / PADDING / INTRO / RENDEZVOUS / RECEIPT | E | P2-1, P2-4, P4-1 |
+| Fragmentation | C | P2-10 |
+| MTU / MSS clamp | C | P0-3 |
+| RAW/OBFS/TLS transports | B | — |
+| QUIC / selector / bridges | D/C | P5-4 |
+| TUN, SOCKS5 V3 bridge, flow affinity | B | P0-2 |
+| DoH, kill switch | B | — |
+| Health monitor (V3 ICMP) | B | — |
+| Hidden services (as V3) | C | P4 |
+| HS PoW / v3 addressing | D/C | P4-5 |
+| Economics / proof-of-relay | F | P6-2 |
+| B′ payments | C | D-P4 |
+
+### Legacy / classical code still present
+
+| Component | Runtime use | V3 dep. | HS dep. | CLI dep. | Tracker |
+|---|---|---|---|---|---|
+| `sphinx.rs` | Default L3; all relays | No | No | Yes | P3-7 |
+| `crypto.rs` classical family | Yes | Struct only | Yes | Yes | P3-10 |
+| `crypto.rs` PQ/signature wrappers | Yes | Yes | Yes | — | keep |
+| `packet.rs` | Yes | Constants | Yes | Yes | P3-10 |
+| `reply.rs` (`forward` shared, `send_reply` classical) | Yes | `forward` | via node_loop | — | P3-10 |
+| `mix_local.rs` | Yes | Yes | Yes | — | keep |
+| `pq_kdf.rs` | Yes | No | No | No | P3-9 |
+| `vpn.rs` | Yes | No | No | Yes | P3-8 |
+| `client.rs` | CLI | No | No | Yes | P3-8 |
+| `onion_build.rs` | Yes | No | No | Yes | P3-8 |
+| `tun_stack.rs` | Default TCP | No | No | No | P3-4 |
+| daemon classical builders/tasks | Default | No | No | No | P3-6 |
+| SOCKS5 legacy path | Default | No | No | No | P3-5 |
+| `node_loop.rs` classical handlers | Always | No | Yes | Yes | P3-3 |
+| `forwarder::forward_packet` | Yes | No | Indirect | — | P3-10 |
+| `version2/` (139 docs) | — | — | — | — | P6-7 |
+
+### `require_v3` behaviour at baseline
+
+- **Defined:** `src/config.rs:91`, default `false` (serde default and `Default`). `ZERO_REQUIRE_V3=1|true` can only turn it on.
+- **Read by:** only `daemon.rs` (~15 branches). Not read by `main.rs`, `vpn.rs`, `client.rs`, `node_loop.rs` or HS code.
+- **`true` guarantees:** V3-capable (1184-byte ML-KEM) hops only, hard failure otherwise; telescoping builder only, every slot must succeed; transcript bound to verified unexpired consensus; all TUN traffic incl. TCP over V3 cells; SOCKS5 via V3 bridge; no Sphinx cover, classical ping or classical 10-minute rotation.
+- **`true` does not guarantee:** consensus-sourced hop keys (P0-4); guard pinning (P0-5); padding/rekey/rotation (P2); absence of legacy handshakes (P0-1); anything for HS or relays.
+- **`false` allows (default):** classical builders with mixed per-hop classical and non-telescoped V3 CREATEs; Sphinx at L3; classical onion cells at L1/L2; TCP direct to exit bypassing Guard and Mixes; `localhost_fallback`.
+
+### V3 → legacy dependency map
+
+| V3 feature | Legacy component | Reference | Category |
+|---|---|---|---|
+| Handshake | `crypto.rs` PQ/X25519 wrappers | `handshake_engine.rs` | true dependency (keep) |
+| Relay forwarding + mixing | `reply::forward`, `mix_local` | `node_loop.rs` V3 Data arm | shared utility (keep) |
+| Circuit struct | `crypto::SessionKeys` "transitional" | `daemon.rs:4589`, `5023`, `5163` | shared, removable after P3-6 |
+| Session rotation | classical rekey | `daemon.rs:4146` | behavioural leak (P0-1) |
+| Constants/framing | `packet.rs` | NodeAd, DHT, gossip | shared (split, P3-10) |
+| Discovery | DHT/seed/gossip keys | `daemon.rs` ~2100–2270 | P0-4 |
+| Hidden services | crypto session family, `RelayCell`, `MSG_SPHINX_REPLY`, `hs_crypto` | `hs_circuit.rs`, `hs_relay.rs` | HS dependency (P4) |
+| CLI | `sphinx`, `client`, `vpn`, `onion_build` | `main.rs:802-851` | CLI/demo (D-P2) |
+| Sphinx packet format | — | not used by V3 or HS | no dependency |
+
+### History notes
+
+- `1be2279` ("replace Sphinx routing with onion encryption") was rejected in merge `2b03d55` (1600 B Sphinx kept) because of compile, zeroization and logging defects; see `docs/migration/PR_MAIN_MERGE_CONFLICT_RESOLUTION_REPORT.md`.
+- `7424903` is titled "docs" but adds TCP flow affinity, the same-subnet override and 135 lines of tests.
+- `b2860aa` removed `exit_policy.rs`/`observability.rs` and deliberately kept ten ADR-scoped dead-code clusters pending product decisions.
+- `e3cc483` removed retired legacy payment code (ADR 0015/0017).
+- `437d3d6` moved HS reply-MAC helpers out of `sphinx.rs` into `hs_crypto.rs` (ADR 0036).
+
+### Evidence gaps
+
+- Everything before 2026-08-16 (single-commit import).
+- Deployed client/relay population and their `require_v3` settings.
+- Live HTTPS/SOCKS after the TCP flow-affinity fix.
+- Whether the MTU mismatch caused earlier TCP delivery failures.
+- Whether P0-1's direct Mix/Exit handshakes happen on live runs (code-traced only).
+
+---
+
+## Completion log
+
+Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
+
+- 2026-09-26 — (setup) — progress.md created from the V3 state audit of `d32e17e`.
