@@ -30,10 +30,10 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 7 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 2 |
-| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
+| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 1 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 1 |
-| [D — Decisions needed](#d--decisions-needed) | 13 | 9 |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 10 |
 
 Update the **Done** column when you tick items.
 
@@ -339,10 +339,10 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 
 Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circuit` uses classical `MSG_HANDSHAKE_PQ` (0x30, no cert) to each hop directly; cells are `packet::RelayCell` over `MSG_CELL`/`MSG_RELAY` with `crypto::onion_encrypt/decrypt`; replies are framed with the `MSG_SPHINX_REPLY` byte and a `hs_crypto` BLAKE2b MAC; relay side is `node_loop` → `hs_relay::handle_relay_payload`. No `require_v3`, no WireCell. Never validated end-to-end live.
 
-### [ ] P4-1 — ADR + spec for INTRO (0x0D) and RENDEZVOUS (0x0E) payloads
+### [x] P4-1 — ADR + spec for INTRO (0x0D) and RENDEZVOUS (0x0E) payloads
 - **Evidence:** `spec/wire.md` lists the type numbers but defines no payloads.
 - **Depends on:** D-A1.
-- **Completed:**
+- **Completed:** 2026-09-26 — ADR 0039 settles D-A1: HS control rides V3 DATA cells with FLAG_INTRO/FLAG_RENDEZVOUS exit-layer flags (0x0D/0x0E registered, unsent); RP splices two V3 circuits. spec/wire.md §5.11-5.12, spec/vectors/hs_control.json (hand-verified), src/hs/hs_control.rs codec with 5 vector tests. Commit 000b9d4.
 
 ### [ ] P4-2 — Build intro and rendezvous circuits with the telescoping V3 builder
 - **Depends on:** P4-1, P0-4.
@@ -410,7 +410,7 @@ Record the decision, who made it and the date, then tick.
 - [ ] **D-P5** Keep hidden services classical for now, or block V3-only on migrating them? **Decision:**
 
 ### Architecture decisions
-- [ ] **D-A1** Hidden-service V3 cell payloads (INTRO/RENDEZVOUS). **Decision:**
+- [x] **D-A1** Hidden-service V3 cell payloads (INTRO/RENDEZVOUS). **Decision:** ADR 0039 (2026-09-26, under owner delegation): INTRO/RENDEZVOUS ride V3 DATA cells tagged by redundancy-header flags, not distinct wire types; RP splices two V3 circuits carrying e2e ciphertext. Implemented from P4-2.
 - [x] **D-A2** Relay-key provenance for DHT/seed/gossip-discovered nodes vs the consensus-only rule. **Decision:** Under require_v3, relay keys come only from the verified consensus; DHT/gossip/seed are discovery hints only. Implemented in P0-4.
 - [x] **D-A3** Guard persistence under `require_v3`. **Decision:** Reuse the persisted guard set, restricted to V3-capable guards in the current consensus with keys refreshed from it. Implemented in P0-5.
 - [x] **D-A4** V3 padding / cover / LOOP design that is actually wired. **Decision:** ADR 0038 §4–5 (2026-09-26, under owner delegation): PADDING and LOOP are DATA-identical (0x03) cells recognised by keyed checks; client top-up link padding at step 0 with guard mirrored return padding; L3 loops echoed by the exit; switches ZERO_LINK_PADDING / ZERO_LOOP_CELLS. Implemented in P2-4, P2-5.
@@ -557,6 +557,8 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — D-A1 — Decision recorded: D-A1 = ADR 0039 (HS on V3 DATA cells)
+- 2026-09-26 — P4-1 — ADR 0039 + spec §5.11-5.12 + hs_control codec (P4-1) — 000b9d4
 - 2026-09-26 — P3-3 — Relay classical-plane switch, unit + multi-process tests — 2ff018c
 - 2026-09-26 — P3-1 — require_v3 default flipped; relay EXTEND blocking/drop defect fixed — 57352c2, 0c804d4
 - 2026-09-26 — D-P3 — Decision recorded: D-P3 relay classical switch, default accept until P4
