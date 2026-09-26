@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 9 | 6 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 5 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 6 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -206,11 +206,11 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Depends on:** D-A4.
 - **Completed:** 2026-09-26 — Spec §5.9 PADDING (DATA-identical, keyed check), client top-up at step 0 (50 cells/s/circuit), guard mirrored backward padding, separate client padding replay window, `zero_link_padding_cells` counter. Switch `link_padding` / `ZERO_LINK_PADDING=0|1` (default on). 14 unit tests + multi-process on/off tests. Commit 5afec0c.
 
-### [ ] P2-5 — LOOP cells (L3)
+### [x] P2-5 — LOOP cells (L3)
 - **Evidence:** no LOOP implementation; the health monitor uses ICMP echo instead (`daemon.rs:759-765`).
 - **Spec:** architecture §12.4.
 - **Depends on:** P2-4.
-- **Completed:**
+- **Completed:** 2026-09-26 — Spec §5.10 LOOP (DATA-identical, keyed loop_id), exit echo never injected, client LoopTracker (10 s loss, 3-in-a-row → rebuild), Poisson at consensus `loop_rate_l3`. Switch `loop_cells` / `ZERO_LOOP_CELLS=0|1` (default on, L3) + `ZERO_V3_LOOP_RATE_PER_MIN` (raise-only). 8 unit tests + multi-process `test_real_l3_loop_cells_return`. Commit 106d4f3.
 
 ### [x] P2-6 — RETRY stateless cookie
 - **Evidence:** `spec/vectors/cookie.json` exists (generator `tools/gen-cookie-vectors.py`), but no Rust code implements or consumes it.
@@ -541,6 +541,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P2-5 — V3 L3 loop cells + ZERO_LOOP_CELLS switch, unit + multi-process tests — 106d4f3
 - 2026-09-26 — P2-4 — V3 link padding + ZERO_LINK_PADDING switch, unit + multi-process tests — 5afec0c
 - 2026-09-26 — P2-3 — V3 circuit rotation by lifetime, unit + multi-process tests — e0a93f3
 - 2026-09-26 — P2-1 — V3 DESTROY teardown, relay + client, unit + multi-process tests — 2ab9e46
