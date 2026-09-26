@@ -28,7 +28,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 8 | 6 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 0 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 12 | 1 |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 0 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 0 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
@@ -206,11 +206,11 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Depends on:** P2-4.
 - **Completed:**
 
-### [ ] P2-6 — RETRY stateless cookie
+### [x] P2-6 — RETRY stateless cookie
 - **Evidence:** `spec/vectors/cookie.json` exists (generator `tools/gen-cookie-vectors.py`), but no Rust code implements or consumes it.
 - **Spec:** architecture §7.7, `spec/handshake.md` §8. **Vector:** `spec/vectors/cookie.json`.
 - **Done when:** relays can reply RETRY before any KEM work and verify the echoed cookie; vector test passes.
-- **Completed:**
+- **Completed:** 2026-09-26 — commit a9db564. src/retry.rs (cookie per spec §8 + cookie.json, per-slot keys, load gate); relay verifies/issues before KEM; client retries once with fresh ephemerals. Tests: 7 unit + 2 end-to-end UDP; multi-process suite passes.
 
 ### [ ] P2-7 — Wire in-network consensus fetch (CONSENSUS_REQ/RESP)
 - **Evidence:** `src/consensus_fetch.rs` has accept rules and vectors but no callers.
@@ -535,6 +535,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-26 — P2-6 — RETRY stateless DoS cookie — a9db564
 - 2026-09-26 — P1-3 — integration + multi-process tests in CI — 87aa283
 - 2026-09-26 — P1-2 — bin unit tests in CI — 87aa283
 - 2026-09-26 — P1-6 — remaining pre-existing failures resolved — fee4466
