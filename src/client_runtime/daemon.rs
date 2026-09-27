@@ -2095,7 +2095,19 @@ async fn start_vpn(
     // One definition of "this client's Guard leg runs over TLS", shared by
     // the initial build and the health monitor's rebuild so the two cannot
     // drift into rebuilding a TLS circuit as a UDP one.
-    let guard_leg_uses_tls = zero_cfg.use_real_tls || level_u8 >= 3;
+    //
+    // Explicit operator opt-in ONLY — deliberately not `|| level_u8 >= 3`.
+    // A client's own privacy level says nothing about whether its guard is
+    // listening on `tls_guard_port`: the relay binds that listener from its
+    // OWN config (`use_real_tls || its own level == L3`, node_loop.rs), and
+    // the two are independent. Nothing in the consensus advertises a relay's
+    // TLS port either, so the client cannot discover it. Inferring TLS from
+    // the client's level made an L3 client dial a port an L2 relay had never
+    // opened and fail the whole circuit build — which is exactly what the
+    // testnet does, since its relays run at L2 and its loop-cell test runs
+    // the client at L3. Until a relay advertises TLS in its descriptor, this
+    // stays a both-sides configuration choice.
+    let guard_leg_uses_tls = zero_cfg.use_real_tls;
     let (tls_in_tx, tls_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     let tls_in_rx = Arc::new(tokio::sync::Mutex::new(tls_in_rx));
 
