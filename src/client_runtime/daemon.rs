@@ -650,22 +650,12 @@ struct DaemonState {
     started_at: std::time::Instant,
     /// DHT client for DNS operations. Some when VPN is connected, None otherwise.
     pub(crate) dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
-    /// Active hidden services keyed by domain name.
-    pub(crate) hidden_services: std::collections::HashMap<
-        String,
-        (crate::hidden_service::HiddenService, CancellationToken),
-    >,
     /// Shared rendezvous point state — swept by background task every 30s.
     pub(crate) rendezvous_table: std::sync::Arc<crate::rendezvous::RendezvousTable>,
     /// Shared introduction point registry — swept by background task every 60s.
     pub(crate) intro_registry: std::sync::Arc<crate::intro_point::IntroRegistry>,
     /// Live accounting counters — shared between VPN session and HS listener.
     pub(crate) acct_metrics: std::sync::Arc<crate::accounting::AccountingMetrics>,
-    /// Introduction circuit managers, one per running hidden service domain.
-    pub(crate) intro_managers: std::collections::HashMap<
-        String,
-        std::sync::Arc<crate::intro_circuit::IntroCircuitManager>,
-    >,
     /// R12: Shared vanguard manager — pre-selected L2/L3 relay sets for HS circuit anonymity.
     pub(crate) vanguard_manager: std::sync::Arc<crate::hs_vanguard::HsVanguardManager>,
     /// B′ Payments prototype client-side bridge — see `bprime_bridge.rs`'s
@@ -687,11 +677,9 @@ impl DaemonState {
             vpn: VpnState::Disconnected,
             started_at: std::time::Instant::now(),
             dht: None,
-            hidden_services: std::collections::HashMap::new(),
             rendezvous_table: std::sync::Arc::new(crate::rendezvous::RendezvousTable::new()),
             intro_registry: std::sync::Arc::new(crate::intro_point::IntroRegistry::new()),
             acct_metrics: std::sync::Arc::new(crate::accounting::AccountingMetrics::new()),
-            intro_managers: std::collections::HashMap::new(),
             vanguard_manager: std::sync::Arc::new(
                 crate::hs_vanguard::HsVanguardManager::load_or_new(),
             ),
@@ -2046,372 +2034,32 @@ async fn handle_command(
             }
         }
 
+        // P4-6 (ADR 0039): classical hidden-service hosting — the
+        // intro/rendezvous/listener transport built on `crypto::onion_*`,
+        // `RelayCell` and the classical circuit builder — was removed. The
+        // V3-native service is `zero hs-serve` (`hs_v3_conn`). These IPC
+        // commands are refused rather than silently running a removed path.
         DaemonCommand::ServiceStart { domain, local_port } => {
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            let dht = match dht {
-                Some(d) => d,
-                None => return DaemonResponse::err("DHT not available — connect VPN first"),
-            };
-
-            // Reject duplicate domain registrations.
-            {
-                let s = state.lock().await;
-                if s.hidden_services.contains_key(&domain) {
-                    return DaemonResponse::err("service already running for this domain");
-                }
-            }
-
-            // Load (or generate and persist) a stable identity for this domain.
-            let identity = crate::hidden_service::HsIdentity::load_or_generate(&domain);
-            let onion_address = identity.onion_address();
-
-            // Determine the HS listener port (deterministic from domain name).
-            let hs_port = crate::hs_listener::hs_port_for_domain(&domain);
-
-            // Determine the listener bind address: prefer the public IP from the DHT node;
-            // fall back to 127.0.0.1 for local-only testing.
-            let bind_addr: std::net::SocketAddr = format!("127.0.0.1:{}", hs_port).parse().unwrap();
-
-            // Discover an introduction point relay from the DHT network.
-            // R11: services no longer act as their own intro point.
-            // Fall back to seed node config if DHT returns empty (e.g., DHT
-            // socket responses blocked by VPS firewall on random UDP ports).
-            let ip_relay_nodes = crate::node_ads::discover_nodes_with_fallback(&dht, "exit").await;
-            let ip_relay = ip_relay_nodes.first().ok_or(()).map_err(|_| {
-                // Also try guards as intro point relays (any node can host the IP role).
-                "[service] no relay nodes available for introduction point — cannot start HS"
-            });
-
-            let intro_relay = match ip_relay {
-                Ok(node) => node.clone(),
-                Err(msg) => {
-                    return DaemonResponse::err(msg);
-                }
-            };
-
-            // Create IntroCircuitManager for this service domain.
-            let mgr = std::sync::Arc::new(crate::intro_circuit::IntroCircuitManager::new(
-                identity.verifying_key,
-            ));
-
-            // Build an introduction circuit to the discovered relay.
-            // This performs a real 3-hop PQ hybrid handshake.
-            // Fall back to seed nodes when DHT returns empty.
-            let circuit_guard_nodes =
-                crate::node_ads::discover_nodes_with_fallback(&dht, "guard").await;
-            let circuit_mix_nodes =
-                crate::node_ads::discover_nodes_with_fallback(&dht, "mix").await;
-
-            // R12: populate vanguard sets and pick L2/L3 for the intro circuit.
-            let vanguard_mgr = {
-                let s = state.lock().await;
-                s.vanguard_manager.clone()
-            };
-            {
-                let mut all_nodes = circuit_guard_nodes.clone();
-                all_nodes.extend(circuit_mix_nodes.clone());
-                let candidates = crate::hs_vanguard::NodeCandidate::from_node_ads(&all_nodes, None);
-                vanguard_mgr.ensure_populated(&candidates);
-            }
-            let picked_l2 = vanguard_mgr.pick_l2();
-            let picked_l3 = picked_l2
-                .as_ref()
-                .and_then(|l2| vanguard_mgr.pick_l3(&l2.address));
-
-            let intro_circuit_ref = if !circuit_guard_nodes.is_empty()
-                && (circuit_mix_nodes.is_empty() || (picked_l2.is_some() && picked_l3.is_some()))
-                || (!circuit_guard_nodes.is_empty() && !circuit_mix_nodes.is_empty())
-            {
-                let guard = &circuit_guard_nodes[0];
-                let (l2_spec, l3_spec, mix_spec) =
-                    if let (Some(l2), Some(l3)) = (picked_l2.as_ref(), picked_l3.as_ref()) {
-                        (
-                            Some(crate::hs_circuit::HsHopSpec::unauthenticated(
-                                &l2.address,
-                                l2.x25519_pk(),
-                            )),
-                            Some(crate::hs_circuit::HsHopSpec::unauthenticated(
-                                &l3.address,
-                                l3.x25519_pk(),
-                            )),
-                            None,
-                        )
-                    } else if !circuit_mix_nodes.is_empty() {
-                        let mix = &circuit_mix_nodes[0];
-                        (
-                            None,
-                            None,
-                            Some(crate::hs_circuit::HsHopSpec::unauthenticated(
-                                &mix.address,
-                                mix.x25519_pk,
-                            )),
-                        )
-                    } else {
-                        (None, None, None)
-                    };
-
-                let intro_request = crate::intro_circuit::IntroCircuitRequest {
-                    relay_signing_pk: intro_relay.signing_pk,
-                    relay_x25519_pk: intro_relay.x25519_pk,
-                    relay_address: intro_relay.address.clone(),
-                    service_signing_pk: identity.verifying_key,
-                    intro_auth_pk: identity.verifying_key,
-                    guard_spec: Some(crate::hs_circuit::HsHopSpec::unauthenticated(
-                        &guard.address,
-                        guard.x25519_pk,
-                    )),
-                    mix_spec,
-                    l2_vanguard_spec: l2_spec,
-                    l3_vanguard_spec: l3_spec,
-                };
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    mgr.build_circuit(intro_request),
-                )
-                .await
-                {
-                    Ok(Ok(cref)) => Some(cref),
-                    _ => {
-                        eprintln!(
-                            "[service] intro circuit build failed for {} — relay unreachable",
-                            domain
-                        );
-                        None
-                    }
-                }
-            } else {
-                eprintln!("[service] insufficient relay nodes for intro circuit — no guard/mix discovered");
-                None
-            };
-
-            // Store manager in daemon state.
-            {
-                let mut s = state.lock().await;
-                s.intro_managers.insert(domain.clone(), mgr.clone());
-            }
-
-            // Build the intro-point record using the discovered relay's address (not self).
-            let relay_ip = intro_relay.address.split(':').next().unwrap_or("127.0.0.1");
-            let intro_point = crate::zero_dns::IntroductionPoint {
-                node_id: intro_relay.signing_pk,
-                address: relay_ip.to_string(),
-                x25519_pk: intro_relay.x25519_pk,
-                signing_pk: intro_relay.signing_pk,
-                intro_auth_pubkey: intro_relay.signing_pk,
-            };
-
-            // Seal and publish the descriptor.
-            let config = crate::hidden_service::HiddenServiceConfig {
-                domain: domain.clone(),
-                local_port,
-                max_sessions: 200,
-            };
-            let svc = crate::hidden_service::HiddenService::new(config, identity.clone());
-            let published = svc.publish(&[intro_point], &dht).await;
-            if !published {
-                eprintln!(
-                    "[service] warning: descriptor publish failed for {}",
-                    domain
-                );
-            }
-
-            // Publish the name→pubkey pointer so lookup_descriptor can find us.
-            crate::node_ads::publish_hs_name_record(
-                &dht,
-                &domain,
-                &identity.verifying_key,
-                &identity.signing_key,
+            let _ = (domain, local_port);
+            DaemonResponse::err(
+                "classical `zero service start` was removed (P4-6); host with `zero hs-serve` (ADR 0039)",
             )
-            .await;
-
-            let cancel = CancellationToken::new();
-            let cancel_listener = cancel.clone();
-            let cancel_refresh = cancel.clone();
-            let domain_listener = domain.clone();
-            let domain_refresh = domain.clone();
-            let identity_listener = identity.clone();
-            let identity_refresh = identity.clone();
-            let dht_refresh = dht.clone();
-            let acct_metrics_for_hs = {
-                let s = state.lock().await;
-                s.acct_metrics.clone()
-            };
-
-            // Spawn the TCP hidden service listener.
-            tokio::spawn(async move {
-                crate::hs_listener::run_hs_listener(
-                    bind_addr,
-                    identity_listener,
-                    local_port,
-                    domain_listener,
-                    cancel_listener,
-                    Some(acct_metrics_for_hs),
-                )
-                .await;
-            });
-
-            // Spawn the descriptor refresh task (re-publish every half-lifetime).
-            tokio::spawn(async move {
-                let refresh_secs = crate::zero_dns::DESCRIPTOR_LIFETIME_SECS as u64 / 2;
-                loop {
-                    tokio::select! {
-                        _ = cancel_refresh.cancelled() => {
-                            eprintln!("[service] {} refresh task stopped", domain_refresh);
-                            return;
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(refresh_secs)) => {}
-                    }
-                    // Rebuild intro point and re-publish.
-                    // Re-discover relay for refresh; use same relay as initial or fallback.
-                    let relay_nodes_refresh =
-                        crate::node_ads::discover_nodes_with_fallback(&dht_refresh, "exit").await;
-                    let ip2 = if let Some(relay2) = relay_nodes_refresh.first() {
-                        let relay2_ip = relay2.address.split(':').next().unwrap_or("127.0.0.1");
-                        crate::zero_dns::IntroductionPoint {
-                            node_id: relay2.signing_pk,
-                            address: relay2_ip.to_string(),
-                            x25519_pk: relay2.x25519_pk,
-                            signing_pk: relay2.signing_pk,
-                            intro_auth_pubkey: relay2.signing_pk,
-                        }
-                    } else {
-                        eprintln!(
-                            "[service] {} refresh: no relay node available for intro point",
-                            domain_refresh
-                        );
-                        continue;
-                    };
-                    let cfg2 = crate::hidden_service::HiddenServiceConfig {
-                        domain: domain_refresh.clone(),
-                        local_port,
-                        max_sessions: 200,
-                    };
-                    let svc2 =
-                        crate::hidden_service::HiddenService::new(cfg2, identity_refresh.clone());
-                    svc2.publish(&[ip2], &dht_refresh).await;
-                    crate::node_ads::publish_hs_name_record(
-                        &dht_refresh,
-                        &domain_refresh,
-                        &identity_refresh.verifying_key,
-                        &identity_refresh.signing_key,
-                    )
-                    .await;
-                    eprintln!("[service] {} descriptor refreshed", domain_refresh);
-                }
-            });
-
-            // Spawn an Introduce2 polling task: reads INTRODUCE2 from the intro circuit
-            // and spawns handle_hs_connection_via_circuit for each connection attempt.
-            if let Some(cref) = intro_circuit_ref {
-                let domain_intro = domain.clone();
-                let identity_intro = identity.clone();
-                let cancel_intro = cancel.clone();
-                let dht_intro = dht.clone();
-                let acct_intro = {
-                    let s = state.lock().await;
-                    s.acct_metrics.clone()
-                };
-                let vanguard_intro = vanguard_mgr.clone();
-                tokio::spawn(async move {
-                    let hsc = match cref.lock().unwrap().snapshot_hs_circuit() {
-                        Some(h) => h,
-                        None => {
-                            eprintln!(
-                                "[service] {} intro circuit has no Sphinx circuit",
-                                domain_intro
-                            );
-                            return;
-                        }
-                    };
-                    loop {
-                        tokio::select! {
-                            _ = cancel_intro.cancelled() => {
-                                eprintln!("[service] {} intro polling stopped", domain_intro);
-                                return;
-                            }
-                            result = crate::hs_listener::poll_introduce2_via_circuit(
-                                &hsc,
-                                identity_intro.clone(),
-                                local_port,
-                                Some(acct_intro.clone()),
-                                Some(dht_intro.clone()),
-                                Some(vanguard_intro.clone()),
-                                domain_intro.clone(),
-                            ) => {
-                                if let Err(e) = result {
-                                    eprintln!("[service] {} Introduce2 poll error: {}", domain_intro, e);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            {
-                let mut s = state.lock().await;
-                s.hidden_services.insert(domain.clone(), (svc, cancel));
-            }
-
-            eprintln!(
-                "[service] started: domain={} onion={} port={} hs_port={}",
-                domain, onion_address, local_port, hs_port
-            );
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: None,
-                services: Some(vec![crate::ipc::HiddenServiceInfo {
-                    domain,
-                    onion_address,
-                    local_port,
-                    status: "active".into(),
-                }]),
-            }
         }
 
         DaemonCommand::ServiceStop { domain } => {
-            let mut s = state.lock().await;
-            match s.hidden_services.remove(&domain) {
-                Some((_, cancel)) => {
-                    cancel.cancel();
-                    s.intro_managers.remove(&domain);
-                    eprintln!("[service] stopped: domain={}", domain); // privacy-ok: operator's own hidden-service domain, not a client destination
-                    DaemonResponse {
-                        ok: true,
-                        error: None,
-                        status: None,
-                        records: None,
-                        services: None,
-                    }
-                }
-                None => DaemonResponse::err("no service running for this domain"),
-            }
+            let _ = domain;
+            DaemonResponse::err(
+                "classical hidden-service hosting was removed (P4-6); use `zero hs-serve`",
+            )
         }
 
-        DaemonCommand::ServiceList => {
-            let s = state.lock().await;
-            let list: Vec<crate::ipc::HiddenServiceInfo> = s
-                .hidden_services
-                .iter()
-                .map(|(domain, (svc, _cancel))| crate::ipc::HiddenServiceInfo {
-                    domain: domain.clone(),
-                    onion_address: svc.identity.onion_address(),
-                    local_port: svc.config.local_port,
-                    status: "active".into(),
-                })
-                .collect();
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: None,
-                services: Some(list),
-            }
-        }
+        DaemonCommand::ServiceList => DaemonResponse {
+            ok: true,
+            error: None,
+            status: None,
+            records: None,
+            services: Some(Vec::new()),
+        },
 
         DaemonCommand::DirectoryPublish => {
             // Re-trigger NodeAd publication if DHT is available.

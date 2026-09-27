@@ -163,8 +163,6 @@ mod hs_client;
 mod hs_control;
 #[path = "hs/hs_crypto.rs"]
 mod hs_crypto;
-#[path = "hs/hs_listener.rs"]
-mod hs_listener;
 #[path = "hs/hs_relay_v3.rs"]
 mod hs_relay_v3;
 #[path = "hs/hs_v3_conn.rs"]
@@ -173,8 +171,6 @@ mod hs_v3_conn;
 mod hs_vanguard;
 #[path = "identity/identity.rs"]
 mod identity;
-#[path = "hs/intro_circuit.rs"]
-mod intro_circuit;
 #[path = "hs/intro_point.rs"]
 mod intro_point;
 #[path = "ops/metrics.rs"]
@@ -203,8 +199,6 @@ mod release_manager;
 mod release_signing;
 #[path = "hs/rendezvous.rs"]
 mod rendezvous;
-#[path = "hs/rendezvous_circuit.rs"]
-mod rendezvous_circuit;
 
 use privacy::PrivacyLevel;
 

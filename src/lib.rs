@@ -52,8 +52,6 @@ pub mod hs_client;
 pub mod hs_control;
 #[path = "hs/hs_crypto.rs"]
 pub mod hs_crypto;
-#[path = "hs/hs_listener.rs"]
-pub mod hs_listener;
 #[path = "hs/hs_relay_v3.rs"]
 pub mod hs_relay_v3;
 #[path = "hs/hs_v3.rs"]
@@ -62,8 +60,6 @@ pub mod hs_v3;
 pub mod hs_vanguard;
 #[path = "identity/identity.rs"]
 pub mod identity;
-#[path = "hs/intro_circuit.rs"]
-pub mod intro_circuit;
 #[path = "hs/intro_point.rs"]
 pub mod intro_point;
 #[path = "v3/kdf.rs"]
@@ -114,8 +110,6 @@ pub mod release_manager;
 pub mod release_signing;
 #[path = "hs/rendezvous.rs"]
 pub mod rendezvous;
-#[path = "hs/rendezvous_circuit.rs"]
-pub mod rendezvous_circuit;
 #[path = "v3/replay.rs"]
 pub mod replay;
 #[path = "path/reputation.rs"]
