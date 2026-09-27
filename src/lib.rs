@@ -34,6 +34,8 @@ pub mod dirauth;
 pub mod directory;
 #[path = "path/guard.rs"]
 pub mod guard;
+#[path = "transports/guard_link.rs"]
+pub mod guard_link;
 #[path = "v3/handshake_codec.rs"]
 pub mod handshake_codec;
 #[path = "v3/handshake_engine.rs"]

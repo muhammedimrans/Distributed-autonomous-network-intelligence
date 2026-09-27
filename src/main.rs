@@ -84,6 +84,8 @@ mod forwarder;
 mod gossip;
 #[path = "path/guard.rs"]
 mod guard;
+#[path = "transports/guard_link.rs"]
+mod guard_link;
 mod ip_pkt;
 #[path = "client_runtime/ipc.rs"]
 mod ipc;

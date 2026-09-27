@@ -455,11 +455,13 @@ fn integration_authenticated_pool_to_eligible_v3_path() {
 fn item11_and_12_require_v3_circuit_dispatches_to_v3_builder_only() {
     let src = read_src("daemon.rs");
     // P3-6: the classical builders are gone; the per-circuit dispatch is
-    // unconditionally build_one_circuit_v3.
+    // unconditionally the V3 builder. It now names the `_over` form, which
+    // takes the Guard leg's transport (UDP or TLS) as a parameter — that is
+    // a transport choice, not a protocol one: both arms run the same
+    // telescoped V3 handshake through the same `GuardLink`, and there is
+    // still no second builder to dispatch to.
     assert!(
-        src.contains(
-            "let build_result = build_one_circuit_v3(p.clone(), &mut r, needs_stun).await;"
-        ),
+        src.contains("build_one_circuit_v3_over(p.clone(), &mut r, needs_stun, tls_params).await;"),
         "the per-circuit builder must call build_one_circuit_v3 unconditionally"
     );
     assert!(
@@ -507,8 +509,12 @@ fn item13_v3_handshake_failure_cannot_downgrade() {
 #[test]
 fn item14_circuit_rotation_preserves_require_v3_semantics() {
     let src = read_src("daemon.rs");
+    // The rebuild carries the circuit's own transport across (so a TLS
+    // circuit is not silently rebuilt as a UDP one), but the builder it
+    // reaches is the same single V3 one.
     assert!(
-        src.contains("crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await"),
+        src.contains("crate::daemon::build_one_circuit_v3_over(")
+            && src.contains("let rebuild_result = crate::daemon::build_one_circuit_v3_over("),
         "the health-monitor circuit-rebuild path must use the V3 builder"
     );
     // P3-6: the classical in-place rekey rotation task and session-key
@@ -580,7 +586,7 @@ fn step10_no_downgrade_terms_absent_from_require_v3_dispatch_branch() {
     let src = read_src("daemon.rs");
     // P3-6: the per-circuit dispatch is unconditionally the V3 builder — there
     // is no classical `else` arm to downgrade into.
-    let marker = "let build_result = build_one_circuit_v3(p.clone(), &mut r, needs_stun).await;";
+    let marker = "build_one_circuit_v3_over(p.clone(), &mut r, needs_stun, tls_params).await;";
     assert!(
         src.contains(marker),
         "per-circuit build must be unconditionally build_one_circuit_v3"

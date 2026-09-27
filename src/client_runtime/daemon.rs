@@ -973,6 +973,13 @@ fn spawn_health_monitor(
     // on circuit i. Health monitor compares against current time.
     last_pong_ms: Arc<Vec<std::sync::atomic::AtomicU64>>,
     state: Arc<tokio::sync::Mutex<DaemonState>>,
+    // How to rebuild circuit[0]'s Guard leg, when it runs over TLS.
+    // `None` means every circuit is UDP. A rebuild must not quietly move a
+    // TLS circuit onto raw UDP: the onion layers would be unaffected, but
+    // the transport a censor sees would change from a TLS 1.3 stream to
+    // bare UDP the moment a circuit was replaced — exactly the sort of
+    // silent transport change the operator opted out of.
+    tls_rebuild: Option<(u16, Vec<u8>, tokio::sync::mpsc::Sender<Vec<u8>>)>,
 ) {
     tokio::spawn(async move {
         let mut interval =
@@ -1204,8 +1211,24 @@ fn spawn_health_monitor(
 
                     let mut r = rep.lock().await;
                     // V3-only (P3-6): every circuit is telescoped V3.
-                    let rebuild_result =
-                        crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await;
+                    // Rebuild on the same transport the circuit had:
+                    // only circuit[0] ever takes the TLS leg (see the
+                    // build call in `start_vpn`).
+                    let tls_params = match (&tls_rebuild, idx) {
+                        (Some((port, cert, tx)), 0) => Some(GuardTlsParams {
+                            port: *port,
+                            cert_der: cert.clone(),
+                            inbound_tx: tx.clone(),
+                        }),
+                        _ => None,
+                    };
+                    let rebuild_result = crate::daemon::build_one_circuit_v3_over(
+                        new_path,
+                        &mut r,
+                        level >= 3,
+                        tls_params,
+                    )
+                    .await;
                     match rebuild_result {
                         Ok(new_core) => {
                             eprintln!(
@@ -1304,8 +1327,13 @@ fn spawn_health_monitor(
                                                 &cc.transport,
                                                 &cc.routing,
                                             );
-                                        let _ =
-                                            circ.socket.send_to(&cc.serialize(), first_addr).await;
+                                        // Via the circuit's own transport:
+                                        // on a TLS circuit these must not
+                                        // fall out onto raw UDP, which
+                                        // would both defeat the
+                                        // obfuscation and single these
+                                        // cells out as different.
+                                        circ.send_to_guard(&cc.serialize()).await;
                                     }
                                 }
                             }
@@ -2064,7 +2092,11 @@ async fn start_vpn(
     let mut circuit_cores: Vec<CircuitCore> = Vec::new();
 
     // TLS inbound channel — circuit[0] sends inbound cells here when use_real_tls
-    let (_tls_in_tx, tls_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+    // One definition of "this client's Guard leg runs over TLS", shared by
+    // the initial build and the health monitor's rebuild so the two cannot
+    // drift into rebuilding a TLS circuit as a UDP one.
+    let guard_leg_uses_tls = zero_cfg.use_real_tls || level_u8 >= 3;
+    let (tls_in_tx, tls_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     let tls_in_rx = Arc::new(tokio::sync::Mutex::new(tls_in_rx));
 
     // Build all circuits in parallel for fast startup
@@ -2089,7 +2121,17 @@ async fn start_vpn(
         let mut handles = Vec::new();
         for (idx, p) in all_paths.into_iter().enumerate() {
             let mut r = crate::reputation::ReputationStore::load();
-            let use_tls = (zero_cfg.use_real_tls || level_u8 >= 3) && idx == 0;
+            // Only circuit[0] takes the TLS leg: the Guard's TLS listener
+            // bridges one stream to one client leg, and the other circuits
+            // deliberately use different guards.
+            let use_tls = guard_leg_uses_tls && idx == 0;
+            let tls_cert_der = if use_tls {
+                hex::decode(&zero_cfg.tls_guard_cert_hex).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let tls_port = zero_cfg.tls_guard_port;
+            let tls_tx = tls_in_tx.clone();
             handles.push(tokio::spawn(async move {
                 let t_circ = std::time::Instant::now();
                 eprintln!("[TIMING][circuit{}] +0ms build start use_tls={} needs_stun={}",
@@ -2100,8 +2142,19 @@ async fn start_vpn(
                     eprintln!("[TIMING][circuit{}] +{}ms attempt {} start",
                         idx, t_circ.elapsed().as_millis(), attempt + 1);
                     // P3-6: V3-only — the telescoped V3 builder is the only
-                    // circuit builder.
-                    let build_result = build_one_circuit_v3(p.clone(), &mut r, needs_stun).await;
+                    // circuit builder. `use_tls` picks the Guard leg's
+                    // transport; everything past that point is identical.
+                    let tls_params = if use_tls {
+                        Some(GuardTlsParams {
+                            port: tls_port,
+                            cert_der: tls_cert_der.clone(),
+                            inbound_tx: tls_tx.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    let build_result =
+                        build_one_circuit_v3_over(p.clone(), &mut r, needs_stun, tls_params).await;
                     match build_result {
                         Ok(c) => {
                             eprintln!("[TIMING][circuit{}] +{}ms attempt {} OK ({}ms)",
@@ -2514,6 +2567,15 @@ async fn start_vpn(
             level_u8,
             last_pong_ms.clone(),
             state.clone(),
+            if guard_leg_uses_tls {
+                Some((
+                    zero_cfg.tls_guard_port,
+                    hex::decode(&zero_cfg.tls_guard_cert_hex).unwrap_or_default(),
+                    tls_in_tx.clone(),
+                ))
+            } else {
+                None
+            },
         );
         eprintln!(
             "[daemon] Circuit health monitor started ({}s interval, {} miss limit)",
@@ -2737,7 +2799,8 @@ async fn start_vpn(
                                                                 c.routing.epoch = close_slot.epoch;
                                                                 c.routing.sequence = close_slot.sequence;
                                                                 c.transport.header_mac = crate::wire_cell::compute_header_mac(&close_slot.keys[0].hdr, &c.transport, &c.routing);
-                                                                let _ = circ.socket.send_to(&c.serialize(), first_addr).await;
+                                                                // Same transport as the rest of the circuit — see the retry path above.
+                                                                circ.send_to_guard(&c.serialize()).await;
                                                             }
                                                         }
                                                     }
@@ -3371,10 +3434,47 @@ fn nat_punch_targets_v3(path: &crate::directory::CircuitPath) -> Vec<std::net::S
 }
 
 /// Build one circuit explicitly using Zero Protocol V3 CREATE/CREATED handshakes across all hops.
+/// Everything `build_one_circuit_v3` needs to run this circuit's Guard leg
+/// over a real TLS 1.3 stream instead of raw UDP.
+///
+/// `inbound_tx` is where the Guard's backward cells go once the circuit is
+/// built: TLS reads are owned by one pump task per circuit (the read half
+/// cannot be shared the way a `UdpSocket` can), so the daemon's inbound
+/// loop consumes them from this channel rather than from the socket.
+pub(crate) struct GuardTlsParams {
+    pub(crate) port: u16,
+    /// Pinned Guard certificate, or empty for `TofuVerifier`'s
+    /// pin-on-first-use — same contract as `connect_tls_guard`.
+    pub(crate) cert_der: Vec<u8>,
+    pub(crate) inbound_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
 pub async fn build_one_circuit_v3(
     path: crate::directory::CircuitPath,
     rep: &mut crate::reputation::ReputationStore,
     needs_stun: bool,
+) -> Result<CircuitCore, String> {
+    build_one_circuit_v3_over(path, rep, needs_stun, None).await
+}
+
+/// [`build_one_circuit_v3`], optionally carrying the Guard leg over TLS.
+///
+/// ADR 0028 telescopes the circuit, so the Guard is the client's only
+/// network peer: CREATE, every EXTEND, and all data cells ride this one
+/// link. Choosing TLS therefore changes the transport for the whole
+/// circuit, not just its first handshake — and changes nothing else. The
+/// hops, keys, transcript binding and verification are identical either
+/// way, because both paths drive the same `GuardLink` through the same
+/// `client_handshake_v3_over`.
+///
+/// The UDP socket is still bound and kept even on a TLS circuit: STUN /
+/// NAT-punch (`needs_stun`) runs on it, and `CircuitCore` keeps it so the
+/// non-TLS send paths stay valid.
+pub(crate) async fn build_one_circuit_v3_over(
+    path: crate::directory::CircuitPath,
+    rep: &mut crate::reputation::ReputationStore,
+    needs_stun: bool,
+    tls: Option<GuardTlsParams>,
 ) -> Result<CircuitCore, String> {
     let socket = Arc::new(
         tokio::net::UdpSocket::bind("0.0.0.0:0")
@@ -3432,6 +3532,22 @@ pub async fn build_one_circuit_v3(
     // the prior direct-dial-every-hop implementation violated. The Guard
     // leg itself is unchanged: a real CREATE, exactly as before.
     let guard_addr = path.hops[0].address;
+
+    // Connect the Guard leg's transport before any handshake runs. On a TLS
+    // circuit this is a real TLS 1.3 session to the Guard's
+    // `tls_guard_port`, which the Guard bridges to its own main UDP port —
+    // so from here down the cell stream is identical to the UDP case.
+    let mut tls_halves = match &tls {
+        Some(t) => {
+            let tls_addr = std::net::SocketAddr::new(guard_addr.ip(), t.port);
+            let stream = crate::tls_transport::connect_tls_guard(tls_addr, t.cert_der.clone())
+                .await
+                .map_err(|e| format!("TLS guard connect to {}: {}", tls_addr, e))?;
+            eprintln!("[v3] guard leg over real TLS 1.3 (port {})", t.port);
+            Some(tokio::io::split(stream))
+        }
+        None => None,
+    };
     // P0-4: keys must be the hop's consensus record, never a fallback.
     let (guard_x25519, guard_mlkem, guard_fp) =
         crate::handshake_runtime::extract_hop_v3_keys_strict(&path.hops[0])
@@ -3440,9 +3556,16 @@ pub async fn build_one_circuit_v3(
     let network_id = 1u32;
     let epoch = 0u16;
 
-    match crate::handshake_runtime::client_handshake_v3(
-        &socket,
-        guard_addr,
+    let mut link = match &mut tls_halves {
+        Some((r, w)) => crate::guard_link::GuardLink::Tls { read: r, write: w },
+        None => crate::guard_link::GuardLink::Udp {
+            socket: &socket,
+            peer: guard_addr,
+        },
+    };
+
+    match crate::handshake_runtime::client_handshake_v3_over(
+        &mut link,
         0,
         guard_cid,
         epoch,
@@ -3530,39 +3653,35 @@ pub async fn build_one_circuit_v3(
             &extend_cell.routing,
         );
 
-        if socket
-            .send_to(&extend_cell.serialize(), guard_addr)
-            .await
-            .is_err()
-        {
+        // Always sent over the circuit's own Guard link — the client has
+        // exactly one network peer whichever transport carries it.
+        if link.send_cell(&extend_cell.serialize()).await.is_err() {
             return Err(format!("V3 EXTEND send failed for hop {}", i + 1));
         }
 
         let mut recv_buf = [0u8; 65536];
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let extended_cell = loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(format!("V3 EXTEND timeout for hop {}", i + 1));
-            }
-            match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
-                Ok(Ok((n, resp_from)))
-                    if resp_from == guard_addr
-                        && n == crate::wire_cell::CELL_TOTAL_LEN
-                        && recv_buf[0] == crate::wire_cell::PROTOCOL_VERSION
-                        && recv_buf[1] == crate::wire_cell::WirePacketType::Extended.as_u8() =>
-                {
-                    match crate::wire_cell::WireCell::parse(&recv_buf[..n]) {
-                        Ok(c) if c.routing.cid == guard_v3_cid => break c,
-                        Ok(_) => continue,
-                        Err(_) => continue,
-                    }
-                }
-                Ok(Ok(_)) => continue,
-                Ok(Err(e)) => return Err(format!("V3 EXTEND recv error for hop {}: {}", i + 1, e)),
-                Err(_) => {
+            // The link drops anything not from the Guard; this loop still
+            // skips the Guard's own non-EXTENDED traffic (padding, a data
+            // cell racing the build) until the EXTENDED for our CID lands.
+            let n = match link.recv_cell(&mut recv_buf, deadline).await {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     return Err(format!("V3 EXTEND timeout for hop {}", i + 1));
                 }
+                Err(e) => return Err(format!("V3 EXTEND recv error for hop {}: {}", i + 1, e)),
+            };
+            if n != crate::wire_cell::CELL_TOTAL_LEN
+                || recv_buf[0] != crate::wire_cell::PROTOCOL_VERSION
+                || recv_buf[1] != crate::wire_cell::WirePacketType::Extended.as_u8()
+            {
+                continue;
+            }
+            match crate::wire_cell::WireCell::parse(&recv_buf[..n]) {
+                Ok(c) if c.routing.cid == guard_v3_cid => break c,
+                Ok(_) => continue,
+                Err(_) => continue,
             }
         };
 
@@ -3608,6 +3727,31 @@ pub async fn build_one_circuit_v3(
         }
     }
 
+    // The build is done, so release the link's borrow and take the halves
+    // back. Nothing is lost in the handover: TLS runs over TCP, so any cell
+    // the Guard sends between the last EXTENDED and the pump's first read
+    // sits in the stream until the pump reads it.
+    drop(link);
+    let tls_write = match (tls, tls_halves) {
+        (Some(t), Some((mut read, write))) => {
+            let inbound_tx = t.inbound_tx;
+            tokio::spawn(async move {
+                // One pump per TLS circuit: the read half cannot be shared
+                // the way a UdpSocket can, so the daemon's inbound loop
+                // takes this circuit's backward cells off the channel.
+                // Ends when the Guard closes the stream or the daemon drops
+                // the receiver — both are ordinary teardown, not errors.
+                while let Ok(cell) = crate::tls_transport::recv_cell_from_stream(&mut read).await {
+                    if inbound_tx.send(cell).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(Arc::new(tokio::sync::Mutex::new(write)))
+        }
+        _ => None,
+    };
+
     let path_arc = Arc::new(path);
     let cid: u32 = rand::random();
     Ok(CircuitCore {
@@ -3630,7 +3774,7 @@ pub async fn build_one_circuit_v3(
         v3_cid: guard_v3_cid,
         path: path_arc,
         socket,
-        tls_write: None,
+        tls_write,
         cid,
         v3_bwd_replay: Arc::new(std::sync::Mutex::new(
             crate::replay::SlidingReplayWindow::new(),

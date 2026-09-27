@@ -271,6 +271,51 @@ pub async fn client_handshake_v3(
     consensus_hash: &[u8; 32],
     timeout: Duration,
 ) -> Result<V3SessionKeys, V3HandshakeError> {
+    let mut link = crate::guard_link::GuardLink::Udp {
+        socket,
+        peer: hop_addr,
+    };
+    client_handshake_v3_over(
+        &mut link,
+        hop_index,
+        cid,
+        epoch,
+        network_id,
+        relay_fingerprint,
+        relay_static_x25519_pk,
+        relay_static_mlkem_ek,
+        consensus_hash,
+        timeout,
+    )
+    .await
+}
+
+/// [`client_handshake_v3`] over an already-established [`GuardLink`], so the
+/// same CREATE/CREATED exchange runs unchanged whether the Guard leg is raw
+/// UDP or a real TLS 1.3 stream.
+///
+/// The UDP entry point above is a thin wrapper around this; there is one
+/// handshake state machine, one RETRY rule and one set of verification steps
+/// regardless of transport. A transport can only change how a cell is
+/// carried, never whether it is checked — the `#[allow]`ed argument count is
+/// the same protocol input list, minus the socket and peer address the link
+/// now owns.
+///
+/// [`GuardLink`]: crate::guard_link::GuardLink
+#[allow(clippy::too_many_arguments)] // see `client_handshake_v3`
+pub async fn client_handshake_v3_over(
+    link: &mut crate::guard_link::GuardLink<'_>,
+    hop_index: u8,
+    cid: [u8; 8],
+    epoch: u16,
+    network_id: u32,
+    relay_fingerprint: &[u8; 32],
+    relay_static_x25519_pk: &[u8; 32],
+    relay_static_mlkem_ek: &[u8; 1184],
+    consensus_hash: &[u8; 32],
+    timeout: Duration,
+) -> Result<V3SessionKeys, V3HandshakeError> {
+    let hop_addr = link.peer_label();
     // 1–4. Send CREATE and await CREATED. A relay under load may answer
     // with RETRY (spec/handshake.md §8): the client then sends one more
     // CREATE carrying the cookie, with FRESH ephemeral keys (§3 forbids
@@ -306,8 +351,7 @@ pub async fn client_handshake_v3(
             },
             payload: payload_bytes,
         };
-        socket
-            .send_to(&cell.serialize(), hop_addr)
+        link.send_cell(&cell.serialize())
             .await
             .map_err(|e| transient_err(format!("V3 handshake send to {}: {}", hop_addr, e)))?;
 
@@ -320,25 +364,25 @@ pub async fn client_handshake_v3(
                     hop_addr
                 )));
             }
-            let (n, from_addr) =
-                match tokio::time::timeout(remaining, socket.recv_from(&mut recv_buf)).await {
-                    Ok(Ok((n, addr))) => (n, addr),
-                    Ok(Err(e)) => {
-                        return Err(transient_err(format!(
-                            "V3 handshake recv from {}: {}",
-                            hop_addr, e
-                        )))
-                    }
-                    Err(_) => {
-                        return Err(transient_err(format!(
-                            "V3 handshake timeout with {}",
-                            hop_addr
-                        )))
-                    }
-                };
-            // Only cells from the hop this CREATE went to, for our CID.
-            if from_addr != hop_addr
-                || n != CELL_TOTAL_LEN
+            // The link already drops anything not from this hop (UDP) or
+            // authenticates the peer wholesale (TLS) — see `GuardLink`.
+            let n = match link.recv_cell(&mut recv_buf, deadline).await {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(transient_err(format!(
+                        "V3 handshake timeout with {}",
+                        hop_addr
+                    )))
+                }
+                Err(e) => {
+                    return Err(transient_err(format!(
+                        "V3 handshake recv from {}: {}",
+                        hop_addr, e
+                    )))
+                }
+            };
+            // Only well-formed cells for our CID.
+            if n != CELL_TOTAL_LEN
                 || recv_buf[0] != PROTOCOL_VERSION
                 || recv_buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + 8] != cid[..]
             {
@@ -599,6 +643,104 @@ mod tests {
         assert_eq!(client_keys.pad, relay_keys.pad);
         assert_eq!(client_keys.r#loop, relay_keys.r#loop);
         assert_eq!(client_keys.ratchet, relay_keys.ratchet);
+    }
+
+    /// The same CREATE/CREATED exchange over a real TLS 1.3 Guard leg, end
+    /// to end: a real `GuardTlsListener`, the real `run_tls_udp_bridge` the
+    /// Guard runs, a real relay UDP socket behind it, and a real
+    /// `connect_tls_guard` on the client. Nothing here is mocked except the
+    /// relay's own consensus inputs, which the UDP sibling test above mocks
+    /// identically.
+    ///
+    /// What this pins is the claim the `GuardLink` refactor rests on: the
+    /// transport changes, and the derived session keys do not.
+    #[tokio::test]
+    async fn test_v3_handshake_over_tls_matches_the_udp_path() {
+        // `main()` installs this once per process; a test binary has no
+        // `main()` of ours, so install it here and tolerate another test in
+        // the same binary having got there first.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
+        let relay_pq = crate::crypto::pq_generate_keypair();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_fingerprint = [0x55u8; 32];
+        let consensus_hash = [0xAAu8; 32];
+        let network_id = 1u32;
+        let epoch = 7u16;
+        let hop_index = 0u8;
+        let cid = [8, 7, 6, 5, 4, 3, 2, 1];
+
+        // The relay's ordinary UDP port — the TLS bridge feeds this exactly
+        // as a UDP client would.
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, from) = relay_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, CELL_TOTAL_LEN, "the bridge must deliver a whole cell");
+            let cell = WireCell::parse(&buf[..n]).unwrap();
+            assert_eq!(cell.transport.packet_type, WirePacketType::Create);
+            let (resp_cell, relay_keys) = relay_handle_v3_create(
+                &cell,
+                &relay_sk,
+                &relay_pk,
+                &relay_mlkem_ek,
+                &relay_fingerprint,
+                network_id,
+                &consensus_hash,
+            )
+            .unwrap();
+            relay_sock
+                .send_to(&resp_cell.serialize(), from)
+                .await
+                .unwrap();
+            relay_keys
+        });
+
+        // The Guard's real TLS listener, bridged to that UDP port.
+        let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(0);
+        let mut listener =
+            crate::tls_transport::GuardTlsListener::bind("127.0.0.1:0", cert_der.clone(), key_der)
+                .await
+                .expect("bind guard TLS listener");
+        let tls_addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            if let Ok(session) = listener.accept().await {
+                crate::tls_transport::run_tls_udp_bridge(session, relay_addr).await;
+            }
+        });
+
+        // Client side: a real TLS session, driven through GuardLink::Tls.
+        let stream = crate::tls_transport::connect_tls_guard(tls_addr, cert_der)
+            .await
+            .expect("client TLS connect");
+        let (mut read, mut write) = tokio::io::split(stream);
+        let mut link = crate::guard_link::GuardLink::Tls {
+            read: &mut read,
+            write: &mut write,
+        };
+
+        let client_keys = client_handshake_v3_over(
+            &mut link,
+            hop_index,
+            cid,
+            epoch,
+            network_id,
+            &relay_fingerprint,
+            &relay_pk,
+            &relay_mlkem_ek,
+            &consensus_hash,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("V3 handshake over TLS");
+
+        let relay_keys = relay_task.await.unwrap();
+        assert_eq!(
+            client_keys, relay_keys,
+            "all nine derived keys must match — the transport must not touch the key schedule"
+        );
     }
 
     #[test]

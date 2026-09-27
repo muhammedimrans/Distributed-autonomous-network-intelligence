@@ -505,6 +505,13 @@ impl GuardTlsListener {
         })
     }
 
+    /// The address actually bound, which differs from the requested one
+    /// whenever port 0 was asked for (tests, and any operator who lets the
+    /// OS choose).
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
     pub async fn accept(
         &mut self,
     ) -> Result<GuardTlsSession, Box<dyn std::error::Error + Send + Sync>> {

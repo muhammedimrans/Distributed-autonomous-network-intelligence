@@ -276,9 +276,18 @@ fn health_failure_and_rebuild_semantics_are_unchanged() {
 fn rebuilt_circuit_resets_liveness_and_stays_require_v3_aware() {
     let src = read_daemon_src();
     let body = health_monitor_body(&src);
+    // The rebuild now names the `_over` form, which takes the Guard leg's
+    // transport so a TLS circuit is not silently rebuilt as a UDP one. That
+    // is a transport parameter, not a second builder: there is still only
+    // the one V3 builder to reach, and `level >= 3` is still what decides
+    // STUN.
     assert!(
-        body.contains("crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await"),
-        "rebuild under require_v3 must still use the V3-only builder (C3-5/C3-6/C3-7, unchanged)"
+        body.contains("crate::daemon::build_one_circuit_v3_over(") && body.contains("level >= 3,"),
+        "rebuild under require_v3 must still use the V3-only builder (C3-5/C3-6/C3-7)"
+    );
+    assert!(
+        !body.contains("build_one_circuit_tls") && !body.contains("build_one_circuit("),
+        "no classical or alternative builder may reappear on the rebuild path"
     );
     assert!(
         body.contains("last_pong_ms[idx].store("),
