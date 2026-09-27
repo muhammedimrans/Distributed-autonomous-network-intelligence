@@ -156,13 +156,9 @@ fn cover_ratio_is_no_longer_present() {
 
 #[test]
 fn no_l4_runtime_branch_remains_in_touched_bin_files() {
-    for file in [
-        "node_loop.rs",
-        "client.rs",
-        "main.rs",
-        "vpn.rs",
-        "daemon.rs",
-    ] {
+    // client.rs and vpn.rs were deleted with the classical CLI (P3-8), so L4
+    // is definitively gone from them.
+    for file in ["node_loop.rs", "main.rs", "daemon.rs"] {
         let src = read_src(file);
         assert!(
             !src.contains("L4FullMix"),
@@ -185,12 +181,6 @@ fn l4_exclusive_runtime_blocks_are_removed_not_orphaned() {
             && !node_loop.contains("policy.loop_traffic")
             && !node_loop.contains("build_loop_payload"),
         "node_loop.rs must no longer contain the relay-side loop-traffic task"
-    );
-
-    let client = read_src("client.rs");
-    assert!(
-        !client.contains("policy.cover_traffic") && !client.contains("policy.cover_ratio"),
-        "client.rs must no longer contain the L4 cover-dummy-packet loop"
     );
 
     // The wire-format side (RELAY_LOOP type byte, serialization, receive-side
@@ -218,22 +208,10 @@ fn l4_exclusive_runtime_blocks_are_removed_not_orphaned() {
 /// bin-only files this removal touched.
 #[test]
 fn old_l4_config_still_fails_safely_via_preexisting_fallbacks() {
-    let client = read_src("client.rs");
-    assert!(
-        client.contains("PrivacyLevel::parse_level(level_str).unwrap_or_else(|| {"),
-        "client.rs's from_str fallback (to L2, with a warning) must be unchanged"
-    );
-
     let main = read_src("main.rs");
     assert!(
         main.contains("PrivacyLevel::parse_level(s).unwrap_or(PrivacyLevel::L2MultiHop)"),
         "main.rs::parse_level's fallback (to L2) must be unchanged"
-    );
-
-    let vpn = read_src("vpn.rs");
-    assert!(
-        vpn.contains("PrivacyLevel::parse_level(level_str).unwrap_or(PrivacyLevel::L2MultiHop)"),
-        "vpn.rs's from_str fallback (to L2) must be unchanged"
     );
 
     let daemon = read_src("daemon.rs");

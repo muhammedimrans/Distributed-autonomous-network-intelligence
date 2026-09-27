@@ -413,18 +413,6 @@ fn anchor_obs_t01_no_log_record_pairs_two_peers() {
 /// to fail while it is open.
 const OPEN_DEFECTS: &[(&str, &str)] = &[
     (
-        "EDS-001-T01",
-        "P3: delete legacy Sphinx (per-hop AEAD, classical plane only)",
-    ),
-    (
-        "EDS-002-T03",
-        "P3: delete the classical handshake fallback (use_auth)",
-    ),
-    (
-        "EDS-003-T01",
-        "P3: relay stops handling classical MSG_SPHINX_REPLY",
-    ),
-    (
         "EDS-006-T02",
         "P2-4 follow-up: slot-scheduled emission (padding is top-up today)",
     ),
@@ -435,10 +423,6 @@ const OPEN_DEFECTS: &[(&str, &str)] = &[
     (
         "EDS-008-T01",
         "P3: remove the classical sphinx_routes reverse-route table",
-    ),
-    (
-        "EDS-008-T03",
-        "P3: remove classical per-session ReplayWindow",
     ),
 ];
 

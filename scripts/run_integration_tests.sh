@@ -58,7 +58,18 @@ case "$MODE" in
 esac
 
 status=0
-cargo test --no-fail-fast --features "$FEATURES" "${args[@]}" || status=$?
+if [ "$MODE" = multiprocess ]; then
+  # These are resource-heavy real-process tests (each spawns authorities +
+  # relays + clients and binds many loopback ports). Running the binaries in
+  # parallel starves timing-sensitive probes (link padding — progress P1-10),
+  # so run each test binary in its own invocation, serially.
+  for t in "${MULTIPROCESS[@]}"; do
+    echo "── multiprocess: $t ──"
+    cargo test --no-fail-fast --features "$FEATURES" --test "$t" -- --test-threads=1 || status=$?
+  done
+else
+  cargo test --no-fail-fast --features "$FEATURES" "${args[@]}" || status=$?
+fi
 
 if [ "$MODE" = unprivileged ]; then
   # The open-defect register guard, the log-pairing guard, and every anchor

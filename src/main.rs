@@ -22,8 +22,6 @@ mod bprime_bridge;
 mod bwd_reassembly;
 #[path = "v3/circuit_control.rs"]
 mod circuit_control;
-#[path = "legacy/client.rs"]
-mod client;
 mod config;
 mod crypto;
 #[path = "client_runtime/daemon.rs"]
@@ -52,8 +50,6 @@ mod kdf;
 #[path = "v3/mtu.rs"]
 mod mtu;
 mod obs;
-#[path = "legacy/onion_build.rs"]
-mod onion_build;
 #[path = "v3/onion_bwd.rs"]
 mod onion_bwd;
 #[path = "v3/onion_fwd.rs"]
@@ -105,8 +101,6 @@ mod node_loop;
 mod packet;
 #[path = "path/path_selection.rs"]
 mod path_selection;
-#[path = "legacy/pq_kdf.rs"]
-mod pq_kdf;
 #[path = "path/privacy.rs"]
 mod privacy;
 #[path = "v3/replay.rs"]
@@ -119,8 +113,6 @@ mod reputation;
 mod retry;
 #[path = "client_runtime/socks5.rs"]
 mod socks5;
-#[path = "legacy/sphinx.rs"]
-mod sphinx;
 #[path = "client_runtime/stun.rs"]
 mod stun;
 #[path = "transports/tls_transport.rs"]
@@ -137,8 +129,6 @@ mod tun_stack;
 #[path = "client_runtime/tun_windows.rs"]
 mod tun_windows;
 mod url_validation;
-#[path = "legacy/vpn.rs"]
-mod vpn;
 mod zdil;
 #[path = "discovery/zero_dns.rs"]
 mod zero_dns;
@@ -157,8 +147,6 @@ mod hidden_service;
 mod hs_client;
 #[path = "hs/hs_control.rs"]
 mod hs_control;
-#[path = "hs/hs_crypto.rs"]
-mod hs_crypto;
 #[path = "hs/hs_relay_v3.rs"]
 mod hs_relay_v3;
 #[path = "hs/hs_v3_conn.rs"]
@@ -880,17 +868,6 @@ async fn main() {
             }
         }
 
-        Some("client") => {
-            let level = parse_level(args.get(2).map(String::as_str).unwrap_or("2"));
-            client::run_client_with_directory(&level.as_u8().to_string(), &dir_url).await;
-        }
-
-        Some("demo") => {
-            let level_str = args.get(2).map(String::as_str).unwrap_or("2");
-            reset_directory().await;
-            run_demo(level_str, &dir_url).await;
-        }
-
         Some("transport") => {
             println!("── Pluggable Transport Self-Test ─────────────────────────");
             if transport::self_test() {
@@ -904,32 +881,6 @@ async fn main() {
             } else {
                 println!("✗ Transport self-test FAILED");
             }
-        }
-
-        Some("sphinx") => {
-            let level_str = args.get(2).map(String::as_str).unwrap_or("3");
-            let level = parse_level(level_str);
-            // Run self-tests
-            println!("── Transport self-test ───────────────────────────────────");
-            if transport::self_test() {
-                println!("✓ Transport self-test PASSED");
-            } else {
-                println!("✗ Transport self-test FAILED");
-                return;
-            }
-            // Start nodes and run network demo
-            start_local_nodes(level_str, &dir_url).await;
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            client::run_sphinx_demo(level).await;
-        }
-
-        Some("vpn") => {
-            let level_str = args.get(2).map(String::as_str).unwrap_or("2");
-            if !args.contains(&"--no-local-nodes".to_string()) {
-                start_local_nodes(level_str, &dir_url).await;
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
-            vpn::run_vpn(level_str, &dir_url).await;
         }
 
         // ── Daemon mode ────────────────────────────────────────────────────
@@ -1817,18 +1768,6 @@ async fn start_local_nodes(level_str: &str, dir_url: &str) {
             node_loop::run_node_typed(&a, lvl, &d, &node_type).await;
         });
     }
-}
-
-async fn run_demo(level_str: &str, dir_url: &str) {
-    let level = parse_level(level_str);
-    println!("╔═══════════════════════════════════════════════════");
-    println!("║  Zero Protocol — in-process demo");
-    println!("╚═══════════════════════════════════════════════════");
-    start_local_nodes(level_str, dir_url).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    client::run_client_with_directory(level_str, dir_url).await;
-    let wait = level.max_mix_delay() * 4 + std::time::Duration::from_secs(2);
-    tokio::time::sleep(wait).await;
 }
 
 async fn node_upgrade(args: &[String]) {

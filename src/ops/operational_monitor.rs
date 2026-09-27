@@ -96,19 +96,10 @@ pub fn assess_circuit_traffic(reachable: usize, total: usize) -> OpsReport {
         cover_rate * total as u64
     ));
 
+    // V3 data plane (P3-6: classical Sphinx retired).
     evidence.push(format!(
-        "Sphinx: MAX_HOPS={}, header={}B, payload={}B, wire={}B",
-        crate::sphinx::MAX_HOPS,
-        crate::sphinx::HEADER_LEN,
-        crate::sphinx::PAYLOAD_LEN,
-        crate::sphinx::SPHINX_LEN,
-    ));
-
-    // Legacy Sphinx v2 wire format constants (retired) — historical reference only, no longer backed by live code (see pq_sphinx.rs removal).
-    evidence.push(format!(
-        "PQ Sphinx V2: VERSION=0x{:02x}, CT_ARRAY={}B",
-        0x02u8,
-        4 * 1088usize,
+        "V3 circuit: MAX_HOPS=4 (Guard→Mix1→Mix2→Exit), cell={}B (ML-KEM-768 + X25519 per hop)",
+        crate::wire_cell::CELL_TOTAL_LEN,
     ));
 
     let rotation_hours = 24;
@@ -668,13 +659,13 @@ pub fn assess_operational_metrics() -> OpsReport {
 
     // Cover traffic throughput
     let cover_interval_ms: u64 = 40;
-    let sphinx_wire_bytes = crate::sphinx::SPHINX_LEN as u64;
+    let cell_wire_bytes = crate::wire_cell::CELL_TOTAL_LEN as u64;
     let cells_per_sec = 1000 / cover_interval_ms;
-    let bytes_per_sec = cells_per_sec * sphinx_wire_bytes;
+    let bytes_per_sec = cells_per_sec * cell_wire_bytes;
     evidence.push(format!(
         "Cover traffic: {} cells/sec × {}B = {} KB/s per node",
         cells_per_sec,
-        sphinx_wire_bytes,
+        cell_wire_bytes,
         bytes_per_sec / 1024
     ));
 

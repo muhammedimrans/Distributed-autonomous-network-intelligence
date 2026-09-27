@@ -156,11 +156,6 @@ fn no_production_log_emits_raw_packet_payload() {
         !node_loop.contains("bytes: {:?}"),
         "node_loop.rs must not dump an exit packet's payload via {{:?}} debug formatting"
     );
-    let hs = read_src("hs_relay.rs");
-    assert!(
-        !hs.contains("(non-IPv4): {:?}"),
-        "hs_relay.rs must not dump a non-IPv4 exit payload via {{:?}} debug formatting"
-    );
     let reply = read_src("reply.rs");
     assert!(
         !reply.contains("data.first()") && !reply.contains("TRACE][forward]"),
@@ -201,10 +196,6 @@ fn v3_session_miss_no_longer_logs_peer_ip_and_cid() {
         !src.contains("pending_keys=") && !src.contains("RELAY_MISS_REPLY"),
         "node_loop.rs must not dump pending/sphinx_routes keys on a session miss"
     );
-    assert!(
-        src.contains("SessionMissKind::Relay") && src.contains("SessionMissKind::SphinxReply"),
-        "node_loop.rs must still count session misses by kind"
-    );
 }
 
 /// Test 7 — installing a forwarding/reply route no longer logs source and
@@ -213,23 +204,18 @@ fn v3_session_miss_no_longer_logs_peer_ip_and_cid() {
 /// `hs_relay.rs`'s `handle_relay_payload` hop-forwarding diagnostic.
 #[test]
 fn route_insertion_no_longer_logs_source_and_destination() {
-    for file in ["node_loop.rs", "hs_relay.rs"] {
-        let src = read_src(file);
-        assert!(
-            !src.contains("sphinx_routes.insert (") && !src.contains("[DIAG] sphinx_routes"),
-            "src/{file} must not log a dest=/upstream= pair when installing a route"
-        );
-        assert!(
-            src.contains("event_route_installed"),
-            "src/{file} should record the argument-free event_route_installed counter"
-        );
-    }
-    let hs = read_src("hs_relay.rs");
+    // P3-6: the classical relay route-insertion path (and hs_relay.rs) are
+    // gone; node_loop must not log a dest/upstream pair anywhere.
+    let src = read_src("node_loop.rs");
     assert!(
-        !hs.contains("▶  Forward cid="),
-        "hs_relay.rs must not log the circuit id and next hop on every relay forward"
+        !src.contains("sphinx_routes.insert (") && !src.contains("[DIAG] sphinx_routes"),
+        "node_loop.rs must not log a dest=/upstream= pair when installing a route"
     );
-    assert!(hs.contains("event_forward_relay"));
+    assert!(
+        !src.contains("▶  Forward cid="),
+        "node_loop.rs must not log the circuit id and next hop on every relay forward"
+    );
+    assert!(src.contains("event_forward_relay"));
 }
 
 /// Test 8 — the daemon's inbound circuit-polling loop no longer logs the peer address

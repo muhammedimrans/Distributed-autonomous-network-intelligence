@@ -222,21 +222,13 @@ fn assess_e2e_circuit(inventory: &DeploymentInventory) -> SubsystemReport {
         hp, hf
     ));
 
-    evidence.push(format!(
-        "Sphinx: MAX_HOPS={}, header={}B, payload={}B, wire={}B",
-        crate::sphinx::MAX_HOPS,
-        crate::sphinx::HEADER_LEN,
-        crate::sphinx::PAYLOAD_LEN,
-        crate::sphinx::SPHINX_LEN,
-    ));
-
     // Legacy Sphinx v2 wire format constants (retired) — historical reference only, no longer backed by live code (see pq_sphinx.rs removal).
     evidence.push(format!(
         "PQ Sphinx V2: VERSION=0x{:02x}, CT_ARRAY={}B ({}×{}B)",
         0x02u8,
         4 * 1088usize,
-        crate::sphinx::MAX_HOPS,
-        (4 * 1088) / crate::sphinx::MAX_HOPS,
+        4usize,
+        (4 * 1088) / 4usize,
     ));
 
     let vanguard_path = crate::node_ops::config_dir().join("hs_vanguards.json");
@@ -641,28 +633,13 @@ fn assess_failure_recovery() -> SubsystemReport {
 fn assess_performance() -> SubsystemReport {
     let mut evidence = Vec::new();
 
-    evidence.push(format!(
-        "Sphinx cell: {}B header + {}B payload = {}B wire",
-        crate::sphinx::HEADER_LEN,
-        crate::sphinx::PAYLOAD_LEN,
-        crate::sphinx::SPHINX_LEN,
-    ));
-    evidence.push(format!("Sphinx MAX_HOPS: {}", crate::sphinx::MAX_HOPS));
-
-    let payload = crate::sphinx::PAYLOAD_LEN as u64;
-    let kbps_at_1k = payload * 1000 / 1024;
-    evidence.push(format!(
-        "Theoretical throughput: ~{} KB/s per path at 1000 cells/sec",
-        kbps_at_1k
-    ));
-
     evidence.push(
         "Circuit setup latency (estimate): ~150ms LAN, ~400ms internet (3×Ed25519 + 3×ML-KEM-768)"
             .to_string(),
     );
     evidence.push(format!(
         "ML-KEM-768 CT: {}B per hop, {}B total in PQ header",
-        (4 * 1088) / crate::sphinx::MAX_HOPS,
+        (4 * 1088) / 4usize,
         4 * 1088usize,
     ));
     evidence.push(format!(

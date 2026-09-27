@@ -525,39 +525,6 @@ fn pad_payload(ip_pkt: &[u8]) -> Vec<u8> {
 }
 
 /// Store the classical-path reply authentication key in the circuit's
-/// sphinx_reply_keys window so the inbound task can verify MSG_SPHINX_REPLY
-/// MACs on non-Sphinx (L1/L2 or Sphinx-fallback) circuits.
-///
-/// The exit node computes `relay_reply_key = derive_relay_reply_key(&session.circuit_key)`
-/// using the outermost-decrypted session (= sessions.last() on the client).
-/// Without this call the window stays empty and every classical reply is dropped.
-///
-/// Deduplicates: the relay_reply_key is stable within a ratchet epoch, so we
-/// only push it when it differs from what is already stored (avoids filling
-/// the 256-entry window with identical copies).
-fn store_relay_reply_key(
-    reply_keys: &Arc<std::sync::Mutex<std::collections::VecDeque<zeroize::Zeroizing<[u8; 32]>>>>,
-    sessions: &Arc<Vec<crate::crypto::SessionKeys>>,
-    circuit_idx: usize,
-) {
-    let exit_sess = match sessions.last() {
-        Some(s) => s,
-        None => return,
-    };
-    let relay_k = crate::hs_crypto::derive_relay_reply_key(&exit_sess.circuit_key);
-    let relay_k = zeroize::Zeroizing::new(relay_k);
-    let mut win = reply_keys.lock().unwrap();
-    if win.contains(&relay_k) {
-        return;
-    }
-    let evicted = if win.len() >= 256 {
-        win.pop_front();
-        true
-    } else {
-        false
-    };
-    win.push_back(relay_k);
-}
 
 // ---------------------------------------------------------------------------
 // AUTH-03: SO_PEERCRED / LOCAL_PEERCRED helper
@@ -2333,11 +2300,8 @@ async fn start_vpn(
                     let t_attempt = std::time::Instant::now();
                     eprintln!("[TIMING][circuit{}] +{}ms attempt {} start",
                         idx, t_circ.elapsed().as_millis(), attempt + 1);
-                    // C3-5/C3-6/C3-7: require_v3 always uses the V3 builder,
-                    // regardless of `use_tls` — build_one_circuit_tls always
-                    // produces v3_ready:false (a permanent legacy circuit),
-                    // which require_v3 must never select (Step 5: no legacy
-                    // Sphinx, no legacy TLS circuit, no alternative builder).
+                    // P3-6: V3-only — the telescoped V3 builder is the only
+                    // circuit builder.
                     let build_result = build_one_circuit_v3(p.clone(), &mut r, needs_stun).await;
                     match build_result {
                         Ok(c) => {
@@ -3090,172 +3054,6 @@ async fn start_vpn(
                             }
                         }
 
-                        // Runtime-4-merge (origin/main 1be2279): dedup of the
-                        // classical Sphinx-vs-onion-cell fallback below — both
-                        // "Sphinx build failed" and "level < 3" used to build and
-                        // send an identical classical onion cell in two separate,
-                        // duplicated blocks; now they share one fallthrough after
-                        // this `if`. Purely a classical-path simplification —
-                        // require_v3 traffic never reaches this code at all (see
-                        // the `is_v3_ready()` branch above, which always
-                        // `continue`s before this point for a require_v3 circuit).
-                        if (level as u8) >= 3 { // L3 uses Sphinx
-                            // Build Sphinx packet — embed return address in last 18 bytes
-                            let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                            let mut sphinx_payload = padded.clone();
-                            sphinx_payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
-                            if let Some((sp, exit_k_reply)) = crate::sphinx::build_sphinx_packet_with_exit_key(&hops, &sphinx_payload) {
-                                // Store k_reply so the inbound path can verify the reply MAC.
-                                {
-                                    let mut win = circ.sphinx_reply_keys.lock().unwrap_or_else(|e| e.into_inner());
-                                    let evicted = if win.len() >= 256 {
-                                        win.pop_front();
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    win.push_back(zeroize::Zeroizing::new(exit_k_reply));
-                                    if is_icmp || is_icmpv6 {
-                                        eprintln!("[DIAG][sphinx-out] k_reply inserted \
-                                            circuit[{}] window_size={}{}", sphinx_idx, win.len(),
-                                            if evicted { " (evicted oldest)" } else { "" });
-                                    }
-                                }
-                                let mut out = vec![crate::packet::MSG_SPHINX];
-                                out.extend_from_slice(&sp.serialize());
-                                crate::tun::log_ip_packet("[daemon→sphinx]", &ip_pkt);
-                                if let Some(ref tw) = circ.tls_write {
-                                    let data_clone = out.clone();
-                                    let tw_clone = tw.clone();
-                                    tokio::spawn(async move {
-                                        let mut w = tw_clone.lock().await;
-                                        let _ = crate::tls_transport::send_cell_to_write_half(
-                                            &mut *w, &data_clone,
-                                        )
-                                        .await;
-                                    });
-                                } else {
-                                    let _ = circ.socket.send_to(&out, first_addr).await;
-                                }
-                                continue;
-                            } else {
-                                // Runtime-4-merge (origin/main 1be2279): Sphinx build
-                                // failure now falls through to the shared classical
-                                // onion-cell block below (dedup'd with the L1/L2
-                                // path) instead of rebuilding an identical onion
-                                // cell inline here — telemetry preserved.
-                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                            }
-                        }
-
-                        // L1/L2 or Sphinx-build-failure fallback: classical onion routing
-                        // with reply key derived from exit session.
-                        // Store the exit session's relay_reply_key so replies are accepted.
-                        store_relay_reply_key(&circ.sphinx_reply_keys, &circ.sessions, sphinx_idx);
-                        let hop_addrs: Vec<String> = circ.path.hops.iter()
-                            .map(|h| h.address.to_string()).collect();
-                        let onion = crate::vpn::build_onion_pub(&hop_addrs, &circ.sessions, &padded_relay);
-                        let nonce: [u8; 24] = rand::random();
-                        let cell  = crypto::encrypt_cell_with_nonce(
-                            &circ.sessions[0].transport_send, circ.cid, 0, &onion, nonce,
-                        );
-                        if let Some(ref tw) = circ.tls_write {
-                            let data_clone = cell.serialize();
-                            let tw_clone   = tw.clone();
-                            tokio::spawn(async move {
-                                let mut w = tw_clone.lock().await;
-                                let _ = crate::tls_transport::send_cell_to_write_half(
-                                    &mut *w, &data_clone).await;
-                            });
-                        } else {
-                            let _ = circ.socket.send_to(&cell.serialize(), first_addr).await;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    // Cover traffic task — 1 Sphinx cover packet per second.
-    //
-    // Cover packets are sent via Sphinx (identical to real traffic) so that
-    // intermediate nodes cannot distinguish them from user packets.
-    // The exit node decrypts the innermost layer, sees RELAY_COVER (0x07),
-    // and drops the packet silently — no reply is sent, so there is nothing
-    // for the inbound task to decrypt. This eliminates both:
-    //   - "No pending session for MSG_RELAY" (classical onion bypassed hop sessions)
-    //   - "transport decrypt FAILED" (exit was replying with wrong key)
-    //
-    // Uses circuits 1..n in round-robin (same as outbound task) and a 1s
-    // warm-up so the circuit state is fully registered before first send.
-    {
-        let core = core.clone();
-        let ct = cancel.clone();
-        let cover_level = level;
-
-        tokio::spawn(async move {
-            // Warm-up: let nodes finish promoting PQ sessions before cover starts
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            let mut cover_idx: usize = 0;
-
-            loop {
-                tokio::select! {
-                    _ = ct.cancelled() => break,
-                    _ = interval.tick() => {}
-                }
-
-                // Only use Sphinx for L3; classical cover for L1/L2
-                if (cover_level as u8) < 3 {
-                    continue; // L1/L2 cover not needed — skip
-                }
-
-                let c = core.read().await;
-                let n = c.circuits.len();
-
-                // Round-robin across circuits 1..n (avoid circuit[0] timing issues)
-                let sphinx_idx = if n > 1 { 1 + (cover_idx % (n - 1)) } else { 0 };
-                cover_idx = cover_idx.wrapping_add(1);
-
-                let circ = c.get(sphinx_idx);
-
-                // No-downgrade: a V3-ready circuit MUST NOT receive classical
-                // Sphinx cover traffic. No V3-native cover/padding mechanism
-                // is currently wired into the live runtime (`ChaffGenerator`
-                // in traffic_shaping.rs produces unauthenticated random bytes,
-                // not a real WireCell a relay would accept; the real V3
-                // forward-data pipeline is exit-interpreted IP traffic, not a
-                // cover-recognized path) — see
-                // docs/migration/V3_COVER_TRAFFIC_NO_DOWNGRADE_COMPLETION_REPORT.md.
-                // Per policy, suppress the legacy cover packet for this
-                // circuit rather than emit legacy protocol traffic on a
-                // V3-only circuit. Non-V3 circuits are unaffected.
-                if circ.is_v3_ready() {
-                    continue;
-                }
-
-                let first_addr = circ.path.hops[0].address;
-
-                // Build a RELAY_COVER payload — exit drops this silently
-                let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                let cover_bytes = crate::packet::build_cover_payload(0);
-                let padded = pad_payload(&cover_bytes);
-
-                if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &padded) {
-                    let mut out = vec![crate::packet::MSG_SPHINX];
-                    out.extend_from_slice(&sp.serialize());
-                    if let Some(ref tw) = circ.tls_write {
-                        let data_clone = out.clone();
-                        let tw_clone = tw.clone();
-                        tokio::spawn(async move {
-                            let mut w = tw_clone.lock().await;
-                            let _ =
-                                crate::tls_transport::send_cell_to_write_half(&mut *w, &data_clone)
-                                    .await;
-                        });
-                    } else {
-                        let _ = circ.socket.send_to(&out, first_addr).await;
                     }
                 }
             }
@@ -3349,14 +3147,11 @@ async fn start_vpn(
             loop {
                 // Collect all circuit sockets and reply-key windows so inbound
                 // MSG_SPHINX_REPLY can be MAC-verified against the per-circuit window.
-                let (sockets, reply_key_windows): (Vec<_>, Vec<_>) = {
+                let sockets: Vec<_> = {
                     let c = core.read().await;
                     (0..c.circuits.len())
-                        .map(|i| {
-                            let circ = c.get(i);
-                            (circ.socket.clone(), circ.sphinx_reply_keys.clone())
-                        })
-                        .unzip()
+                        .map(|i| c.get(i).socket.clone())
+                        .collect()
                 };
                 // buf0/buf1/buf2 removed — dynamic fan-out uses try_recv_from instead
                 // Dynamic fan-out: poll every circuit socket with a short timeout.
@@ -3722,73 +3517,6 @@ async fn start_vpn(
                             continue;
                         }
                     }
-                }
-
-                // MSG_SPHINX_REPLY only: exit sends MAC-authenticated reply backward.
-                // Legacy unauthenticated MSG_SPHINX (0x05) inbound accept deleted (F-012).
-                // A datagram whose type byte is still 0x05 falls through to the
-                // MSG_CELL/MSG_RELAY match below and is silently dropped via `_ => continue`.
-                if raw[0] == packet::MSG_SPHINX_REPLY {
-                    // W2-01: verify the 32-byte BLAKE2b MAC appended by the exit node before
-                    // injecting into the TUN. Unauthenticated replies are dropped silently.
-                    let msg_len = raw.len();
-                    let authenticated = if msg_len < crate::packet::REPLY_MSG_MIN_LEN {
-                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                        false
-                    } else {
-                        let body = &raw[1..msg_len - crate::packet::REPLY_MAC_LEN];
-                        let mac = &raw[msg_len - crate::packet::REPLY_MAC_LEN..];
-                        // Search all circuit windows, not just recv_cidx's.
-                        // Under CGNAT, multiple circuit sockets may share the same
-                        // external port, so replies from any circuit can arrive on
-                        // any socket. k_reply was pushed to sphinx_idx's window at
-                        // send time, which may differ from recv_cidx here.
-                        let ok = reply_key_windows.iter().any(|win_arc| {
-                            let win = win_arc.lock().unwrap();
-                            win.iter()
-                                .any(|k| crate::sphinx::verify_reply_mac(k, body, mac))
-                        });
-                        if !ok {
-                            crate::obs::event_discard(crate::obs::DiscardReason::Auth);
-                        }
-                        ok
-                    };
-
-                    if !authenticated {
-                        // Update liveness anyway (circuit is responding, just tampered/misrouted)
-                    } else {
-                        let reply_body = &raw[1..raw.len() - crate::packet::REPLY_MAC_LEN];
-                        let real_len = if reply_body.len() >= 2 {
-                            ((reply_body[0] as usize) << 8) | (reply_body[1] as usize)
-                        } else {
-                            0
-                        };
-                        // Fail closed on bad pad length (F-013): do not fall back to
-                        // still-padded reply_body — silent discard, same as unpad_cell None.
-                        if real_len > 0 && real_len <= reply_body.len().saturating_sub(2) {
-                            let unpadded = reply_body[2..2 + real_len].to_vec();
-                            if crate::ip_pkt::is_ip_packet(&unpadded) {
-                                br.fetch_add(unpadded.len() as u64, Ordering::Relaxed);
-                                crate::ip_pkt::log_ip_packet("[sphinx→tun]", &unpadded);
-                                let _ = inject_tx.send(unpadded).await;
-                            } else {
-                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                            }
-                        }
-                    } // end authenticated block
-                      // Update liveness timestamp for health monitor
-                      // Any inbound sphinx reply proves the circuit is alive
-                    if let Some(ts) = last_pong_ms_inbound.get(recv_cidx) {
-                        ts.store(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        eprintln!("[health] circuit[{}] pong timestamp updated", recv_cidx);
-                    }
-                    continue;
                 }
 
                 eprintln!(
@@ -4603,113 +4331,6 @@ fn fmt_bytes(b: u64) -> String {
 
 // ── Phase 1B helpers — ZeroCert authenticated handshake (0x31) ────────────
 
-/// Phase 1B KDF: circuit_key = BLAKE2b-256("zero-pq-v1-ck:" || ss_x || ss_pq).
-/// Delegates to the canonical implementation in `pq_kdf` (C04-2 domain-separation fix).
-fn pq_auth_derive_circuit_key(ss_x: &[u8; 32], ss_pq: &[u8; 32]) -> [u8; 32] {
-    crate::pq_kdf::pq_auth_derive_circuit_key(ss_x, ss_pq)
-}
-
-/// Phase 1B: verify the 64-byte confirm_mac from a 0x31 response.
-/// key_mat = circuit_key[32] || b"server-confirm-v2"[17]
-/// confirm_mac = BLAKE2b-512(key=key_mat, input=transcript[2632B])
-fn verify_pq_auth_confirm(
-    circuit_key: &[u8; 32],
-    transcript: &[u8],
-    received_mac: &[u8],
-    hop: &str,
-) -> Result<(), String> {
-    use blake2::{
-        digest::{consts::U64, KeyInit, Mac},
-        Blake2bMac,
-    };
-    if received_mac.len() != crate::packet::HS_CONFIRM_MAC_V2_LEN {
-        return Err(format!(
-            "0x31 MAC wrong length {} at {}",
-            received_mac.len(),
-            hop
-        ));
-    }
-    let mut key_mat = Vec::with_capacity(49);
-    key_mat.extend_from_slice(circuit_key);
-    key_mat.extend_from_slice(b"server-confirm-v2");
-    let mut h = <Blake2bMac<U64> as KeyInit>::new_from_slice(&key_mat)
-        .expect("49-byte key is valid for BLAKE2b");
-    Mac::update(&mut h, transcript);
-    let expected = Mac::finalize(h).into_bytes();
-    use subtle::ConstantTimeEq;
-    if expected[..].ct_eq(received_mac).into() {
-        Ok(())
-    } else {
-        eprintln!("[HANDSHAKE] 0x31 confirm MAC failed at {}", hop);
-        Err(format!("0x31 confirm MAC failed at {}", hop))
-    }
-}
-
-/// Phase 1B: validate ZeroCert received in a 0x31 response.
-fn verify_cert_for_hop(
-    raw_cert: &[u8],
-    hop: &crate::directory::HopInfo,
-    expected_node_id: &[u8; 16],
-    hop_index: usize,
-    total_hops: usize,
-    dir_pk: &[u8; 32],
-    current_time: u64,
-) -> Result<crate::cert::ZeroCert, String> {
-    let cert = crate::cert::ZeroCert::from_bytes(raw_cert)
-        .map_err(|e| format!("cert parse failed: {:?}", e))?;
-    cert.verify(dir_pk, current_time)
-        .map_err(|e| format!("cert verify failed: {:?}", e))?;
-
-    // C-7: expected_node_id must match cert.node_id
-    // NOTE: confirm_mac does NOT enforce this — this check MUST NOT be omitted
-    if cert.node_id != *expected_node_id {
-        return Err(format!(
-            "cert node_id mismatch: got {:?}, expected {:?}",
-            cert.node_id, expected_node_id
-        ));
-    }
-
-    // C-8: x25519_pk cross-check if directory provided one
-    if !hop.x25519_pk.is_empty() {
-        if let Ok(dir_x25519) = hex::decode(&hop.x25519_pk) {
-            if dir_x25519.len() == 32 && cert.x25519_pk != dir_x25519.as_slice() {
-                return Err(format!("cert x25519_pk mismatch at hop {}", hop_index));
-            }
-        }
-    }
-
-    // C-9b: per-hop role check
-    // RES-02: CANDIDATE nodes (0x01) may never carry user traffic — reject
-    // explicitly before any position-based role check so they cannot slip
-    // through middle-hop logic that only checks for RELAY/MIX.
-    if cert.role == crate::cert::role::CANDIDATE {
-        return Err(
-            "0x31: CANDIDATE role certificate rejected — not permitted to carry user traffic"
-                .into(),
-        );
-    }
-    let expected_role = if hop_index == 0 {
-        crate::cert::role::GUARD
-    } else if hop_index == total_hops - 1 {
-        crate::cert::role::EXIT
-    } else {
-        if cert.role != crate::cert::role::RELAY && cert.role != crate::cert::role::MIX {
-            return Err(format!(
-                "middle hop {} has wrong role 0x{:02x} (expected RELAY=0x03 or MIX=0x04)",
-                hop_index, cert.role
-            ));
-        }
-        return Ok(cert);
-    };
-    if cert.role != expected_role {
-        return Err(format!(
-            "hop {} role mismatch: cert role=0x{:02x}, expected=0x{:02x}",
-            hop_index, cert.role, expected_role
-        ));
-    }
-    Ok(cert)
-}
-
 /// Generate a 16-byte cryptographic nonce for 0x31 requests.
 fn generate_hs_nonce() -> [u8; 16] {
     let mut nonce = [0u8; 16];
@@ -4817,9 +4438,9 @@ mod f036_stopgap_tests {
 // (CLAUDE.md rule 3: test vectors before implementation).
 //
 // Root cause under test: `build_one_circuit_v3` (the ADR-0028 telescoping
-// builder) copied its NAT hole-punch target list from the legacy
-// `build_one_circuit`/`build_one_circuit_tls` builders, which really do dial
-// every hop directly and so legitimately punch every hop. Under ADR 0028's
+// builder) once copied its NAT hole-punch target list from the now-removed
+// legacy direct-dial builders, which really did dial
+// every hop directly and so legitimately punched every hop. Under ADR 0028's
 // telescoping model the client's own socket is a direct peer of the Guard
 // ONLY — Mix1/Mix2/Exit are reached by the relay chain, never dialed by the
 // client — so punching them is both functionally pointless (nothing the

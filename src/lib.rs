@@ -48,8 +48,6 @@ pub mod hidden_service;
 pub mod hs_client;
 #[path = "hs/hs_control.rs"]
 pub mod hs_control;
-#[path = "hs/hs_crypto.rs"]
-pub mod hs_crypto;
 #[path = "hs/hs_relay_v3.rs"]
 pub mod hs_relay_v3;
 #[path = "hs/hs_v3.rs"]
@@ -94,8 +92,6 @@ pub mod packet;
 pub mod path_selection;
 #[cfg(feature = "payments_bprime")]
 pub mod payments_bprime;
-#[path = "legacy/pq_kdf.rs"]
-pub mod pq_kdf;
 #[path = "path/privacy.rs"]
 pub mod privacy;
 #[path = "transports/quic_transport.rs"]
@@ -114,8 +110,6 @@ pub mod replay;
 pub mod reputation;
 #[path = "v3/retry.rs"]
 pub mod retry;
-#[path = "legacy/sphinx.rs"]
-pub mod sphinx;
 #[path = "transports/tls_transport.rs"]
 pub mod tls_transport;
 #[path = "path/traffic_shaping.rs"]

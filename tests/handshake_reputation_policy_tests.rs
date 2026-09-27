@@ -368,8 +368,8 @@ fn daemon_call_sites_pass_only_the_pre_existing_hop_identifier_and_a_class_tag()
         })
         .collect();
     assert!(
-        calls.len() >= 3,
-        "V3 guard, V3 EXTENDED and classical-path call sites expected"
+        calls.len() >= 2,
+        "V3 guard and V3 EXTENDED call sites expected (classical path removed, P3-6)"
     );
     for args in &calls {
         let (ident, class) = args.split_once(',').expect("two arguments");

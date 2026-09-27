@@ -61,19 +61,15 @@ fn read_src(file: &str) -> String {
 #[test]
 fn daemon_rs_tun_splitter_routes_tcp_to_v3_when_require_v3() {
     let src = read_src("daemon.rs");
-    // The exact routing decision this remediation introduced: require_v3
-    // pulls TCP (protocol 6) off the classical tun_stack_tx path and onto
-    // the same sphinx_pkt_tx channel ICMP/UDP already use.
+    // P3-4/P3-6: V3-only — every protocol (TCP included) goes to sp_tx (the
+    // real V3 forward pipeline); the classical tun_stack_tx TCP path is gone.
     assert!(
-        src.contains("if proto == 6 && !require_v3 {"),
-        "TCP must only go to the classical tun_stack_tx path when require_v3 is false"
+        src.contains("let _ = sp_tx.send(pkt).await;"),
+        "the TUN splitter must route packets into sp_tx (the V3 forward pipeline)"
     );
-    let marker = "if proto == 6 && !require_v3 {";
-    let pos = src.find(marker).unwrap();
-    let window = &src[pos..(pos + 400).min(src.len())];
     assert!(
-        window.contains("sp_tx.send(pkt)"),
-        "the else branch (require_v3 true, or non-TCP) must route into sp_tx — the real V3 forward pipeline"
+        !src.contains("proto == 6 && !require_v3") && !src.contains("ts_tx.send(pkt)"),
+        "the classical tun_stack TCP shortcut must be gone"
     );
 }
 
@@ -83,14 +79,13 @@ fn daemon_rs_tun_splitter_routes_tcp_to_v3_when_require_v3() {
 #[test]
 fn daemon_rs_tun_stack_is_unreachable_for_require_v3() {
     let src = read_src("daemon.rs");
-    // tun_stack_tx is only ever fed inside the `proto == 6 && !require_v3`
-    // arm — grep confirms there is exactly one send site into it besides
-    // the splitter's own conditional.
+    // P3-4: the classical direct-to-exit tun_stack TCP path is removed — the
+    // splitter never feeds ts_tx at all.
     let sends: Vec<_> = src.match_indices("ts_tx.send(pkt)").collect();
     assert_eq!(
         sends.len(),
-        1,
-        "tun_stack_tx must have exactly one feed site, and it must be require_v3-gated"
+        0,
+        "tun_stack_tx must have no feed site (classical direct-exit path removed)"
     );
 }
 
@@ -176,8 +171,8 @@ fn v3_bridge_code_contains_no_legacy_sphinx_terms() {
         .unwrap();
     let flows_window = &daemon_src[flows_start..(flows_start + 600).min(daemon_src.len())];
     assert!(
-        flows_window.contains("if zero_cfg.require_v3"),
-        "the SOCKS5 V3 bridge must be gated on require_v3, matching the TUN splitter's own gating"
+        flows_window.contains("Some(Arc::new(crate::socks5::V3SocksFlowTable::new()))"),
+        "the SOCKS5 V3 bridge flow table is always present (V3-only, P3-6)"
     );
 }
 

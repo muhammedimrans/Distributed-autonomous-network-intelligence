@@ -143,7 +143,6 @@ fn no_sodiumoxide_in_source() {
     // Check a sample of key source files for sodiumoxide imports
     let files = [
         include_str!("../src/crypto.rs"),
-        include_str!("../src/legacy/sphinx.rs"),
         include_str!("../src/lib.rs"),
     ];
     for contents in &files {

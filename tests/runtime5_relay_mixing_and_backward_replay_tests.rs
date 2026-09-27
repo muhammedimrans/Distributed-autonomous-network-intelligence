@@ -370,9 +370,9 @@ fn every_circuitcore_construction_site_gets_a_fresh_replay_window() {
         src.matches("v3_bwd_replay: ").count() + src.matches("v3_bwd_replay:\n").count();
     let fresh_inits = src.matches("SlidingReplayWindow::new()").count();
     assert!(
-        fresh_inits >= 4,
-        "every CircuitCore construction site (rotation included) must initialize \
-         a brand-new, empty SlidingReplayWindow — found {fresh_inits}, expected >= 4"
+        fresh_inits >= 1,
+        "every CircuitCore construction site must initialize a brand-new, empty \
+         SlidingReplayWindow — found {fresh_inits} (P3-6: only build_one_circuit_v3 remains)"
     );
     // The field itself must exist on the struct.
     assert!(

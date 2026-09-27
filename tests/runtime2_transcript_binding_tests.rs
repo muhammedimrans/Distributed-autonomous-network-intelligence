@@ -278,32 +278,30 @@ fn daemon_rs_no_longer_hardcodes_a_zero_consensus_hash() {
     );
 }
 
-// ── Item 3 (structural half): both circuit builders fail closed ───────────
+// ── Item 3 (structural half): the V3 circuit builder fails closed ─────────
 #[test]
 fn both_circuit_builders_fail_closed_on_missing_verified_consensus() {
     let src = read_daemon_src();
 
-    // build_one_circuit's V3 opt-in branch and build_one_circuit_v3 both
-    // read the verified consensus through `fresh_consensus_hash()` (the
-    // freshness-checked successor of the raw `live_consensus_tip()` read,
-    // commit f9724d4) and have a `None` arm that returns an Err — never a
-    // placeholder hash.
+    // P3-6: only build_one_circuit_v3 remains; it reads the verified
+    // consensus through `fresh_consensus_hash()` and has a `None` arm that
+    // returns an Err — never a placeholder hash.
     let fresh_reads = src
         .matches("crate::dirauth::fresh_consensus_hash(now_unix)")
         .count();
     assert_eq!(
-        fresh_reads, 2,
-        "expected exactly one fresh_consensus_hash() read in build_one_circuit and \
-         one in build_one_circuit_v3 (found {fresh_reads})"
+        fresh_reads, 1,
+        "expected exactly one fresh_consensus_hash() read in build_one_circuit_v3 \
+         (found {fresh_reads})"
     );
 
     let fail_closed_count = src
         .matches("no verified, unexpired consensus available")
         .count();
     assert_eq!(
-        fail_closed_count, 2,
-        "expected exactly one fail-closed error message in each of the two \
-         circuit builders (found {fail_closed_count})"
+        fail_closed_count, 1,
+        "expected exactly one fail-closed error message in the V3 circuit builder \
+         (found {fail_closed_count})"
     );
 }
 

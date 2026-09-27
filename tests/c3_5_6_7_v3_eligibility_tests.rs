@@ -454,9 +454,17 @@ fn integration_authenticated_pool_to_eligible_v3_path() {
 #[test]
 fn item11_and_12_require_v3_circuit_dispatches_to_v3_builder_only() {
     let src = read_src("daemon.rs");
+    // P3-6: the classical builders are gone; the per-circuit dispatch is
+    // unconditionally build_one_circuit_v3.
     assert!(
-        src.contains("if cfg_clone.require_v3 {\n                        build_one_circuit_v3(p.clone(), &mut r, needs_stun).await"),
-        "the require_v3 branch of the per-circuit builder dispatch must call build_one_circuit_v3"
+        src.contains(
+            "let build_result = build_one_circuit_v3(p.clone(), &mut r, needs_stun).await;"
+        ),
+        "the per-circuit builder must call build_one_circuit_v3 unconditionally"
+    );
+    assert!(
+        !src.contains("build_one_circuit_tls") && !src.contains("async fn build_one_circuit("),
+        "the classical circuit builders must be gone (P3-6)"
     );
 }
 
@@ -473,7 +481,7 @@ fn item13_v3_handshake_failure_cannot_downgrade() {
     // item15 already uses below for select_path_require_v3.
     let boc_v3_start = src.find("pub async fn build_one_circuit_v3").unwrap();
     let boc_v3_end = src[boc_v3_start..]
-        .find("\nasync fn build_one_circuit_tls")
+        .find("\nasync fn disconnect_vpn")
         .map(|i| boc_v3_start + i)
         .unwrap_or(src.len());
     let boc_v3_body = &src[boc_v3_start..boc_v3_end];
@@ -490,9 +498,9 @@ fn item13_v3_handshake_failure_cannot_downgrade() {
     // At the call site: any circuit index failing under require_v3 is a
     // hard `return Err`, not `continuing`.
     assert!(
-        src.contains("if idx == 0 || zero_cfg.require_v3 {\n                        return Err(format!(\"Circuit[{}] failed: {}\", idx, e));"),
-        "any circuit failing under require_v3 must hard-fail the whole start_vpn call, \
-         not just circuit[0]"
+        src.contains("return Err(format!(\"Circuit[{}] failed: {}\", idx, e));"),
+        "any circuit failing must hard-fail the whole start_vpn call (V3-only, no \
+         continue-with-fewer-circuits path)"
     );
 }
 
@@ -500,15 +508,16 @@ fn item13_v3_handshake_failure_cannot_downgrade() {
 fn item14_circuit_rotation_preserves_require_v3_semantics() {
     let src = read_src("daemon.rs");
     assert!(
-        src.contains("require_v3: bool,")
-            && src.contains(
-                "crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await"
-            ),
-        "the health-monitor circuit-rebuild path must be require_v3-aware and use the V3 builder"
+        src.contains("crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await"),
+        "the health-monitor circuit-rebuild path must use the V3 builder"
     );
+    // P3-6: the classical in-place rekey rotation task and session-key
+    // rotation are removed entirely, not merely gated off.
     assert!(
-        src.contains("if !zero_cfg.require_v3 {\n        const ROTATE_SECS"),
-        "the classical (non-V3-aware) in-place rekey rotation task must not run under require_v3"
+        !src.contains("const ROTATE_SECS")
+            && !src.contains("spawn_session_key_rotation")
+            && !src.contains("rekey_circuit_sessions"),
+        "the classical rotation/rekey tasks must be gone (P3-6)"
     );
 }
 
@@ -569,28 +578,19 @@ fn item16_vanguard_selection_has_no_authenticated_capability_to_respect() {
 #[test]
 fn step10_no_downgrade_terms_absent_from_require_v3_dispatch_branch() {
     let src = read_src("daemon.rs");
-    let marker = "if cfg_clone.require_v3 {";
-    let start = src
-        .find(marker)
-        .expect("require_v3 dispatch branch must exist");
-    // The require_v3 branch is a single `if` arm before the next `else if`.
-    let branch_end = src[start..]
-        .find("} else if use_tls {")
-        .map(|i| start + i)
-        .unwrap();
-    let branch = &src[start..branch_end];
-    for forbidden in [
-        "build_one_circuit_tls",
-        "build_one_circuit(",
-        "MSG_SPHINX",
-        "SphinxPacket",
-    ] {
+    // P3-6: the per-circuit dispatch is unconditionally the V3 builder — there
+    // is no classical `else` arm to downgrade into.
+    let marker = "let build_result = build_one_circuit_v3(p.clone(), &mut r, needs_stun).await;";
+    assert!(
+        src.contains(marker),
+        "per-circuit build must be unconditionally build_one_circuit_v3"
+    );
+    for forbidden in ["build_one_circuit_tls", "async fn build_one_circuit("] {
         assert!(
-            !branch.contains(forbidden),
-            "require_v3 dispatch branch must not reference {forbidden}"
+            !src.contains(forbidden),
+            "the classical builder {forbidden} must be gone (P3-6)"
         );
     }
-    assert!(branch.contains("build_one_circuit_v3"));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -604,7 +604,6 @@ fn step11_runtime_call_graph_links_exist_in_source() {
     assert!(config_src.contains("pub require_v3: bool"));
 
     let daemon_src = read_src("daemon.rs");
-    assert!(daemon_src.contains("zero_cfg.require_v3"));
     assert!(daemon_src.contains("crate::directory::select_path_require_v3"));
     assert!(daemon_src.contains("build_one_circuit_v3"));
     assert!(daemon_src.contains("crate::handshake_runtime::client_handshake_v3"));

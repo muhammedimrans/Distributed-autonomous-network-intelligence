@@ -73,10 +73,6 @@ fn require_v3_health_check_uses_v3_mechanism() {
     let src = read_daemon_src();
     let send_block = health_monitor_send_block(&src);
     assert!(
-        send_block.contains("if circ.is_v3_ready() {"),
-        "the health monitor must branch on the circuit's real v3_ready state"
-    );
-    assert!(
         send_block.contains("crate::onion_fwd::build_client_forward_cell("),
         "a v3_ready circuit's health probe must be built with the same onion \
          encryption real V3 user traffic already uses"
@@ -93,46 +89,14 @@ fn require_v3_health_check_uses_v3_mechanism() {
 fn require_v3_health_check_emits_no_legacy_sphinx() {
     let src = read_daemon_src();
     let send_block = health_monitor_send_block(&src);
-    // Scope precisely to the `if circ.is_v3_ready() { ... }` arm only — the
-    // sibling `else` arm legitimately still contains these terms (item 10).
-    let v3_arm_start = send_block.find("if circ.is_v3_ready() {").unwrap();
-    let v3_arm_end = send_block[v3_arm_start..]
-        .find("\n                    } else {")
-        .map(|i| v3_arm_start + i)
-        .unwrap_or(send_block.len());
-    let v3_arm = &send_block[v3_arm_start..v3_arm_end];
-
+    // P3-6: the classical ping is gone — the whole send path is V3-only.
     assert!(
-        !v3_arm.contains("MSG_SPHINX"),
-        "the v3_ready branch must never construct or emit MSG_SPHINX"
-    );
-    assert!(
-        !v3_arm.contains("SphinxPacket") && !v3_arm.contains("build_sphinx_packet"),
-        "the v3_ready branch must never build a SphinxPacket"
-    );
-    assert!(
-        !v3_arm.contains("RelayPayload::Ping") && !v3_arm.contains("path_to_sphinx_hops"),
-        "the v3_ready branch must not call any classical ping/Sphinx-hop helper"
-    );
-}
-
-// ── Item 10: require_v3=false (non-v3_ready) retains original behavior ────
-#[test]
-fn non_v3_ready_circuits_retain_the_original_classical_ping() {
-    let src = read_daemon_src();
-    let send_block = health_monitor_send_block(&src);
-    let else_start = send_block
-        .find("} else {")
-        .expect("the compatibility else-arm must exist");
-    let else_arm = &send_block[else_start..];
-
-    assert!(
-        else_arm.contains("RelayPayload::Ping")
-            && else_arm.contains("path_to_sphinx_hops")
-            && else_arm.contains("build_sphinx_packet")
-            && else_arm.contains("MSG_SPHINX"),
-        "a non-v3_ready circuit must keep receiving the exact original classical \
-         Sphinx ping — require_v3=false compatibility behavior, unchanged"
+        !send_block.contains("MSG_SPHINX")
+            && !send_block.contains("SphinxPacket")
+            && !send_block.contains("build_sphinx_packet")
+            && !send_block.contains("RelayPayload::Ping")
+            && !send_block.contains("path_to_sphinx_hops"),
+        "the health-probe send path must never construct any classical Sphinx ping"
     );
 }
 
@@ -339,14 +303,8 @@ fn health_probe_send_path_introduces_no_new_privacy_sensitive_logging() {
     // rebuild-decision code (which only ever logs the circuit *index*,
     // never an address, CID, or payload, per the pre-existing pattern this
     // task did not touch).
-    let v3_arm_start = send_block.find("if circ.is_v3_ready() {").unwrap();
-    let v3_arm_end = send_block[v3_arm_start..]
-        .find("\n                    } else {")
-        .map(|i| v3_arm_start + i)
-        .unwrap_or(send_block.len());
-    let v3_arm = &send_block[v3_arm_start..v3_arm_end];
     assert!(
-        !v3_arm.contains("eprintln!") && !v3_arm.contains("println!"),
+        !send_block.contains("eprintln!") && !send_block.contains("println!"),
         "the V3 health-probe send path must introduce no logging at all — \
          no peer IP, no CID, no destination, no payload can leak through a \
          call site that does not exist"

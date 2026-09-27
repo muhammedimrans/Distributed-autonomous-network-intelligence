@@ -31,13 +31,13 @@ fn r18_circuit_traffic_fail_when_no_nodes_reachable() {
 }
 
 #[test]
-fn r18_circuit_traffic_evidence_includes_sphinx_constants() {
+fn r18_circuit_traffic_evidence_includes_v3_cell_constants() {
     let report = assess_circuit_traffic(4, 4);
     let ev = report.evidence.join(" ");
     assert!(ev.contains("MAX_HOPS"), "evidence must include MAX_HOPS");
     assert!(
-        ev.contains("PQ_SPHINX_VERSION_V2") || ev.contains("VERSION"),
-        "evidence must mention PQ Sphinx"
+        ev.contains("ML-KEM-768") && ev.contains("cell="),
+        "evidence must describe the V3 data plane (P3-6: Sphinx retired)"
     );
 }
 
