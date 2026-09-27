@@ -29,7 +29,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 8 |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 |
-| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 2 |
+| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 7 |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 5 |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 6 |
@@ -278,45 +278,45 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 - **Depends on:** D-P1, ideally P0-1.
 - **Completed:** 2026-09-26 — PR #23 (ADR 0037) cherry-picked as 57352c2 with ZERO_REQUIRE_V3 parsed as a 1/0 switch and a [security] WARNING on opt-out. Found and fixed on the way: relay EXTEND blocked the relay loop and dropped other traffic (remote DoS, L3 EXTEND timeouts) — 0c804d4.
 
-### [?] P3-2 — Decide whether `require_v3 = false` is removed entirely
+### [x] P3-2 — Decide whether `require_v3 = false` is removed entirely
 - **Depends on:** D-P1, D-P3, P3-1.
-- **Completed:**
+- **Completed:** 2026-09-27 — decided (D-P1, HS now on V3): `require_v3 = false` removed. config forces require_v3=true; ZERO_REQUIRE_V3=0 and `require_v3=false` no longer disable V3. Commit 2407613.
 
 ### [x] P3-3 — Relay-side switch to refuse classical traffic
 - **Evidence:** `node_loop.rs` handles `MSG_HANDSHAKE` (0x01, X25519-only), `MSG_HANDSHAKE_WITH_CID` (0x04), `MSG_HANDSHAKE_PQ` (0x30), `MSG_HANDSHAKE_PQ_AUTH` (0x31), `MSG_CELL`, `MSG_RELAY`, `MSG_SPHINX`, `MSG_SPHINX_REPLY` with no opt-out.
 - **Done when:** a relay config option makes the relay drop all classical message types; default decided by D-P3.
 - **Depends on:** D-P3; hidden services still need classical until P4 is done.
-- **Completed:** 2026-09-26 — `relay_accept_classical` / `ZERO_RELAY_ACCEPT_CLASSICAL=0|1` (default 1 until P4 per D-P3): 0 drops every classical message type at one point (counted in `zero_classical_refused_total`) and disables the exit's ZERO_PROXY listener. Unit tests + multi-process `test_real_v3_only_relays_refuse_classical`. Commit 2ff018c.
+- **Completed:** 2026-09-27 — relay is now unconditionally V3-only: the classical dispatch block (all MSG_HANDSHAKE*/MSG_CELL/MSG_RELAY/MSG_SPHINX*) and the ZERO_PROXY exit listener are deleted; the accept_classical switch is gone. Commit be3db30.
 
-### [ ] P3-4 — Retire the direct-to-exit TCP path (`tun_stack.rs`)
+### [~] P3-4 — Retire the direct-to-exit TCP path (`tun_stack.rs`)
 - **Evidence:** with `require_v3=false`, TCP goes to `tun_stack` which opens a direct `TcpStream` to the exit, bypassing Guard and Mixes (`daemon.rs:2992`, `tun_stack.rs:373`).
 - **Depends on:** P3-2.
-- **Completed:**
+- **Completed:** 2026-09-27 — the TUN splitter no longer feeds tun_stack; TCP joins ICMP/UDP on the V3 forward path (the direct-to-exit shortcut is unreachable). Remaining: delete the now-dead tun_stack task + connect_exit. Commit 2407613.
 
-### [ ] P3-5 — Retire the SOCKS5 legacy direct path
+### [~] P3-5 — Retire the SOCKS5 legacy direct path
 - **Evidence:** `socks5.rs:369` onward: direct `ZERO_PROXY` TCP to exit when not in V3 mode.
 - **Depends on:** P3-2.
-- **Completed:**
+- **Completed:** 2026-09-27 — socks5 `.zero` classical path removed (P4-6); the classical `TcpStream::connect(exit_addr)` fallback is now unreachable (the V3 bridge context is always present). Remaining: delete that dead fallback. Commits earlier + 2407613.
 
-### [ ] P3-6 — Retire classical circuit builders and related daemon tasks
+### [x] P3-6 — Retire classical circuit builders and related daemon tasks
 - **Evidence:** `build_one_circuit` (`daemon.rs:4471`, also makes non-telescoped per-hop V3 CREATEs), `build_one_circuit_tls` (`:5211`), classical rotation (`:3856`), `spawn_session_key_rotation`/`rekey_circuit_sessions`, classical health ping (`:767-830`), Sphinx cover traffic (`:3280`), `localhost_fallback` use, `store_relay_reply_key`, `verify_pq_auth_confirm`, `pq_auth_derive_circuit_key`.
 - **Depends on:** P3-2.
-- **Completed:**
+- **Completed:** 2026-09-27 — classical client circuit builders (build_one_circuit, build_one_circuit_tls, rekey/rotation, classical health ping, Sphinx cover, sphinx_reply_keys path) all removed; dispatch is unconditional build_one_circuit_v3. Commits 2407613, 7b12e65.
 
-### [ ] P3-7 — Retire `sphinx.rs`
+### [x] P3-7 — Retire `sphinx.rs`
 - **Evidence:** used by the classical L3 path, relay `MSG_SPHINX` handling and the `zero sphinx` demo. Hidden services no longer depend on it (ADR 0036, `hs_crypto.rs`).
 - **Depends on:** P3-3, P3-6, D-P2.
-- **Completed:**
+- **Completed:** 2026-09-27 — src/legacy/sphinx.rs deleted; all daemon/forwarder/ops/relay Sphinx references removed. Commit 7b12e65.
 
-### [ ] P3-8 — Retire the CLI legacy modules
+### [x] P3-8 — Retire the CLI legacy modules
 - **Evidence:** `vpn.rs` (`zero vpn`, X25519-only `MSG_HANDSHAKE`), `client.rs` (`zero client`/`demo`/`sphinx`, `MSG_HANDSHAKE_WITH_CID`), `onion_build.rs`. `main.rs:802-851`.
 - **Depends on:** D-P2, and `vpn::localhost_fallback`/`build_onion_pub` removed from the daemon (P3-6).
-- **Completed:**
+- **Completed:** 2026-09-27 — legacy CLI (`zero vpn/client/demo/sphinx`) arms + run_demo removed; src/legacy/{vpn,client,onion_build}.rs deleted. Commit 7b12e65.
 
-### [ ] P3-9 — Retire `pq_kdf.rs`
+### [x] P3-9 — Retire `pq_kdf.rs`
 - **Evidence:** only caller is the classical 0x31 path (`daemon.rs:6035`).
 - **Depends on:** P3-6.
-- **Completed:**
+- **Completed:** 2026-09-27 — src/legacy/pq_kdf.rs deleted (only the classical 0x31 path used it). Commit 7b12e65.
 
 ### [ ] P3-10 — Split shared files, then remove classical parts
 - **Evidence:**
@@ -328,10 +328,10 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 - **Depends on:** P3-6, P4-6.
 - **Completed:**
 
-### [ ] P3-11 — Remove classical tests with their code
+### [~] P3-11 — Remove classical tests with their code
 - **Evidence:** `deep_tests.rs`, `level_tests.rs` and many `tests/release*` files exercise classical paths.
 - **Depends on:** the items above as each layer is removed.
-- **Completed:**
+- **Completed:** 2026-09-27 — removed the classical Sphinx/pq_kdf/handshake-downgrade/cover-task test files and updated every source-scanning test to the V3-only shape; 4 fixed EDS anchors taken off OPEN_DEFECTS. Ongoing as remaining classical bits (crypto family, P3-10) are removed. Commit 7b12e65.
 
 ---
 
