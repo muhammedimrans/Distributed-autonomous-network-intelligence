@@ -214,14 +214,12 @@ impl ZeroConfig {
         if let Ok(mode) = std::env::var("ZERO_DIRECTORY_MODE") {
             cfg.directory_mode = mode;
         }
-        // Session-only require_v3 override — same convention as
-        // ZERO_DIRECTORY_MODE above.
-        // ADR 0037: require_v3 defaults to true; `ZERO_REQUIRE_V3=0` is the
-        // explicit, session-only opt-out (and `=1` forces it on over a
-        // persisted `false`). Any other value leaves the config alone.
-        if let Some(on) = env_switch("ZERO_REQUIRE_V3") {
-            cfg.require_v3 = on;
-        }
+        // P3-2/P3-6: the classical (non-V3) client data plane has been
+        // removed, so require_v3 is permanently on — there is no other
+        // circuit builder to fall back to. The field is retained (always
+        // true) while remaining `if require_v3` call sites are collapsed;
+        // ZERO_REQUIRE_V3=0 and `require_v3 = false` no longer disable V3.
+        cfg.require_v3 = true;
         // ADR 0038 §5 cover-traffic switches: `1` turns on, `0` turns off,
         // anything else leaves the config value alone.
         if let Some(on) = env_switch("ZERO_LINK_PADDING") {
