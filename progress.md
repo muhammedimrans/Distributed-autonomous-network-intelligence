@@ -291,12 +291,12 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 ### [x] P3-4 — Retire the direct-to-exit TCP path (`tun_stack.rs`)
 - **Evidence:** with `require_v3=false`, TCP goes to `tun_stack` which opens a direct `TcpStream` to the exit, bypassing Guard and Mixes (`daemon.rs:2992`, `tun_stack.rs:373`).
 - **Depends on:** P3-2.
-- **Completed:** 2026-09-27 — the TUN splitter no longer feeds tun_stack; TCP joins ICMP/UDP on the V3 forward path. `src/legacy/tun_stack.rs` (the task and `connect_exit`) is deleted, so the direct-to-exit shortcut is absent from the binary, not merely unreachable. Commits 2407613, this one.
+- **Completed:** 2026-09-27 — the TUN splitter no longer feeds tun_stack; TCP joins ICMP/UDP on the V3 forward path. `src/legacy/tun_stack.rs` (the task and `connect_exit`) is deleted, so the direct-to-exit shortcut is absent from the binary, not merely unreachable. Commits 2407613, 574aa32.
 
 ### [x] P3-5 — Retire the SOCKS5 legacy direct path
 - **Evidence:** `socks5.rs:369` onward: direct `ZERO_PROXY` TCP to exit when not in V3 mode.
 - **Depends on:** P3-2.
-- **Completed:** 2026-09-27 — socks5 `.zero` classical path removed (P4-6); `start_socks5_proxy`/`handle_socks5` now take a non-`Option` `Socks5V3Context` and the classical `TcpStream::connect(exit_addr)` + `ZERO_PROXY` fallback is deleted. Every SOCKS5 CONNECT goes through the real V3 onion path. Commits earlier, 2407613, this one.
+- **Completed:** 2026-09-27 — socks5 `.zero` classical path removed (P4-6); `start_socks5_proxy`/`handle_socks5` now take a non-`Option` `Socks5V3Context` and the classical `TcpStream::connect(exit_addr)` + `ZERO_PROXY` fallback is deleted. Every SOCKS5 CONNECT goes through the real V3 onion path. Commits earlier, 2407613, 574aa32.
 
 ### [x] P3-6 — Retire classical circuit builders and related daemon tasks
 - **Evidence:** `build_one_circuit` (`daemon.rs:4471`, also makes non-telescoped per-hop V3 CREATEs), `build_one_circuit_tls` (`:5211`), classical rotation (`:3856`), `spawn_session_key_rotation`/`rekey_circuit_sessions`, classical health ping (`:767-830`), Sphinx cover traffic (`:3280`), `localhost_fallback` use, `store_relay_reply_key`, `verify_pq_auth_confirm`, `pq_auth_derive_circuit_key`.
@@ -326,7 +326,7 @@ Order matters. Do not delete a layer until everything that depends on it is gone
   - `forwarder.rs`: remove classical `forward_packet` (`MSG_SPHINX_REPLY`).
   - `daemon.rs`: remove the "transitional" `crypto::SessionKeys` filled in V3 builders (`:4589`, `:5023`, `:5163`) and `sphinx_reply_keys`.
 - **Depends on:** P3-6, P4-6.
-- **Completed:** 2026-09-27 —
+- **Completed:** 2026-09-27 (574aa32) —
   - `crypto.rs`: `SessionKeys`, `client_session`/`server_session`, `onion_encrypt`/`onion_decrypt`, `encrypt_cell_with_nonce`/`decrypt_cell`, `derive_keys`, `hybrid_derive_keys`, `derive_confirmation_mac`/`verify_confirmation_mac` and `RatchetState` (+`RATCHET_*`) all deleted. PQ/ML-DSA/Ed25519 primitives and `generate_keypair` (still used for the DHT key) stay.
   - `packet.rs`: every classical `MSG_*` byte (0x01/0x02/0x03/0x04/0x05/0x08/0x30/0x31), the ZeroCert wire lengths, `RelayPayload`, `Cell`, `RelayCell` and `is_classical_message` deleted. `MSG_PUNCH`/`MSG_KEEPALIVE`/`MSG_GOSSIP`/`MSG_DHT`, `RELAY_COVER`/`RELAY_LOOP`, `pad_to_cell`/`unpad_cell`, the cover/loop builders and `HsMessage` stay.
   - `reply.rs`: `send_reply()` deleted; `forward()` (the mix queue) stays.
@@ -569,7 +569,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
-- 2026-09-27 — P3-4 / P3-5 / P3-10 / P3-11 — classical crypto, packet framing, reply and cert modules deleted; V3 liveness probe replaces the classical guard probe; EDS-008-T01 closed — (this commit)
+- 2026-09-27 — P3-4 / P3-5 / P3-10 / P3-11 — classical crypto, packet framing, reply and cert modules deleted; V3 liveness probe replaces the classical guard probe; EDS-008-T01 closed — 574aa32
 - 2026-09-27 — P4-6 — Classical HS client/service transport removed (P4-6 partial; relay side with P3-7) — 5f5ae84
 - 2026-09-27 — P4-4 — V3 backward-layer + e2e HS reply path, live (P4-4) — 7f39a6d
 - 2026-09-27 — P4-2 — Intro/rendezvous circuits on the telescoping V3 builder, live (P4-2) — 7f39a6d
