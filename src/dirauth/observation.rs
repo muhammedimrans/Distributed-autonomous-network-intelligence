@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum ObservationSource {
     DirectoryHttp,
     KeepalivePeer,
+    /// ADR 0008 in-network CONSENSUS_REQ/RESP from a circuit hop.
+    InNetwork,
     /// Test / vector harness.
     Test,
 }
@@ -22,6 +24,7 @@ impl ObservationSource {
         match self {
             Self::DirectoryHttp => "DirectoryHttp",
             Self::KeepalivePeer => "KeepalivePeer",
+            Self::InNetwork => "InNetwork",
             Self::Test => "Test",
         }
     }
@@ -122,6 +125,15 @@ pub fn fresh_consensus_hash(now_unix: u64) -> Option<[u8; 32]> {
     } else {
         None
     }
+}
+
+/// As [`fresh_consensus_hash`], with the period: the fresh verified tip as
+/// `(period, hash)`, or `None` once it has expired (or none was loaded).
+pub fn fresh_consensus_tip(now_unix: u64) -> Option<(u64, [u8; 32])> {
+    let freshness = live_consensus_freshness();
+    let guard = freshness.read().ok()?;
+    let (period, hash, valid_until_unix) = (*guard)?;
+    (now_unix <= valid_until_unix).then_some((period, hash))
 }
 
 /// Bounded per-period hash set. Oldest periods are dropped when over capacity.

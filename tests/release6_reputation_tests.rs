@@ -46,10 +46,12 @@ fn offline_node(addr: &str) -> RemoteNode {
 
 fn node_list_l3() -> NodeList {
     NodeList {
-        guards: vec![online_node("127.0.0.1:9001", "guard", 50)],
-        relays: vec![online_node("127.0.0.1:9002", "relay", 50)],
-        mix_nodes: vec![online_node("127.0.0.1:9003", "mix", 50)],
-        exits: vec![online_node("127.0.0.1:9004", "exit", 50)],
+        // Distinct IPv4 /16 per hop: ADR 0013 §4.1 Rule 3 rejects any two
+        // hops sharing a /16, so four 127.0.0.1 ports can never form a path.
+        guards: vec![online_node("1.1.0.1:9001", "guard", 50)],
+        relays: vec![online_node("2.2.0.1:9002", "relay", 50)],
+        mix_nodes: vec![online_node("3.3.0.1:9003", "mix", 50)],
+        exits: vec![online_node("4.4.0.1:9004", "exit", 50)],
         online_nodes: 4,
         total_nodes: 4,
     }
@@ -539,13 +541,15 @@ fn score_initial_less_than_decay_target() {
 
 #[test]
 fn select_path_l1_succeeds_without_rep() {
+    // L1 is 2 hops, Guard -> Exit (architecture §12.2, D-06: the 1-hop
+    // exit-only mode was removed).
     let nodes = NodeList {
-        guards: vec![],
+        guards: vec![online_node("1.1.0.1:9001", "guard", 50)],
         relays: vec![],
         mix_nodes: vec![],
-        exits: vec![online_node("127.0.0.1:9004", "exit", 50)],
-        online_nodes: 1,
-        total_nodes: 1,
+        exits: vec![online_node("4.4.0.1:9004", "exit", 50)],
+        online_nodes: 2,
+        total_nodes: 2,
     };
     assert!(select_path(&nodes, 1, true, None).is_some());
 }
@@ -574,8 +578,8 @@ fn select_path_excludes_blacklisted_node() {
 #[test]
 fn select_path_prefers_high_rep_node_given_choice() {
     let mut rep = store();
-    let good_addr = "127.0.0.1:9101";
-    let weak_addr = "127.0.0.1:9102";
+    let good_addr = "5.5.0.1:9101";
+    let weak_addr = "6.6.0.1:9102";
 
     for _ in 0..40 {
         rep.record_handshake_ok(good_addr);
@@ -583,22 +587,23 @@ fn select_path_prefers_high_rep_node_given_choice() {
     // weak_addr stays at SCORE_INITIAL
 
     // Run 200 selections; good_addr should win majority
+    // L1 = Guard -> Exit; the two candidates compete for the exit slot.
     let nodes = NodeList {
-        guards: vec![],
+        guards: vec![online_node("1.1.0.1:9001", "guard", 50)],
         relays: vec![],
         mix_nodes: vec![],
         exits: vec![
             online_node(good_addr, "exit", 50),
             online_node(weak_addr, "exit", 50),
         ],
-        online_nodes: 2,
-        total_nodes: 2,
+        online_nodes: 3,
+        total_nodes: 3,
     };
 
     let mut good_count = 0u32;
     for _ in 0..200 {
         if let Some(p) = select_path(&nodes, 1, true, Some(&rep)) {
-            if p.hops[0].address.to_string() == good_addr {
+            if p.hops.last().map(|h| h.address.to_string()).as_deref() == Some(good_addr) {
                 good_count += 1;
             }
         }

@@ -438,6 +438,12 @@ pub struct AdminDaConfig {
     /// otherwise.
     #[serde(default)]
     pub relay_admission_path: Option<PathBuf>,
+    /// ADR 0010 §3/§10: this Admin DA's local AS/provider/country snapshot
+    /// (`dirauth::attribution` format). Unset: the DA votes no
+    /// `network_attribution`, and says so at startup. Set but unreadable:
+    /// startup fails — a configured dataset is never silently ignored.
+    #[serde(default)]
+    pub network_attribution_dataset: Option<PathBuf>,
 }
 
 fn default_measurement_export_bind() -> String {
@@ -804,6 +810,26 @@ pub async fn run_admin_da_process(
     }
     let _ = std::fs::create_dir_all(&config.state_dir);
     let mut fresh_state = DevAdminDaState::new(identity);
+    match &config.network_attribution_dataset {
+        Some(path) => {
+            let dataset = crate::dirauth::attribution::AttributionDataset::load(path).map_err(|e| {
+                ProcessError::ConfigParse {
+                    path: path.clone(),
+                    detail: format!("network_attribution_dataset: {e}"),
+                }
+            })?;
+            let (rows, skipped) = dataset.stats();
+            eprintln!(
+                "[admin-da:{}] network_attribution: {rows} network(s) loaded, {skipped} invalid row(s) skipped",
+                config.authority_id
+            );
+            fresh_state.set_attribution_dataset(dataset);
+        }
+        None => eprintln!(
+            "[admin-da:{}] network_attribution: no dataset configured — this DA votes no AS/provider/country data (ADR 0010)",
+            config.authority_id
+        ),
+    }
     // Section 1/2 — restart-safe state: reload whatever durable state
     // (accepted descriptors + measurements) this authority_id previously
     // persisted to its own `state_dir`, BEFORE any server starts
@@ -2165,6 +2191,7 @@ mod tests {
         let key_path = dir.join("admin-da-01.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: key_path.clone(),
             admin_roster: admin_roster_of(3),
@@ -2243,6 +2270,7 @@ mod tests {
         )
         .unwrap();
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: trust_key, // WRONG role on purpose
             admin_roster: admin_roster_of(1),
@@ -2300,6 +2328,7 @@ mod tests {
         let key_path = dir.join("admin.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-99".to_string(), None, &key_path).unwrap();
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-99".to_string(),
             key_path,
             admin_roster: admin_roster_of(3), // does not contain admin-da-99
@@ -2328,6 +2357,7 @@ mod tests {
         let key_path = dir.join("admin.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(5), // n=5 -> k must be 3
@@ -2356,6 +2386,7 @@ mod tests {
         let key_path = dir.join("admin.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(3),
@@ -2393,6 +2424,7 @@ mod tests {
             let key_path = dir.join(format!("admin-{i}.key.toml"));
             keygen(ROLE_ADMIN_DA, format!("admin-da-0{i}"), Some(i), &key_path).unwrap();
             let cfg = AdminDaConfig {
+                network_attribution_dataset: None,
                 authority_id: format!("admin-da-0{i}"),
                 key_path,
                 admin_roster: admin_roster_of(3),
@@ -2474,6 +2506,7 @@ mod tests {
         let key_path = dir.join("admin-1.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(3),
@@ -2541,6 +2574,7 @@ mod tests {
         let key_path = dir.join("admin-1.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let admin_cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(1),
@@ -2722,6 +2756,7 @@ mod tests {
         let key_path = dir.join("admin.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(1),
@@ -2763,6 +2798,7 @@ mod tests {
             let key_path = dir.join("admin-1.key.toml");
             keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
             let cfg = AdminDaConfig {
+                network_attribution_dataset: None,
                 authority_id: "admin-da-01".to_string(),
                 key_path,
                 admin_roster: roster,
@@ -3067,6 +3103,7 @@ mod tests {
             let key_path = dir.join(format!("admin-{i}.key.toml"));
             keygen(ROLE_ADMIN_DA, format!("admin-da-0{i}"), Some(i), &key_path).unwrap();
             let cfg = AdminDaConfig {
+                network_attribution_dataset: None,
                 authority_id: format!("admin-da-0{i}"),
                 key_path,
                 admin_roster: admin_roster_of(3),
@@ -3308,6 +3345,7 @@ mod tests {
         let (desc, fingerprint) = build_relay_at(&echo_addr.to_string());
 
         let cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(1),
@@ -3432,6 +3470,7 @@ mod tests {
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let state_dir = dir.join("state");
         let cfg = || AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: key_path.clone(),
             admin_roster: admin_roster_of(1),
@@ -3547,6 +3586,7 @@ mod tests {
         let key_path = dir.join("admin.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let admin_cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(1),
@@ -3638,6 +3678,7 @@ mod tests {
         let key_path = dir.join("admin.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let admin_cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(1),
@@ -3831,6 +3872,7 @@ mod tests {
         let key_path = dir.join("admin.key.toml");
         keygen(ROLE_ADMIN_DA, "admin-da-01".to_string(), Some(1), &key_path).unwrap();
         let admin_cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: admin_roster_of(1),
@@ -4027,6 +4069,7 @@ mod tests {
         )
         .unwrap();
         let admin_cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key,
             admin_roster: admin_roster_of(1),
@@ -4603,6 +4646,7 @@ mod tests {
         )
         .unwrap();
         let admin_cfg = AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key,
             admin_roster: admin_roster_of(1),

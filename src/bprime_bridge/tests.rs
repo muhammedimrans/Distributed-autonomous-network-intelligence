@@ -1004,7 +1004,7 @@ fn test_bprime_22_l3_cross_guard_unlinkability() {
 // --- 23: no forwarding ---
 #[test]
 fn test_bprime_23_close_dispatch_never_forwards() {
-    let src = include_str!("../node_loop.rs");
+    let src = include_str!("../relay/node_loop.rs");
     let start = src
         .find("async fn bprime_handle_increment_close")
         .expect("CLOSE dispatch function must exist in node_loop.rs");
@@ -1025,7 +1025,7 @@ fn test_bprime_23_close_dispatch_never_forwards() {
 // --- 24: no forbidden logging (packet-handling hot path) ---
 #[test]
 fn test_bprime_24_close_dispatch_never_logs() {
-    let src = include_str!("../node_loop.rs");
+    let src = include_str!("../relay/node_loop.rs");
     let start = src
         .find("async fn bprime_handle_increment_close")
         .expect("CLOSE dispatch function must exist in node_loop.rs");

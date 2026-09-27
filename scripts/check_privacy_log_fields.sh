@@ -34,6 +34,18 @@ PATTERN='\b(from|peer|dest|dst|cid|circuit_id|upstream|downstream)=\{'
 
 MATCHES="$(grep -rnE "$PATTERN" "$SCAN_DIR" || true)"
 
+# P0-2: the rule above only catches `label={}`. Positional arguments
+# (`println!("CONNECT {}:{}", host, port)`) slipped through, so also flag any
+# single-line log macro whose argument list names a destination/peer
+# identifier. A line that is genuinely fine (the operator's own service
+# domain, the fixed local TUN address) carries a trailing
+# `// privacy-ok: <reason>` comment to be exempt.
+POSITIONAL='(println!|eprintln!|print!|eprint!|(log::)?(info|warn|debug|error|trace)!)\(.*,[[:space:]]*&?(host|domain|dst_ip|dst_addr|dest_addr|dst_port|connect_addr|target_addr|client_ip|client_addr|peer|peer_addr|src_ip|from|destination|ip\.address)\b'
+POS_MATCHES="$(grep -rnE "$POSITIONAL" "$SCAN_DIR" | grep -v 'privacy-ok:' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
+if [ -n "$POS_MATCHES" ]; then
+    MATCHES="$(printf '%s\n%s' "$MATCHES" "$POS_MATCHES" | sed '/^$/d')"
+fi
+
 if [ -n "$MATCHES" ]; then
     echo "::error::Production logging in $SCAN_DIR carries a forbidden identifier field." >&2
     echo "CLAUDE.md 'Forbidden in logs, metrics, and telemetry' bans peer/circuit/" >&2

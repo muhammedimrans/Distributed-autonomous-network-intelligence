@@ -61,9 +61,13 @@ fn test_vector_obfs_conformance() {
     let unwrapped = ObfsTransport::unwrap_frame(&frame, &secret_arr).expect("unwrapping failed");
     assert_eq!(unwrapped, sample_cell);
 
-    // Verify Shannon entropy
+    // Verify Shannon entropy. The empirical (plug-in) entropy of N truly
+    // random bytes is biased low by about 255 / (2·N·ln 2) bits; for this
+    // 1344-byte frame that is ≈ 0.137, so ideal output measures ≈ 7.86.
+    // 7.95 was unreachable for any frame this size; 7.80 still rejects
+    // unmasked cells (the 0x55 sample cell measures near 0).
     let entropy = ObfsTransport::shannon_entropy(&frame);
-    assert!(entropy >= 7.95, "entropy {entropy} must be >= 7.95");
+    assert!(entropy >= 7.80, "entropy {entropy} must be >= 7.80");
 }
 
 #[test]
@@ -178,12 +182,15 @@ fn test_load_and_validate_spec_vector_json() {
         let id = t["id"].as_u64().unwrap() as u8;
         let name = t["name"].as_str().unwrap();
         let overhead = t["wire_overhead_bytes"].as_u64().unwrap() as usize;
-        let is_stream = t["is_stream"].as_bool().unwrap();
 
         let tid = TransportId::from_u8(id).expect("valid transport id");
         assert_eq!(tid.name(), name);
         assert_eq!(tid.wire_overhead(), overhead);
-        assert_eq!(tid.is_stream(), is_stream);
+        // Not every vector entry carries `is_stream` (the OBFS entry does
+        // not); check it wherever the vector states it.
+        if let Some(is_stream) = t["is_stream"].as_bool() {
+            assert_eq!(tid.is_stream(), is_stream, "{name}");
+        }
     }
 }
 

@@ -143,7 +143,6 @@ fn no_sodiumoxide_in_source() {
     // Check a sample of key source files for sodiumoxide imports
     let files = [
         include_str!("../src/crypto.rs"),
-        include_str!("../src/sphinx.rs"),
         include_str!("../src/lib.rs"),
     ];
     for contents in &files {
@@ -167,31 +166,11 @@ fn crypto_generate_keypair_works() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 8: Session key derivation is symmetric (crypto::client_session /
-//          crypto::server_session agree on circuit key)
+// Test 8: REMOVED (P3-10) — `crypto::client_session` / `crypto::server_session`
+// were the classical X25519 session derivation, deleted with the classical
+// plane. The V3 key schedule's symmetry is proved against `spec/vectors/` in
+// `src/v3/kdf.rs` and `src/v3/handshake_engine.rs`.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn crypto_session_keys_agree() {
-    let (client_pk, client_sk) = crypto::generate_keypair();
-    let (server_pk, server_sk) = crypto::generate_keypair();
-
-    let client_keys = crypto::client_session(&client_pk, &client_sk, &server_pk).unwrap();
-    let server_keys = crypto::server_session(&server_pk, &server_sk, &client_pk).unwrap();
-
-    assert_eq!(
-        client_keys.circuit_key, server_keys.circuit_key,
-        "Client and server must derive the same circuit key"
-    );
-    assert_eq!(
-        client_keys.transport_send, server_keys.transport_recv,
-        "Client tx must equal server rx"
-    );
-    assert_eq!(
-        client_keys.transport_recv, server_keys.transport_send,
-        "Client rx must equal server tx"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // Test 9: Argon2id is accessible (confirms argon2 crate is present)

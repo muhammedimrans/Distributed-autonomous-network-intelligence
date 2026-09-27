@@ -12,9 +12,11 @@
 //!
 //! Anchors are therefore written as `#[ignore]`-free tests that assert the *target*
 //! behaviour. Running `cargo test --test regression_anchors` on the current tree is
-//! expected to report failures. That expectation is itself verified by
-//! [`anchor_suite_is_currently_failing`], which is the test CI actually gates on until
-//! remediation begins.
+//! expected to report failures for the defects still open. CI gates on
+//! [`anchor_open_defects_match_register`] instead: it checks every anchored defect
+//! against [`OPEN_DEFECTS`] (each entry names the progress item that closes it), so a
+//! fixed defect that comes back, or a fix that is not recorded, fails the build. CI also
+//! runs every anchor whose defect is closed (see `scripts/run_integration_tests.sh`).
 //!
 //! # Why anchors are structural where they cannot be behavioural
 //!
@@ -25,6 +27,9 @@
 //! such in each anchor's documentation; the behavioural form lands with the local test
 //! network (backlog S-C1).
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -34,21 +39,43 @@ fn crate_root() -> PathBuf {
 }
 
 fn read_src(name: &str) -> String {
-    let p: PathBuf = crate_root().join("src").join(name);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {}", p.display(), e))
+    src_path::read_src_file(name)
+}
+
+/// Like `read_src`, but a file that no longer exists reads as empty — a
+/// deleted legacy file cannot still hold the defect it was anchored on.
+fn read_src_opt(name: &str) -> String {
+    let p = crate_root().join("src").join(name);
+    fs::read_to_string(p).unwrap_or_default()
+}
+
+/// The relay implementation (formerly `node.rs`).
+const RELAY: &str = "relay/node_loop.rs";
+
+/// Classical (non-V3) per-session replay windows constructed by the relay.
+/// V3's per-circuit `SlidingReplayWindow` is mandated by spec §9.5 and
+/// bounded by `MAX_V3_SESSIONS`; it is not this defect.
+fn classical_replay_windows(relay_src: &str) -> usize {
+    relay_src.matches("ReplayWindow::new").count()
+        - relay_src.matches("SlidingReplayWindow::new").count()
 }
 
 fn src_files() -> Vec<PathBuf> {
-    let dir = crate_root().join("src");
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-                out.push(p);
+    // Recursive: sources live in subsystem folders (src/v3/, src/relay/, ...).
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
             }
         }
     }
+    let mut out = Vec::new();
+    walk(&crate_root().join("src"), &mut out);
     out.sort();
     out
 }
@@ -82,7 +109,10 @@ fn contains_in_any_src(needle: &str) -> Option<(PathBuf, usize)> {
 /// **Form:** structural. The behavioural form requires a live topology (S-C1).
 #[test]
 fn anchor_eds_001_t01_packet_size_invariant_across_hops() {
-    let s = read_src("sphinx.rs");
+    // Classical plane only: V3 uses a length-preserving Adiantum layer per hop
+    // and one end-to-end tag (spec/wire.md §9). Closes when legacy Sphinx is
+    // deleted (progress P3).
+    let s = read_src_opt("legacy/sphinx.rs");
     // A length-preserving construction has no per-layer AEAD tag on the payload.
     let uses_per_hop_aead = s.contains("ChaCha20Poly1305")
         || s.contains("XChaCha20Poly1305")
@@ -136,14 +166,17 @@ fn anchor_eds_002_t03_no_unauthenticated_handshake_fallback() {
 /// (ADR-018 Am.01). This is the most severe confirmed defect in the system.
 #[test]
 fn anchor_eds_003_t01_return_traffic_differs_per_link() {
-    let s = read_src("node.rs");
-    // The target design carries reverse routing inside the packet.
-    let has_duplex_header = s.contains("reply_header") || s.contains("duplex");
+    // V3 return cells get a fresh ChaCha20 layer at every hop
+    // (onion_bwd::apply_relay_backward_layer). The classical MSG_SPHINX_REPLY
+    // relay path still forwards replies unchanged; this closes when the relay
+    // no longer handles that message (progress P3).
+    let s = read_src(RELAY);
+    let verbatim_classical_replies = s.contains("MSG_SPHINX_REPLY");
     assert!(
-        has_duplex_header,
-        "ANCHOR EDS-003-T01 (INV-ROUTE-02, ZP-C-07): node.rs contains no duplex reply header \
-         implementation. Reply traffic is forwarded verbatim, so identical bytes traverse \
-         every return link and the return direction provides no unlinkability whatsoever."
+        !verbatim_classical_replies,
+        "ANCHOR EDS-003-T01 (INV-ROUTE-02, ZP-C-07): the relay still handles classical \
+         MSG_SPHINX_REPLY, which is forwarded verbatim, so identical bytes traverse every \
+         return link of a classical circuit."
     );
 }
 
@@ -234,11 +267,11 @@ fn anchor_eds_007_t01_containment_survives_abnormal_termination() {
 /// **Target:** stateless forwarding with reverse routing carried in-packet.
 #[test]
 fn anchor_eds_008_t01_relay_retains_no_linkage_state() {
-    let s = read_src("node.rs");
+    let s = read_src(RELAY);
     let route_table_refs = s.matches("sphinx_routes").count();
     assert_eq!(
         route_table_refs, 0,
-        "ANCHOR EDS-008-T01 (INV-ROUTE-02, ZP-H-09): node.rs references a peer-keyed reverse \
+        "ANCHOR EDS-008-T01 (INV-ROUTE-02, ZP-H-09): the relay references a peer-keyed reverse \
          route table {} times. This is predecessor-successor linkage state held at a relay, \
          which makes the relay a linking oracle for every flow it carries.",
         route_table_refs
@@ -258,11 +291,15 @@ fn anchor_eds_008_t01_relay_retains_no_linkage_state() {
 /// **Target:** one node-global, epoch-scoped detection structure.
 #[test]
 fn anchor_eds_008_t03_replay_memory_independent_of_sessions() {
-    let s = read_src("node.rs");
-    let per_session_windows = s.matches("ReplayWindow::new").count();
+    let s = read_src(RELAY);
     assert!(
-        per_session_windows <= 1,
-        "ANCHOR EDS-008-T03 (INV-TIME-02, ZP-H-26): node.rs constructs a replay window {} \
+        s.contains("MAX_V3_SESSIONS"),
+        "V3 relay sessions (and their replay windows) must stay bounded"
+    );
+    let per_session_windows = classical_replay_windows(&s);
+    assert!(
+        per_session_windows == 0,
+        "ANCHOR EDS-008-T03 (INV-TIME-02, ZP-H-26): the relay constructs a classical per-session replay window {} \
          times. More than one construction site means detection memory scales with session \
          count, and sessions are cheap to create against an unauthenticated handshake.",
         per_session_windows
@@ -368,37 +405,52 @@ fn anchor_obs_t01_no_log_record_pairs_two_peers() {
 // Suite-level guard
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The anchor suite must currently be failing.
-///
-/// This is the test CI gates on until remediation begins. An anchor suite that passes today
-/// would mean the anchors do not detect the defects the audit confirmed, which is worse than
-/// having no anchors — it would report a non-conforming implementation as conforming.
-///
-/// As Wave 1+ remediation lands, anchors flip to passing one at a time. When all eleven
-/// pass, this guard is deleted in the same commit as the last remediation.
-#[test]
-fn anchor_suite_is_currently_failing() {
-    // Each closure returns true when the defect is still present.
-    let still_defective: Vec<(&str, bool)> = vec![
+/// Every anchored defect that is still open, with the progress item that
+/// closes it. The guard below fails if this register and the source
+/// disagree in either direction: a fixed defect that regresses, or a defect
+/// fixed without being taken off the register. CI runs this guard (and
+/// OBS-T01); the individual anchors document each defect and are expected
+/// to fail while it is open.
+const OPEN_DEFECTS: &[(&str, &str)] = &[
+    (
+        "EDS-006-T02",
+        "P2-4 follow-up: slot-scheduled emission (padding is top-up today)",
+    ),
+    (
+        "EDS-007-T01",
+        "P2-13: containment that survives client process death",
+    ),
+];
+
+fn open_defects_in_source() -> Vec<&'static str> {
+    let relay = read_src(RELAY);
+    let sphinx = read_src_opt("legacy/sphinx.rs");
+    let status: Vec<(&str, bool)> = vec![
         (
             "EDS-001-T01",
-            read_src("sphinx.rs").contains("Poly1305") || read_src("sphinx.rs").contains("aead"),
+            sphinx.contains("Poly1305") || sphinx.contains("aead"),
         ),
         ("EDS-002-T03", read_src("daemon.rs").contains("use_auth")),
-        ("EDS-003-T01", !read_src("node.rs").contains("reply_header")),
-        ("EDS-006-T01", contains_in_any_src("rate_ladder").is_none()),
+        ("EDS-003-T01", relay.contains("MSG_SPHINX_REPLY")),
+        (
+            "EDS-006-T01",
+            contains_in_any_src("rate_ladder").is_none()
+                && contains_in_any_src("RateLadder").is_none(),
+        ),
         (
             "EDS-006-T02",
-            contains_in_any_src("emission_schedule").is_none(),
+            contains_in_any_src("emission_schedule").is_none()
+                && contains_in_any_src("EmissionSchedule").is_none(),
         ),
         (
             "EDS-007-T01",
-            contains_in_any_src("persistent_containment").is_none(),
+            contains_in_any_src("persistent_containment").is_none()
+                && contains_in_any_src("containment_survives").is_none(),
         ),
-        ("EDS-008-T01", read_src("node.rs").contains("sphinx_routes")),
+        ("EDS-008-T01", relay.contains("sphinx_routes")),
         (
             "EDS-008-T03",
-            read_src("node.rs").matches("ReplayWindow::new").count() > 1,
+            classical_replay_windows(&relay) > 0 || !relay.contains("MAX_V3_SESSIONS"),
         ),
         (
             "EDS-009-T01",
@@ -406,26 +458,41 @@ fn anchor_suite_is_currently_failing() {
         ),
         (
             "EDS-009-T06",
-            read_src("forwarder.rs").contains("next_port"),
+            read_src("relay/forwarder.rs").contains("next_port"),
         ),
     ];
+    status
+        .into_iter()
+        .filter(|(_, open)| *open)
+        .map(|(id, _)| id)
+        .collect()
+}
 
-    let remaining: Vec<&str> = still_defective
+#[test]
+fn anchor_open_defects_match_register() {
+    let in_source = open_defects_in_source();
+    let registered: Vec<&str> = OPEN_DEFECTS.iter().map(|(id, _)| *id).collect();
+    let regressed: Vec<&&str> = in_source
         .iter()
-        .filter(|(_, present)| *present)
-        .map(|(id, _)| *id)
+        .filter(|id| !registered.contains(id))
         .collect();
-
+    let fixed: Vec<&&str> = registered
+        .iter()
+        .filter(|id| !in_source.contains(id))
+        .collect();
     assert!(
-        !remaining.is_empty(),
-        "All protocol anchors now pass. Delete `anchor_suite_is_currently_failing` in the \
-         same commit as the final remediation, and record the closure in the Verified \
-         Findings Register."
+        regressed.is_empty(),
+        "anchored defects present in the source but not on the open register (a fixed defect \
+         came back): {regressed:?}"
     );
-
+    assert!(
+        fixed.is_empty(),
+        "anchored defects no longer present — take them off OPEN_DEFECTS in the same commit: \
+         {fixed:?}"
+    );
     eprintln!(
-        "[anchors] {} of 10 protocol defects still present: {:?}",
-        remaining.len(),
-        remaining
+        "[anchors] {} of 10 protocol defects still open: {:?}",
+        in_source.len(),
+        OPEN_DEFECTS
     );
 }

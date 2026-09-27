@@ -12,35 +12,55 @@
 //!   zero daemon --connect 2              ← connect at L2
 //!   zero daemon --disconnect             ← disconnect
 
+#[path = "ops/accounting.rs"]
 mod accounting;
+#[path = "discovery/bootstrap.rs"]
 mod bootstrap;
 #[cfg(feature = "payments_bprime")]
 mod bprime_bridge;
+#[path = "v3/bwd_reassembly.rs"]
 mod bwd_reassembly;
-mod client;
+#[path = "v3/circuit_control.rs"]
+mod circuit_control;
 mod config;
 mod crypto;
+#[path = "client_runtime/daemon.rs"]
 mod daemon;
 mod deep_tests;
+#[path = "identity/descriptor.rs"]
 mod descriptor;
 #[cfg(feature = "dev-fixtures")]
+#[path = "dirauth/dev_consensus_service.rs"]
 mod dev_consensus_service;
+#[path = "discovery/dht.rs"]
 mod dht;
 mod dirauth;
+#[path = "path/directory.rs"]
 mod directory;
+#[path = "v3/handshake_codec.rs"]
 mod handshake_codec;
+#[path = "v3/handshake_engine.rs"]
 mod handshake_engine;
+#[path = "v3/handshake_runtime.rs"]
 mod handshake_runtime;
+#[path = "hs/hs_v3.rs"]
 mod hs_v3;
+#[path = "v3/kdf.rs"]
 mod kdf;
+#[path = "v3/mtu.rs"]
 mod mtu;
 mod obs;
-mod onion_build;
+#[path = "v3/onion_bwd.rs"]
 mod onion_bwd;
+#[path = "v3/onion_fwd.rs"]
 mod onion_fwd;
 #[cfg(feature = "payments_bprime")]
 mod payments_bprime;
+#[path = "v3/transcript.rs"]
 mod transcript;
+#[path = "v3/epoch.rs"]
+mod v3_epoch;
+#[path = "v3/wire_cell.rs"]
 mod wire_cell;
 // Referenced only by traffic_shaping.rs's (uncalled, per
 // docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29) dead
@@ -48,72 +68,119 @@ mod wire_cell;
 // signatures. Declaring the module lets that existing, pre-written code
 // type-check; it adds no new call site and wires nothing into any runtime
 // path — R0 is a build-restoration pass only.
+#[path = "relay/circuit.rs"]
 mod circuit;
+#[path = "v3/consensus_fetch.rs"]
 mod consensus_fetch;
+#[path = "v3/consensus_index.rs"]
 mod consensus_index;
+#[path = "v3/consensus_params.rs"]
 mod consensus_params;
+#[path = "client_runtime/dns.rs"]
 mod dns;
+#[path = "relay/forwarder.rs"]
 mod forwarder;
+#[path = "discovery/gossip.rs"]
 mod gossip;
+#[path = "path/guard.rs"]
 mod guard;
-mod hs_relay;
+#[path = "transports/guard_link.rs"]
+mod guard_link;
 mod ip_pkt;
+#[path = "client_runtime/ipc.rs"]
 mod ipc;
+#[path = "identity/key_protect.rs"]
 mod key_protect;
 mod level_tests;
+#[path = "relay/mix_local.rs"]
 mod mix_local;
+#[path = "transports/morphing.rs"]
 mod morphing;
+#[path = "client_runtime/nat.rs"]
 mod nat;
+#[path = "relay/node_loop.rs"]
 mod node_loop;
 mod packet;
+#[path = "path/path_selection.rs"]
 mod path_selection;
-mod pq_kdf;
+#[path = "path/privacy.rs"]
 mod privacy;
+#[path = "v3/replay.rs"]
 mod replay;
+#[path = "relay/reply.rs"]
 mod reply;
+#[path = "path/reputation.rs"]
 mod reputation;
+#[path = "v3/retry.rs"]
+mod retry;
+#[path = "client_runtime/socks5.rs"]
 mod socks5;
-mod sphinx;
+#[path = "client_runtime/stun.rs"]
 mod stun;
+#[path = "transports/tls_transport.rs"]
 mod tls_transport;
+#[path = "path/traffic_shaping.rs"]
 mod traffic_shaping;
+#[path = "transports/transport.rs"]
 mod transport;
+#[path = "client_runtime/tun.rs"]
 mod tun;
-mod tun_stack;
 #[cfg(target_os = "windows")]
+#[path = "client_runtime/tun_windows.rs"]
 mod tun_windows;
 mod url_validation;
-mod vpn;
 mod zdil;
+#[path = "discovery/zero_dns.rs"]
 mod zero_dns;
 
+#[path = "identity/admission.rs"]
 mod admission;
+#[path = "ops/alpha_validation.rs"]
 mod alpha_validation;
+#[path = "discovery/bootstrap_registry.rs"]
 mod bootstrap_registry;
-mod cert;
+#[path = "hs/hidden_service.rs"]
 mod hidden_service;
-mod hs_circuit;
+#[path = "hs/hs_client.rs"]
 mod hs_client;
-mod hs_crypto;
-mod hs_listener;
+#[path = "hs/hs_control.rs"]
+mod hs_control;
+#[path = "hs/hs_relay_v3.rs"]
+mod hs_relay_v3;
+#[path = "hs/hs_v3_conn.rs"]
+mod hs_v3_conn;
+#[path = "hs/hs_vanguard.rs"]
 mod hs_vanguard;
+#[path = "identity/identity.rs"]
 mod identity;
-mod intro_circuit;
+#[path = "hs/intro_point.rs"]
 mod intro_point;
+#[path = "ops/metrics.rs"]
 mod metrics;
+#[path = "path/net_prefix.rs"]
 mod net_prefix;
+#[path = "ops/network_status.rs"]
 mod network_status;
+#[path = "ops/network_validation.rs"]
 mod network_validation;
+#[path = "discovery/node_ads.rs"]
 mod node_ads;
+#[path = "ops/node_install.rs"]
 mod node_install;
+#[path = "ops/node_monitor.rs"]
 mod node_monitor;
+#[path = "ops/node_ops.rs"]
 mod node_ops;
+#[path = "ops/operational_monitor.rs"]
 mod operational_monitor;
+#[path = "identity/relay_publish.rs"]
 mod relay_publish;
+#[path = "ops/release_manager.rs"]
 mod release_manager;
+#[path = "ops/release_signing.rs"]
 mod release_signing;
+#[path = "hs/rendezvous.rs"]
 mod rendezvous;
-mod rendezvous_circuit;
 
 use privacy::PrivacyLevel;
 
@@ -799,17 +866,6 @@ async fn main() {
             }
         }
 
-        Some("client") => {
-            let level = parse_level(args.get(2).map(String::as_str).unwrap_or("2"));
-            client::run_client_with_directory(&level.as_u8().to_string(), &dir_url).await;
-        }
-
-        Some("demo") => {
-            let level_str = args.get(2).map(String::as_str).unwrap_or("2");
-            reset_directory().await;
-            run_demo(level_str, &dir_url).await;
-        }
-
         Some("transport") => {
             println!("── Pluggable Transport Self-Test ─────────────────────────");
             if transport::self_test() {
@@ -823,32 +879,6 @@ async fn main() {
             } else {
                 println!("✗ Transport self-test FAILED");
             }
-        }
-
-        Some("sphinx") => {
-            let level_str = args.get(2).map(String::as_str).unwrap_or("3");
-            let level = parse_level(level_str);
-            // Run self-tests
-            println!("── Transport self-test ───────────────────────────────────");
-            if transport::self_test() {
-                println!("✓ Transport self-test PASSED");
-            } else {
-                println!("✗ Transport self-test FAILED");
-                return;
-            }
-            // Start nodes and run network demo
-            start_local_nodes(level_str, &dir_url).await;
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            client::run_sphinx_demo(level).await;
-        }
-
-        Some("vpn") => {
-            let level_str = args.get(2).map(String::as_str).unwrap_or("2");
-            if !args.contains(&"--no-local-nodes".to_string()) {
-                start_local_nodes(level_str, &dir_url).await;
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
-            vpn::run_vpn(level_str, &dir_url).await;
         }
 
         // ── Daemon mode ────────────────────────────────────────────────────
@@ -883,6 +913,74 @@ async fn main() {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     }
                     daemon::run_daemon(&dir_url).await;
+                }
+            }
+        }
+
+        // ── V3-native hidden services (ADR 0039, P4-7) ────────────────────
+        Some("hs-serve") => {
+            // zero hs-serve <intro_addr> --dir <url> [--pubkey-out <file>]
+            let Some(intro) = args
+                .get(2)
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            else {
+                eprintln!("usage: zero hs-serve <intro_addr> --dir <url> [--pubkey-out <file>] [--seed N]");
+                std::process::exit(2);
+            };
+            let pubkey_out = args
+                .windows(2)
+                .find(|w| w[0] == "--pubkey-out")
+                .map(|w| w[1].clone());
+            let seed = args
+                .windows(2)
+                .find(|w| w[0] == "--seed")
+                .and_then(|w| w[1].parse::<u8>().ok());
+            #[cfg(feature = "dev-fixtures")]
+            let identity = match seed {
+                Some(n) => hidden_service::HsIdentity::from_seed(n),
+                None => hidden_service::HsIdentity::generate(),
+            };
+            #[cfg(not(feature = "dev-fixtures"))]
+            let identity = {
+                if seed.is_some() {
+                    eprintln!(
+                        "[hs-serve] --seed requires a dev-fixtures build; using a fresh identity"
+                    );
+                }
+                hidden_service::HsIdentity::generate()
+            };
+            if let Some(path) = &pubkey_out {
+                let _ = std::fs::write(path, hex::encode(identity.dh_pubkey));
+            }
+            if let Err(e) = hs_v3_conn::serve(&dir_url, intro, identity).await {
+                eprintln!("[hs-serve] {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("hs-connect") => {
+            // zero hs-connect <intro_addr> <rp_addr> <service_pubkey_hex> <request> --dir <url>
+            let intro = args
+                .get(2)
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok());
+            let rp = args
+                .get(3)
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok());
+            let pk = args
+                .get(4)
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b).ok());
+            let request = args.get(5).cloned().unwrap_or_else(|| "ping".to_string());
+            let (Some(intro), Some(rp), Some(pk)) = (intro, rp, pk) else {
+                eprintln!("usage: zero hs-connect <intro_addr> <rp_addr> <service_pubkey_hex> <request> --dir <url>");
+                std::process::exit(2);
+            };
+            match hs_v3_conn::connect(&dir_url, intro, rp, pk, request.as_bytes()).await {
+                Ok(resp) => {
+                    println!("[hs-connect] response: {}", String::from_utf8_lossy(&resp));
+                }
+                Err(e) => {
+                    eprintln!("[hs-connect] {e}");
+                    std::process::exit(1);
                 }
             }
         }
@@ -925,10 +1023,10 @@ async fn main() {
                                     domain, s.onion_address, s.status
                                 );
                             } else {
-                                println!("✓ Service started: {}", domain);
+                                println!("✓ Service started: {}", domain); // privacy-ok: interactive CLI output of the operator's own service
                             }
                         } else {
-                            println!("✓ Service started: {}", domain);
+                            println!("✓ Service started: {}", domain); // privacy-ok: interactive CLI output of the operator's own service
                         }
                     }
                     Ok(r) => eprintln!("✗ {}", r.error.unwrap_or_default()),
@@ -948,7 +1046,7 @@ async fn main() {
                 })
                 .await
                 {
-                    Ok(r) if r.ok => println!("✓ Service stopped: {}", domain),
+                    Ok(r) if r.ok => println!("✓ Service stopped: {}", domain), // privacy-ok: interactive CLI output of the operator's own service
                     Ok(r) => eprintln!("✗ {}", r.error.unwrap_or_default()),
                     Err(e) => eprintln!("✗ {}", e),
                 }
@@ -1670,18 +1768,6 @@ async fn start_local_nodes(level_str: &str, dir_url: &str) {
     }
 }
 
-async fn run_demo(level_str: &str, dir_url: &str) {
-    let level = parse_level(level_str);
-    println!("╔═══════════════════════════════════════════════════");
-    println!("║  Zero Protocol — in-process demo");
-    println!("╚═══════════════════════════════════════════════════");
-    start_local_nodes(level_str, dir_url).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    client::run_client_with_directory(level_str, dir_url).await;
-    let wait = level.max_mix_delay() * 4 + std::time::Duration::from_secs(2);
-    tokio::time::sleep(wait).await;
-}
-
 async fn node_upgrade(args: &[String]) {
     let version = env!("CARGO_PKG_VERSION");
     println!("Zero Protocol Node Upgrade");
@@ -1935,7 +2021,7 @@ async fn dns_lookup(args: &[String]) {
         Ok(r) if r.ok => {
             let records = r.records.unwrap_or_default();
             if records.is_empty() {
-                println!("no records found for {}", domain);
+                println!("no records found for {}", domain); // privacy-ok: interactive CLI answer to the user's own lookup
             } else {
                 for rec in &records {
                     println!(

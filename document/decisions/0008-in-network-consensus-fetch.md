@@ -194,3 +194,25 @@ not forwarding relays).
 1. Status byte values `0x01` / `0x02` as above (reserve `0x00` unused).  
 2. “Fresh” cache = passed verify and still within consensus validity
    window (± skew) at serve time.
+
+## Implementation notes (2026-09-26, progress item P2-7)
+
+Appended, not amending the decision above.
+
+- **Relays serve only peers holding a live V3 session with them**, at most
+  once per 10 s per peer (`consensus_fetch::ServeRateLimiter`). A
+  `FULL_DOCUMENT` is many cells for one request cell; answering arbitrary
+  source addresses would make every relay a UDP amplifier. A V3 session's
+  address was validated by the handshake (and the RETRY cookie under load).
+  Everyone else gets §3's silent discard.
+- **What is served** is the raw bytes of the relay's own last
+  `verify_consensus_raw` success, and only while that document is still
+  fresh (`directory::fresh_serve_cache`).
+- **Client use:** a refresh task re-fetches every 10 minutes over HTTP and,
+  only when the directory is unreachable, asks the guard of a live V3
+  circuit; a require_v3 circuit rebuild does the same. A verification
+  failure never falls back. `FULL_DOCUMENT` goes through the same
+  verify-then-load function as HTTP (`DirectoryClient::load_verified_raw`)
+  and is observed as `ObservationSource::InNetwork`.
+- Bootstrap (no consensus yet) still needs the HTTP directory: relay keys
+  must come from a verified consensus before any circuit exists.

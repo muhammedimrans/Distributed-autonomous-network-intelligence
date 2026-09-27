@@ -7,6 +7,22 @@ name: CI
 # documented branch-protection policy requiring pre-merge CI (see the CI
 # finalization task's own final-response notes for what was inspected).
 on:
+  # P1-2/P1-3: pull requests are checked before merge, not only after.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/**"
+      - "tools/**"
+      - "examples/**"
+      - "scripts/**"
+      - "build.rs"
+      - "rust-toolchain"
+      - "rust-toolchain.toml"
+      - ".github/workflows/**"
   push:
     branches:
       - main
@@ -42,6 +58,9 @@ env:
   # `target/` object cache (keyed below) is what actually makes repeated
   # CI runs fast here.
   CARGO_INCREMENTAL: 0
+  # Test binaries without debug info: ~10x smaller target/ (130+ test
+  # binaries would otherwise exhaust the runner's disk).
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   # ── fmt ─────────────────────────────────────────────────────────────────
@@ -191,6 +210,69 @@ jobs:
       # against a feature-gated compile/test regression going unnoticed.
       - name: Run lib tests (payments_bprime)
         run: cargo test --lib --features payments_bprime
+      # P1-2: the binary's own unit tests (daemon, relay, exit, SOCKS5,
+      # hidden-service relay, MTU, ...) — bin-only modules never reached by
+      # `cargo test --lib`.
+      - name: Run bin unit tests (default features)
+        run: cargo test --bin zero
+      - name: Run bin unit tests (dev-fixtures, payments_bprime)
+        run: cargo test --bin zero --features dev-fixtures,payments_bprime
+      # TESTING-ONLY node-rule switches (ADR 0035): exercised in the one
+      # build that contains them; never part of a release build.
+      - name: Path-selection tests (testnet-unsafe-diversity)
+        run: cargo test --features testnet-unsafe-diversity --test phase5_path_selection_tests
+
+  # ── integration tests (tests/*.rs) ──────────────────────────────────────
+  # P1-3: every integration test except the multi-process ones, which need
+  # root and run in the job below.
+  test-integration:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy, build]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        id: toolchain
+      - name: Cache cargo registry, git deps, and build output
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-
+      - name: Compile all test targets (default features)
+        run: cargo test --no-run
+      - name: Run integration tests
+        run: scripts/run_integration_tests.sh unprivileged
+
+  # P1-3/P1-4: real multi-process V3 tests — authority processes, Guard /
+  # Mix / Mix / Exit relays and the client daemon as separate OS processes
+  # (circuit build, EXTEND fail-closed, forward+return traffic).
+  test-multiprocess:
+    name: Multi-process V3 tests
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy, build]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        id: toolchain
+      - name: Cache cargo registry, git deps, and build output
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.cachekey }}-
+      - name: Build test binaries
+        run: cargo test --no-run --features dev-fixtures,payments_bprime
+      - name: Run multi-process tests (root, IP aliases)
+        run: sudo -E env "PATH=$PATH" scripts/run_integration_tests.sh multiprocess
 
   # ── test (Windows) ──────────────────────────────────────────────────────
   test-windows:

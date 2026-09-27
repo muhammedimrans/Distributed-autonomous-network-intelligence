@@ -48,32 +48,28 @@
 //! any unit test could. What follows here is the structural layer:
 //! confirming the exact wiring the live testnet then exercises.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 
 fn read_src(file: &str) -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push(file);
-    std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("{file} must exist"))
+    src_path::read_src_file(file)
 }
 
 // ── Item 1: TUN TCP enters the V3 forward path when require_v3 ────────────
 #[test]
 fn daemon_rs_tun_splitter_routes_tcp_to_v3_when_require_v3() {
     let src = read_src("daemon.rs");
-    // The exact routing decision this remediation introduced: require_v3
-    // pulls TCP (protocol 6) off the classical tun_stack_tx path and onto
-    // the same sphinx_pkt_tx channel ICMP/UDP already use.
+    // P3-4/P3-6: V3-only — every protocol (TCP included) goes to sp_tx (the
+    // real V3 forward pipeline); the classical tun_stack_tx TCP path is gone.
     assert!(
-        src.contains("if proto == 6 && !require_v3 {"),
-        "TCP must only go to the classical tun_stack_tx path when require_v3 is false"
+        src.contains("let _ = sp_tx.send(pkt).await;"),
+        "the TUN splitter must route packets into sp_tx (the V3 forward pipeline)"
     );
-    let marker = "if proto == 6 && !require_v3 {";
-    let pos = src.find(marker).unwrap();
-    let window = &src[pos..(pos + 400).min(src.len())];
     assert!(
-        window.contains("sp_tx.send(pkt)"),
-        "the else branch (require_v3 true, or non-TCP) must route into sp_tx — the real V3 forward pipeline"
+        !src.contains("proto == 6 && !require_v3") && !src.contains("ts_tx.send(pkt)"),
+        "the classical tun_stack TCP shortcut must be gone"
     );
 }
 
@@ -83,29 +79,30 @@ fn daemon_rs_tun_splitter_routes_tcp_to_v3_when_require_v3() {
 #[test]
 fn daemon_rs_tun_stack_is_unreachable_for_require_v3() {
     let src = read_src("daemon.rs");
-    // tun_stack_tx is only ever fed inside the `proto == 6 && !require_v3`
-    // arm — grep confirms there is exactly one send site into it besides
-    // the splitter's own conditional.
+    // P3-4: the classical direct-to-exit tun_stack TCP path is removed — the
+    // splitter never feeds ts_tx at all.
     let sends: Vec<_> = src.match_indices("ts_tx.send(pkt)").collect();
     assert_eq!(
         sends.len(),
-        1,
-        "tun_stack_tx must have exactly one feed site, and it must be require_v3-gated"
+        0,
+        "tun_stack_tx must have no feed site (classical direct-exit path removed)"
     );
 }
 
-// ── Item 2: SOCKS5 TCP enters the V3 forward path before the classical ────
-// direct-connect branch, when a V3 bridge context is present.
+// ── Item 2: SOCKS5 TCP goes to the V3 forward path, unconditionally ──────
+// (P3-5: the classical direct-connect branch is deleted, so there is no
+// longer an ordering to preserve — there is simply no other path.)
 #[test]
 fn socks5_rs_dispatches_to_v3_bridge_before_direct_exit_connect() {
     let src = read_src("socks5.rs");
-    let v3_dispatch = src
-        .find("return handle_connect_v3(&mut client, &host, port, v3_ctx).await;")
-        .expect("handle_connect_v3 dispatch must exist");
-    let direct_connect = src.find("TcpStream::connect(exit_addr),").expect(
-        "the classical direct-connect fallback must still exist for non-require_v3 circuits",
+    assert!(
+        src.contains("handle_connect_v3(&mut client, &host, port, &v3).await"),
+        "SOCKS5 CONNECT must dispatch to the V3 bridge"
     );
-    assert!(v3_dispatch < direct_connect, "the V3 bridge dispatch must be checked, and return, before the direct Exit connect is ever reached");
+    assert!(
+        !src.contains("TcpStream::connect(exit_addr),"),
+        "the classical direct-to-exit SOCKS5 fallback must be gone (P3-5)"
+    );
 }
 
 // ── Item 3: neither corrected path can directly connect to the Exit for ───
@@ -122,20 +119,12 @@ fn no_new_direct_exit_connect_was_introduced() {
     let occurrences: Vec<_> = socks5_src
         .match_indices("TcpStream::connect(exit_addr),")
         .collect();
-    // Exactly the one pre-existing classical call site — proven
-    // unreachable for require_v3 by the dispatch-order test above.
+    // P3-5: zero. The classical direct-to-exit call site is deleted, and
+    // tun_stack.rs (the other direct-connect path) is deleted with it (P3-4).
     assert_eq!(
         occurrences.len(),
-        1,
-        "no additional direct-to-exit connect call sites may exist in socks5.rs"
-    );
-
-    let tun_stack_src = read_src("tun_stack.rs");
-    assert!(
-        tun_stack_src.contains(
-            "async fn connect_exit(exit_proxy: SocketAddr) -> Result<TcpStream, String> {"
-        ),
-        "tun_stack.rs's legacy connect_exit must still exist (rule 11: do not delete legacy files)"
+        0,
+        "no direct-to-exit connect call site may exist in socks5.rs"
     );
     // handle_connect_v3 (the new bridge) must never itself call
     // TcpStream::connect against an exit/destination socket — it only
@@ -171,13 +160,11 @@ fn v3_bridge_code_contains_no_legacy_sphinx_terms() {
     }
 
     let daemon_src = read_src("daemon.rs");
-    let flows_start = daemon_src
-        .find("let socks5_v3_flows: Option<Arc<crate::socks5::V3SocksFlowTable>>")
-        .unwrap();
-    let flows_window = &daemon_src[flows_start..(flows_start + 600).min(daemon_src.len())];
+    // P3-5: SOCKS5 is V3-only, so the bridge flow table is unconditional
+    // (a plain Arc, no longer an Option gated on require_v3).
     assert!(
-        flows_window.contains("if zero_cfg.require_v3"),
-        "the SOCKS5 V3 bridge must be gated on require_v3, matching the TUN splitter's own gating"
+        daemon_src.contains("let socks5_v3_flows: Arc<crate::socks5::V3SocksFlowTable> ="),
+        "the SOCKS5 V3 bridge flow table must be unconditional"
     );
 }
 
@@ -191,12 +178,14 @@ fn v3_tcp_flow_carries_and_checks_a_circuit_id() {
         src.contains("cid: [u8; 8],"),
         "V3TcpFlow must carry the owning circuit's CID"
     );
+    // The flow table is keyed by (5-tuple, CID), so a lookup or removal can
+    // only ever reach the current circuit's own entry.
     assert!(
-        src.contains("tc.get(&flow).filter(|f| f.cid == v3_ctx.cid).cloned()"),
+        src.contains("tc.get(&(flow.clone(), v3_ctx.cid))"),
         "the existing-flow lookup must be scoped to the current circuit's CID"
     );
     assert!(
-        src.contains("if tc.get(&flow).map(|f| f.cid) == Some(v3_ctx.cid) {"),
+        src.contains("tc.remove(&(flow.clone(), v3_ctx.cid))"),
         "FIN/RST-triggered removal must only remove a flow this circuit actually owns"
     );
 }
@@ -247,7 +236,7 @@ fn connection_failure_and_close_propagate_through_the_backward_path() {
         .expect("clean-EOF branch must exist in forward_packet_v3");
     let window = &v3_body[eof_branch..(eof_branch + 1100).min(v3_body.len())];
     assert!(
-        window.contains("tc.remove(&flow_clone);"),
+        window.contains("tc.remove(&(flow_clone.clone(), flow_cid));"),
         "a clean destination close must remove the flow entry"
     );
     assert!(

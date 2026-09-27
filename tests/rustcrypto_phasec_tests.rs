@@ -229,33 +229,6 @@ fn keyed_64_is_deterministic() {
     assert_eq!(out1, out2);
 }
 
-// ── C-6: KDF compatibility (pq_kdf.rs / crypto.rs) ──────────────────────────
-
-/// pq_auth_derive_circuit_key matches sodiumoxide unkeyed 32-byte BLAKE2b.
-#[test]
-fn pq_kdf_compatibility() {
-    use zero_protocol::pq_kdf::pq_auth_derive_circuit_key;
-
-    let ss_x = [0x01u8; 32];
-    let ss_pq = [0x02u8; 32];
-
-    let circuit_key = pq_auth_derive_circuit_key(&ss_x, &ss_pq);
-
-    // Reproduce the exact input the KDF builds:
-    // LABEL || ss_x || ss_pq
-    let mut ikm = Vec::new();
-    ikm.extend_from_slice(b"zero-pq-v1-ck:");
-    ikm.extend_from_slice(&ss_x);
-    ikm.extend_from_slice(&ss_pq);
-
-    let expected = blake2b_var(&ikm, 32);
-    assert_eq!(
-        circuit_key,
-        expected[..32],
-        "pq_auth_derive_circuit_key must match blake2b-256 of its own input construction"
-    );
-}
-
 // ── C-7: Variable-length output correctness ───────────────────────────────────
 
 /// Blake2bVar produces exactly the requested number of bytes.

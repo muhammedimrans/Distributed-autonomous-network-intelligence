@@ -10,6 +10,10 @@
 //!
 //! Run with: `cargo test --test dev_consensus_service_tests --features dev-fixtures`
 
+// P1-1: uses `dev-fixtures`-only items (dev_fixture trust roots / dev
+// consensus service). Gated so plain `cargo test` compiles.
+#![cfg(feature = "dev-fixtures")]
+
 use zero_protocol::descriptor::{ALG_ED25519, ALG_ML_DSA65};
 use zero_protocol::dev_consensus_service::{
     build_signed_document, start, DevConsensusServiceConfig, DevConsensusServiceError,

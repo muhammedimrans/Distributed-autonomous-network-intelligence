@@ -20,6 +20,10 @@
 //! --features dev-fixtures` since feature selection applies to every
 //! target in the invocation, `CARGO_BIN_EXE_zero` included.
 
+// P1-1: spawns the `zero` binary with PG-5 authority commands, which exist
+// only in `dev-fixtures` builds. Gated so plain `cargo test` compiles.
+#![cfg(feature = "dev-fixtures")]
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -164,6 +168,7 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
@@ -342,15 +347,17 @@ async fn test_admin_da_port_collision_fails_closed() {
     .save(&key_path)
     .unwrap();
 
-    let held_port = free_port();
-    // Hold the port open for real, so the spawned process's bind()
-    // genuinely collides.
-    let _holder = std::net::TcpListener::bind(format!("127.0.0.1:{held_port}")).expect("hold port");
+    // Hold a port open for real, so the spawned process's bind() genuinely
+    // collides. Bound directly on port 0 — a free_port()-then-bind pair can
+    // lose the port to a parallel test in between.
+    let _holder = std::net::TcpListener::bind("127.0.0.1:0").expect("hold port");
+    let held_port = _holder.local_addr().unwrap().port();
 
     let cfg_path = dir.join("admin.toml");
     write_toml(
         &cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path,
             admin_roster: vec![admin_authority],
@@ -551,6 +558,7 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
         write_toml(
             &cfg_path,
             &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+                network_attribution_dataset: None,
                 authority_id: format!("admin-da-0{i}"),
                 key_path,
                 admin_roster: admin_roster.clone(),
@@ -770,6 +778,7 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
@@ -994,6 +1003,7 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
@@ -1163,6 +1173,7 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],

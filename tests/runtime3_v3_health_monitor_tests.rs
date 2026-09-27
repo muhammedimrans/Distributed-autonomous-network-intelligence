@@ -23,20 +23,17 @@
 //! No live end-to-end execution of `spawn_health_monitor` itself is claimed
 //! anywhere in this file or the accompanying report.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 
 fn read_daemon_src() -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push("daemon.rs");
-    std::fs::read_to_string(&p).expect("src/daemon.rs must exist")
+    src_path::read_src_file("daemon.rs")
 }
 
 fn read_ip_pkt_src() -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push("ip_pkt.rs");
-    std::fs::read_to_string(&p).expect("src/ip_pkt.rs must exist")
+    src_path::read_src_file("ip_pkt.rs")
 }
 
 /// Extracts the `spawn_health_monitor` function body (start-of-function to
@@ -76,10 +73,6 @@ fn require_v3_health_check_uses_v3_mechanism() {
     let src = read_daemon_src();
     let send_block = health_monitor_send_block(&src);
     assert!(
-        send_block.contains("if circ.is_v3_ready() {"),
-        "the health monitor must branch on the circuit's real v3_ready state"
-    );
-    assert!(
         send_block.contains("crate::onion_fwd::build_client_forward_cell("),
         "a v3_ready circuit's health probe must be built with the same onion \
          encryption real V3 user traffic already uses"
@@ -96,46 +89,14 @@ fn require_v3_health_check_uses_v3_mechanism() {
 fn require_v3_health_check_emits_no_legacy_sphinx() {
     let src = read_daemon_src();
     let send_block = health_monitor_send_block(&src);
-    // Scope precisely to the `if circ.is_v3_ready() { ... }` arm only — the
-    // sibling `else` arm legitimately still contains these terms (item 10).
-    let v3_arm_start = send_block.find("if circ.is_v3_ready() {").unwrap();
-    let v3_arm_end = send_block[v3_arm_start..]
-        .find("\n                    } else {")
-        .map(|i| v3_arm_start + i)
-        .unwrap_or(send_block.len());
-    let v3_arm = &send_block[v3_arm_start..v3_arm_end];
-
+    // P3-6: the classical ping is gone — the whole send path is V3-only.
     assert!(
-        !v3_arm.contains("MSG_SPHINX"),
-        "the v3_ready branch must never construct or emit MSG_SPHINX"
-    );
-    assert!(
-        !v3_arm.contains("SphinxPacket") && !v3_arm.contains("build_sphinx_packet"),
-        "the v3_ready branch must never build a SphinxPacket"
-    );
-    assert!(
-        !v3_arm.contains("RelayPayload::Ping") && !v3_arm.contains("path_to_sphinx_hops"),
-        "the v3_ready branch must not call any classical ping/Sphinx-hop helper"
-    );
-}
-
-// ── Item 10: require_v3=false (non-v3_ready) retains original behavior ────
-#[test]
-fn non_v3_ready_circuits_retain_the_original_classical_ping() {
-    let src = read_daemon_src();
-    let send_block = health_monitor_send_block(&src);
-    let else_start = send_block
-        .find("} else {")
-        .expect("the compatibility else-arm must exist");
-    let else_arm = &send_block[else_start..];
-
-    assert!(
-        else_arm.contains("RelayPayload::Ping")
-            && else_arm.contains("path_to_sphinx_hops")
-            && else_arm.contains("build_sphinx_packet")
-            && else_arm.contains("MSG_SPHINX"),
-        "a non-v3_ready circuit must keep receiving the exact original classical \
-         Sphinx ping — require_v3=false compatibility behavior, unchanged"
+        !send_block.contains("MSG_SPHINX")
+            && !send_block.contains("SphinxPacket")
+            && !send_block.contains("build_sphinx_packet")
+            && !send_block.contains("RelayPayload::Ping")
+            && !send_block.contains("path_to_sphinx_hops"),
+        "the health-probe send path must never construct any classical Sphinx ping"
     );
 }
 
@@ -294,8 +255,10 @@ fn health_failure_and_rebuild_semantics_are_unchanged() {
         read_daemon_src().contains("const MAX_MISSED_PINGS: u32 = 3;"),
         "the 3-consecutive-miss threshold must be unchanged"
     );
+    // ADR 0038 §3 adds lifetime rotation as a second rebuild trigger; the
+    // missed-count check itself is unchanged.
     assert!(
-        body.contains("if missed[idx] >= MAX_MISSED_PINGS {"),
+        body.contains("if missed[idx] >= MAX_MISSED_PINGS || rotate {"),
         "the dead-circuit decision must still be driven by the same missed-count check"
     );
     assert!(
@@ -313,9 +276,18 @@ fn health_failure_and_rebuild_semantics_are_unchanged() {
 fn rebuilt_circuit_resets_liveness_and_stays_require_v3_aware() {
     let src = read_daemon_src();
     let body = health_monitor_body(&src);
+    // The rebuild now names the `_over` form, which takes the Guard leg's
+    // transport so a TLS circuit is not silently rebuilt as a UDP one. That
+    // is a transport parameter, not a second builder: there is still only
+    // the one V3 builder to reach, and `level >= 3` is still what decides
+    // STUN.
     assert!(
-        body.contains("crate::daemon::build_one_circuit_v3(new_path, &mut r, level >= 3).await"),
-        "rebuild under require_v3 must still use the V3-only builder (C3-5/C3-6/C3-7, unchanged)"
+        body.contains("crate::daemon::build_one_circuit_v3_over(") && body.contains("level >= 3,"),
+        "rebuild under require_v3 must still use the V3-only builder (C3-5/C3-6/C3-7)"
+    );
+    assert!(
+        !body.contains("build_one_circuit_tls") && !body.contains("build_one_circuit("),
+        "no classical or alternative builder may reappear on the rebuild path"
     );
     assert!(
         body.contains("last_pong_ms[idx].store("),
@@ -340,14 +312,8 @@ fn health_probe_send_path_introduces_no_new_privacy_sensitive_logging() {
     // rebuild-decision code (which only ever logs the circuit *index*,
     // never an address, CID, or payload, per the pre-existing pattern this
     // task did not touch).
-    let v3_arm_start = send_block.find("if circ.is_v3_ready() {").unwrap();
-    let v3_arm_end = send_block[v3_arm_start..]
-        .find("\n                    } else {")
-        .map(|i| v3_arm_start + i)
-        .unwrap_or(send_block.len());
-    let v3_arm = &send_block[v3_arm_start..v3_arm_end];
     assert!(
-        !v3_arm.contains("eprintln!") && !v3_arm.contains("println!"),
+        !send_block.contains("eprintln!") && !send_block.contains("println!"),
         "the V3 health-probe send path must introduce no logging at all — \
          no peer IP, no CID, no destination, no payload can leak through a \
          call site that does not exist"

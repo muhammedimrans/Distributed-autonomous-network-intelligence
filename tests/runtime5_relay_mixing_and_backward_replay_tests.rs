@@ -18,16 +18,16 @@
 //! became blocked. No claim of live packet-loop execution is made
 //! anywhere in this file.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use zero_protocol::replay::SlidingReplayWindow;
 
 fn read_src(file: &str) -> String {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("src");
-    p.push(file);
-    std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("{file} must exist"))
+    src_path::read_src_file(file)
 }
 
 /// Slice `src` from `marker` (inclusive) to the next occurrence of `end_pat`
@@ -160,9 +160,14 @@ fn v3_mix_queue_overflow_drops_with_discard_telemetry_not_panic() {
     let src = read_src("node_loop.rs");
     let body = slice_from(&src, V3_MIX_MARKER, "Err(e) => {");
     let overflow_start = body.find("mix_queue.len() >= V3_MIX_QUEUE_MAX").unwrap();
-    let overflow_arm = &body[overflow_start..overflow_start + 300];
+    let overflow_arm = &body[overflow_start..(overflow_start + 800).min(body.len())];
+    // Whitespace-insensitive: rustfmt may split the call over lines.
+    let squashed: String = overflow_arm
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     assert!(
-        overflow_arm.contains("crate::obs::event_discard(crate::obs::DiscardReason::Malformed)"),
+        squashed.contains("crate::obs::event_discard(crate::obs::DiscardReason::Malformed"),
         "overflow must be recorded via existing non-identifying discard telemetry"
     );
     assert!(
@@ -365,9 +370,9 @@ fn every_circuitcore_construction_site_gets_a_fresh_replay_window() {
         src.matches("v3_bwd_replay: ").count() + src.matches("v3_bwd_replay:\n").count();
     let fresh_inits = src.matches("SlidingReplayWindow::new()").count();
     assert!(
-        fresh_inits >= 4,
-        "every CircuitCore construction site (rotation included) must initialize \
-         a brand-new, empty SlidingReplayWindow — found {fresh_inits}, expected >= 4"
+        fresh_inits >= 1,
+        "every CircuitCore construction site must initialize a brand-new, empty \
+         SlidingReplayWindow — found {fresh_inits} (P3-6: only build_one_circuit_v3 remains)"
     );
     // The field itself must exist on the struct.
     assert!(
@@ -381,10 +386,38 @@ fn every_circuitcore_construction_site_gets_a_fresh_replay_window() {
 #[test]
 fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication() {
     let src = read_src("daemon.rs");
-    let start = src
+    let block = src
         .find("Zero Protocol V3 Return WireCell")
         .expect("V3 return block must exist");
-    let body = &src[start..start + 3000];
+    // ADR 0038: the DESTROY branch precedes the Data branch in this block and
+    // must follow the same order — authenticate, then consult replay state.
+    let destroy: String = src[block..]
+        .split("WirePacketType::Data")
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let d_auth = destroy
+        .find("verify_header_mac(")
+        .expect("DESTROY must be authenticated");
+    let d_replay = destroy
+        .find("check_v3_bwd_replay(cell.routing.sequence)")
+        .expect("DESTROY must be replay-checked");
+    assert!(
+        d_auth < d_replay,
+        "DESTROY: authentication before the replay check"
+    );
+    let start = block
+        + src[block..]
+            .find("packet_type == crate::wire_cell::WirePacketType::Data")
+            .expect("Data branch must exist");
+    // Whitespace-insensitive: rustfmt may split calls over lines.
+    let body: String = src[start..(start + 9000).min(src.len())]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let body = body.as_str();
 
     // Circuit matching (by v3_cid) and header-MAC authentication must both
     // precede the replay check in source order — a cell for the wrong
@@ -392,7 +425,7 @@ fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication()
     // (keyed to the matched circuit's own session), before any replay
     // state is ever consulted.
     let match_pos = body
-        .find("circ.v3_cid == cell.routing.cid")
+        .find("circ.v3_cid==cell.routing.cid")
         .expect("CID match must exist");
     let auth_pos = body
         .find("verify_header_mac(guard_hdr_key")
@@ -401,7 +434,7 @@ fn backward_replay_check_is_scoped_to_the_matched_circuit_after_authentication()
         .find("check_v3_bwd_replay(cell.routing.sequence)")
         .expect("replay check must exist");
     let decrypt_pos = body
-        .find("client_peel_and_open_return_cell(v3_sess, &cell)")
+        .find("client_peel_and_open_return_cell(v3_sess,&cell")
         .expect("decrypt call must exist");
 
     assert!(

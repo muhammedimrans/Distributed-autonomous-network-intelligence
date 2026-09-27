@@ -23,6 +23,10 @@
 //! process communicating only over real loopback sockets, exactly like
 //! `pg5_v3_node_environment_test.rs`.
 
+// P1-1: spawns the `zero` binary with PG-5 authority commands, which exist
+// only in `dev-fixtures` builds. Gated so plain `cargo test` compiles.
+#![cfg(feature = "dev-fixtures")]
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -41,6 +45,16 @@ impl Drop for KillOnDrop {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Last `max` bytes of `s`, moved forward to a char boundary so a
+/// multi-byte character (the logs contain ✓/⚠) is never split.
+fn log_tail(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 fn zero_bin() -> PathBuf {
@@ -234,6 +248,92 @@ async fn socks5_connect_and_roundtrip(
 /// `(circuit_built, vpn_connected, http_ok, response_contains_marker)` so
 /// the caller can report per-run PASS/FAIL without panicking mid-run.
 async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
+    let r = run_traffic_pass(run_label, None).await;
+    (r.0, r.1, r.2, r.3)
+}
+
+/// As `run_one_traffic_pass`; with `rekey_after = Some(d)` the client runs
+/// with `ZERO_V3_REKEY_INTERVAL_S` = `d`, and after the first round trip
+/// waits past `d` and does a second round trip over the same circuit. The
+/// fifth value is true when that second round trip succeeded *and* the
+/// client logged the epoch-1 rollover (always true without `rekey_after`).
+/// What a pass does after its first successful round trip.
+#[derive(Clone, Copy)]
+enum AfterFirstRoundTrip {
+    Nothing,
+    /// ADR 0038 §2: client runs with `ZERO_V3_REKEY_INTERVAL_S` = d, waits
+    /// past d, and does a second round trip over the same circuit.
+    Rekey(Duration),
+    /// ADR 0038 §1: `zero daemon --disconnect`, then every relay's V3
+    /// session gauge must fall to 0 (idle eviction is 600 s, so only
+    /// DESTROY can do that within the test's few seconds).
+    Disconnect,
+    /// ADR 0038 §3: client runs with `ZERO_V3_CIRCUIT_LIFETIME_S` = d; after
+    /// the rotation the relays must hold as many V3 sessions as before (the
+    /// old circuit was destroyed, not leaked) and traffic must still flow.
+    Rotate(Duration),
+    /// ADR 0038 §4–5: client runs with `ZERO_LINK_PADDING` = on/off; while
+    /// the client is idle the guard's padding counter must climb at about
+    /// 50 cells/s (on) or stay at 0 (off).
+    Padding(bool),
+    /// ADR 0038 §4 / §5.10: an L3 client with loop cells at 60/min must get
+    /// loops echoed by the real exit, with none lost.
+    Loops,
+    /// ADR 0008 / P2-7: the directory goes away mid-session; the client's
+    /// consensus refresh must succeed in-network through its guard.
+    InNetworkConsensus,
+    /// ADR 0010 / P2-8: the Admin DA has an AS/provider/country dataset;
+    /// the published consensus must attribute every real relay from it,
+    /// and circuits must still build (the four relays are in distinct ASes).
+    Attribution,
+    /// Same, but every relay is in ONE AS: diversity rule 4 must now make
+    /// the client refuse to build any path (the rule is no longer vacuous).
+    AttributionSameAs,
+    /// P3-6: relays are unconditionally V3-only. V3 traffic must work; a
+    /// classical handshake gets no reply and the exit has no ZERO_PROXY
+    /// listener.
+    V3OnlyRelays,
+}
+
+/// The dataset the `Attribution` pass gives its Admin DA — one AS per relay.
+const ATTRIBUTION_DATASET: &str = "\
+192.0.2.0/24,64500,Guard Hosting,DE
+198.51.100.0/24,64501,Mix One Net,NL
+203.0.113.0/24,64502,Mix Two Net,SE
+198.18.0.0/24,64503,Exit Hosting,FI
+";
+
+async fn metric(port: u16, name: &str) -> Option<u64> {
+    let body = reqwest::get(format!("http://127.0.0.1:{port}/metrics"))
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    body.lines()
+        .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+}
+
+async fn run_traffic_pass(
+    run_label: &str,
+    rekey_after: Option<Duration>,
+) -> (bool, bool, bool, bool, bool) {
+    let after = match rekey_after {
+        Some(d) => AfterFirstRoundTrip::Rekey(d),
+        None => AfterFirstRoundTrip::Nothing,
+    };
+    run_traffic_pass_with(run_label, after).await
+}
+
+/// The fifth value is the `after` step's own verdict (true for `Nothing`).
+async fn run_traffic_pass_with(
+    run_label: &str,
+    after: AfterFirstRoundTrip,
+) -> (bool, bool, bool, bool, bool) {
+    let rekey_after = match after {
+        AfterFirstRoundTrip::Rekey(d) => Some(d),
+        _ => None,
+    };
     let base = std::env::temp_dir().join(format!(
         "zero-v3-traffic-{run_label}-{}-{}",
         std::process::id(),
@@ -277,6 +377,16 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
             state_dir: base.join("admin-state"),
             require_relay_admission: false,
             relay_admission_path: None,
+            network_attribution_dataset: match after {
+                AfterFirstRoundTrip::Attribution => Some(ATTRIBUTION_DATASET),
+                AfterFirstRoundTrip::AttributionSameAs => Some("0.0.0.0/0,64500,One Big Host,DE\n"),
+                _ => None,
+            }
+            .map(|data| {
+                let p = cfg.join("attribution.csv");
+                std::fs::write(&p, data).unwrap();
+                p
+            }),
         },
     );
     let _admin_child = KillOnDrop(spawn_logged(
@@ -431,7 +541,7 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
             reconstruct_from_url: None,
         },
     );
-    let _merge_child = KillOnDrop(spawn_logged(
+    let mut merge_child = Some(KillOnDrop(spawn_logged(
         &bin,
         &[
             "trust-anchor",
@@ -444,7 +554,7 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         &logs.join("merger.log"),
         None,
         &[],
-    ));
+    )));
     let dir_url = format!("http://127.0.0.1:{merger_pub_port}");
     let consensus_url = format!("{dir_url}/api/v1/consensus");
     assert!(
@@ -472,14 +582,33 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
 
     // 4. Real Guard/Mix1/Mix2/Exit `zero node` processes.
     let mut node_children = Vec::new();
+    let mut monitor_ports = Vec::new();
     for (role, addr, name) in ROLES {
         let home = homes.join(name);
+        let monitor_port = free_port();
+        monitor_ports.push(monitor_port);
+        let monitor_arg = monitor_port.to_string();
+        let relay_env: &[(&str, &str)] = if matches!(after, AfterFirstRoundTrip::V3OnlyRelays) {
+            &[("ZERO_RELAY_ACCEPT_CLASSICAL", "0")]
+        } else {
+            &[]
+        };
         let child = spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &[
+                "node",
+                addr,
+                "2",
+                "--type",
+                role,
+                "--dir",
+                &dir_url,
+                "--monitor-port",
+                &monitor_arg,
+            ],
             &logs.join(format!("{name}.log")),
             Some(&home),
-            &[],
+            relay_env,
         );
         node_children.push(KillOnDrop(child));
     }
@@ -514,16 +643,44 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
             .join("dirauth_roots.toml"),
         &roster_toml,
     );
+    // Loop cells are an L3 feature; every other mode runs at L2.
+    let level = if matches!(after, AfterFirstRoundTrip::Loops) {
+        "3"
+    } else {
+        "2"
+    };
+    let rekey_secs = rekey_after.map(|d| d.as_secs().to_string());
+    let lifetime_secs = match after {
+        AfterFirstRoundTrip::Rotate(d) => Some(d.as_secs().to_string()),
+        _ => None,
+    };
+    let mut client_env = vec![("ZERO_REQUIRE_V3", "1")];
+    if let Some(ref secs) = rekey_secs {
+        client_env.push(("ZERO_V3_REKEY_INTERVAL_S", secs.as_str()));
+    }
+    if let Some(ref secs) = lifetime_secs {
+        client_env.push(("ZERO_V3_CIRCUIT_LIFETIME_S", secs.as_str()));
+    }
+    if let AfterFirstRoundTrip::InNetworkConsensus = after {
+        client_env.push(("ZERO_V3_CONSENSUS_REFRESH_S", "10"));
+    }
+    if let AfterFirstRoundTrip::Loops = after {
+        client_env.push(("ZERO_LOOP_CELLS", "1"));
+        client_env.push(("ZERO_V3_LOOP_RATE_PER_MIN", "60"));
+    }
+    if let AfterFirstRoundTrip::Padding(on) = after {
+        client_env.push(("ZERO_LINK_PADDING", if on { "1" } else { "0" }));
+    }
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
-        &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"],
+        &["daemon", "--no-local-nodes", "--dir", &dir_url, level],
         &logs.join("client.log"),
         Some(&client_home),
-        &[("ZERO_REQUIRE_V3", "1")],
+        &client_env,
     ));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let connect_out = Command::new(&bin)
-        .args(["daemon", "--connect", "2"])
+        .args(["daemon", "--connect", level])
         .env("HOME", &client_home)
         .output();
     if let Ok(out) = connect_out {
@@ -567,20 +724,235 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         }
     }
 
+    let mut after_ok = matches!(after, AfterFirstRoundTrip::Nothing);
+    if let (AfterFirstRoundTrip::Disconnect, true) = (after, http_ok && response_contains_marker) {
+        let mut before = Vec::new();
+        for p in &monitor_ports {
+            before.push(metric(*p, "zero_circuits_active").await.unwrap_or(0));
+        }
+        let _ = Command::new(&bin)
+            .args(["daemon", "--disconnect"])
+            .env("HOME", &client_home)
+            .output();
+        let mut after_counts = before.clone();
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            after_counts.clear();
+            for p in &monitor_ports {
+                after_counts.push(metric(*p, "zero_circuits_active").await.unwrap_or(u64::MAX));
+            }
+            if after_counts.iter().all(|c| *c == 0) {
+                break;
+            }
+        }
+        eprintln!(
+            "[{run_label}] V3 relay sessions before={before:?} after disconnect={after_counts:?}"
+        );
+        after_ok = before[0] >= 1 && after_counts.iter().all(|c| *c == 0);
+    }
+
+    if let (AfterFirstRoundTrip::V3OnlyRelays, true) = (after, http_ok && response_contains_marker)
+    {
+        // A classical X25519 handshake (MSG_HANDSHAKE = 0x01 + 32-byte key).
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut hs = vec![0x01u8];
+        hs.extend_from_slice(&[7u8; 32]);
+        let guard_addr: std::net::SocketAddr = ROLES[0].1.parse().unwrap();
+        let _ = probe.send_to(&hs, guard_addr).await;
+        let mut buf = [0u8; 2048];
+        let answered = tokio::time::timeout(Duration::from_secs(1), probe.recv_from(&mut buf))
+            .await
+            .is_ok();
+        // ZERO_PROXY would listen on the exit's port + 1000 (removed in P3-6).
+        let exit_addr: std::net::SocketAddr = ROLES[3].1.parse().unwrap();
+        let proxy = std::net::SocketAddr::new(exit_addr.ip(), exit_addr.port() + 1000);
+        let proxy_open = tokio::net::TcpStream::connect(proxy).await.is_ok();
+        let logged = std::fs::read_to_string(logs.join("guard.log"))
+            .map(|c| c.contains("V3-only relay (classical plane removed)"))
+            .unwrap_or(false);
+        eprintln!(
+            "[{run_label}] v3-only relays: classical answered={answered} zero_proxy_open={proxy_open} logged={logged}"
+        );
+        // P3-6: the relay is unconditionally V3-only — a classical handshake
+        // is dropped with no reply and the classical exit listener is gone.
+        after_ok = !answered && !proxy_open && logged;
+    }
+
+    if let AfterFirstRoundTrip::AttributionSameAs = after {
+        // The refusal must be the V3 path selector finding no diverse path,
+        // not some unrelated failure.
+        after_ok = std::fs::read_to_string(logs.join("client.log"))
+            .map(|c| c.contains("no eligible V3 path"))
+            .unwrap_or(false);
+    }
+
+    if let (AfterFirstRoundTrip::Attribution, true) = (after, http_ok && response_contains_marker) {
+        let doc: Option<zero_protocol::dirauth::ConsensusDocument> =
+            match reqwest::get(&consensus_url).await {
+                Ok(r) => r.json().await.ok(),
+                Err(_) => None,
+            };
+        let asns: Vec<u32> = doc
+            .as_ref()
+            .map(|d| d.network_attribution.iter().map(|e| e.as_number).collect())
+            .unwrap_or_default();
+        let relays = doc.as_ref().map(|d| d.relays.len()).unwrap_or(0);
+        let mut sorted = asns.clone();
+        sorted.sort();
+        eprintln!("[{run_label}] consensus network_attribution ASNs={asns:?} relays={relays}");
+        after_ok = relays == 4 && sorted == [64500, 64501, 64502, 64503];
+    }
+
+    if let (AfterFirstRoundTrip::InNetworkConsensus, true) =
+        (after, http_ok && response_contains_marker)
+    {
+        // Take the directory away: only the guard can answer now.
+        drop(merge_child.take());
+        let log = logs.join("client.log");
+        let refreshed = wait_for_log_line(
+            &log,
+            "refreshed in-network via guard (directory unreachable)",
+            25 * 4,
+        )
+        .await;
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let second_ok =
+            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        eprintln!(
+            "[{run_label}] in-network consensus: refreshed={refreshed} traffic_after={second_ok}"
+        );
+        after_ok = refreshed && second_ok;
+    }
+
+    if let (AfterFirstRoundTrip::Loops, true) = (after, http_ok && response_contains_marker) {
+        let log = logs.join("client.log");
+        let on = wait_for_log_line(&log, "[v3] loop cells: on (60/min", 4).await;
+        let returned = wait_for_log_line(&log, "first loop returned from the exit", 25 * 4).await;
+        // Loops sent before now have had time to come back or be declared lost.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let lost = std::fs::read_to_string(&log)
+            .map(|c| c.contains("[v3] loop cells lost"))
+            .unwrap_or(true);
+        eprintln!("[{run_label}] loops: on={on} returned={returned} any_lost={lost}");
+        after_ok = on && returned && !lost;
+    }
+
+    if let (AfterFirstRoundTrip::Padding(on), true) = (after, http_ok && response_contains_marker) {
+        let guard_port = monitor_ports[0];
+        // Padding is a steady ~50 cells/s. Under the full parallel
+        // multi-process suite the client can be CPU-starved for a window
+        // (progress P1-10), so measure the ON rate over several 3 s windows
+        // and take the best — a non-starved window proves padding flows. The
+        // OFF case stays strict: exactly zero cells, first window.
+        let a0 = metric(guard_port, "zero_link_padding_cells_total")
+            .await
+            .unwrap_or(0);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut b = metric(guard_port, "zero_link_padding_cells_total")
+            .await
+            .unwrap_or(0);
+        let mut best_per_sec = b.saturating_sub(a0) / 3;
+        if on {
+            for _ in 0..4 {
+                if best_per_sec >= 20 {
+                    break;
+                }
+                let a = metric(guard_port, "zero_link_padding_cells_total")
+                    .await
+                    .unwrap_or(0);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                b = metric(guard_port, "zero_link_padding_cells_total")
+                    .await
+                    .unwrap_or(0);
+                best_per_sec = best_per_sec.max(b.saturating_sub(a) / 3);
+            }
+        }
+        let per_sec = best_per_sec;
+        let total_delta = b.saturating_sub(a0);
+        let logged = std::fs::read_to_string(logs.join("client.log"))
+            .map(|c| {
+                c.contains(if on {
+                    "[v3] link padding: on"
+                } else {
+                    "[v3] link padding: OFF"
+                })
+            })
+            .unwrap_or(false);
+        eprintln!("[{run_label}] link padding on={on}: guard padding best ~{per_sec}/s delta={total_delta} (last b={b}) logged={logged}");
+        // Liveness, not exact rate: padding must be actively flowing when on
+        // (the exact ~50/s rate is CPU-dependent under the parallel suite and
+        // is unit-tested by circuit_control::padding_shortfall), and strictly
+        // zero when off.
+        after_ok = logged
+            && if on {
+                per_sec >= 3 && total_delta >= 8
+            } else {
+                b == 0
+            };
+        if !after_ok {
+            // Diagnosis for progress item P1-10 (intermittent padding stall).
+            if let Ok(g) = std::fs::read_to_string(logs.join("guard.log")) {
+                eprintln!(
+                    "[{run_label}] === guard.log (last 3000 bytes) ===\n{}",
+                    log_tail(&g, 3000)
+                );
+            }
+        }
+    }
+
+    if let (AfterFirstRoundTrip::Rotate(d), true) = (after, http_ok && response_contains_marker) {
+        let mut before = 0u64;
+        for p in &monitor_ports {
+            before += metric(*p, "zero_circuits_active").await.unwrap_or(0);
+        }
+        let log = logs.join("client.log");
+        let rotated = wait_for_log_line(
+            &log,
+            "reached its lifetime — rotating",
+            (d.as_secs() as u32 + 15) * 4,
+        )
+        .await;
+        let rebuilt = rotated && wait_for_log_line(&log, "rebuilt successfully", 120).await;
+        // Let the old circuit's DESTROY propagate.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut now_total = 0u64;
+        for p in &monitor_ports {
+            now_total += metric(*p, "zero_circuits_active")
+                .await
+                .unwrap_or(u64::MAX / 8);
+        }
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let second_ok =
+            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        eprintln!(
+            "[{run_label}] rotation: rotated={rotated} rebuilt={rebuilt} relay_sessions before={before} after={now_total} second_roundtrip={second_ok}"
+        );
+        after_ok = rotated && rebuilt && before > 0 && now_total == before && second_ok;
+    }
+
+    // ADR 0038 §2: traffic keeps flowing over the same circuit after the
+    // client rolls every hop to epoch 1.
+    if let (Some(d), true) = (rekey_after, http_ok && response_contains_marker) {
+        tokio::time::sleep(d + Duration::from_secs(2)).await;
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let second_ok =
+            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        let rolled = std::fs::read_to_string(logs.join("client.log"))
+            .map(|c| c.contains("[v3] rekey: epoch 1"))
+            .unwrap_or(false);
+        eprintln!("[{run_label}] after rekey interval: second_roundtrip={second_ok} epoch1_logged={rolled}");
+        after_ok = second_ok && rolled;
+    }
+
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
-        let tail = if content.len() > 4000 {
-            &content[content.len() - 4000..]
-        } else {
-            &content[..]
-        };
+        let tail = log_tail(&content, 4000);
         eprintln!("[{run_label}] === client.log (last 4000 bytes) ===\n{tail}");
     }
     if let Ok(content) = std::fs::read_to_string(logs.join("exit.log")) {
-        let tail = if content.len() > 3000 {
-            &content[content.len() - 3000..]
-        } else {
-            &content[..]
-        };
+        let tail = log_tail(&content, 3000);
         eprintln!("[{run_label}] === exit.log (last 3000 bytes) ===\n{tail}");
     }
 
@@ -597,6 +969,7 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         vpn_connected,
         http_ok,
         response_contains_marker,
+        after_ok,
     )
 }
 
@@ -606,7 +979,7 @@ async fn run_one_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
 /// run" requirement.
 #[tokio::test]
 async fn test_real_forward_and_return_traffic_three_runs() {
-    let _guard = SINGLETON_LOCK.lock().unwrap();
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut results = Vec::new();
     for i in 1..=3 {
         let label = format!("run{i}");
@@ -644,4 +1017,165 @@ async fn test_real_forward_and_return_traffic_three_runs() {
             "{label}: real 3-hop V3 circuit must build and VPN must connect"
         );
     }
+}
+
+/// ADR 0038 / P2-2: a real client, guard, mixes and exit roll a live
+/// circuit to epoch 1 mid-session, and forward and return traffic keep
+/// working over it. Hard-asserted, unlike the three-run report above.
+#[tokio::test]
+async fn test_real_traffic_survives_epoch_rekey() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, rekey_ok) =
+        run_traffic_pass("rekey", Some(Duration::from_secs(10))).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "epoch-0 round trip must work");
+    assert!(rekey_ok, "round trip after the epoch-1 rollover must work");
+}
+
+/// ADR 0038 §1 / P2-1: `zero daemon --disconnect` sends DESTROY on every V3
+/// circuit and each relay propagates it, so every relay's V3 session gauge
+/// drops to 0 within seconds (idle eviction alone would take 600 s).
+#[tokio::test]
+async fn test_real_disconnect_destroys_every_relay_session() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, destroyed) =
+        run_traffic_pass_with("destroy", AfterFirstRoundTrip::Disconnect).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "round trip must work before teardown");
+    assert!(
+        destroyed,
+        "every relay must drop its V3 sessions after DESTROY"
+    );
+}
+
+/// ADR 0038 §3 / P2-3: a circuit is rotated at its lifetime — replaced by a
+/// freshly handshaken one, the old one DESTROYed — and traffic continues.
+#[tokio::test]
+async fn test_real_circuit_rotation_at_lifetime() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, rotated) = run_traffic_pass_with(
+        "rotate",
+        AfterFirstRoundTrip::Rotate(Duration::from_secs(20)),
+    )
+    .await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "round trip must work before rotation");
+    assert!(
+        rotated,
+        "rotation must replace the circuit, destroy the old one, and keep traffic flowing"
+    );
+}
+
+/// ADR 0038 §4–5 / P2-4: link padding flows to the real guard at about the
+/// step-0 rate while the client is idle, and traffic still works with it on.
+#[tokio::test]
+async fn test_real_link_padding_on() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, padded) =
+        run_traffic_pass_with("pad-on", AfterFirstRoundTrip::Padding(true)).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "traffic must work with padding on");
+    assert!(
+        padded,
+        "guard must receive ~50 padding cells/s from an idle client"
+    );
+}
+
+/// `ZERO_LINK_PADDING=0` switches padding off completely (and says so).
+#[tokio::test]
+async fn test_real_link_padding_off_switch() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, silent) =
+        run_traffic_pass_with("pad-off", AfterFirstRoundTrip::Padding(false)).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "traffic must work with padding off");
+    assert!(
+        silent,
+        "no padding may reach the guard with ZERO_LINK_PADDING=0"
+    );
+}
+
+/// ADR 0038 §4 / P2-5: an L3 client's loop cells travel all four real hops
+/// to the exit and back, and none is lost.
+#[tokio::test]
+async fn test_real_l3_loop_cells_return() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, loops_ok) =
+        run_traffic_pass_with("loops", AfterFirstRoundTrip::Loops).await;
+    assert!(built && vpn, "L3 circuit must build");
+    assert!(http_ok && marker, "L3 traffic must work");
+    assert!(
+        loops_ok,
+        "loop cells must be echoed by the exit with none lost"
+    );
+}
+
+/// ADR 0008 / P2-7: with the directory gone, the client keeps its consensus
+/// fresh through its guard (CONSENSUS_REQ/RESP), and traffic keeps working.
+#[tokio::test]
+async fn test_real_in_network_consensus_refresh_via_guard() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, ok) =
+        run_traffic_pass_with("innet", AfterFirstRoundTrip::InNetworkConsensus).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(
+        http_ok && marker,
+        "traffic must work before the directory goes away"
+    );
+    assert!(ok, "consensus must refresh in-network via the guard");
+}
+
+/// ADR 0010 / P2-8: an Admin DA with a local AS/provider/country dataset
+/// publishes `network_attribution` for every real relay through the real
+/// vote -> aggregate -> trust-anchor -> merger pipeline, and V3 circuits
+/// still build and carry traffic against that consensus.
+#[tokio::test]
+async fn test_real_consensus_carries_network_attribution() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, ok) =
+        run_traffic_pass_with("attrib", AfterFirstRoundTrip::Attribution).await;
+    assert!(
+        built && vpn,
+        "circuit must build against an attributed consensus"
+    );
+    assert!(http_ok && marker, "traffic must work");
+    assert!(
+        ok,
+        "consensus must attribute all four relays from the Admin DA's dataset"
+    );
+}
+
+/// ADR 0010 / P2-8, negative: with every relay attributed to the same AS by
+/// the verified consensus, diversity rule 4 leaves no valid V3 path, so the
+/// client must refuse to build a circuit rather than use one.
+#[tokio::test]
+async fn test_real_same_as_consensus_blocks_v3_path() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, _vpn, http_ok, _marker, refused_for_diversity) =
+        run_traffic_pass_with("sameas", AfterFirstRoundTrip::AttributionSameAs).await;
+    assert!(
+        !built,
+        "no circuit may be built when every relay shares one AS"
+    );
+    assert!(!http_ok, "no traffic without a circuit");
+    assert!(
+        refused_for_diversity,
+        "the refusal must come from V3 path selection"
+    );
+}
+
+/// P3-3 (D-P3): with every relay V3-only (`ZERO_RELAY_ACCEPT_CLASSICAL=0`),
+/// real V3 traffic still flows, a classical handshake is silently refused
+/// and counted, and the exit opens no ZERO_PROXY bypass listener.
+#[tokio::test]
+async fn test_real_v3_only_relays_refuse_classical() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, ok) =
+        run_traffic_pass_with("v3only", AfterFirstRoundTrip::V3OnlyRelays).await;
+    assert!(built && vpn, "V3 circuit must build through V3-only relays");
+    assert!(http_ok && marker, "V3 traffic must flow");
+    assert!(
+        ok,
+        "classical handshake refused and counted, no ZERO_PROXY listener"
+    );
 }

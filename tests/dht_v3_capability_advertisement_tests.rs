@@ -198,7 +198,7 @@ fn require_v3_path_selection_rejects_non_capable_discovered_relays() {
 
 // ── Item 7: require_v3 accepts valid capable NodeAd ────────────────────────
 #[test]
-fn require_v3_path_selection_accepts_capable_discovered_relays() {
+fn require_v3_path_selection_refuses_dht_discovered_relays_even_when_capable() {
     let sk_g = make_sk();
     let sk_m1 = make_sk();
     let sk_m2 = make_sk();
@@ -222,11 +222,16 @@ fn require_v3_path_selection_accepts_capable_discovered_relays() {
         total_nodes: 4,
     };
 
-    let path = zero_protocol::directory::select_path_require_v3(&nodes, 3, None)
-        .expect("four real, signed, ML-KEM-768-capable relays must select a path");
+    // P0-4 / D-A2: a DHT NodeAd is a discovery hint, never a key source.
+    // Even four genuinely signed, ML-KEM-capable ads carry no verified
+    // consensus identity, so require_v3 path selection must refuse them.
+    let err = zero_protocol::directory::select_path_require_v3(&nodes, 3, None).unwrap_err();
     assert!(
-        path.hops.len() >= 3,
-        "must include guard + at least one middle hop + exit"
+        matches!(
+            err,
+            zero_protocol::directory::V3PathError::InsufficientV3Relays { .. }
+        ),
+        "DHT-only relays must never form a V3 path: {err}"
     );
 }
 
@@ -371,7 +376,7 @@ async fn discovered_relay_capability_key_completes_a_real_v3_handshake() {
 
 // ── Item 12: complete four-hop DHT-discovered path selection ──────────────
 #[test]
-fn complete_four_hop_path_selected_entirely_from_dht_discovered_relays() {
+fn dht_discovered_relays_verify_but_are_never_v3_path_candidates() {
     let keys: Vec<_> = (0..4).map(|_| make_sk()).collect();
     let roles = ["guard", "mix", "mix", "exit"];
     // Distinct /16 prefixes per hop — see the note in
@@ -406,20 +411,11 @@ fn complete_four_hop_path_selected_entirely_from_dht_discovered_relays() {
         total_nodes: 4,
     };
 
-    let path = zero_protocol::directory::select_path_require_v3(&nodes, 3, None)
-        .expect("a fully DHT-discovered 4-node topology must select a complete V3 path");
-    assert!(
-        path.hops.iter().all(|h| h.is_v3_capable()),
-        "every selected hop must itself report V3-capable"
-    );
-    assert_eq!(
-        path.hops.first().map(|h| h.node_type.as_str()),
-        Some("guard"),
-        "path must start at the discovered guard"
-    );
-    assert_eq!(
-        path.hops.last().map(|h| h.node_type.as_str()),
-        Some("exit"),
-        "path must end at the discovered exit"
-    );
+    // P0-4 / D-A2: discovery via DHT is fine; key provenance is not. The
+    // discovered ads verify, but without a consensus record they are never
+    // eligible for a V3 path.
+    let report = zero_protocol::directory::v3_eligibility_report(&nodes);
+    assert!(report.eligible.is_empty());
+    assert_eq!(report.excluded.len(), 4);
+    assert!(zero_protocol::directory::select_path_require_v3(&nodes, 3, None).is_err());
 }

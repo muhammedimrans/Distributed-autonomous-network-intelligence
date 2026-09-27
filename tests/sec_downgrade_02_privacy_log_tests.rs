@@ -23,6 +23,9 @@
 //! restriction and are exercised for real: `obs` is `pub mod obs;` in `src/lib.rs`,
 //! and the CI script is a real subprocess run against real fixture files.
 
+#[path = "common/src_path.rs"]
+mod src_path;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,8 +35,7 @@ fn crate_root() -> PathBuf {
 }
 
 fn read_src(name: &str) -> String {
-    let p = crate_root().join("src").join(name);
-    fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {}", p.display(), e))
+    src_path::read_src_file(name)
 }
 
 /// Mirrors `scripts/check_privacy_log_fields.sh`'s regex
@@ -82,13 +84,7 @@ fn is_ident_byte(b: u8) -> bool {
 /// fields — see `forbidden_field_hits`).
 #[test]
 fn no_production_log_emits_peer_ip_and_circuit_id() {
-    for file in [
-        "node_loop.rs",
-        "daemon.rs",
-        "forwarder.rs",
-        "reply.rs",
-        "hs_relay.rs",
-    ] {
+    for file in ["node_loop.rs", "daemon.rs", "forwarder.rs", "reply.rs"] {
         let src = read_src(file);
         let hits = forbidden_field_hits(&src);
         assert!(
@@ -160,11 +156,6 @@ fn no_production_log_emits_raw_packet_payload() {
         !node_loop.contains("bytes: {:?}"),
         "node_loop.rs must not dump an exit packet's payload via {{:?}} debug formatting"
     );
-    let hs = read_src("hs_relay.rs");
-    assert!(
-        !hs.contains("(non-IPv4): {:?}"),
-        "hs_relay.rs must not dump a non-IPv4 exit payload via {{:?}} debug formatting"
-    );
     let reply = read_src("reply.rs");
     assert!(
         !reply.contains("data.first()") && !reply.contains("TRACE][forward]"),
@@ -205,10 +196,6 @@ fn v3_session_miss_no_longer_logs_peer_ip_and_cid() {
         !src.contains("pending_keys=") && !src.contains("RELAY_MISS_REPLY"),
         "node_loop.rs must not dump pending/sphinx_routes keys on a session miss"
     );
-    assert!(
-        src.contains("SessionMissKind::Relay") && src.contains("SessionMissKind::SphinxReply"),
-        "node_loop.rs must still count session misses by kind"
-    );
 }
 
 /// Test 7 — installing a forwarding/reply route no longer logs source and
@@ -217,23 +204,18 @@ fn v3_session_miss_no_longer_logs_peer_ip_and_cid() {
 /// `hs_relay.rs`'s `handle_relay_payload` hop-forwarding diagnostic.
 #[test]
 fn route_insertion_no_longer_logs_source_and_destination() {
-    for file in ["node_loop.rs", "hs_relay.rs"] {
-        let src = read_src(file);
-        assert!(
-            !src.contains("sphinx_routes.insert (") && !src.contains("[DIAG] sphinx_routes"),
-            "src/{file} must not log a dest=/upstream= pair when installing a route"
-        );
-        assert!(
-            src.contains("event_route_installed"),
-            "src/{file} should record the argument-free event_route_installed counter"
-        );
-    }
-    let hs = read_src("hs_relay.rs");
+    // P3-6: the classical relay route-insertion path (and hs_relay.rs) are
+    // gone; node_loop must not log a dest/upstream pair anywhere.
+    let src = read_src("node_loop.rs");
     assert!(
-        !hs.contains("▶  Forward cid="),
-        "hs_relay.rs must not log the circuit id and next hop on every relay forward"
+        !src.contains("sphinx_routes.insert (") && !src.contains("[DIAG] sphinx_routes"),
+        "node_loop.rs must not log a dest=/upstream= pair when installing a route"
     );
-    assert!(hs.contains("event_forward_relay"));
+    assert!(
+        !src.contains("▶  Forward cid="),
+        "node_loop.rs must not log the circuit id and next hop on every relay forward"
+    );
+    assert!(src.contains("event_forward_relay"));
 }
 
 /// Test 8 — the daemon's inbound circuit-polling loop no longer logs the peer address
@@ -356,4 +338,64 @@ fn ci_privacy_scan_detects_injected_forbidden_pattern_in_fixture() {
         "CI privacy scan must pass on a fixture with no forbidden field: {}",
         String::from_utf8_lossy(&clean_out.stderr)
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// P0-2: positional destination arguments (the SOCKS5 `CONNECT {}:{}` class)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn run_scan_on(fixture: &str) -> std::process::Output {
+    let script = crate_root().join("scripts/check_privacy_log_fields.sh");
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fixture.rs"), fixture).unwrap();
+    Command::new("bash")
+        .arg(&script)
+        .arg(dir.path())
+        .output()
+        .expect("failed to run check_privacy_log_fields.sh")
+}
+
+#[test]
+fn ci_privacy_scan_detects_positional_destination_host_and_port() {
+    let out = run_scan_on(
+        r#"fn f(host: &str, port: u16) { println!("[socks5] CONNECT {}:{}", host, port); }"#,
+    );
+    assert!(
+        !out.status.success(),
+        "a log line interpolating the destination host positionally must fail the scan"
+    );
+}
+
+#[test]
+fn ci_privacy_scan_detects_positional_destination_ip() {
+    let out = run_scan_on(r#"fn f(dst_ip: u32) { eprintln!("[icmp] no reply from {}", dst_ip); }"#);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn ci_privacy_scan_honours_privacy_ok_exemption() {
+    let out = run_scan_on(
+        "fn f(domain: &str) { println!(\"started {}\", domain); // privacy-ok: operator's own service\n}",
+    );
+    assert!(
+        out.status.success(),
+        "an explicitly justified line must pass: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn socks5_no_longer_logs_destination_host_or_port() {
+    let src = read_src("socks5.rs");
+    for needle in [
+        "\"[socks5] CONNECT {}:{}\", host, port",
+        "\"[socks5] tunnel open {}:{}\", host, port",
+        "\"[socks5] tunnel closed {}:{}\", host, port",
+        "connected -> {}\", connect_addr",
+    ] {
+        assert!(
+            !src.contains(needle),
+            "socks5.rs still logs a destination: {needle}"
+        );
+    }
 }

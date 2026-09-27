@@ -178,6 +178,19 @@ Every `INFO()` call includes `hop_index`, `epoch`, and `TH`. This guarantees no 
 
 `MS` MUST NOT be used directly for anything other than `HKDF-Expand`. It MUST be zeroized on circuit teardown, alongside every key derived from it (architecture §9.7 invariant 5, invariant on zeroization).
 
+### 6.1 Epoch ratchet — FROZEN (ADR 0038)
+
+```
+IKM_{e+1} = HKDF-Expand(MS_e, INFO("ratchet") with epoch field = e+1, 32)
+MS_{e+1}  = HKDF-Extract(salt = TH ‖ u16(e+1), IKM = IKM_{e+1})
+K_x(e+1)  = HKDF-Expand(MS_{e+1}, INFO(label) with epoch field = e+1, len)
+```
+
+`INFO`'s epoch field is the epoch being derived (`e+1`), matching the salt.
+`MS_e` is retained only to feed this derivation and MUST be zeroized once
+`MS_{e+1}` is committed, and on teardown. Vector: `spec/vectors/ratchet.json`.
+When and how a rollover is signalled on the wire: `spec/wire.md` §5.8.
+
 ---
 
 ## 7. Handshake validation — ordered, normative
@@ -214,6 +227,8 @@ Every `INFO()` call includes `hop_index`, `epoch`, and `TH`. This guarantees no 
 **Every abort in both tables is: teardown the partial circuit state, zeroize any keys derived so far, and produce no observable response distinguishable from any other failure** (§0). There is no partial success, no fallback suite, no downgrade path. A handshake either completes with a verified `auth_tag`, or it does not exist.
 
 **Note on relay step 1 (unimplemented version):** unlike most failures in this table, an unsupported `protocol_version` or `suite_id` MAY be handled by RETRY (§8) rather than silent discard. `RETRY` carries no version or capability information — it cannot signal which versions the relay supports. Its role here is narrower: avoiding a silent discard that is indistinguishable from network loss for a legitimate but version-mismatched client. A legitimate client already knows the relay's supported version range from its loaded consensus (architecture §2.3); the `RETRY` tells it only that the relay is reachable at this address. This is the one narrow exception to strict silent-discard-only handling, and it gives an attacker no information that a stateless cookie exchange does not already leak for free.
+
+> **Implemented (ADR 0040).** Editorial pointer only — this note's normative content is unchanged. The relay side lives in `node_loop.rs`'s CREATE branch (version and suite read from the §3 payload offsets before any asymmetric work); the client side is `guard::is_reachable`, which uses this exchange as its liveness probe. ADR 0040 also records the one case where the "leaks nothing for free" argument above does **not** hold: for an *unlisted bridge* (ADR 0012) the address's existence is itself the secret, so a bridge MUST NOT expose this branch on a raw, unobfuscated port.
 
 ---
 

@@ -598,6 +598,48 @@ env | grep '^ZERO_'
 ```
 - **Verifies:** both variables (and any other `ZERO_*` overrides) are actually set in your current shell before you connect — a very common source of "why is this behaving like the old path" confusion is a forgotten `export`.
 
+### Node-rule switches (1 = relax, 0 = enforce)
+
+The client binary must be built with the test-only feature, otherwise these
+variables are ignored:
+
+```bash
+cargo build --release --bin zero --features testnet-unsafe-diversity
+```
+
+| Variable | Relaxes |
+|---|---|
+| `ZERO_V3_TEST_ALLOW_SAME_SUBNET` | same IPv4 /16 / IPv6 /32 (Rule 3) |
+| `ZERO_V3_TEST_ALLOW_SAME_AS` | same AS number (Rule 4) |
+| `ZERO_V3_TEST_ALLOW_SAME_PROVIDER` | same hosting provider (Rule 5) |
+| `ZERO_V3_TEST_ALLOW_SAME_COUNTRY` | guard and exit in the same country |
+| `ZERO_V3_TEST_RELAX_NODE_RULES` | all four at once |
+
+```bash
+# All node-placement rules off for this Hetzner testnet:
+export ZERO_V3_TEST_RELAX_NODE_RULES=1
+# ...but keep, say, the country rule on:
+export ZERO_V3_TEST_ALLOW_SAME_COUNTRY=0
+# Back to full enforcement:
+unset ZERO_V3_TEST_RELAX_NODE_RULES ZERO_V3_TEST_ALLOW_SAME_SUBNET \
+      ZERO_V3_TEST_ALLOW_SAME_AS ZERO_V3_TEST_ALLOW_SAME_PROVIDER ZERO_V3_TEST_ALLOW_SAME_COUNTRY
+```
+
+Only the client reads them (relays and authorities never do). Fingerprint
+uniqueness and operator-family exclusion cannot be relaxed.
+
+The AS / provider / country rules only bite when the consensus carries
+`network_attribution`, which the Admin DAs publish from a local dataset set
+with `network_attribution_dataset = "/path/to/attribution.csv"` in the Admin
+DA config (format and converter: `src/dirauth/attribution.rs`,
+`scripts/build_attribution_dataset.py`). Each Admin DA logs
+`network_attribution: N network(s) loaded` (or `no dataset configured`) at
+startup. With a dataset on this testnet, Mix1/Mix2/Exit in one hosting network
+need `ZERO_V3_TEST_ALLOW_SAME_AS=1` and `ZERO_V3_TEST_ALLOW_SAME_PROVIDER=1`
+(or `ZERO_V3_TEST_RELAX_NODE_RULES=1`) as well as the subnet switch. Each bypass prints
+a `[security] ERROR: <VARIABLE> — bypassing the <rule> ...` line. See ADR 0035
+(update of 2026-09-26) and `path_selection::DiversityTestOverride`.
+
 ### `ZERO_REQUIRE_V3=1`
 
 `[REPO-VERIFIED]` (`src/config.rs`): forces `require_v3 = true`. This makes the
@@ -650,6 +692,35 @@ consensus-generation code reads this variable.
 tests in `tests/phase5_path_selection_tests.rs`) once Mix2 and Exit are re-homed to
 genuinely distinct `/16` networks — at that point it becomes dead code, per
 `CLAUDE.md`'s own instruction, not something to leave "just in case."
+
+### 14-B. Circuit lifecycle switches (ADR 0038)
+
+These are ordinary runtime settings, not diversity-rule bypasses, and they
+work in every build. Set them on the **client** daemon.
+
+| Variable | Values | Effect |
+|---|---|---|
+| `ZERO_V3_REKEY_INTERVAL_S` | integer ≥ 10 | Shortens the epoch rekey interval (consensus `rekey_interval_s`, default 600 s) so a rollover can be watched quickly. It can only shorten: a value ≥ the consensus value, < 10, or not a number is ignored. |
+| `ZERO_LINK_PADDING` | `1` / `0` | Client↔guard link padding (default **on**, config `link_padding`). On: every idle 20 ms slot each V3 circuit sends one PADDING cell (≈50 cells/s ≈ 0.5 Mbit/s per circuit), and the guard answers with backward padding when its return direction was idle. `0` turns both off. The client log states the choice at connect (`[v3] link padding: on …` / `OFF …`). Check it on a guard with `curl -s 127.0.0.1:<monitor-port>/metrics \| grep zero_link_padding_cells_total` — it climbs ~50/s per idle client when on and stays flat when off. |
+| `ZERO_LOOP_CELLS` | `1` / `0` | L3 loop cells (default **on** at L3, config `loop_cells`). Each V3 circuit sends loop cells to its exit at the consensus `loop_rate_l3` (4/min) with random spacing; the exit echoes them. A loop not back in 10 s is logged as lost; 3 lost in a row rebuilds the circuit. `0` turns them off. The client log states the choice (`[v3] loop cells: on …` / `OFF …`) and prints `first loop returned from the exit` once loops work. |
+| `ZERO_V3_LOOP_RATE_PER_MIN` | 1–60 | Raises (never lowers) the loop rate so loops can be watched quickly, e.g. `60`. |
+| ~~`ZERO_RELAY_ACCEPT_CLASSICAL`~~ | — | **Removed in P3-10** along with the `relay_accept_classical` config key. The relay has no classical plane left to accept or refuse: the classical handshakes, cells, Sphinx and the exit's `ZERO_PROXY` direct-TCP listener are deleted from the source, not switched off. A relay now logs `V3-only relay (classical plane removed)` at startup and there is nothing to set. |
+| `ZERO_V3_CIRCUIT_LIFETIME_S` | integer ≥ 20 | Shortens the circuit lifetime (consensus `circuit_max_lifetime_s`, default 3600 s). At the lifetime (minus up to 10 % jitter) the client builds a fresh circuit, switches to it, and sends DESTROY on the old one; the log shows `reached its lifetime — rotating` then `rebuilt successfully`. Shorten-only, like the rekey switch. |
+
+Each rollover prints `[v3] rekey: epoch N` in the client log. To watch one on
+the testnet:
+```bash
+export ZERO_V3_REKEY_INTERVAL_S=10
+# start the client (§15), browse for >10 s, then:
+grep "\[v3\] rekey" ~/.zero/daemon.log   # or wherever the daemon logs
+```
+Circuits are also torn down on the wire (DESTROY) on disconnect, on
+rotation and when a relay drops a session; each relay's
+`zero_circuits_active` gauge on `--monitor-port` counts its live V3 sessions.
+
+Traffic must keep flowing across the rollover; the automated proof is
+`cargo test --features dev-fixtures,payments_bprime --test pg5_v3_real_traffic_test test_real_traffic_survives_epoch_rekey`
+(needs `scripts/setup_test_ip_aliases.sh add lo`, root).
 
 ---
 
@@ -1116,30 +1187,30 @@ grep -Rni "require_v3" src .
 grep -Rni "ZERO_REQUIRE_V3" src .
 ```
 
-`[REPO-VERIFIED]`: this environment's current V3 test explicitly sets
-`ZERO_REQUIRE_V3=1` (Section 14), which forces `require_v3 = true` in
-`src/config.rs`. That flag is read at multiple points across the client's circuit-
-building and packet-routing code (`src/daemon.rs`, `src/directory.rs`,
-`src/socks5.rs`) to choose the V3-only path over the legacy/classical
-(non-V3, Sphinx-involving) path — **the legacy path is intentionally bypassed for
-this test, not removed.**
+**Superseded by P3-10 (2026-09-27).** When this section was written, setting
+`ZERO_REQUIRE_V3=1` *bypassed* the legacy/classical plane rather than removing
+it, and the audit it calls for was still outstanding. That audit ran as
+migration items P3-2 through P3-11: the classical plane is now **deleted**, not
+bypassed. `src/legacy/sphinx.rs`, the classical handshakes
+(`MSG_HANDSHAKE`/`_WITH_CID`/`_PQ`/`_PQ_AUTH`), `MSG_CELL`/`MSG_RELAY`/
+`MSG_SPHINX`/`MSG_SPHINX_REPLY`, `packet::Cell`/`RelayCell`/`RelayPayload`,
+`crypto::SessionKeys` and the onion/session helpers around it, the classical
+circuit builders, the `tun_stack` direct-to-exit TCP path, the SOCKS5
+`ZERO_PROXY` fallback and the relay's classical dispatch are all gone from the
+source.
 
-`sphinx` appears extensively in this codebase (`src/sphinx.rs`, and as a module/
-channel name in `src/daemon.rs`'s own variable naming, e.g. `sphinx_pkt_tx`/
-`sphinx_idx` in the outbound-task code this same testing effort touched for the
-TCP flow affinity fix — **that variable naming is legacy/historical, not evidence
-that the fix or the outbound task itself is Sphinx-specific**; the outbound task
-carries both classical and require_v3 (real onion) traffic depending on the
-`require_v3` branch, per Section 4's module-boundary notes). Any pre-cleanup audit
-must trace **actual usage**, not filename/variable-name proximity: shared code
-(e.g. `ip_pkt::build_tcp_segment`, used by both the classical and V3 TCP paths per
-Section 25) must not be deleted merely because it sits near, or is named
-similarly to, V2-only code.
+`ZERO_REQUIRE_V3` is consequently no longer a switch: `ZeroConfig::load()`
+forces `require_v3 = true` after reading the file and the environment, because
+there is no second plane to fall back to. Setting `ZERO_REQUIRE_V3=0` parses
+and is then ignored. Leave `ZERO_REQUIRE_V3=1` in the test scripts — it is
+accurate and harmless — but understand it as documentation of intent, not as
+the thing selecting the V3 path.
 
-This document does not attempt that audit — it only establishes that
-`ZERO_REQUIRE_V3=1` is how this test environment currently avoids exercising the
-legacy path, and that a full V2/Sphinx dependency audit is separate, future work
-(tracked in the checklist below).
+Two naming notes survive the cleanup, because they are only names: `daemon.rs`
+still calls one of its channels `sphinx_pkt_tx` and its round-robin index
+`sphinx_idx`, and the outbound task they belong to now carries V3 traffic
+exclusively. Likewise `ip_pkt::build_tcp_segment` is shared infrastructure, not
+classical code. Trace actual usage, never filename or variable-name proximity.
 
 ---
 

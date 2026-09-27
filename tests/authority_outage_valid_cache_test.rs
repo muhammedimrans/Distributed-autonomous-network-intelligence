@@ -20,6 +20,10 @@
 //! to elapse is outside this test's scope; see this task's own FINAL
 //! RESPONSE for why.
 
+// P1-1: spawns the `zero` binary with PG-5 authority commands, which exist
+// only in `dev-fixtures` builds. Gated so plain `cargo test` compiles.
+#![cfg(feature = "dev-fixtures")]
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -155,6 +159,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],

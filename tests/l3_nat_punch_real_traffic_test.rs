@@ -28,6 +28,10 @@
 //! in-process circuit simulation — every hop is a genuinely separate OS
 //! process communicating only over real loopback sockets.
 
+// P1-1: spawns the `zero` binary with PG-5 authority commands, which exist
+// only in `dev-fixtures` builds. Gated so plain `cargo test` compiles.
+#![cfg(feature = "dev-fixtures")]
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -46,6 +50,16 @@ impl Drop for KillOnDrop {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Last `max` bytes of `s`, moved forward to a char boundary so a
+/// multi-byte character (the logs contain ✓/⚠) is never split.
+fn log_tail(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 fn zero_bin() -> PathBuf {
@@ -251,6 +265,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     write_toml(
         &admin_cfg_path,
         &zero_protocol::dirauth::dev_pg5_process::AdminDaConfig {
+            network_attribution_dataset: None,
             authority_id: "admin-da-01".to_string(),
             key_path: admin_key_path,
             admin_roster: vec![admin_authority.clone()],
@@ -551,19 +566,11 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     }
 
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
-        let tail = if content.len() > 4000 {
-            &content[content.len() - 4000..]
-        } else {
-            &content[..]
-        };
+        let tail = log_tail(&content, 4000);
         eprintln!("[{run_label}] === client.log (last 4000 bytes) ===\n{tail}");
     }
     if let Ok(content) = std::fs::read_to_string(logs.join("exit.log")) {
-        let tail = if content.len() > 3000 {
-            &content[content.len() - 3000..]
-        } else {
-            &content[..]
-        };
+        let tail = log_tail(&content, 3000);
         eprintln!("[{run_label}] === exit.log (last 3000 bytes) ===\n{tail}");
     }
 

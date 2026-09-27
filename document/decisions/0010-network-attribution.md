@@ -167,3 +167,29 @@ Track completion in `document/V3_MASTER.md` if the architecture edit lands in a 
 2. `country` as ISO 3166-1 alpha-2 uppercase — no existing convention elsewhere in this codebase to match; picking the common standard.
 3. `provider` allowed to be `""` (ASN resolved, no clean org name) while `as_number`/`country` unknown means the whole entry is omitted, not partially populated — asymmetry is deliberate (organization-name mapping is the noisiest of the three lookups) but flagged for objection.
 4. k-agreement (§4) uses the *same* `DIRAUTH_THRESHOLD` as everywhere else, no second constant — consistent with ADR 0007's explicit rejection of a second threshold for SRV.
+
+---
+
+## Implementation notes (2026-09-26, progress item P2-8)
+
+Appended; the decision above is unchanged.
+
+- DirAuth side: `src/dirauth/attribution.rs`. The local snapshot is a text
+  file of `network,as_number,provider,country` rows (longest-prefix match,
+  IPv4 and IPv6; provider may contain commas). Rows that do not validate
+  (ASN 0, country not two uppercase letters, bad prefix) are skipped, so
+  the relay is *unknown*; an entry is never emitted partially (§2).
+  `scripts/build_attribution_dataset.py` converts GeoLite2-class ASN and
+  country CSVs offline (§3: no live query).
+- A relay is attributed by its first IPv4 endpoint, else its first
+  endpoint. `Attributor` re-looks a relay up only when it is new or its IP
+  changed (§6); loading a refreshed dataset clears that cache. The cache is
+  bounded to the relays in the current vote.
+- Each Admin DA sets `network_attribution_dataset` in its config. Unset:
+  it votes none and logs so. Set but unreadable: the process refuses to
+  start — a configured dataset is never silently ignored.
+- Aggregation (§4 k-agreement) and client enforcement (rules 4/5, country
+  rule) were already implemented; with this, they now receive real data.
+  Proven in `tests/pg5_v3_real_traffic_test.rs`: an attributed consensus
+  still carries traffic, and a consensus placing every relay in one AS
+  makes the client refuse to build a V3 path.
