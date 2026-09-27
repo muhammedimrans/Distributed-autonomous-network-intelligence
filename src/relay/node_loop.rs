@@ -1786,9 +1786,13 @@ pub async fn run_node_typed_with_monitor(
                             continue;
                         }
                     }
-                    // spec/handshake.md §7 relay step 1 / §229: an
+                    // spec/handshake.md §7 relay step 1 (ADR 0040): an
                     // unsupported `protocol_version` or `suite_id` MAY be
                     // answered with RETRY rather than silently discarded.
+                    // ADR 0040 §4: an unlisted bridge MUST NOT expose this
+                    // branch on a raw port — it answers deterministically,
+                    // so it is a scanning oracle for an address whose
+                    // existence is the secret.
                     // RETRY carries no capability information — its only
                     // role here is to tell a legitimate but mismatched
                     // client that the relay is reachable at this address.

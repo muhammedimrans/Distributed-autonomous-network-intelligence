@@ -2931,7 +2931,8 @@ mod tests {
 /// it, so the old probe would report every live guard as unreachable.
 ///
 /// `spec/handshake.md` §7 relay step 1 makes this exact exchange the
-/// sanctioned liveness signal: an unsupported `protocol_version` or
+/// sanctioned liveness signal (ADR 0040 records the decision and its
+/// limits, including why an unlisted bridge must not answer this probe): an unsupported `protocol_version` or
 /// `suite_id` MAY be answered with `RETRY`, and "the `RETRY` tells it only
 /// that the relay is reachable at this address". Nothing here performs or
 /// provokes asymmetric work — the relay rejects on the two version fields
