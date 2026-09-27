@@ -24,18 +24,52 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 
 ## Dashboard
 
-| Workstream | Items | Done |
-|---|---:|---:|
-| [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 8 |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 |
-| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 11 | 7 |
-| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 5 |
-| [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 0 |
-| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 6 |
-| [D — Decisions needed](#d--decisions-needed) | 13 | 10 |
+*Re-counted and re-verified against the code on 2026-09-27 (audit, HEAD `9991036`).*
+
+| Workstream | Items | Done | Open |
+|---|---:|---:|---|
+| [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 | — |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 8 | P1-8 live re-verify, P1-9 intermittent AuthTagMismatch |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 | P2-9, P2-11, P2-12 (decision), P2-13, P2-14 |
+| [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
+| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 6 | P4-5 intro-point PoW + v3 addressing |
+| [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 4 | P5-3, P5-4, P5-6 |
+| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
+| **Total** | **78** | **63** | **15** |
 
 Update the **Done** column when you tick items.
+
+### What the 2026-09-27 audit changed
+
+Every `[x]` was re-checked against the code, not taken on trust. The work itself held up — no item claimed done turned out to be undone — but six status markers were stale and the counts were wrong:
+
+- **P3-11 and P4-6** were `[~]` (partial) waiting on removals that have since happened. Both verified closed.
+- **P5-1, P5-2, P5-5, P5-7** were `[ ]` but had already been resolved by P3-7, P2-7, P0-3 and P2-4/P2-5 respectively — the P5 section was never re-marked when the items that fixed it landed. P5 went 0/7 → 4/7.
+- **P0-1's evidence is historical**: the classical rotation it gated no longer exists at all (deleted in P3-6), so it is closed by something stronger than the original fix.
+- **P0-6 has a residual**: five `.expect()` calls remain on the V3 crypto path (`onion_fwd.rs`, `wire_cell.rs`), all on fixed-size 32-byte keys and unreachable by construction, but still literal violations of CLAUDE.md's categorical rule. Recorded under P0-6, not silently accepted.
+- **P6-8** was `[ ]` but half-resolved already (`vpn::localhost_fallback` gone with P3-8); the remaining half — L1 described as 1 hop when V3 builds 2 — was fixed in this audit after checking it was display-only, not a routing bug.
+- `document/migration/INVENTORY.md` was 1 day stale and still listed six deleted modules; regenerated (149 → 138 files, 80,782 → 70,452 LoC).
+
+---
+
+## Current state (2026-09-27 audit, HEAD `9991036`)
+
+Measured, not estimated. Every figure below was produced by running the command named.
+
+- **Branch / PR:** `claude/quirky-shannon-4y25ws`, PR #24 — all 11 CI checks green.
+- **Source size:** 138 `.rs` files, 70,452 LoC in `src/` (`scripts/v3_inventory.py`). Down from the 2026-09-26 baseline's 149 files / 80,782 LoC — the classical plane removal (P3) accounts for the difference.
+- **Default runtime:** `require_v3` is forced `true` in `ZeroConfig::load()`. `ZERO_REQUIRE_V3=0` and `require_v3 = false` still parse and are then ignored; there is no second plane to fall back to.
+- **Relays:** V3-only. The classical dispatch, the ZERO_PROXY exit listener and the `relay_accept_classical` switch are all deleted, not disabled.
+- **Tests, default features:** lib 661 + bin 839, all passing.
+- **Tests, `dev-fixtures,payments_bprime`:** lib 983 + bin 1178, all passing.
+- **Integration suite** (`scripts/run_integration_tests.sh unprivileged`): 1,316 tests, green on a clean `HOME`. Note the clean-`HOME` caveat below.
+- **Multiprocess suite** (`… multiprocess`): green, 11/11 in `pg5_v3_real_traffic_test`, including link padding, loop cells, epoch rekey, circuit rotation, DESTROY and the live hidden-service round trip.
+- **Gate:** `cargo fmt --check`, `cargo clippy --lib -D warnings` and `scripts/check_privacy_log_fields.sh` all clean.
+- **Wire constants** match CLAUDE.md's frozen table exactly: version `0x30`, transport header 16 B, routing header 24 B, cell total 1320 B, inner MTU 1220 B.
+- **CLAUDE.md's proof test** (two consecutive links differ in >99 % of payload bytes) exists and passes as `onion_fwd::two_consecutive_links_differ_in_over_99_percent_of_payload_bytes` — in-process only. A live packet capture is still P1-8.
+- **Known test-environment trap:** several tests depend on `~/.zero_protocol` state and pass on a developer machine while failing on a clean checkout. This masked the guard-pinning defect (GUARD-REP) for the life of the branch. **Run the suites with a fresh `HOME` before believing them.**
+- **Live evidence:** unchanged since the baseline — Hetzner 4-hop L3, ping and TUN plain HTTP only. HTTPS and SOCKS remain "re-verify live" (P1-8).
 
 ---
 
@@ -61,6 +95,7 @@ These affect V3 as it runs today and should come first.
 - **Done when:** V3 circuits never trigger a classical rekey; a test shows no classical handshake is sent to any hop of a `v3_ready` circuit.
 - **Depends on:** none. Long-term replacement is P2-2 (V3 KEY_UPDATE).
 - **Completed:** 2026-09-26 — commit e2738b3. Rotation not spawned under require_v3; classical_rekey_targets() skips v3_ready circuits. Tests: daemon::classical_rekey_scope_tests (3).
+- **Audit 2026-09-27 — still closed, and by something stronger than the original fix.** The evidence above is now historical: `spawn_session_key_rotation`, `rekey_circuit_sessions` and `classical_rekey_targets` no longer exist at all (deleted with the classical client plane in P3-6, 2407613), so there is no classical rekey left to gate. The gating tests went with them. V3 rekey is P2-2's epoch ratchet.
 
 ### [x] P0-2 — Remove destination host/port from SOCKS5 logs and extend the privacy scan
 - **Evidence:** `src/socks5.rs:357` `println!("[socks5] CONNECT {}:{}", host, port)` runs before the V3 branch, so it logs every destination, V3 included. Same at `:411`, `:418`; also `:662` (`.zero` intro point and domain), `:1045`, `:1053` (`[proxy] connected -> {}`). CLAUDE.md forbids destination addresses/ports in logs. `scripts/check_privacy_log_fields.sh` passes anyway.
@@ -92,6 +127,7 @@ These affect V3 as it runs today and should come first.
 - **Done when:** no `.unwrap()`/`.expect()` remain in `reply.rs`, `mix_local.rs`, the V3 arms of `node_loop.rs`, or the daemon outbound task.
 - **Depends on:** none.
 - **Completed:** 2026-09-26 — commit 5bb57aa. reply::forward and daemon outbound no longer unwrap. Test: reply::tests::p0_6_forward_does_not_panic_on_non_finite_lambda.
+- **Audit 2026-09-27 — closed for the named files, with a residual worth stating.** `reply.rs`, `mix_local.rs` and `onion_bwd.rs` have zero `.unwrap()`/`.expect()` in non-test code. Five remain on the V3 crypto path: `onion_fwd.rs` lines 131, 146, 210, 252 and `wire_cell.rs` line 291, all of the form `.expect("32-byte key is …")` on a `&[u8; 32]` sliced to a fixed-size array or a compile-time-known BLAKE2b key length. They are unreachable by construction — no network input can make a 32-byte key not be 32 bytes — so they are not the remote-DoS hazard the rule exists to prevent. They are nonetheless literal violations of CLAUDE.md's categorical "no `.unwrap()` or `.expect()` in packet handling, parsing, or forwarding", left in place rather than churned in crypto hot-path code during an audit. Fixing them means constructing the arrays without a fallible step, not adding `Result` arms that can never fire.
 
 ---
 
@@ -360,10 +396,11 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 - **Tests:** three in `guard.rs` (never pins a below-floor candidate; `None`/empty store admit everything; the helper agrees with `check_and_rotate`'s floor) and three in `phase5_path_selection_tests.rs` (skips a degraded pinned member for a healthy one without evicting it; fails closed when the whole set is degraded; unaffected without a store). `beta_phase1_tests` now passes 25/25 on a clean HOME, 3/3 runs.
 - **Completed:** 2026-09-27.
 
-### [~] P3-11 — Remove classical tests with their code
+### [x] P3-11 — Remove classical tests with their code
 - **Evidence:** `deep_tests.rs`, `level_tests.rs` and many `tests/release*` files exercise classical paths.
 - **Depends on:** the items above as each layer is removed.
-- **Completed:** 2026-09-27 — removed the classical Sphinx/pq_kdf/handshake-downgrade/cover-task test files and updated every source-scanning test to the V3-only shape; 4 fixed EDS anchors taken off OPEN_DEFECTS. Ongoing as remaining classical bits (crypto family, P3-10) are removed. Commit 7b12e65.
+- **Completed:** 2026-09-27 — removed the classical Sphinx/pq_kdf/handshake-downgrade/cover-task test files and updated every source-scanning test to the V3-only shape; 4 fixed EDS anchors taken off OPEN_DEFECTS. Commit 7b12e65; finished with P3-10 (574aa32), which removed the last classical test files (handshake_auth_fixes, handshake_auth_tests, handshake_runtime_validation, rekey_auth_tests, tls_circuit_auth_tests, w2_crypto_fix_tests).
+- **Audit 2026-09-27 — closed.** Verified no test file exercises the classical plane any more: every remaining mention of `MSG_HANDSHAKE`/`MSG_SPHINX`/`onion_encrypt`/`client_session`/`RelayCell`/`crypto::SessionKeys` under `tests/` is either a comment or a *guard test asserting the term is absent* (`tcp_v3_bypass_remediation_tests`, `regression_anchors`), never a live call. `src/level_tests.rs` survives but is not classical — it tests per-level policy (hop counts, STUN gating); its two stale "Sphinx payloads embed the return address" comments were corrected in this audit, since the gating they explain is now about the Guard NAT mapping.
 
 ---
 
@@ -393,9 +430,10 @@ Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circ
 - **Spec:** architecture §13.1, §13.5.
 - **Completed:**
 
-### [~] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
+### [x] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
 - **Depends on:** P4-4.
-- **Completed:** 2026-09-27 — Classical HS client/service transport removed: deleted hs_listener/intro_circuit/rendezvous_circuit (used crypto::onion_*/client_session/RelayCell); socks5 .zero and daemon service start/stop/list refuse with a pointer to the V3 CLI; dropped DaemonState hidden_services/intro_managers; 18 classical HS integration tests removed. Relay-side hs_relay/hs_circuit/hs_crypto go with the classical data plane (P3-6/P3-7). Commit 5f5ae84.
+- **Completed:** 2026-09-27 — Classical HS client/service transport removed: deleted hs_listener/intro_circuit/rendezvous_circuit (used crypto::onion_*/client_session/RelayCell); socks5 .zero and daemon service start/stop/list refuse with a pointer to the V3 CLI; dropped DaemonState hidden_services/intro_managers; 18 classical HS integration tests removed. Relay-side hs_relay/hs_circuit/hs_crypto went with the classical data plane (P3-6/P3-7). Commit 5f5ae84.
+- **Audit 2026-09-27 — closed.** The relay-side removal this entry was waiting on has happened: `src/hs/{hs_relay,hs_circuit,hs_crypto,intro_circuit,rendezvous_circuit}.rs` are all deleted, and the `crypto.rs` classical family and `packet::RelayCell` they depended on went with P3-10. Nothing under `src/hs/` references either.
 
 ### [x] P4-7 — Live end-to-end hidden-service test
 - **Depends on:** P4-4.
@@ -407,13 +445,15 @@ Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circ
 
 These have zero production callers today. Tests and ADRs still reference several, so each needs a decision (D-P4) before removal.
 
-- [ ] **P5-1** `sphinx::self_test` — only its own unit test calls it. **Completed:**
-- [ ] **P5-2** `consensus_fetch.rs` — no callers (ADR 0008 Accepted). Wire (P2-7) or remove. **Completed:**
-- [ ] **P5-3** `hs_v3.rs` — no `src` callers; one test file. Wire (P4-5) or remove. **Completed:**
-- [ ] **P5-4** `transport_selector.rs`, `quic_transport.rs`, `bridge.rs` — reachable only from each other (ADR 0012 Proposed). **Completed:**
-- [ ] **P5-5** `mtu.rs` — no runtime caller. Wire as part of P0-3 or remove. **Completed:**
-- [ ] **P5-6** `zdil/` (10 files, ~5k LoC) — referenced only by unwired modules; ADRs 0019–0026 Approved. **Completed:**
-- [ ] **P5-7** `traffic_shaping.rs` — only `RateLadderStep` is used, via `privacy.rs` accessors never called at runtime. Wire (P2-4) or remove. **Completed:**
+**Audit 2026-09-27 — four of these seven were resolved by other items and never re-marked.** Re-verified by grepping for callers outside each module's own file.
+
+- [x] **P5-1** `sphinx::self_test` — **removed.** `src/legacy/sphinx.rs` was deleted whole by P3-7. **Completed:** 2026-09-27 (audit) — resolved by 7b12e65.
+- [x] **P5-2** `consensus_fetch.rs` — **wired** by P2-7. Callers: `relay/node_loop.rs` (serves CONSENSUS_REQ), `client_runtime/daemon.rs` and `path/directory.rs` (guard fallback). **Completed:** 2026-09-27 (audit) — resolved by 2061e8c.
+- [ ] **P5-3** `hs_v3.rs` — still no `src` callers; one test file. **Genuinely open**, tracked by P4-5. **Completed:**
+- [ ] **P5-4** `transport_selector.rs`, `quic_transport.rs`, `bridge.rs` — still reachable only from each other; zero `crate::transport_selector` / `crate::quic_transport` / `crate::bridge::` references elsewhere in `src/` (ADR 0012 Proposed). **Genuinely open.** Note ADR 0040 §4: if bridges are built, they must not expose the CREATE version/suite RETRY branch on a raw port. **Completed:**
+- [x] **P5-5** `mtu.rs` — **wired** by P0-3; `crate::mtu::` is called from the daemon's TUN splitter. **Completed:** 2026-09-27 (audit) — resolved by 9c5dbbd.
+- [ ] **P5-6** `zdil/` (10 files, ~5k LoC) — **still unwired.** Its only referrers are `transports/transport_selector.rs` (itself unwired, P5-4) and `path/traffic_shaping.rs`. The latter *is* now wired into the daemon, but only through `RateLadderStep`/`LoopScheduler`; the zdil-taking entry point (`sample_with_zdil_params`) has no runtime caller, so zdil is not transitively live. ADRs 0019–0026 Approved. **Genuinely open.** **Completed:**
+- [x] **P5-7** `traffic_shaping.rs` — **wired** by P2-4/P2-5: the daemon uses `RateLadderStep::Step0_50` for the padding slot interval and rate, and `LoopScheduler` for L3 loop cells. **Completed:** 2026-09-27 (audit) — resolved by 5afec0c and 106d4f3.
 
 ---
 
@@ -426,7 +466,7 @@ These have zero production callers today. Tests and ADRs still reference several
 - [x] **P6-5** Fix the stale comment at `src/directory.rs:908-915` (says `GuardSetMember` lacks `ml_kem_768`). **Completed:** commit 8390f11 (select_path_require_v3 doc comment rewritten).
 - [~] **P6-6** ADR 0035 status → Accepted (implemented). **Completed:** 2026-09-26 for ADR 0035; ADRs 0029–0033 (probation/stake) stay Proposed pending D-A6 / P2-9.
 - [x] **P6-7** Decide on one documentation root. **Completed:** 2026-09-26 — `document/` is canonical (architecture, `decisions/`, `migration/INVENTORY.md`, spec vectors referenced from there); CLAUDE.md now points there (P6-1). The `docs/migration/` tree is historical completion reports, left in place as an archive — not a second live root.
-- [ ] **P6-8** `privacy.rs` still has `L1Direct` with `hop_roles` = `[Exit]` and `vpn::localhost_fallback` L1 = 1 hop, while V3 L1 is 2 hops. Align or remove with P3-8. **Completed:**
+- [x] **P6-8** `privacy.rs` still has `L1Direct` with `hop_roles` = `[Exit]` and `vpn::localhost_fallback` L1 = 1 hop, while V3 L1 is 2 hops. Align or remove with P3-8. **Completed:** 2026-09-27 (audit) — both halves resolved. `vpn::localhost_fallback` no longer exists (deleted with the legacy CLI in P3-8). `PrivacyLevel::L1Direct` now reports `[Entry, Exit]` and `"Client → Guard → Exit"`, matching `PathProfile::L1LowLatency`'s 2 hops. Scope check first: `hop_roles()`/`describe()` feed only human-readable output and have no runtime path-selection caller, so this was descriptive drift rather than a routing bug — recorded as such rather than overstated. Two tests updated to the corrected shape.
 
 ---
 

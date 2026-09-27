@@ -133,10 +133,14 @@ mod tests {
 
     // ── STUN gating: only L3 needs STUN ───────────────────────────────────────
     //
-    // L1/L2 use classical onion routing where nodes reply to the UDP `from`
-    // address. STUN is only needed for L3 where Sphinx payloads embed the
-    // client's public return address. This test verifies the gating logic
-    // that guards the 3.5s STUN timeout in build_one_circuit.
+    // The gating itself is unchanged and still live; only its reason has
+    // moved on. It used to be that L3's Sphinx payloads embedded the
+    // client's public return address. Sphinx and that return address are
+    // both gone (P3-7, P3-10) — a V3 exit never replies to the client
+    // directly, every backward cell comes up the circuit. What L3 still
+    // needs the STUN/NAT-punch pass for is the NAT mapping it opens toward
+    // the Guard (`build_one_circuit_v3_over`'s `needs_stun` arm), which is
+    // what this test's gating guards.
 
     #[test]
     fn l1_does_not_need_stun() {
@@ -164,7 +168,7 @@ mod tests {
         let needs_stun = level_u8 >= 3;
         assert!(
             needs_stun,
-            "L3 embeds return address in Sphinx payloads — needs STUN"
+            "L3 opens a NAT mapping toward the Guard — needs the STUN punch"
         );
     }
 

@@ -97,7 +97,10 @@ impl PrivacyLevel {
     /// The last role is always Exit; previous roles are intermediate hops.
     pub fn hop_roles(self) -> &'static [HopRole] {
         match self {
-            Self::L1Direct => &[HopRole::Exit],
+            // V3 L1 is Guard → Exit (`PathProfile::L1LowLatency` = 2 hops
+            // in path_selection.rs). It was one hop on the classical plane,
+            // whose direct-to-exit path is deleted (P3-4/P3-5).
+            Self::L1Direct => &[HopRole::Entry, HopRole::Exit],
             Self::L2MultiHop => &[HopRole::Entry, HopRole::Relay, HopRole::Exit],
             Self::L3SelectiveMix => &[HopRole::Entry, HopRole::Relay, HopRole::Mix, HopRole::Exit],
         }
@@ -247,7 +250,7 @@ impl PrivacyLevel {
 
     fn route_str(self) -> &'static str {
         match self {
-            Self::L1Direct => "Client → Exit",
+            Self::L1Direct => "Client → Guard → Exit",
             Self::L2MultiHop => "Client → Guard → Relay → Exit",
             Self::L3SelectiveMix => "Client → Entry → Relay → Mix → Exit",
         }
@@ -438,7 +441,7 @@ mod tests {
 
     #[test]
     fn hop_counts_match_spec() {
-        assert_eq!(PrivacyLevel::L1Direct.hop_roles().len(), 1);
+        assert_eq!(PrivacyLevel::L1Direct.hop_roles().len(), 2);
         assert_eq!(PrivacyLevel::L2MultiHop.hop_roles().len(), 3);
         assert_eq!(PrivacyLevel::L3SelectiveMix.hop_roles().len(), 4);
     }
@@ -488,9 +491,11 @@ mod tests {
 
     #[test]
     fn hop_roles_ordering() {
-        // L1: single Exit
+        // L1: Guard → Exit. Two hops, not one — the one-hop direct-to-exit
+        // shape belonged to the classical plane and is deleted (P3-4/P3-5);
+        // V3's `PathProfile::L1LowLatency` builds Guard → Exit.
         let l1 = PrivacyLevel::L1Direct.hop_roles();
-        assert_eq!(l1, &[HopRole::Exit]);
+        assert_eq!(l1, &[HopRole::Entry, HopRole::Exit]);
 
         // L2: Guard (Entry) → Relay → Exit  — proper 3-hop onion routing
         let l2 = PrivacyLevel::L2MultiHop.hop_roles();
