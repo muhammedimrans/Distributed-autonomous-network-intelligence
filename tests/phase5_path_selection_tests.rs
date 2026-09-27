@@ -251,7 +251,7 @@ fn test_guard_set_construction_ignores_override_even_when_set() {
     let candidates = vec![colliding_a, colliding_b, diverse_c, diverse_d];
     let excluded = std::collections::HashSet::new();
 
-    let result = zero_protocol::guard::construct_set(&candidates, &excluded);
+    let result = zero_protocol::guard::construct_set(&candidates, &excluded, None);
 
     std::env::remove_var(DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV);
 
@@ -631,7 +631,7 @@ fn test_guard_manager_mutual_diversity_generation() {
     let tmp_home = tempfile::tempdir().unwrap();
     let prior_home = std::env::var("HOME").ok();
     std::env::set_var("HOME", tmp_home.path());
-    let guard_set = GuardManager::get_or_create_guard_set(&candidates, 1700000000);
+    let guard_set = GuardManager::get_or_create_guard_set(&candidates, None, 1700000000);
     match prior_home {
         Some(h) => std::env::set_var("HOME", h),
         None => std::env::remove_var("HOME"),
@@ -832,4 +832,218 @@ mod node_rule_switches {
         assert!(DiversityValidator::check_diversity(&d, &[&c]).is_err());
         clear_override_env();
     }
+}
+
+// ---------------------------------------------------------------------------
+// ADR 0013 §4 step 1 — the guard reputation floor, on both halves.
+//
+// Regression cover for the defect this suite's sibling
+// `beta_phase1_tests::m01_reputation_weighted_path_excludes_blacklisted_node`
+// caught: guard pinning used to override the reputation blacklist outright.
+// A node already scored into the ground was pinned as Primary purely for
+// being first in the candidate list, and `select_path` then took the first
+// member of the pinned set unconditionally — so a blacklisted guard stayed
+// the client's guard for the life of the set.
+// ---------------------------------------------------------------------------
+
+/// Build a pinned set directly, bypassing construction, so the *selection*
+/// half is what is under test.
+fn pinned_set(
+    members: Vec<zero_protocol::guard::GuardSetMember>,
+) -> zero_protocol::guard::GuardSet {
+    zero_protocol::guard::GuardSet { members }
+}
+
+fn primary_member(n: &RemoteNode, now: i64) -> zero_protocol::guard::GuardSetMember {
+    zero_protocol::guard::GuardSetMember {
+        address: n.address.clone(),
+        public_key: n.public_key.clone(),
+        node_type: n.node_type.clone(),
+        fingerprint: n.fingerprint.clone(),
+        family: n.family.clone(),
+        network_attribution: n.network_attribution.clone(),
+        ml_kem_768: n.ml_kem_768.clone(),
+        ml_dsa65_pk: n.ml_dsa65_pk.clone(),
+        ed25519_pk: n.ed25519_pk.clone(),
+        chosen_at: now,
+        last_seen: now,
+        role: zero_protocol::guard::GuardSetRole::Primary,
+        settle_until: None,
+    }
+}
+
+#[test]
+fn pinned_guard_below_the_reputation_floor_is_skipped_for_a_healthy_one() {
+    let now = 1_700_000_000;
+    let bad = mock_node(
+        "198.51.10.1:9001",
+        "guard",
+        "b2:g1",
+        vec![],
+        1001,
+        "P1",
+        "US",
+    );
+    let good = mock_node(
+        "198.55.10.1:9001",
+        "guard",
+        "b2:g2",
+        vec![],
+        1002,
+        "P2",
+        "US",
+    );
+    let relay = mock_node(
+        "198.52.20.1:9001",
+        "relay",
+        "b2:r1",
+        vec![],
+        2001,
+        "P3",
+        "CA",
+    );
+    let exit = mock_node(
+        "198.54.40.1:9001",
+        "exit",
+        "b2:e1",
+        vec![],
+        4001,
+        "P4",
+        "DE",
+    );
+
+    let mut rep = zero_protocol::reputation::ReputationStore::default();
+    for _ in 0..5 {
+        rep.record_circuit_failure(&bad.address);
+    }
+
+    let set = pinned_set(vec![primary_member(&bad, now), primary_member(&good, now)]);
+    let path = PathSelector::select_path(
+        PathProfile::L2Standard,
+        &[],
+        &[relay],
+        &[],
+        &[exit],
+        Some(&set),
+        Some(&rep),
+        None,
+        now,
+    )
+    .expect("a healthy pinned member is still available");
+
+    assert_eq!(
+        path[0].address.to_string(),
+        good.address,
+        "selection must skip the pinned member below the floor, not use it"
+    );
+    assert_eq!(
+        set.members.len(),
+        2,
+        "skipping is not eviction — the member stays pinned for check_and_rotate"
+    );
+}
+
+#[test]
+fn pinned_guard_set_entirely_below_the_floor_fails_closed() {
+    let now = 1_700_000_000;
+    let bad = mock_node(
+        "198.51.10.1:9001",
+        "guard",
+        "b2:g1",
+        vec![],
+        1001,
+        "P1",
+        "US",
+    );
+    let relay = mock_node(
+        "198.52.20.1:9001",
+        "relay",
+        "b2:r1",
+        vec![],
+        2001,
+        "P3",
+        "CA",
+    );
+    let exit = mock_node(
+        "198.54.40.1:9001",
+        "exit",
+        "b2:e1",
+        vec![],
+        4001,
+        "P4",
+        "DE",
+    );
+
+    let mut rep = zero_protocol::reputation::ReputationStore::default();
+    for _ in 0..5 {
+        rep.record_circuit_failure(&bad.address);
+    }
+
+    let set = pinned_set(vec![primary_member(&bad, now)]);
+    let result = PathSelector::select_path(
+        PathProfile::L2Standard,
+        &[],
+        &[relay],
+        &[],
+        &[exit],
+        Some(&set),
+        Some(&rep),
+        None,
+        now,
+    );
+
+    // ADR 0013 §3: a guard constraint that cannot be met is a hard failure,
+    // not a relaxation — same rule `pick_candidate_from_pool` already
+    // applies when every candidate in a pool is blacklisted.
+    assert!(
+        result.is_err(),
+        "using a blacklisted guard anyway would defeat blacklisting entirely"
+    );
+}
+
+#[test]
+fn pinned_guard_is_used_normally_when_no_reputation_store_is_supplied() {
+    let now = 1_700_000_000;
+    let guard = mock_node(
+        "198.51.10.1:9001",
+        "guard",
+        "b2:g1",
+        vec![],
+        1001,
+        "P1",
+        "US",
+    );
+    let relay = mock_node(
+        "198.52.20.1:9001",
+        "relay",
+        "b2:r1",
+        vec![],
+        2001,
+        "P3",
+        "CA",
+    );
+    let exit = mock_node(
+        "198.54.40.1:9001",
+        "exit",
+        "b2:e1",
+        vec![],
+        4001,
+        "P4",
+        "DE",
+    );
+
+    let set = pinned_set(vec![primary_member(&guard, now)]);
+    let path = PathSelector::select_path(
+        PathProfile::L2Standard,
+        &[],
+        &[relay],
+        &[],
+        &[exit],
+        Some(&set),
+        None,
+        None,
+        now,
+    )
+    .expect("no reputation data must not refuse a pinned guard");
+    assert_eq!(path[0].address.to_string(), guard.address);
 }

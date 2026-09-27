@@ -498,7 +498,20 @@ pub struct GuardManager;
 
 impl GuardManager {
     /// Loads or constructs the persistent guard set from disk, ensuring mutual 5-point diversity.
-    pub fn get_or_create_guard_set(candidates: &[RemoteNode], now_ts: i64) -> GuardSet {
+    ///
+    /// `rep` enforces ADR 0013 §4 step 1's `rep >= 25` at construction time:
+    /// a candidate below the guard reputation floor, or blacklisted, is
+    /// never pinned. Without it a node the client has already scored into
+    /// the ground was still pinned as Primary purely because it came first
+    /// in `candidates`, and pinning then kept it there — the blacklist had
+    /// no effect on guards at all. An *already-pinned* member that later
+    /// drops below the floor is not touched here; that is
+    /// `guard::check_and_rotate`'s `RotationTrigger::LowReputation`.
+    pub fn get_or_create_guard_set(
+        candidates: &[RemoteNode],
+        rep: Option<&ReputationStore>,
+        now_ts: i64,
+    ) -> GuardSet {
         if let Some(existing) = crate::guard::load_set() {
             if !existing.members.is_empty() {
                 return existing;
@@ -507,7 +520,11 @@ impl GuardManager {
 
         // Construct fresh 4-member guard set with mutual 5-point diversity
         let mut members: Vec<GuardSetMember> = Vec::new();
-        for node in candidates.iter().filter(|n| n.online && !n.revoked) {
+        for node in candidates
+            .iter()
+            .filter(|n| n.online && !n.revoked)
+            .filter(|n| crate::guard::meets_reputation_floor(rep, &n.address))
+        {
             if members.len() >= crate::guard::GUARD_SET_SIZE {
                 break;
             }
@@ -564,11 +581,31 @@ impl PathSelector {
 
         // 1. Guard Selection
         let guard_node = if let Some(gs) = guard_set {
-            let primary = gs
-                .connection_order(now_ts)
+            // ADR 0013 §4 step 1: "select primary active guard H1
+            // satisfying rep >= 25". Take the first member in connection
+            // order that still meets the floor rather than the first
+            // member outright — pinning must not make a guard the client
+            // has scored below the floor un-droppable for the life of the
+            // set. The member stays pinned (eviction is
+            // `check_and_rotate`'s job); it is only skipped for this path.
+            //
+            // If no member qualifies, fail closed. §3 admits "no fallback,
+            // heuristic relaxation, or degraded security mode" when a
+            // guard constraint cannot be met, and the pool-based
+            // `pick_candidate_from_pool` below already fails closed in the
+            // identical all-blacklisted case for exactly the reason that
+            // applies here: silently using one anyway would defeat
+            // blacklisting whenever it narrows the choice to nothing.
+            let order = gs.connection_order(now_ts);
+            if order.is_empty() {
+                return Err(PathSelectionError::InvalidGuardSet);
+            }
+            let primary = order
                 .into_iter()
-                .next()
-                .ok_or(PathSelectionError::InvalidGuardSet)?;
+                .find(|m| crate::guard::meets_reputation_floor(rep_store, &m.address))
+                .ok_or(PathSelectionError::EmptyPool {
+                    role: "guard".to_string(),
+                })?;
             Self::guard_member_to_remote_node(primary)
         } else {
             Self::pick_candidate(guards, &chosen, &used_addresses, rep_store, "guard")?

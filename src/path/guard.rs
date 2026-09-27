@@ -384,13 +384,23 @@ pub fn save_excluded(excluded: &ExcludedGuards) {
 /// explicit-snapshot contract as `check_and_rotate`'s `inputs`/`candidates`.
 /// A candidate whose fingerprint is in `excluded` is filtered out before
 /// diversity/weighting ever sees it, same as an offline node.
+///
+/// `rep` applies ADR 0013 §4 step 1's `rep >= 25` requirement at
+/// construction time: a candidate below [`GUARD_REPUTATION_FLOOR`], or
+/// explicitly blacklisted, is never pinned in the first place. Passing
+/// `None` (no reputation data loaded) admits every candidate, which is the
+/// pre-scoring state, not a bypass. This is deliberately the *construction*
+/// half only — an already-pinned member that later drops below the floor is
+/// `check_and_rotate`'s `RotationTrigger::LowReputation`, unchanged here.
 pub fn construct_set(
     candidates: &[crate::directory::RemoteNode],
     excluded: &std::collections::HashSet<String>,
+    rep: Option<&crate::reputation::ReputationStore>,
 ) -> Option<GuardSet> {
     let online: Vec<&crate::directory::RemoteNode> = candidates
         .iter()
         .filter(|n| n.online && (n.fingerprint.is_empty() || !excluded.contains(&n.fingerprint)))
+        .filter(|n| meets_reputation_floor(rep, &n.address))
         .collect();
 
     let mut chosen: Vec<&crate::directory::RemoteNode> = Vec::new();
@@ -507,6 +517,7 @@ async fn probe_reachable(
 pub async fn load_or_construct_set(
     candidates: &[crate::directory::RemoteNode],
     excluded: &std::collections::HashSet<String>,
+    rep: Option<&crate::reputation::ReputationStore>,
 ) -> Option<HopInfo> {
     let now = chrono::Utc::now().timestamp();
 
@@ -525,7 +536,7 @@ pub async fn load_or_construct_set(
     }
 
     let reachable = probe_reachable(candidates).await;
-    let new_set = construct_set(&reachable, excluded)?;
+    let new_set = construct_set(&reachable, excluded, rep)?;
     save_set(&new_set);
     new_set
         .connection_order(now)
@@ -577,6 +588,26 @@ pub async fn load_or_construct_set(
 /// actual drop below the initial score does. If `SCORE_INITIAL` ever
 /// changes, re-derive this from it rather than assume they stay equal.
 const GUARD_REPUTATION_FLOOR: f32 = 25.0;
+
+/// ADR 0013 §4 step 1 ("select primary active guard H1 satisfying rep >= 25")
+/// and §5 ("reputation score drops below 25" is an eviction trigger),
+/// expressed once so guard-set construction and guard selection cannot drift
+/// apart or from `check_and_rotate`'s own `GUARD_REPUTATION_FLOOR` test.
+///
+/// `None` means no reputation store was supplied — every candidate passes.
+/// That is the un-scored state a fresh client is in, not a way to disable
+/// the floor: `ReputationStore::score` already reports `SCORE_INITIAL`
+/// (== the floor) for a node it has never seen, so a loaded-but-empty store
+/// admits everything too.
+pub(crate) fn meets_reputation_floor(
+    rep: Option<&crate::reputation::ReputationStore>,
+    address: &str,
+) -> bool {
+    match rep {
+        None => true,
+        Some(r) => !r.is_blacklisted(address) && r.score(address) >= GUARD_REPUTATION_FLOOR,
+    }
+}
 
 /// §4.3 "unreachable > 3h".
 const GUARD_UNREACHABLE_SECS: i64 = 3 * 3600;
@@ -1379,6 +1410,74 @@ mod tests {
         std::collections::HashSet::new()
     }
 
+    /// ADR 0013 §4 step 1: a candidate the client has already scored below
+    /// the guard reputation floor must never be pinned. Before this was
+    /// enforced, `construct_set` walked candidates in list order applying
+    /// only the diversity check, so a blacklisted node sitting first in the
+    /// list became Primary — and pinning then kept it there for the life of
+    /// the set, which made the reputation blacklist a no-op for guards.
+    #[test]
+    fn construct_set_never_pins_a_candidate_below_the_reputation_floor() {
+        let candidates: Vec<crate::directory::RemoteNode> = (1..=6u8)
+            .map(|i| set_candidate(i, &format!("fp{i}")))
+            .collect();
+        let worst = candidates[0].address.clone();
+
+        let mut rep = crate::reputation::ReputationStore::default();
+        for _ in 0..5 {
+            rep.record_circuit_failure(&worst);
+        }
+        assert!(
+            rep.score(&worst) < GUARD_REPUTATION_FLOOR,
+            "fixture must actually drop the first candidate below the floor"
+        );
+
+        let set = construct_set(&candidates, &no_exclusions(), Some(&rep))
+            .expect("five healthy candidates still fill a 4-set");
+        assert!(
+            !set.members.iter().any(|m| m.address == worst),
+            "a candidate below the reputation floor must not be pinned at all"
+        );
+        assert_eq!(set.members.len(), GUARD_SET_SIZE);
+    }
+
+    /// The floor must not be applied when there is no reputation data —
+    /// that is a fresh client, not a reason to refuse every guard.
+    #[test]
+    fn construct_set_without_reputation_admits_every_candidate() {
+        let candidates: Vec<crate::directory::RemoteNode> = (1..=6u8)
+            .map(|i| set_candidate(i, &format!("fp{i}")))
+            .collect();
+        let with_none = construct_set(&candidates, &no_exclusions(), None).expect("set");
+        let empty = crate::reputation::ReputationStore::default();
+        let with_empty = construct_set(&candidates, &no_exclusions(), Some(&empty)).expect("set");
+        assert_eq!(with_none.members.len(), GUARD_SET_SIZE);
+        assert_eq!(
+            with_empty.members.len(),
+            GUARD_SET_SIZE,
+            "an empty store scores every node at SCORE_INITIAL == the floor"
+        );
+    }
+
+    #[test]
+    fn meets_reputation_floor_matches_check_and_rotate() {
+        let mut rep = crate::reputation::ReputationStore::default();
+        let addr = "9.0.0.9:9009";
+        assert!(
+            meets_reputation_floor(Some(&rep), addr),
+            "an unscored node sits at SCORE_INITIAL and must pass"
+        );
+        assert!(meets_reputation_floor(None, addr));
+        for _ in 0..5 {
+            rep.record_circuit_failure(addr);
+        }
+        assert!(!meets_reputation_floor(Some(&rep), addr));
+        assert!(
+            rep.score(addr) < GUARD_REPUTATION_FLOOR,
+            "the helper and check_and_rotate must agree on the same floor"
+        );
+    }
+
     #[test]
     fn construct_set_picks_diverse_members() {
         // 6 candidates, distinct fingerprints, distinct /16s each (see
@@ -1386,7 +1485,7 @@ mod tests {
         let candidates: Vec<crate::directory::RemoteNode> = (1..=6u8)
             .map(|i| set_candidate(i, &format!("fp{i}")))
             .collect();
-        let set = construct_set(&candidates, &no_exclusions())
+        let set = construct_set(&candidates, &no_exclusions(), None)
             .expect("6 mutually-diverse candidates must fill a 4-set");
         assert_eq!(set.members.len(), GUARD_SET_SIZE);
         let primaries = set
@@ -1416,7 +1515,7 @@ mod tests {
         // usable identity) — can never fill a mutually-diverse 4-set.
         let candidates = vec![set_candidate(1, "SAME"), set_candidate(2, "SAME")];
         assert!(
-            construct_set(&candidates, &no_exclusions()).is_none(),
+            construct_set(&candidates, &no_exclusions(), None).is_none(),
             "must fail closed (None), not return a partial or non-diverse set"
         );
     }
@@ -1426,7 +1525,7 @@ mod tests {
         let candidates: Vec<crate::directory::RemoteNode> = (1..=6u8)
             .map(|i| set_candidate(i, &format!("fp{i}")))
             .collect();
-        let set = construct_set(&candidates, &no_exclusions()).unwrap();
+        let set = construct_set(&candidates, &no_exclusions(), None).unwrap();
         let active = set
             .active()
             .expect("a freshly constructed set must have an active primary");
@@ -2166,7 +2265,7 @@ mod tests {
         let mut excluded = std::collections::HashSet::new();
         excluded.insert("G4".to_string());
 
-        let set = construct_set(&candidates, &excluded)
+        let set = construct_set(&candidates, &excluded, None)
             .expect("6 remaining eligible candidates must still fill a 4-set");
         assert!(
             !set.members.iter().any(|m| m.fingerprint == "G4"),
@@ -2246,7 +2345,7 @@ mod tests {
         let mut excluded = std::collections::HashSet::new();
         excluded.insert(String::new()); // defensive: must never match, even if present
 
-        let set = construct_set(&candidates, &excluded).expect(
+        let set = construct_set(&candidates, &excluded, None).expect(
             "empty-fingerprint candidate must remain eligible — if it were wrongly excluded, \
              only 3 of the 4 required candidates would remain and this would fail closed",
         );
@@ -2390,7 +2489,7 @@ mod tests {
         ];
         let excluded = std::collections::HashSet::new();
 
-        let first = load_or_construct_set(&candidates, &excluded).await;
+        let first = load_or_construct_set(&candidates, &excluded, None).await;
         assert!(
             first.is_some(),
             "4 reachable diverse candidates must build a set"
@@ -2403,7 +2502,7 @@ mod tests {
         // would stamp a fresh `now`). This is the exact F-029-shaped
         // mistake (fresh state on every call, defeating the whole point of
         // persistent pinning) Step B exists to avoid.
-        let second = load_or_construct_set(&candidates, &excluded).await;
+        let second = load_or_construct_set(&candidates, &excluded, None).await;
         assert!(second.is_some());
         let saved_after_second = load_set().expect("still persisted");
         assert_eq!(
@@ -2430,7 +2529,7 @@ mod tests {
         ];
         let excluded = std::collections::HashSet::new();
 
-        let result = load_or_construct_set(&candidates, &excluded).await;
+        let result = load_or_construct_set(&candidates, &excluded, None).await;
         assert!(result.is_none());
 
         match prior_home {
@@ -2468,7 +2567,7 @@ mod tests {
         ];
         let excluded = std::collections::HashSet::new();
 
-        let result = load_or_construct_set(&candidates, &excluded).await;
+        let result = load_or_construct_set(&candidates, &excluded, None).await;
         assert!(
             result.is_some(),
             "cold start with reachable diverse candidates must build a set, not fail"
@@ -2551,7 +2650,7 @@ mod tests {
         ];
         let excluded = std::collections::HashSet::new();
 
-        let rebuilt = load_or_construct_set(&candidates, &excluded).await;
+        let rebuilt = load_or_construct_set(&candidates, &excluded, None).await;
         assert!(
             rebuilt.is_some(),
             "must rebuild a fresh diverse set, not stay stuck on the discarded one"
@@ -2643,7 +2742,7 @@ mod tests {
         // tight bound — this proves "doesn't hang," not "is fast."
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            load_or_construct_set(&candidates, &excluded),
+            load_or_construct_set(&candidates, &excluded, None),
         )
         .await
         .expect("load_or_construct_set must not hang when the persisted primary is unreachable");

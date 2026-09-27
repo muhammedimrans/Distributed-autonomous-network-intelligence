@@ -929,6 +929,7 @@ pub fn select_path(
                 Some(
                     crate::path_selection::GuardManager::get_or_create_guard_set(
                         &nodes.guards,
+                        rep,
                         now_ts,
                     ),
                 )
@@ -1182,7 +1183,7 @@ pub fn select_path_require_v3(
         let v3_guards = v3_pool(&nodes.guards);
         v3_guard_set_from(crate::guard::load_set(), &v3_guards, now_ts).or_else(|| {
             let excluded = crate::guard::load_excluded();
-            let set = crate::guard::construct_set(&v3_guards, &excluded.fingerprints)?;
+            let set = crate::guard::construct_set(&v3_guards, &excluded.fingerprints, rep)?;
             crate::guard::save_set(&set);
             Some(set)
         })
