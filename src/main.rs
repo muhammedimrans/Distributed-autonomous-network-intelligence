@@ -88,8 +88,6 @@ mod forwarder;
 mod gossip;
 #[path = "path/guard.rs"]
 mod guard;
-#[path = "hs/hs_relay.rs"]
-mod hs_relay;
 mod ip_pkt;
 #[path = "client_runtime/ipc.rs"]
 mod ipc;
@@ -155,8 +153,6 @@ mod bootstrap_registry;
 mod cert;
 #[path = "hs/hidden_service.rs"]
 mod hidden_service;
-#[path = "hs/hs_circuit.rs"]
-mod hs_circuit;
 #[path = "hs/hs_client.rs"]
 mod hs_client;
 #[path = "hs/hs_control.rs"]

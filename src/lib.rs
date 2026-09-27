@@ -44,8 +44,6 @@ pub mod handshake_engine;
 pub mod handshake_runtime;
 #[path = "hs/hidden_service.rs"]
 pub mod hidden_service;
-#[path = "hs/hs_circuit.rs"]
-pub mod hs_circuit;
 #[path = "hs/hs_client.rs"]
 pub mod hs_client;
 #[path = "hs/hs_control.rs"]

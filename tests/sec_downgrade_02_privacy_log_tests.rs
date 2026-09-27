@@ -84,13 +84,7 @@ fn is_ident_byte(b: u8) -> bool {
 /// fields — see `forbidden_field_hits`).
 #[test]
 fn no_production_log_emits_peer_ip_and_circuit_id() {
-    for file in [
-        "node_loop.rs",
-        "daemon.rs",
-        "forwarder.rs",
-        "reply.rs",
-        "hs_relay.rs",
-    ] {
+    for file in ["node_loop.rs", "daemon.rs", "forwarder.rs", "reply.rs"] {
         let src = read_src(file);
         let hits = forbidden_field_hits(&src);
         assert!(

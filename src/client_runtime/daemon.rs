@@ -1160,53 +1160,29 @@ fn spawn_health_monitor(
                     let circ = c.get(idx);
                     let first_addr = circ.path.hops[0].address;
 
-                    if circ.is_v3_ready() {
-                        match circ.v3_next_send() {
-                            Some(slot) => {
-                                let icmp_pkt =
-                                    crate::ip_pkt::build_icmp_echo_request(idx as u16, seq as u16);
-                                match crate::onion_fwd::build_client_forward_cell(
-                                    &slot.keys,
-                                    circ.v3_cid,
-                                    slot.epoch,
-                                    slot.sequence,
-                                    &icmp_pkt,
-                                ) {
-                                    Ok(cell) => circ
-                                        .socket
-                                        .send_to(&cell.serialize(), first_addr)
-                                        .await
-                                        .is_ok(),
-                                    Err(_) => false,
-                                }
+                    // V3-only (P3-6): the liveness probe is a V3 loop-back ICMP
+                    // echo, onion-encrypted with the circuit's own session keys
+                    // (architecture §12.4) — never a classical Sphinx packet.
+                    match circ.v3_next_send() {
+                        Some(slot) => {
+                            let icmp_pkt =
+                                crate::ip_pkt::build_icmp_echo_request(idx as u16, seq as u16);
+                            match crate::onion_fwd::build_client_forward_cell(
+                                &slot.keys,
+                                circ.v3_cid,
+                                slot.epoch,
+                                slot.sequence,
+                                &icmp_pkt,
+                            ) {
+                                Ok(cell) => circ
+                                    .socket
+                                    .send_to(&cell.serialize(), first_addr)
+                                    .await
+                                    .is_ok(),
+                                Err(_) => false,
                             }
-                            None => false,
                         }
-                    } else {
-                        // Merge note (origin/main 1be2279 proposed replacing this
-                        // with an onion-cell ping unconditionally): reverted to the
-                        // original classical Sphinx ping. Runtime-3's own test
-                        // (`non_v3_ready_circuits_retain_the_original_classical_ping`)
-                        // explicitly guards this exact mechanism as intentional
-                        // require_v3=false compatibility behavior — changing it,
-                        // even though classical-only and V3-safe, would violate
-                        // that documented decision and fail the regression anchor.
-                        let ping_payload = crate::packet::RelayPayload::Ping {
-                            seq,
-                            sent_ms: now_ms,
-                        }
-                        .serialize();
-
-                        let hops = crate::sphinx::path_to_sphinx_hops(&circ.path);
-                        let mut payload = crate::packet::pad_to_cell(&ping_payload);
-                        payload.resize(crate::sphinx::PAYLOAD_LEN, 0);
-                        if let Some(sp) = crate::sphinx::build_sphinx_packet(&hops, &payload) {
-                            let mut out = vec![crate::packet::MSG_SPHINX];
-                            out.extend_from_slice(&sp.serialize());
-                            circ.socket.send_to(&out, first_addr).await.is_ok()
-                        } else {
-                            false
-                        }
+                        None => false,
                     }
                 };
 

@@ -289,9 +289,9 @@ enum AfterFirstRoundTrip {
     /// Same, but every relay is in ONE AS: diversity rule 4 must now make
     /// the client refuse to build any path (the rule is no longer vacuous).
     AttributionSameAs,
-    /// P3-3: every relay runs with `ZERO_RELAY_ACCEPT_CLASSICAL=0`. V3
-    /// traffic must work; a classical handshake gets no reply and is
-    /// counted as refused; the exit has no ZERO_PROXY listener.
+    /// P3-6: relays are unconditionally V3-only. V3 traffic must work; a
+    /// classical handshake gets no reply and the exit has no ZERO_PROXY
+    /// listener.
     V3OnlyRelays,
 }
 
@@ -763,20 +763,19 @@ async fn run_traffic_pass_with(
         let answered = tokio::time::timeout(Duration::from_secs(1), probe.recv_from(&mut buf))
             .await
             .is_ok();
-        let refused = metric(monitor_ports[0], "zero_classical_refused_total")
-            .await
-            .unwrap_or(0);
-        // ZERO_PROXY would listen on the exit's port + 1000.
+        // ZERO_PROXY would listen on the exit's port + 1000 (removed in P3-6).
         let exit_addr: std::net::SocketAddr = ROLES[3].1.parse().unwrap();
         let proxy = std::net::SocketAddr::new(exit_addr.ip(), exit_addr.port() + 1000);
         let proxy_open = tokio::net::TcpStream::connect(proxy).await.is_ok();
         let logged = std::fs::read_to_string(logs.join("guard.log"))
-            .map(|c| c.contains("classical (pre-V3) plane: REFUSED"))
+            .map(|c| c.contains("V3-only relay (classical plane removed)"))
             .unwrap_or(false);
         eprintln!(
-            "[{run_label}] v3-only relays: classical answered={answered} refused_counter={refused} zero_proxy_open={proxy_open} logged={logged}"
+            "[{run_label}] v3-only relays: classical answered={answered} zero_proxy_open={proxy_open} logged={logged}"
         );
-        after_ok = !answered && refused >= 1 && !proxy_open && logged;
+        // P3-6: the relay is unconditionally V3-only — a classical handshake
+        // is dropped with no reply and the classical exit listener is gone.
+        after_ok = !answered && !proxy_open && logged;
     }
 
     if let AfterFirstRoundTrip::AttributionSameAs = after {
