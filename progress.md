@@ -288,15 +288,15 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 - **Depends on:** D-P3; hidden services still need classical until P4 is done.
 - **Completed:** 2026-09-27 — relay is now unconditionally V3-only: the classical dispatch block (all MSG_HANDSHAKE*/MSG_CELL/MSG_RELAY/MSG_SPHINX*) and the ZERO_PROXY exit listener are deleted; the accept_classical switch is gone. Commit be3db30.
 
-### [~] P3-4 — Retire the direct-to-exit TCP path (`tun_stack.rs`)
+### [x] P3-4 — Retire the direct-to-exit TCP path (`tun_stack.rs`)
 - **Evidence:** with `require_v3=false`, TCP goes to `tun_stack` which opens a direct `TcpStream` to the exit, bypassing Guard and Mixes (`daemon.rs:2992`, `tun_stack.rs:373`).
 - **Depends on:** P3-2.
-- **Completed:** 2026-09-27 — the TUN splitter no longer feeds tun_stack; TCP joins ICMP/UDP on the V3 forward path (the direct-to-exit shortcut is unreachable). Remaining: delete the now-dead tun_stack task + connect_exit. Commit 2407613.
+- **Completed:** 2026-09-27 — the TUN splitter no longer feeds tun_stack; TCP joins ICMP/UDP on the V3 forward path. `src/legacy/tun_stack.rs` (the task and `connect_exit`) is deleted, so the direct-to-exit shortcut is absent from the binary, not merely unreachable. Commits 2407613, this one.
 
-### [~] P3-5 — Retire the SOCKS5 legacy direct path
+### [x] P3-5 — Retire the SOCKS5 legacy direct path
 - **Evidence:** `socks5.rs:369` onward: direct `ZERO_PROXY` TCP to exit when not in V3 mode.
 - **Depends on:** P3-2.
-- **Completed:** 2026-09-27 — socks5 `.zero` classical path removed (P4-6); the classical `TcpStream::connect(exit_addr)` fallback is now unreachable (the V3 bridge context is always present). Remaining: delete that dead fallback. Commits earlier + 2407613.
+- **Completed:** 2026-09-27 — socks5 `.zero` classical path removed (P4-6); `start_socks5_proxy`/`handle_socks5` now take a non-`Option` `Socks5V3Context` and the classical `TcpStream::connect(exit_addr)` + `ZERO_PROXY` fallback is deleted. Every SOCKS5 CONNECT goes through the real V3 onion path. Commits earlier, 2407613, this one.
 
 ### [x] P3-6 — Retire classical circuit builders and related daemon tasks
 - **Evidence:** `build_one_circuit` (`daemon.rs:4471`, also makes non-telescoped per-hop V3 CREATEs), `build_one_circuit_tls` (`:5211`), classical rotation (`:3856`), `spawn_session_key_rotation`/`rekey_circuit_sessions`, classical health ping (`:767-830`), Sphinx cover traffic (`:3280`), `localhost_fallback` use, `store_relay_reply_key`, `verify_pq_auth_confirm`, `pq_auth_derive_circuit_key`.
@@ -318,7 +318,7 @@ Order matters. Do not delete a layer until everything that depends on it is gone
 - **Depends on:** P3-6.
 - **Completed:** 2026-09-27 — src/legacy/pq_kdf.rs deleted (only the classical 0x31 path used it). Commit 7b12e65.
 
-### [ ] P3-10 — Split shared files, then remove classical parts
+### [x] P3-10 — Split shared files, then remove classical parts
 - **Evidence:**
   - `crypto.rs`: keep PQ/signature primitives (used by V3 and DirAuth); remove `SessionKeys`, `onion_encrypt/decrypt`, `client_session`/`server_session`, `hybrid_derive_keys`, `encrypt_cell_with_nonce`, `decrypt_cell`, `RatchetState` once HS (P4) and classical builders are gone.
   - `packet.rs`: keep DHT/gossip constants, move them out; remove `MSG_*` classical framing, `Cell`, `RelayCell`, `RelayPayload` after P4.
@@ -326,7 +326,18 @@ Order matters. Do not delete a layer until everything that depends on it is gone
   - `forwarder.rs`: remove classical `forward_packet` (`MSG_SPHINX_REPLY`).
   - `daemon.rs`: remove the "transitional" `crypto::SessionKeys` filled in V3 builders (`:4589`, `:5023`, `:5163`) and `sphinx_reply_keys`.
 - **Depends on:** P3-6, P4-6.
-- **Completed:**
+- **Completed:** 2026-09-27 —
+  - `crypto.rs`: `SessionKeys`, `client_session`/`server_session`, `onion_encrypt`/`onion_decrypt`, `encrypt_cell_with_nonce`/`decrypt_cell`, `derive_keys`, `hybrid_derive_keys`, `derive_confirmation_mac`/`verify_confirmation_mac` and `RatchetState` (+`RATCHET_*`) all deleted. PQ/ML-DSA/Ed25519 primitives and `generate_keypair` (still used for the DHT key) stay.
+  - `packet.rs`: every classical `MSG_*` byte (0x01/0x02/0x03/0x04/0x05/0x08/0x30/0x31), the ZeroCert wire lengths, `RelayPayload`, `Cell`, `RelayCell` and `is_classical_message` deleted. `MSG_PUNCH`/`MSG_KEEPALIVE`/`MSG_GOSSIP`/`MSG_DHT`, `RELAY_COVER`/`RELAY_LOOP`, `pad_to_cell`/`unpad_cell`, the cover/loop builders and `HsMessage` stay.
+  - `reply.rs`: `send_reply()` deleted; `forward()` (the mix queue) stays.
+  - `circuit.rs`: `CircuitState` (classical per-circuit `SessionKeys`) and `ReplyRoute` (Sphinx reverse route) deleted, plus the write-only `V3RelaySession::created_at`.
+  - `node_loop.rs`: the write-only `pending`/`pending_order`/`pending_cid` half-handshake tables and the "transitional `SessionKeys`" copy of the V3 keys, the dead `fwd_reply` channel and its drain loop, the classical ZeroCert (0x31) load and `proxy_bind_addr` deleted.
+  - `daemon.rs`: the write-only `CircuitCore::sessions`/`sphinx_reply_keys`/`cert_verified_hops`/`stun_external` fields, the classical `MSG_CELL`/`MSG_RELAY` inbound tail, the RELAY_PING/PONG congestion controller, `pad_payload`, the STUN return address, the 0x31 helpers and the DHT/gossip/seed candidate list that used to feed path selection (relay keys now come only from the verified consensus) deleted.
+  - `forwarder.rs`: classical `forward_packet` was already gone with P3-7.
+  - `identity/cert.rs`: the ZeroCert module itself deleted — no `src/` code referenced it once the 0x31 handshake went.
+  - `config.rs`: `relay_accept_classical` (and `ZERO_RELAY_ACCEPT_CLASSICAL`) deleted now that the relay has no classical plane to accept; `require_v3`'s doc comment corrected — it is forced `true` in `load()` and `require_v3 = false` / `ZERO_REQUIRE_V3=0` no longer do anything. New test `require_v3_survives_being_set_false_in_a_config_file` pins that.
+  - **Anchor closed:** `EDS-008-T01` (INV-ROUTE-02 / ZP-H-09, "a relay must retain no predecessor-successor association") comes off `OPEN_DEFECTS` — the `sphinx_routes` reverse-route table it named is deleted with the classical plane, and `anchor_eds_008_t01_relay_retains_no_linkage_state` is added to the must-pass list in `scripts/run_integration_tests.sh`.
+  - **Regression found and fixed in the same pass:** `guard::is_reachable` still probed with a classical `MSG_HANDSHAKE` (0x01), which a V3-only relay never answers — every live guard would have been reported unreachable, breaking guard selection and §4.3 rotation. Replaced with a V3 liveness probe: a well-formed `CREATE` cell carrying an unsupported `suite_id`, answered with `RETRY` per `spec/handshake.md` §7 relay step 1 ("the `RETRY` tells it only that the relay is reachable at this address"). The relay side of that exchange was not implemented, so it was added — version/suite are checked from the raw payload before any asymmetric work, so the cost is one BLAKE2b-128 and one 1320-byte reply, never an amplifier. No wire-format change and no new ADR: both halves are what §7/§8 already specify. Three new tests in `guard.rs` pin the probe's shape. Known limitation, documented on `is_reachable` and inherited from §8 rather than introduced here: the cookie has no specified IPv6 source encoding, so an IPv6-only relay stays silent and reads as unreachable — it fails closed (the guard is skipped, never wrongly trusted).
 
 ### [~] P3-11 — Remove classical tests with their code
 - **Evidence:** `deep_tests.rs`, `level_tests.rs` and many `tests/release*` files exercise classical paths.
@@ -497,20 +508,20 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 | Component | Runtime use | V3 dep. | HS dep. | CLI dep. | Tracker |
 |---|---|---|---|---|---|
 | `sphinx.rs` | Default L3; all relays | No | No | Yes | P3-7 |
-| `crypto.rs` classical family | Yes | Struct only | Yes | Yes | P3-10 |
+| `crypto.rs` classical family | ~~Yes~~ removed | — | — | — | P3-10 done |
 | `crypto.rs` PQ/signature wrappers | Yes | Yes | Yes | — | keep |
-| `packet.rs` | Yes | Constants | Yes | Yes | P3-10 |
-| `reply.rs` (`forward` shared, `send_reply` classical) | Yes | `forward` | via node_loop | — | P3-10 |
+| `packet.rs` | Constants only (DHT/gossip/NAT/cover) | Constants | — | — | P3-10 done |
+| `reply.rs` (`forward` shared, ~~`send_reply`~~ removed) | — | `forward` | via node_loop | — | P3-10 done |
 | `mix_local.rs` | Yes | Yes | Yes | — | keep |
 | `pq_kdf.rs` | Yes | No | No | No | P3-9 |
 | `vpn.rs` | Yes | No | No | Yes | P3-8 |
 | `client.rs` | CLI | No | No | Yes | P3-8 |
 | `onion_build.rs` | Yes | No | No | Yes | P3-8 |
-| `tun_stack.rs` | Default TCP | No | No | No | P3-4 |
+| ~~`tun_stack.rs`~~ deleted | — | — | — | — | P3-4 done |
 | daemon classical builders/tasks | Default | No | No | No | P3-6 |
-| SOCKS5 legacy path | Default | No | No | No | P3-5 |
+| ~~SOCKS5 legacy path~~ deleted | — | — | — | — | P3-5 done |
 | `node_loop.rs` classical handlers | Always | No | Yes | Yes | P3-3 |
-| `forwarder::forward_packet` | Yes | No | Indirect | — | P3-10 |
+| ~~`forwarder::forward_packet`~~ removed | — | — | — | — | P3-10 done |
 | `version2/` (139 docs) | — | — | — | — | P6-7 |
 
 ### `require_v3` behaviour at baseline
@@ -527,9 +538,9 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 |---|---|---|---|
 | Handshake | `crypto.rs` PQ/X25519 wrappers | `handshake_engine.rs` | true dependency (keep) |
 | Relay forwarding + mixing | `reply::forward`, `mix_local` | `node_loop.rs` V3 Data arm | shared utility (keep) |
-| Circuit struct | `crypto::SessionKeys` "transitional" | `daemon.rs:4589`, `5023`, `5163` | shared, removable after P3-6 |
+| Circuit struct | ~~`crypto::SessionKeys` "transitional"~~ removed (P3-10) | — | V3 keys only |
 | Session rotation | classical rekey | `daemon.rs:4146` | behavioural leak (P0-1) |
-| Constants/framing | `packet.rs` | NodeAd, DHT, gossip | shared (split, P3-10) |
+| Constants/framing | `packet.rs` | NodeAd, DHT, gossip | split done (P3-10): classical bytes removed |
 | Discovery | DHT/seed/gossip keys | `daemon.rs` ~2100–2270 | P0-4 |
 | Hidden services | crypto session family, `RelayCell`, `MSG_SPHINX_REPLY`, `hs_crypto` | `hs_circuit.rs`, `hs_relay.rs` | HS dependency (P4) |
 | CLI | `sphinx`, `client`, `vpn`, `onion_build` | `main.rs:802-851` | CLI/demo (D-P2) |
@@ -550,6 +561,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 - Live HTTPS/SOCKS after the TCP flow-affinity fix.
 - Whether the MTU mismatch caused earlier TCP delivery failures.
 - Whether P0-1's direct Mix/Exit handshakes happen on live runs (code-traced only).
+- **Client-side TLS transport is wired but never used.** Noticed during P3-10, deliberately not fixed there (out of its scope): `build_one_circuit_v3` sets `CircuitCore::tls_write: None` unconditionally, so the client never dials the guard's TLS 1.3 listener — only `build_one_circuit_tls`, deleted in P3-6, ever populated it. The relay still binds the listener and `CircuitCore`'s send paths still branch on `tls_write`, so the plumbing is intact and dormant rather than broken. Either wire the V3 builder to it or delete the client-side branch; needs its own item.
 
 ---
 
@@ -557,6 +569,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-27 — P3-4 / P3-5 / P3-10 / P3-11 — classical crypto, packet framing, reply and cert modules deleted; V3 liveness probe replaces the classical guard probe; EDS-008-T01 closed — (this commit)
 - 2026-09-27 — P4-6 — Classical HS client/service transport removed (P4-6 partial; relay side with P3-7) — 5f5ae84
 - 2026-09-27 — P4-4 — V3 backward-layer + e2e HS reply path, live (P4-4) — 7f39a6d
 - 2026-09-27 — P4-2 — Intro/rendezvous circuits on the telescoping V3 builder, live (P4-2) — 7f39a6d

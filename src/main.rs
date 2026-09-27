@@ -123,8 +123,6 @@ mod traffic_shaping;
 mod transport;
 #[path = "client_runtime/tun.rs"]
 mod tun;
-#[path = "legacy/tun_stack.rs"]
-mod tun_stack;
 #[cfg(target_os = "windows")]
 #[path = "client_runtime/tun_windows.rs"]
 mod tun_windows;
@@ -139,8 +137,6 @@ mod admission;
 mod alpha_validation;
 #[path = "discovery/bootstrap_registry.rs"]
 mod bootstrap_registry;
-#[path = "identity/cert.rs"]
-mod cert;
 #[path = "hs/hidden_service.rs"]
 mod hidden_service;
 #[path = "hs/hs_client.rs"]

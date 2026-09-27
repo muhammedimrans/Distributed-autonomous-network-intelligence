@@ -89,18 +89,20 @@ fn daemon_rs_tun_stack_is_unreachable_for_require_v3() {
     );
 }
 
-// ── Item 2: SOCKS5 TCP enters the V3 forward path before the classical ────
-// direct-connect branch, when a V3 bridge context is present.
+// ── Item 2: SOCKS5 TCP goes to the V3 forward path, unconditionally ──────
+// (P3-5: the classical direct-connect branch is deleted, so there is no
+// longer an ordering to preserve — there is simply no other path.)
 #[test]
 fn socks5_rs_dispatches_to_v3_bridge_before_direct_exit_connect() {
     let src = read_src("socks5.rs");
-    let v3_dispatch = src
-        .find("return handle_connect_v3(&mut client, &host, port, v3_ctx).await;")
-        .expect("handle_connect_v3 dispatch must exist");
-    let direct_connect = src.find("TcpStream::connect(exit_addr),").expect(
-        "the classical direct-connect fallback must still exist for non-require_v3 circuits",
+    assert!(
+        src.contains("handle_connect_v3(&mut client, &host, port, &v3).await"),
+        "SOCKS5 CONNECT must dispatch to the V3 bridge"
     );
-    assert!(v3_dispatch < direct_connect, "the V3 bridge dispatch must be checked, and return, before the direct Exit connect is ever reached");
+    assert!(
+        !src.contains("TcpStream::connect(exit_addr),"),
+        "the classical direct-to-exit SOCKS5 fallback must be gone (P3-5)"
+    );
 }
 
 // ── Item 3: neither corrected path can directly connect to the Exit for ───
@@ -117,20 +119,12 @@ fn no_new_direct_exit_connect_was_introduced() {
     let occurrences: Vec<_> = socks5_src
         .match_indices("TcpStream::connect(exit_addr),")
         .collect();
-    // Exactly the one pre-existing classical call site — proven
-    // unreachable for require_v3 by the dispatch-order test above.
+    // P3-5: zero. The classical direct-to-exit call site is deleted, and
+    // tun_stack.rs (the other direct-connect path) is deleted with it (P3-4).
     assert_eq!(
         occurrences.len(),
-        1,
-        "no additional direct-to-exit connect call sites may exist in socks5.rs"
-    );
-
-    let tun_stack_src = read_src("tun_stack.rs");
-    assert!(
-        tun_stack_src.contains(
-            "async fn connect_exit(exit_proxy: SocketAddr) -> Result<TcpStream, String> {"
-        ),
-        "tun_stack.rs's legacy connect_exit must still exist (rule 11: do not delete legacy files)"
+        0,
+        "no direct-to-exit connect call site may exist in socks5.rs"
     );
     // handle_connect_v3 (the new bridge) must never itself call
     // TcpStream::connect against an exit/destination socket — it only
@@ -166,13 +160,11 @@ fn v3_bridge_code_contains_no_legacy_sphinx_terms() {
     }
 
     let daemon_src = read_src("daemon.rs");
-    let flows_start = daemon_src
-        .find("let socks5_v3_flows: Option<Arc<crate::socks5::V3SocksFlowTable>>")
-        .unwrap();
-    let flows_window = &daemon_src[flows_start..(flows_start + 600).min(daemon_src.len())];
+    // P3-5: SOCKS5 is V3-only, so the bridge flow table is unconditional
+    // (a plain Arc, no longer an Option gated on require_v3).
     assert!(
-        flows_window.contains("Some(Arc::new(crate::socks5::V3SocksFlowTable::new()))"),
-        "the SOCKS5 V3 bridge flow table is always present (V3-only, P3-6)"
+        daemon_src.contains("let socks5_v3_flows: Arc<crate::socks5::V3SocksFlowTable> ="),
+        "the SOCKS5 V3 bridge flow table must be unconditional"
     );
 }
 

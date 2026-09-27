@@ -2288,7 +2288,8 @@ mod tests {
     // ENV_MUTEX in client.rs/vpn.rs's F-033 tests.
     //
     // Reachability needs a REAL responder, not a mock — is_reachable()
-    // sends a real UDP handshake and waits for any real reply. Diversity
+    // sends a real V3 liveness probe cell and waits for any real reply.
+    // Diversity
     // needs candidates on genuinely distinct /16s (same_subnet compares
     // the first two IPv4 octets), which loopback can give without any
     // real external network traffic: 127.0.0.0/8 is entirely loopback, so
@@ -2307,7 +2308,8 @@ mod tests {
             .expect("bind fake relay");
         let addr = sock.local_addr().unwrap().to_string();
         tokio::spawn(async move {
-            let mut buf = [0u8; 256];
+            // Wide enough for a whole 1320-byte probe cell.
+            let mut buf = [0u8; 2048];
             loop {
                 match sock.recv_from(&mut buf).await {
                     Ok((_, peer)) => {
@@ -2822,10 +2824,34 @@ mod tests {
     }
 }
 
-/// Probe the guard by attempting a UDP handshake.
-/// Returns true if the guard responds within 3 seconds.
+/// Probe the guard for liveness with a Zero Protocol V3 `CREATE` cell whose
+/// `suite_id` is deliberately one this network does not implement.
+///
+/// P3-10: the classical `MSG_HANDSHAKE` (0x01) probe this used to send is
+/// gone with the rest of the classical plane — a V3-only relay never answers
+/// it, so the old probe would report every live guard as unreachable.
+///
+/// `spec/handshake.md` §7 relay step 1 makes this exact exchange the
+/// sanctioned liveness signal: an unsupported `protocol_version` or
+/// `suite_id` MAY be answered with `RETRY`, and "the `RETRY` tells it only
+/// that the relay is reachable at this address". Nothing here performs or
+/// provokes asymmetric work — the relay rejects on the two version fields
+/// before any ML-KEM decapsulation — and the exchange is one 1320-byte cell
+/// in each direction.
+///
+/// This proves reachability, never identity: the reply is unauthenticated
+/// (a `RETRY` carries no signature and the probe holds no key for this
+/// address), so anything on-path can produce it. Callers use it only to
+/// order and filter candidates that the verified consensus already vouches
+/// for — never as a trust decision.
+///
+/// **IPv4 only.** `spec/handshake.md` §8 leaves IPv6 source serialization
+/// for the cookie unspecified, so `retry::RetryCookieKeys::issue` refuses
+/// an IPv6 source and the relay stays silent. An IPv6-only relay therefore
+/// reads as unreachable here. That is the same gap RETRY already has rather
+/// than a new one, and it fails closed (a guard is skipped, never wrongly
+/// trusted); it lifts when §8 specifies the IPv6 encoding.
 pub async fn is_reachable(address: &str) -> bool {
-    use crate::{crypto, packet};
     let addr: SocketAddr = match address.parse() {
         Ok(a) => a,
         Err(_) => return false,
@@ -2834,13 +2860,13 @@ pub async fn is_reachable(address: &str) -> bool {
         Ok(s) => s,
         Err(_) => return false,
     };
-    let (pk, _sk) = crypto::generate_keypair();
-    let mut hs = vec![packet::MSG_HANDSHAKE];
-    hs.extend_from_slice(pk.as_ref());
-    if sock.send_to(&hs, addr).await.is_err() {
+    if sock
+        .send_to(&build_liveness_probe_cell(), addr)
+        .await
+        .is_err()
+    {
         return false;
     }
-    let mut buf = [0u8; 256];
     // Must check the inner `recv_from` Result, not just whether the timeout
     // future resolved: on Windows, a UDP send to a closed port can trigger a
     // fast WSAECONNRESET on the following recv (the OS turning an ICMP Port
@@ -2849,10 +2875,50 @@ pub async fn is_reachable(address: &str) -> bool {
     // the future completed, even with an `Err` inside) reports an
     // unreachable address as reachable. Linux doesn't surface this on an
     // unconnected socket, so the bug was latent there.
+    let mut buf = [0u8; crate::wire_cell::CELL_TOTAL_LEN];
     matches!(
         tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf)).await,
         Ok(Ok(_))
     )
+}
+
+/// The probe cell `is_reachable` sends: a well-formed V3 `CREATE` whose
+/// `suite_id` is `0xFFFF`, a value `handshake_codec::SUITE_ZP3_A` will never
+/// take. `retry_cookie` and `next_hop_fingerprint` are zero, as §3 requires
+/// of a first-contact `CREATE`, and the key fields are random so the probe
+/// leaks nothing reusable about this client.
+fn build_liveness_probe_cell() -> Vec<u8> {
+    /// A suite identifier no Zero Protocol version defines (`SUITE_ZP3_A`
+    /// is `0x0001`); reserved here so a relay's §7 step 1 check always
+    /// rejects on the suite field and answers RETRY.
+    const UNSUPPORTED_SUITE_ID: u16 = 0xFFFF;
+
+    let mut payload = [0u8; crate::handshake_codec::CELL_PAYLOAD_LEN];
+    payload[0] = crate::handshake_codec::MSG_CREATE;
+    payload[1..3].copy_from_slice(&crate::handshake_codec::PROTOCOL_VERSION_ZP3.to_be_bytes());
+    payload[3..5].copy_from_slice(&UNSUPPORTED_SUITE_ID.to_be_bytes());
+    // capability_bitmap, retry_cookie and next_hop_fingerprint stay zero.
+    for b in payload[9..1225].iter_mut() {
+        *b = rand::random();
+    }
+    crate::wire_cell::WireCell {
+        transport: crate::wire_cell::TransportHeader {
+            version: crate::wire_cell::PROTOCOL_VERSION,
+            packet_type: crate::wire_cell::WirePacketType::Create,
+            flags: 0,
+            reserved: 0,
+            header_mac: [0u8; 8],
+        },
+        routing: crate::wire_cell::RoutingHeader {
+            cid: rand::random::<u64>().to_be_bytes(),
+            sequence: 0,
+            epoch: 0,
+            reserved: [0u8; 6],
+        },
+        payload,
+    }
+    .serialize()
+    .to_vec()
 }
 
 /// Load the saved guard if valid and reachable, otherwise pick a new one
@@ -2924,4 +2990,66 @@ pub async fn load_or_pick(candidates: &[crate::directory::RemoteNode]) -> Option
     save(&record);
 
     record.to_hop()
+}
+
+#[cfg(test)]
+mod v3_liveness_probe_tests {
+    use super::*;
+
+    /// P3-10: the probe must be a structurally valid V3 CREATE cell whose
+    /// only defect is the suite identifier — that is exactly what makes a
+    /// relay answer RETRY under `spec/handshake.md` §7 relay step 1 instead
+    /// of silently discarding it.
+    #[test]
+    fn probe_is_a_create_cell_with_an_unsupported_suite() {
+        let bytes = build_liveness_probe_cell();
+        assert_eq!(bytes.len(), crate::wire_cell::CELL_TOTAL_LEN);
+
+        let cell = crate::wire_cell::WireCell::parse(&bytes).expect("probe must parse as a cell");
+        assert_eq!(cell.transport.version, crate::wire_cell::PROTOCOL_VERSION);
+        assert_eq!(
+            cell.transport.packet_type,
+            crate::wire_cell::WirePacketType::Create
+        );
+
+        assert_eq!(cell.payload[0], crate::handshake_codec::MSG_CREATE);
+        assert_eq!(
+            u16::from_be_bytes([cell.payload[1], cell.payload[2]]),
+            crate::handshake_codec::PROTOCOL_VERSION_ZP3,
+            "the version field must be the one this network speaks — the \
+             suite field alone is what the relay rejects on"
+        );
+        assert_ne!(
+            u16::from_be_bytes([cell.payload[3], cell.payload[4]]),
+            crate::handshake_codec::SUITE_ZP3_A,
+            "an implemented suite would make the relay do real ML-KEM work"
+        );
+
+        // §3: a first-contact CREATE carries no cookie and no next hop.
+        assert_eq!(&cell.payload[1225..1241], &[0u8; 16]);
+        assert_eq!(&cell.payload[1241..1273], &[0u8; 32]);
+    }
+
+    /// The codec must refuse it for the suite reason specifically, so a
+    /// relay's parse path cannot mistake the probe for anything else.
+    #[test]
+    fn probe_is_rejected_by_the_codec_on_the_suite_field() {
+        let bytes = build_liveness_probe_cell();
+        let cell = crate::wire_cell::WireCell::parse(&bytes).expect("parse");
+        match crate::handshake_codec::parse(&cell.payload) {
+            Err(crate::handshake_codec::ParseError::UnknownSuiteId(id)) => {
+                assert_eq!(id, 0xFFFF)
+            }
+            other => panic!("expected UnknownSuiteId, got {other:?}"),
+        }
+    }
+
+    /// Two probes must not be correlatable with each other: fresh circuit
+    /// id and fresh key material every time.
+    #[test]
+    fn probes_do_not_repeat_across_calls() {
+        let a = build_liveness_probe_cell();
+        let b = build_liveness_probe_cell();
+        assert_ne!(a, b);
+    }
 }

@@ -30,7 +30,6 @@ use tokio_util::sync::CancellationToken;
 // ---------------------------------------------------------------------------
 
 pub(crate) struct CircuitCore {
-    sessions: Arc<Vec<crate::crypto::SessionKeys>>,
     /// Per-hop V3 keys, epoch and forward sequence (ADR 0038): allocated
     /// together per cell by `ClientEpochs::next_send`, which also rekeys.
     pub(crate) v3_epochs: Option<Arc<crate::v3_epoch::ClientEpochs>>,
@@ -50,13 +49,6 @@ pub(crate) struct CircuitCore {
     cid: u32,
     /// External IP:port discovered via STUN during circuit building (before
     /// full tunnel routes are installed).  Always the real public address.
-    stun_external: Option<std::net::SocketAddr>,
-    /// Rolling window of recent exit-hop k_reply values for MSG_SPHINX_REPLY
-    /// MAC verification. Capacity 256 — covers the maximum in-flight depth.
-    sphinx_reply_keys:
-        Arc<std::sync::Mutex<std::collections::VecDeque<zeroize::Zeroizing<[u8; 32]>>>>,
-    /// Per-hop cert-verification result: true if 0x31 succeeded, false for 0x30 fallback.
-    cert_verified_hops: Vec<bool>,
     /// Runtime-5: client-side replay window for the V3 backward (exit→client)
     /// direction, keyed to this circuit only — a fresh, empty window every
     /// time a `CircuitCore` is constructed, so circuit rebuild/rotation
@@ -64,9 +56,8 @@ pub(crate) struct CircuitCore {
     /// `CircuitCore` in place). Reuses the exact `SlidingReplayWindow` type
     /// the relay side already uses for the forward direction
     /// (`node_loop.rs`'s `V3RelaySession.replay`) — no new replay algorithm.
-    /// `std::sync::Mutex` for interior mutability, matching the existing
-    /// `sphinx_reply_keys` field's pattern in this same struct, since this
-    /// circuit is normally accessed through a `RwLock` read guard.
+    /// `std::sync::Mutex` for interior mutability, since this circuit is
+    /// normally accessed through a `RwLock` read guard.
     v3_bwd_replay: Arc<std::sync::Mutex<crate::replay::SlidingReplayWindow>>,
 }
 
@@ -516,16 +507,6 @@ impl TcpFlowAffinity {
 // Anti-traffic-correlation helpers
 // ---------------------------------------------------------------------------
 
-/// Delegate to packet.rs fixed cell helpers for consistency.
-/// All padding now uses FIXED_CELL_PAYLOAD (1280 bytes) with the
-/// same [real_len 2B][payload][random padding] scheme.
-#[inline]
-fn pad_payload(ip_pkt: &[u8]) -> Vec<u8> {
-    crate::packet::pad_to_cell(ip_pkt)
-}
-
-/// Store the classical-path reply authentication key in the circuit's
-
 // ---------------------------------------------------------------------------
 // AUTH-03: SO_PEERCRED / LOCAL_PEERCRED helper
 // ---------------------------------------------------------------------------
@@ -752,78 +733,6 @@ fn kill_stale_daemon() {
 
 // run_daemon — main entry point
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Congestion Controller
-// ---------------------------------------------------------------------------
-
-struct RttEstimator {
-    srtt_ms: f64,
-    rttvar_ms: f64,
-    rto_ms: f64,
-}
-
-impl RttEstimator {
-    fn new() -> Self {
-        Self {
-            srtt_ms: 100.0,
-            rttvar_ms: 50.0,
-            rto_ms: 300.0,
-        }
-    }
-    fn update(&mut self, rtt_ms: f64) {
-        self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * (self.srtt_ms - rtt_ms).abs();
-        self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * rtt_ms;
-        self.rto_ms = (self.srtt_ms + 4.0 * self.rttvar_ms).clamp(200.0, 5000.0);
-    }
-}
-struct CongestionController {
-    cwnd: usize,
-    #[allow(dead_code)]
-    ssthresh: usize,
-    in_flight: usize,
-    rtt: RttEstimator,
-    pending: std::collections::HashMap<u32, std::time::Instant>,
-}
-impl CongestionController {
-    fn new() -> Self {
-        Self {
-            cwnd: 4,
-            ssthresh: 32,
-            in_flight: 0,
-            rtt: RttEstimator::new(),
-            pending: std::collections::HashMap::new(),
-        }
-    }
-    fn on_pong(&mut self, seq: u32, sent_ms: u64) -> Option<f64> {
-        self.pending.remove(&seq);
-        self.in_flight = self.in_flight.saturating_sub(1);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        if now_ms >= sent_ms {
-            let rtt_ms = (now_ms - sent_ms) as f64;
-            self.rtt.update(rtt_ms);
-            self.cwnd = (self.cwnd + 1).min(64);
-            return Some(rtt_ms);
-        }
-        None
-    }
-    fn srtt_ms(&self) -> f64 {
-        self.rtt.srtt_ms
-    }
-    fn cwnd(&self) -> usize {
-        self.cwnd
-    }
-    /// CRYPTO-08: Evict stale pending pings to prevent the map growing unboundedly.
-    /// Entries older than 30 seconds are removed; no pong will arrive for them.
-    fn evict_stale(&mut self) {
-        let now = std::time::Instant::now();
-        self.pending
-            .retain(|_, sent| now.duration_since(*sent).as_secs() < 30);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Circuit health monitor — detects dead circuits and triggers self-repair
@@ -1228,8 +1137,6 @@ fn spawn_health_monitor(
 
                     // Build replacement circuit
                     let new_path = {
-                        let lv = crate::privacy::PrivacyLevel::from_u8(level)
-                            .unwrap_or(crate::privacy::PrivacyLevel::L3SelectiveMix);
                         let r = rep.lock().await;
                         // Try directory first, then fall back to seed nodes
                         let dir = crate::directory::DirectoryClient::new(&dir_url);
@@ -1993,8 +1900,6 @@ async fn start_vpn(
     let t_vpn = std::time::Instant::now();
     eprintln!("[TIMING][vpn] +0ms start_vpn L{}", level_u8);
     let zero_cfg = crate::config::ZeroConfig::load();
-    use crate::crypto;
-    use crate::packet;
     use crate::tun::{self, CLIENT_TUN_IP, TUN_MTU};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2051,7 +1956,6 @@ async fn start_vpn(
     // L1/L2 skip DHT bootstrap — they connect directly to seed nodes and
     // don't need peer discovery. Avoids 200ms initial sleep + bootstrap latency.
     let dir_metrics = std::sync::Arc::new(crate::bootstrap::DirectoryMetrics::new());
-    let mut dht_found = 0usize;
     eprintln!(
         "[TIMING][vpn] +{}ms DHT bootstrap start (L{})",
         t_vpn.elapsed().as_millis(),
@@ -2065,12 +1969,11 @@ async fn start_vpn(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let t_boot = std::time::Instant::now();
         let br = crate::bootstrap::bootstrap_network(&dht_client, &zero_cfg, &dir_metrics).await;
-        dht_found = br.peer_count;
         eprintln!(
             "[TIMING][vpn] +{}ms DHT bootstrap finish {}ms peers={} via {}",
             t_vpn.elapsed().as_millis(),
             t_boot.elapsed().as_millis(),
-            dht_found,
+            br.peer_count,
             br.source
         );
     } else {
@@ -2088,80 +1991,12 @@ async fn start_vpn(
     // Spawn periodic sweep for expired DNS records
     dht_client.clone().spawn_sweep_task();
 
-    let circuit_nodes: Vec<crate::directory::RemoteNode> =
-        if zero_cfg.directory_mode == "dht" && dht_found >= crate::dht::MIN_NODES {
-            // DHT mode: discover guards/mixes/exits via infrastructure domains
-            eprintln!("[daemon] DHT mode: discovering nodes via infrastructure domains");
-            let discovery_start = std::time::Instant::now();
-            let (guards, mixes, exits) = tokio::join!(
-                crate::node_ads::discover_guards(&dht_client),
-                crate::node_ads::discover_mixes(&dht_client),
-                crate::node_ads::discover_exits(&dht_client),
-            );
-            let discovery_ms = discovery_start.elapsed().as_millis();
-            eprintln!(
-                "[daemon] DHT mode: {} guards, {} mixes, {} exits ({}ms parallel)",
-                guards.len(),
-                mixes.len(),
-                exits.len(),
-                discovery_ms
-            );
-            let all: Vec<crate::directory::RemoteNode> = guards
-                .iter()
-                .chain(mixes.iter())
-                .chain(exits.iter())
-                .map(|ad| ad.to_remote_node())
-                .collect();
-            if !all.is_empty() {
-                all
-            } else {
-                eprintln!("[daemon] DHT mode: no NodeAds found — falling back to peer list");
-                dht_client
-                    .known_peers()
-                    .await
-                    .iter()
-                    .map(crate::directory::RemoteNode::from_dht)
-                    .collect()
-            }
-        } else if dht_found >= crate::dht::MIN_NODES {
-            eprintln!("[daemon] DHT: {} nodes — fully decentralised ✓", dht_found);
-            dht_client
-                .known_peers()
-                .await
-                .iter()
-                .map(crate::directory::RemoteNode::from_dht)
-                .collect()
-        } else if dir.health_check().await {
-            eprintln!(
-                "[daemon] DHT: {} peers — falling back to directory",
-                dht_found
-            );
-            match dir.fetch_nodes().await {
-                Ok(nl) => nl
-                    .guards
-                    .into_iter()
-                    .chain(nl.relays)
-                    .chain(nl.exits)
-                    .chain(nl.mix_nodes)
-                    .collect(),
-                Err(e) if e.is_verification_failure() => {
-                    // Trust-chain rejection — CLAUDE.md "never downgrade
-                    // silently". Must not fall through to circuit_nodes =
-                    // vec![], which cascades into a silent seed-node
-                    // fallback a few lines below.
-                    return Err(format!("network identity could not be verified: {e}"));
-                }
-                Err(_) => vec![],
-            }
-        } else {
-            eprintln!(
-                "[daemon] DHT: {} peers, directory offline — using seed nodes directly",
-                dht_found
-            );
-            // Hardcoded seed fallback — use known VPS IPs directly
-            // This ensures cloud connectivity even when DHT bootstrap fails
-            crate::config::ZeroConfig::seed_nodes()
-        };
+    // P3-10: the DHT/gossip/seed-node candidate list that used to feed path
+    // selection is gone. A relay's keys and address now come only from the
+    // verified consensus (`dir.fetch_nodes()` below) — CLAUDE.md, "Relay
+    // public keys come from the verified consensus". The DHT client above
+    // stays: it still serves `.zero` name resolution and peer discovery,
+    // neither of which decides who a circuit is built through.
 
     // ADR 0006 Part A: load consensus tip for 0x04 advertise even when path
     // selection used DHT/seeds (non-fatal if directory unreachable).
@@ -2190,40 +2025,6 @@ async fn start_vpn(
             }
         }
     }
-
-    // Filter out unroutable addresses from DHT/gossip results (loopback, unspecified, port 0).
-    // DHT peer tables can be contaminated from local test runs where relay nodes bind to
-    // 0.0.0.0 or announce 127.x.x.x addresses; sending to these causes EINVAL in sendto().
-    // If fewer than 4 routable WAN nodes remain after filtering (not enough for L3 circuit),
-    // fall back to hardcoded seed nodes which have correct WAN addresses.
-    let circuit_nodes: Vec<crate::directory::RemoteNode> = {
-        let filtered: Vec<_> = circuit_nodes
-            .into_iter()
-            .filter(|n| {
-                n.address
-                    .parse::<std::net::SocketAddr>()
-                    .map(|a| !a.ip().is_unspecified() && !a.ip().is_loopback() && a.port() != 0)
-                    .unwrap_or(false)
-            })
-            .collect();
-        let min_for_level = if level_u8 >= 3 {
-            4
-        } else if level_u8 >= 2 {
-            3
-        } else {
-            1
-        };
-        if filtered.len() < min_for_level {
-            eprintln!(
-                "[daemon] Only {} routable nodes after filter (need {}) — using hardcoded seeds",
-                filtered.len(),
-                min_for_level
-            );
-            crate::config::ZeroConfig::seed_nodes()
-        } else {
-            filtered
-        }
-    };
 
     // P3-6: V3-only — the verified consensus is the only node source.
     let node_list = dir
@@ -2263,7 +2064,7 @@ async fn start_vpn(
     let mut circuit_cores: Vec<CircuitCore> = Vec::new();
 
     // TLS inbound channel — circuit[0] sends inbound cells here when use_real_tls
-    let (tls_in_tx, tls_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+    let (_tls_in_tx, tls_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     let tls_in_rx = Arc::new(tokio::sync::Mutex::new(tls_in_rx));
 
     // Build all circuits in parallel for fast startup
@@ -2289,8 +2090,6 @@ async fn start_vpn(
         for (idx, p) in all_paths.into_iter().enumerate() {
             let mut r = crate::reputation::ReputationStore::load();
             let use_tls = (zero_cfg.use_real_tls || level_u8 >= 3) && idx == 0;
-            let cfg_clone = zero_cfg.clone();
-            let tls_tx = tls_in_tx.clone();
             handles.push(tokio::spawn(async move {
                 let t_circ = std::time::Instant::now();
                 eprintln!("[TIMING][circuit{}] +0ms build start use_tls={} needs_stun={}",
@@ -2518,51 +2317,11 @@ async fn start_vpn(
         0u32
     };
 
-    // Use the STUN-discovered external address that was captured on circuit[0]'s
-    // socket during circuit building (before full tunnel routes were installed).
-    // This avoids a second STUN call post-routes, which would time out because
-    // STUN traffic would be routed through the VPN tunnel itself.
-    let stun_return_addr: std::net::SocketAddr = {
-        let sock = &circuit_cores[0].socket;
-        let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-        let guard_addr = circuit_cores[0]
-            .path
-            .hops
-            .first()
-            .map(|h| h.address)
-            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
-
-        let cached = circuit_cores[0].stun_external;
-        eprintln!(
-            "[daemon] STUN cached result from circuit building: {:?}",
-            cached
-        );
-
-        match cached {
-            Some(addr) => {
-                eprintln!("[daemon] STUN return addr: {} (external, pre-tunnel)", addr);
-                addr
-            }
-            None => {
-                let fallback = std::net::UdpSocket::bind("0.0.0.0:0")
-                    .and_then(|s| {
-                        s.connect(guard_addr)?;
-                        s.local_addr()
-                    })
-                    .unwrap_or_else(|_| {
-                        std::net::SocketAddr::new(
-                            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                            local_port,
-                        )
-                    });
-                eprintln!(
-                    "[daemon] STUN not cached — fallback return addr: {}",
-                    fallback
-                );
-                fallback
-            }
-        }
-    };
+    // P3-10: the STUN-derived return address is gone with the classical
+    // exit path that needed it. A V3 exit never replies to the client
+    // directly — every backward cell is onion-layered back up the same
+    // circuit — so there is no return address to discover, and nothing
+    // logs the client's external address any more.
 
     // Use first circuit's socket as the primary for inbound
     let socket = circuit_cores[0].socket.clone();
@@ -2799,54 +2558,16 @@ async fn start_vpn(
         (c0.cid, c0.path.clone())
     };
 
-    // Congestion controller
-    let cc = Arc::new(tokio::sync::Mutex::new(CongestionController::new()));
-
-    // ── TUN stack — intercept TCP packets for full tunnel routing ──────────
-    // Creates a channel: TUN capture → tun_stack (TCP) or Sphinx (ICMP/UDP)
-    let (tun_stack_tx, tun_stack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    // TUN capture → the V3 onion-forward path. P3-4: the classical
+    // `tun_stack` TCP shortcut (a direct, unauthenticated
+    // `TcpStream::connect(exit_addr)` that bypassed Guard/Mix1/Mix2 for every
+    // TCP flow) is deleted; every protocol now goes through the real V3
+    // pipeline, whose exit-side `forward_packet_v3` handles TCP end to end.
     let (sphinx_pkt_tx, sphinx_pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-    // V3 SOCKS5 bridge (CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md, Step 3):
-    // shared between the inbound backward-cell consumer (delivery) and the
-    // SOCKS5 proxy (registration/forward), gated on require_v3 exactly like
-    // the TUN packet-splitter's routing decision below — classical/non-V3
-    // SOCKS5 behavior is untouched (`None` is passed through unchanged).
-    let socks5_v3_flows: Option<Arc<crate::socks5::V3SocksFlowTable>> =
-        Some(Arc::new(crate::socks5::V3SocksFlowTable::new()));
-    {
-        let exit_addr: std::net::SocketAddr = {
-            let c = core.read().await;
-            let circ = c.get(0);
-            circ.path
-                .hops
-                .last()
-                .map(|h| std::net::SocketAddr::new(h.address.ip(), h.address.port() + 1000))
-                .unwrap_or_else(|| "204.168.195.49:10004".parse().unwrap())
-        };
-        let inject = tun.inject_tx.clone();
-        let ts_cancel = cancel.clone();
-        tokio::spawn(async move {
-            crate::tun_stack::run_tun_stack(tun_stack_rx, inject, exit_addr, ts_cancel).await;
-        });
-        eprintln!("[daemon] TUN stack started -> exit proxy {}", exit_addr);
-    }
-    // Packet splitter — routing depends on require_v3:
-    //
-    //   require_v3 = true:  ALL protocols (TCP included) → the real V3
-    //   onion-forward path (`sp_tx`/`sphinx_pkt_tx`, consumed below by the
-    //   `circ.is_v3_ready()` branch that already calls
-    //   `onion_fwd::build_client_forward_cell`). TCP previously went to
-    //   `tun_stack_tx` → `tun_stack::run_tun_stack`, which opens a direct,
-    //   unauthenticated `TcpStream::connect(exit_addr)` — bypassing Guard,
-    //   Mix1, and Mix2 entirely for every TCP flow. See
-    //   docs/migration/V3_TESTNET_TCP_FAILURE_PERSISTENCE_INVESTIGATION.md
-    //   (root cause) and CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md (fix).
-    //   The exit's `forward_packet_v3` `protocol == 6` branch already
-    //   handles real TCP end-to-end (Runtime-4), so no new relay/exit
-    //   machinery was needed — only this routing decision.
-    //
-    //   require_v3 = false: unchanged, classical-compatibility behavior —
-    //   TCP still goes to `tun_stack_tx` exactly as before this task.
+    // V3 SOCKS5 bridge: shared between the inbound backward-cell consumer
+    // (delivery) and the SOCKS5 proxy (registration/forward).
+    let socks5_v3_flows: Arc<crate::socks5::V3SocksFlowTable> =
+        Arc::new(crate::socks5::V3SocksFlowTable::new());
     let capture_rx_orig = tun.capture_rx;
     {
         let sp_tx = sphinx_pkt_tx.clone();
@@ -2902,16 +2623,14 @@ async fn start_vpn(
         let bs = bytes_sent.clone();
         let ct = cancel.clone();
         let mut capture_rx = sphinx_pkt_rx;
-        let outbound_level = level; // capture level for Sphinx decision
-                                    // B′ forward-cell observation (below) needs `state` inside this
-                                    // `'static` task; `state` itself is only `&Arc<...>` in this
-                                    // function, so an owned clone of the Arc is captured here, same as
-                                    // `core`/`bs`/`ct` just above.
+        // B′ forward-cell observation (below) needs `state` inside this
+        // `'static` task; `state` itself is only `&Arc<...>` in this
+        // function, so an owned clone of the Arc is captured here, same as
+        // `core`/`bs`/`ct` just above.
         #[cfg(feature = "payments_bprime")]
         let state = state.clone();
 
         tokio::spawn(async move {
-            let level = outbound_level; // shadow for use inside task
             let mut tcp_flow_affinity = TcpFlowAffinity::new();
             loop {
                 tokio::select! {
@@ -2928,23 +2647,6 @@ async fn start_vpn(
                                 std::time::Duration::from_millis(jitter_ms)
                             ).await;
                         }
-
-                        // Pad to fixed cell size
-                        let padded = pad_payload(&ip_pkt);
-
-                        // For classical relay cells, prepend 6-byte return address so the
-                        // exit node can reply directly to the client instead of upstream.
-                        // Layout: [return_ip 4B][return_port 2B BE][ip_pkt...]
-                        let padded_relay = {
-                            let mut buf = crate::ip_pkt::encode_return_prefix(stun_return_addr);
-                            buf.extend_from_slice(&ip_pkt);
-                            pad_payload(&buf)
-                        };
-
-                        let is_icmp = crate::ip_pkt::is_ipv4(&ip_pkt)
-                            && crate::ip_pkt::ip_protocol(&ip_pkt) == 1;
-                        let is_icmpv6 = crate::ip_pkt::is_ipv6(&ip_pkt)
-                            && crate::ip_pkt::ip_protocol(&ip_pkt) == 58;
 
                         let c = core.read().await;
                         // Round-robin across ALL circuits including circuit[0].
@@ -3103,14 +2805,11 @@ async fn start_vpn(
             let s = state.lock().await;
             s.dht.clone()
         };
-        // V3 bridge context — only constructed when require_v3, so classical
-        // (non-require_v3) SOCKS5 behavior is byte-for-byte unchanged.
-        let s5_v3 = socks5_v3_flows
-            .clone()
-            .map(|flows| crate::socks5::Socks5V3Context {
-                sphinx_tx: sphinx_pkt_tx.clone(),
-                flows,
-            });
+        // V3 bridge context — SOCKS5 is V3-only (P3-5).
+        let s5_v3 = crate::socks5::Socks5V3Context {
+            sphinx_tx: sphinx_pkt_tx.clone(),
+            flows: socks5_v3_flows.clone(),
+        };
         tokio::spawn(async move {
             crate::socks5::start_socks5_proxy(exit_addr, s5_dht, s5_cancel, s5_v3).await;
         });
@@ -3126,7 +2825,6 @@ async fn start_vpn(
         let br = bytes_recv.clone();
         let inject_tx = tun.inject_tx.clone();
         let ct = cancel.clone();
-        let cc = cc.clone();
         let last_pong_ms_inbound = last_pong_ms.clone();
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
@@ -3409,11 +3107,7 @@ async fn start_vpn(
                                                     // device — no real kernel socket owns that port.
                                                     // See CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
                                                     let delivered_to_socks5 = socks5_v3_flows
-                                                        .as_ref()
-                                                        .map(|f| {
-                                                            f.try_deliver_backward_packet(&ip_pkt)
-                                                        })
-                                                        .unwrap_or(false);
+                                                        .try_deliver_backward_packet(&ip_pkt);
                                                     if !delivered_to_socks5 {
                                                         br.fetch_add(
                                                             ip_pkt.len() as u64,
@@ -3519,75 +3213,11 @@ async fn start_vpn(
                     }
                 }
 
-                eprintln!(
-                    "[inbound] msg_type={:#04x} len={} — checking MSG_CELL/MSG_RELAY",
-                    raw[0],
-                    raw.len()
-                );
-                let cell_bytes: &[u8] = match raw[0] {
-                    t if t == packet::MSG_CELL => raw,
-                    t if t == packet::MSG_RELAY => {
-                        if raw.len() < 6 {
-                            continue;
-                        }
-                        &raw[5..]
-                    }
-                    t if t == packet::MSG_PUNCH || t == packet::MSG_KEEPALIVE => continue,
-                    _ => continue,
-                };
-
-                let c = core.read().await;
-                // Use the session from whichever circuit the packet arrived on.
-                // The exit node encrypts its reply with that circuit's session keys,
-                // so decrypting with circuit[0]'s keys when the packet came from
-                // circuit[1] or [2] always fails (L3 classical fallback case).
-                let exit = c.get(recv_cidx).sessions.last().unwrap().clone();
-                let cell = match crate::packet::Cell::deserialize(cell_bytes) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let onion = match crypto::decrypt_cell(&exit.transport_recv, &cell) {
-                    Some(b) => b,
-                    None => {
-                        eprintln!("[daemon inbound] transport decrypt FAILED");
-                        continue;
-                    }
-                };
-                let ip_pkt = match crypto::onion_decrypt(&exit.circuit_key, &onion) {
-                    Some(p) => p,
-                    None => {
-                        eprintln!("[daemon inbound] onion peel FAILED");
-                        continue;
-                    }
-                };
-                if ip_pkt.first() == Some(&crate::packet::RELAY_PONG) {
-                    if let Some(crate::packet::RelayPayload::Pong { seq, sent_ms }) =
-                        crate::packet::RelayPayload::deserialize(&ip_pkt)
-                    {
-                        let mut ctrl = cc.lock().await;
-                        // CRYPTO-08: evict stale pending entries to prevent unbounded growth
-                        ctrl.evict_stale();
-                        if let Some(rtt) = ctrl.on_pong(seq, sent_ms) {
-                            println!(
-                                "[congestion] pong rtt={:.1}ms srtt={:.1}ms cwnd={}",
-                                rtt,
-                                ctrl.srtt_ms(),
-                                ctrl.cwnd()
-                            );
-                        }
-                    }
-                } else {
-                    // Unpad the cell (reply may have been padded with pad_to_cell)
-                    let unpadded =
-                        crate::packet::unpad_cell(&ip_pkt).unwrap_or_else(|| ip_pkt.clone());
-                    if crate::ip_pkt::is_ip_packet(&unpadded) {
-                        br.fetch_add(unpadded.len() as u64, Ordering::Relaxed);
-                        crate::ip_pkt::log_ip_packet("[circuit→tun]", &unpadded);
-                        let _ = inject_tx.send(unpadded).await;
-                    } else if !ip_pkt.is_empty() {
-                        crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                    }
-                }
+                // P3-10: the classical MSG_CELL / MSG_RELAY inbound path is
+                // removed. A V3 backward cell is handled above (that branch
+                // always continues); anything reaching here is unrecognised
+                // and is dropped without any observable response.
+                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
             }
         });
     }
@@ -3742,20 +3372,16 @@ fn nat_punch_targets_v3(path: &crate::directory::CircuitPath) -> Vec<std::net::S
 
 /// Build one circuit explicitly using Zero Protocol V3 CREATE/CREATED handshakes across all hops.
 pub async fn build_one_circuit_v3(
-    mut path: crate::directory::CircuitPath,
+    path: crate::directory::CircuitPath,
     rep: &mut crate::reputation::ReputationStore,
     needs_stun: bool,
 ) -> Result<CircuitCore, String> {
-    let t_boc = std::time::Instant::now();
     let socket = Arc::new(
         tokio::net::UdpSocket::bind("0.0.0.0:0")
             .await
             .map_err(|e| format!("bind: {}", e))?,
     );
-    let mut sessions: Vec<crate::crypto::SessionKeys> = Vec::new();
     let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
-    let mut cert_verified_hops: Vec<bool> = Vec::new();
-    let mut guard_v3_cid = [0u8; 8];
 
     // Runtime-2: bind every hop's transcript to the same verified consensus
     // state the relay reads (node_loop.rs's freshness-checked read), fetched
@@ -3779,19 +3405,20 @@ pub async fn build_one_circuit_v3(
         }
     };
 
-    let stun_external: Option<std::net::SocketAddr> = if needs_stun {
+    if needs_stun {
         // NAT-punch remediation: only the Guard is a direct peer of the
         // client under ADR-0028 telescoping — see nat_punch_targets_v3's
         // doc comment. Previously this collected every hop in `path.hops`,
         // copied from the legacy direct-dial-every-hop builders, which
         // exposed the client's real IP to Mix1/Mix2/Exit at the transport
         // layer even though relays drop MSG_PUNCH unprocessed.
+        //
+        // P3-10: the discovered external address is no longer stored. The
+        // classical exit that replied to it directly is gone; what the
+        // punch is still for is the NAT mapping it opens toward the Guard.
         let hop_addrs = nat_punch_targets_v3(&path);
-        let ext_addr = crate::nat::punch_circuit(&socket, &hop_addrs).await;
-        Some(ext_addr)
-    } else {
-        None
-    };
+        let _ = crate::nat::punch_circuit(&socket, &hop_addrs).await;
+    }
 
     if path.hops.is_empty() {
         return Err("V3 circuit build: empty path".to_string());
@@ -3830,21 +3457,14 @@ pub async fn build_one_circuit_v3(
     {
         Ok(v3_keys) => {
             rep.record_handshake_ok(&guard_addr.to_string());
-            let transitional_sess = crate::crypto::SessionKeys {
-                transport_send: v3_keys.fwd,
-                transport_recv: v3_keys.bwd,
-                circuit_key: v3_keys.hdr,
-            };
-            sessions.push(transitional_sess);
             v3_sessions_vec.push(v3_keys);
-            cert_verified_hops.push(true);
-            guard_v3_cid = guard_cid;
         }
         Err(e) => {
             rep.record_handshake_err(&guard_addr.to_string(), e.class);
             return Err(format!("V3 handshake failed for hop 1: {}", e));
         }
     }
+    let guard_v3_cid = guard_cid;
 
     let v3_sequence = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
@@ -3972,14 +3592,7 @@ pub async fn build_one_circuit_v3(
         ) {
             Ok(v3_keys) => {
                 rep.record_handshake_ok(&hop_addr_str);
-                let transitional_sess = crate::crypto::SessionKeys {
-                    transport_send: v3_keys.fwd,
-                    transport_recv: v3_keys.bwd,
-                    circuit_key: v3_keys.hdr,
-                };
-                sessions.push(transitional_sess);
                 v3_sessions_vec.push(v3_keys);
-                cert_verified_hops.push(true);
             }
             Err(e) => {
                 rep.record_handshake_err(
@@ -3998,7 +3611,6 @@ pub async fn build_one_circuit_v3(
     let path_arc = Arc::new(path);
     let cid: u32 = rand::random();
     Ok(CircuitCore {
-        sessions: Arc::new(sessions),
         v3_epochs: Some(Arc::new(
             crate::v3_epoch::ClientEpochs::new(
                 v3_sessions_vec,
@@ -4020,18 +3632,12 @@ pub async fn build_one_circuit_v3(
         socket,
         tls_write: None,
         cid,
-        stun_external,
-        sphinx_reply_keys: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-        cert_verified_hops,
         v3_bwd_replay: Arc::new(std::sync::Mutex::new(
             crate::replay::SlidingReplayWindow::new(),
         )),
     })
 }
 
-/// Build one circuit using a real TLS 1.3 connection to the guard node and
-/// raw UDP for subsequent hops.  The guard TLS port is `cfg.tls_guard_port`.
-/// Returns a `CircuitCore` whose `tls_write` is populated for the guard hop.
 async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
     let t_disc = std::time::Instant::now();
     eprintln!("[TIMING][disc] +0ms disconnect_vpn start");
@@ -4327,51 +3933,6 @@ fn fmt_bytes(b: u64) -> String {
     } else {
         format!("{:.1}MB", b as f64 / (1024.0 * 1024.0))
     }
-}
-
-// ── Phase 1B helpers — ZeroCert authenticated handshake (0x31) ────────────
-
-/// Generate a 16-byte cryptographic nonce for 0x31 requests.
-fn generate_hs_nonce() -> [u8; 16] {
-    let mut nonce = [0u8; 16];
-    use rand::RngCore;
-    rand::thread_rng().fill_bytes(&mut nonce);
-    nonce
-}
-
-/// Derive node_id from hex-encoded ed25519 public key.
-fn node_id_from_hex_pk(hex_pk: &str) -> Result<[u8; 16], String> {
-    let pk_bytes = hex::decode(hex_pk).map_err(|e| format!("hex decode ed25519_pk: {}", e))?;
-    if pk_bytes.len() != 32 {
-        return Err(format!("ed25519_pk wrong length: {}", pk_bytes.len()));
-    }
-    let pk_arr: [u8; 32] = pk_bytes.try_into().unwrap();
-    Ok(crate::identity::compute_node_id(&pk_arr))
-}
-
-/// Current UNIX timestamp in seconds.
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Load the directory pubkey from ~/.zero_protocol/dir_pubkey (32 raw bytes).
-fn get_dir_pubkey() -> Option<[u8; 32]> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    let path = std::path::Path::new(&home)
-        .join(".zero_protocol")
-        .join("dir_pubkey");
-    let data = std::fs::read(&path).ok()?;
-    if data.len() != 32 {
-        return None;
-    }
-    let mut k = [0u8; 32];
-    k.copy_from_slice(&data);
-    Some(k)
 }
 
 // ---------------------------------------------------------------------------

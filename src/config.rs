@@ -76,20 +76,20 @@ pub struct ZeroConfig {
     /// C3-5/C3-6/C3-7 — require every circuit hop to be V3 (ML-KEM-768)
     /// capable, sourced from authenticated consensus/directory data only.
     ///
-    /// `true` (default since ADR 0037): path selection only considers
-    /// relays whose `ml_kem_768` capability is present, correctly encoded,
-    /// and exactly `MLKEM768_EK_SIZE` (1184) bytes once decoded, as
-    /// reported by `RemoteNode::is_v3_capable()`/
-    /// `directory::select_path_require_v3`. A path that cannot be fully
-    /// satisfied by V3-capable relays is a hard failure — `start_vpn`
-    /// returns `Err`, never a legacy/TLS/Sphinx circuit. See
-    /// `docs/migration/C3-5_6_7_V3_ELIGIBILITY_AND_NO_DOWNGRADE_COMPLETION_REPORT.md`.
+    /// Always `true` since P3-10 — `load()` forces it regardless of what
+    /// `config.toml` or `ZERO_REQUIRE_V3` say, because the classical
+    /// (pre-V3) client data plane no longer exists to fall back to.
     ///
-    /// `false`: the original compatibility behaviour, byte-for-byte
-    /// unchanged — path selection and circuit building exactly as before
-    /// this field existed. Still fully supported: set explicitly via
-    /// `config.toml` (`require_v3 = false`) or `ZERO_REQUIRE_V3=0`. See
-    /// `document/decisions/0037-flip-require-v3-default.md`.
+    /// Path selection therefore only ever considers relays whose
+    /// `ml_kem_768` capability is present, correctly encoded, and exactly
+    /// `MLKEM768_EK_SIZE` (1184) bytes once decoded, as reported by
+    /// `RemoteNode::is_v3_capable()` / `directory::select_path_require_v3`.
+    /// A path that cannot be fully satisfied by V3-capable relays is a hard
+    /// failure — `start_vpn` returns `Err`. The field is kept so existing
+    /// config files and the `if require_v3` call sites still read, but
+    /// setting it to `false` has no effect. See ADR 0037 for the default
+    /// flip and `document/migration/progress.md` P3-2/P3-6/P3-10 for the
+    /// removal that made it unconditional.
     #[serde(default = "default_true")]
     pub require_v3: bool,
     /// ADR 0038 §5: client↔guard link padding on V3 circuits (PADDING
@@ -101,13 +101,6 @@ pub struct ZeroConfig {
     /// Env override `ZERO_LOOP_CELLS=0|1` (session-only).
     #[serde(default = "default_true")]
     pub loop_cells: bool,
-    /// Relay side (P3-3, D-P3): accept the classical (pre-V3) plane —
-    /// classical handshakes, cells, Sphinx and the exit's ZERO_PROXY
-    /// direct-TCP listener. Default on until hidden services run on V3;
-    /// `false` makes the relay V3-only. Env override
-    /// `ZERO_RELAY_ACCEPT_CLASSICAL=0|1`.
-    #[serde(default = "default_true")]
-    pub relay_accept_classical: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +134,6 @@ impl Default for ZeroConfig {
             require_v3: true,
             link_padding: true,
             loop_cells: true,
-            relay_accept_classical: true,
         }
     }
 }
@@ -214,11 +206,12 @@ impl ZeroConfig {
         if let Ok(mode) = std::env::var("ZERO_DIRECTORY_MODE") {
             cfg.directory_mode = mode;
         }
-        // P3-2/P3-6: the classical (non-V3) client data plane has been
-        // removed, so require_v3 is permanently on — there is no other
-        // circuit builder to fall back to. The field is retained (always
-        // true) while remaining `if require_v3` call sites are collapsed;
-        // ZERO_REQUIRE_V3=0 and `require_v3 = false` no longer disable V3.
+        // P3-2/P3-6/P3-10: the classical (non-V3) data plane is deleted —
+        // there is no second circuit builder, handshake or cell format left
+        // to fall back to — so require_v3 is forced on here, after the file
+        // and every env override have been read. `ZERO_REQUIRE_V3=0` and
+        // `require_v3 = false` are accepted by the parser and then ignored;
+        // a V3-incapable path is a hard failure, never a downgrade.
         cfg.require_v3 = true;
         // ADR 0038 §5 cover-traffic switches: `1` turns on, `0` turns off,
         // anything else leaves the config value alone.
@@ -227,9 +220,6 @@ impl ZeroConfig {
         }
         if let Some(on) = env_switch("ZERO_LOOP_CELLS") {
             cfg.loop_cells = on;
-        }
-        if let Some(on) = env_switch("ZERO_RELAY_ACCEPT_CLASSICAL") {
-            cfg.relay_accept_classical = on;
         }
         cfg
     }
@@ -387,18 +377,36 @@ mod cover_switch_tests {
     #[test]
     fn cover_traffic_defaults_on_and_old_config_files_keep_it_on() {
         let d = ZeroConfig::default();
-        assert!(d.link_padding && d.loop_cells && d.relay_accept_classical);
+        assert!(d.link_padding && d.loop_cells);
         let mut old = toml::to_string(&d).unwrap();
         old = old
             .lines()
-            .filter(|l| {
-                !l.starts_with("link_padding")
-                    && !l.starts_with("loop_cells")
-                    && !l.starts_with("relay_accept_classical")
-            })
+            .filter(|l| !l.starts_with("link_padding") && !l.starts_with("loop_cells"))
             .collect::<Vec<_>>()
             .join("\n");
         let parsed: ZeroConfig = toml::from_str(&old).unwrap();
-        assert!(parsed.link_padding && parsed.loop_cells && parsed.relay_accept_classical);
+        assert!(parsed.link_padding && parsed.loop_cells);
+    }
+
+    /// P3-10: `require_v3` is no longer a switch. The parser still reads
+    /// the field so existing config files load, but `load()` forces it
+    /// back on — the plane it would downgrade to does not exist any more,
+    /// so honouring `false` would mean failing silently rather than
+    /// falling back.
+    #[test]
+    fn require_v3_survives_being_set_false_in_a_config_file() {
+        let cfg = ZeroConfig {
+            require_v3: false,
+            ..ZeroConfig::default()
+        };
+        let parsed: ZeroConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(
+            !parsed.require_v3,
+            "the field must still deserialize, so old config files keep loading"
+        );
+        assert!(
+            ZeroConfig::load().require_v3,
+            "load() must force require_v3 on whatever the file said"
+        );
     }
 }

@@ -420,10 +420,6 @@ const OPEN_DEFECTS: &[(&str, &str)] = &[
         "EDS-007-T01",
         "P2-13: containment that survives client process death",
     ),
-    (
-        "EDS-008-T01",
-        "P3: remove the classical sphinx_routes reverse-route table",
-    ),
 ];
 
 fn open_defects_in_source() -> Vec<&'static str> {

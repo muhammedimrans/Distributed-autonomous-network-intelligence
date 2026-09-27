@@ -1,5 +1,4 @@
 //! Per-circuit state types shared between node_loop and hs_relay.
-use crate::{crypto::SessionKeys, replay::ReplayWindow};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,13 +15,6 @@ use crate::handshake_engine::V3SessionKeys;
 /// realistic maximum is a handful), so this is generous headroom, not a
 /// tuned limit — bounded per CLAUDE.md's "no unbounded allocation" rule.
 pub(crate) const EXTENDED_REPLAY_CAPACITY: usize = 64;
-
-pub(crate) struct CircuitState {
-    pub(crate) session: SessionKeys,
-    pub(crate) replay: ReplayWindow,
-    pub(crate) upstream: SocketAddr,
-    pub(crate) downstream: Option<SocketAddr>,
-}
 
 /// V3 per-circuit relay session state.
 #[derive(Clone)]
@@ -58,7 +50,6 @@ pub(crate) struct V3RelaySession {
     /// exact repeat, which is what actually needs preventing for this
     /// low-volume, circuit-build-only exchange.
     pub(crate) extended_bwd_replay: crate::replay::BoundedSequenceReplaySet,
-    pub(crate) created_at: Instant,
     pub(crate) last_active: Instant,
     /// Runtime-4: independent, monotonically increasing backward-direction
     /// sequence counter shared by every V3 TCP/UDP flow on this circuit —
@@ -304,16 +295,6 @@ impl V3RelaySession {
     }
 }
 
-/// Reverse-route entry for MSG_SPHINX_REPLY.
-/// k_reply is the per-hop Sphinx reply authentication key derived from the
-/// ECDH shared secret when the forward Sphinx packet was processed here.
-#[derive(Clone)]
-pub(crate) struct ReplyRoute {
-    pub(crate) upstream: SocketAddr,
-    #[allow(dead_code)]
-    pub(crate) k_reply: [u8; 32],
-}
-
 #[cfg(test)]
 mod v3_session_lifecycle_tests {
     use super::*;
@@ -334,7 +315,6 @@ mod v3_session_lifecycle_tests {
             replay: SlidingReplayWindow::new(),
             bwd_replay: SlidingReplayWindow::new(),
             extended_bwd_replay: BoundedSequenceReplaySet::new(EXTENDED_REPLAY_CAPACITY),
-            created_at: Instant::now(),
             last_active: Instant::now(),
             bwd_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             last_backward_sent: None,

@@ -15,18 +15,13 @@
 //!   Client ◄──MSG_RELAY── Node1 ◄──MSG_RELAY── Node2(exit sends MSG_RELAY wrapping MSG_CELL)
 
 use crate::{
-    crypto::{self, SessionKeys},
     directory::DirectoryClient,
     gossip::{self, PeerStore},
-    packet::{self, Cell, RelayCell},
+    packet,
     privacy::{MixPolicy, PrivacyLevel},
-    replay::ReplayWindow,
 };
 
-use crate::circuit::{CircuitState, ReplyRoute};
 use crate::mix_local::{flush_mix_queue, QueueEntry};
-use crate::obs;
-use crate::reply::{forward, send_reply};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -600,31 +595,6 @@ fn load_installed_v3_identity(bind: &str) -> Option<InstalledV3Identity> {
     })
 }
 
-fn load_cert_for_port(port: u16) -> Option<Vec<u8>> {
-    let mut dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    dir.push(".zero_protocol");
-    let path = dir.join(format!("node_{}_cert.bin", port));
-    if !path.exists() {
-        return None;
-    }
-    match std::fs::read(&path) {
-        Ok(data) if data.len() == crate::packet::ZERO_CERT_LEN => Some(data),
-        Ok(data) => {
-            eprintln!(
-                "[node:{}] cert file wrong length {} (expected {}) — ignoring",
-                port,
-                data.len(),
-                crate::packet::ZERO_CERT_LEN
-            );
-            None
-        }
-        Err(e) => {
-            eprintln!("[node:{}] failed to read cert: {}", port, e);
-            None
-        }
-    }
-}
-
 /// Resolve the routable address this node should advertise in its NodeAd.
 ///
 /// If `bind` has a specific public IP (not 0.0.0.0 / :: / loopback), that IP is
@@ -664,17 +634,6 @@ async fn resolve_announce_addr(bind: &str) -> String {
     bind.to_string()
 }
 
-/// Derive the ZERO_PROXY TCP listener address from the node's bind string.
-/// Uses the node's configured bind IP so the listener is not exposed on all
-/// interfaces. Falls back to 127.0.0.1 if `bind` cannot be parsed.
-fn proxy_bind_addr(bind: &str, proxy_port: u16) -> String {
-    let ip = bind
-        .parse::<std::net::SocketAddr>()
-        .map(|sa| sa.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
-    format!("{}:{}", ip, proxy_port)
-}
-
 pub async fn run_node_with_directory(bind: &str, level: PrivacyLevel, dir_url: &str) {
     let node_type = match level {
         PrivacyLevel::L1Direct => "exit",
@@ -689,14 +648,6 @@ pub async fn run_node_with_directory(bind: &str, level: PrivacyLevel, dir_url: &
 pub async fn run_node_typed(bind: &str, level: PrivacyLevel, dir_url: &str, node_type: &str) {
     run_node_typed_with_monitor(bind, level, dir_url, node_type, None).await;
 }
-
-// F4: bounds on the `pending` half-handshake table (see its declaration for
-// why: unauthenticated, spoofable-source inserts otherwise grow unboundedly,
-// and the probe-decrypt fallback scans the whole map on every unrecognized
-// MSG_RELAY, giving an attacker a size-proportional CPU-amplification knob).
-const MAX_PENDING: usize = 4096;
-const PENDING_HANDSHAKE_TTL_SECS: u64 = 30;
-const PROBE_DECRYPT_SCAN_LIMIT: usize = 256;
 
 /// ADR 0028: resolve the correct `header_mac` key for traffic to/from
 /// `peer_addr` on a V3 session.
@@ -759,37 +710,6 @@ fn resolve_relay_session_cid(
             .copied()
             .unwrap_or(*wire_cid)
     }
-}
-
-/// Insert into `pending`, first sweeping TTL-expired entries and evicting the
-/// oldest surviving entry if at capacity. `pending_order` may contain
-/// addresses already removed via a completed handshake (`pending.remove`) —
-/// those are skipped, not double-removed.
-fn insert_pending(
-    pending: &mut HashMap<SocketAddr, SessionKeys>,
-    pending_order: &mut VecDeque<(SocketAddr, Instant)>,
-    from: SocketAddr,
-    session: SessionKeys,
-) {
-    let now = Instant::now();
-    let ttl = Duration::from_secs(PENDING_HANDSHAKE_TTL_SECS);
-    while let Some((_, ts)) = pending_order.front() {
-        if now.duration_since(*ts) <= ttl {
-            break;
-        }
-        let (addr, _) = pending_order.pop_front().unwrap();
-        pending.remove(&addr);
-    }
-    while pending.len() >= MAX_PENDING {
-        match pending_order.pop_front() {
-            Some((addr, _)) => {
-                pending.remove(&addr);
-            }
-            None => break, // pending_order exhausted but map still at cap — bail
-        }
-    }
-    pending.insert(from, session);
-    pending_order.push_back((from, now));
 }
 
 const V3_SESSION_IDLE_TIMEOUT_SECS: u64 = 600; // 10 minutes idle
@@ -911,7 +831,7 @@ pub async fn run_node_typed_with_monitor(
         eprintln!("[monitor] in-process monitor started on port {}", port);
     }
 
-    crypto::init();
+    crate::crypto::init();
 
     let policy = MixPolicy::for_level(level);
 
@@ -971,22 +891,6 @@ pub async fn run_node_typed_with_monitor(
     };
     let node_pk_hex = hex::encode(node_pk);
     println!("[{}] Ed25519 signing key: {}…", bind, &signing_pub[..16]);
-
-    // Load optional ZeroCert for 0x31 authenticated handshake
-    let node_cert: Option<Vec<u8>> = load_cert_for_port(bind_port);
-    let own_node_id: Option<[u8; 16]> = node_cert.as_deref().map(|c| {
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&c[8..24]); // CERT_NODEID_OFFSET=8, length 16
-        id
-    });
-    if node_cert.is_some() {
-        println!(
-            "[{}] ZeroCert loaded — 0x31 authenticated handshake enabled",
-            bind
-        );
-    } else {
-        println!("[{}] No ZeroCert found — 0x31 will fall back to 0x30", bind);
-    }
 
     // Load or create persistent ML-KEM-768 keypair for V3 handshake
     let (relay_static_mlkem_ek_vec, _relay_static_mlkem_dk_vec) = match &installed_identity {
@@ -1490,8 +1394,6 @@ pub async fn run_node_typed_with_monitor(
     }
 
     let mut buf = [0u8; 65536];
-    let mut circuits: HashMap<u32, CircuitState> = HashMap::new();
-    let mut pending: HashMap<SocketAddr, SessionKeys> = HashMap::new();
     let mut v3_sessions: HashMap<
         SocketAddr,
         std::sync::Arc<crate::handshake_engine::V3SessionKeys>,
@@ -1578,19 +1480,7 @@ pub async fn run_node_typed_with_monitor(
         crate::payments_bprime::guard_binding::ClientCredentialId,
     > = HashMap::new();
 
-    // F4: insertion-ordered index alongside `pending`, used to bound its size
-    // (spoofable UDP source -> unlimited half-handshake inserts otherwise) and
-    // to TTL-evict abandoned handshakes, without changing `pending`'s value
-    // type or any caller's `pending.remove(&from)`/`.get`/`.len()` usage.
-    let mut pending_order: VecDeque<(SocketAddr, Instant)> = VecDeque::new();
-    // Secondary session index keyed by circuit_id, populated by MSG_HANDSHAKE_WITH_CID.
-    // Allows relay-forwarded cells (arriving from upstream node IP, not client IP) to
-    // match the session established during direct-connect circuit build.
-    let mut pending_cid: HashMap<u32, SessionKeys> = HashMap::new();
     let mut mix_queue: VecDeque<QueueEntry> = VecDeque::new();
-    // sphinx_routes: maps the downstream address we forwarded a Sphinx packet TO
-    // back to the upstream address it arrived FROM, with per-hop reply key.
-    let mut sphinx_routes: HashMap<SocketAddr, ReplyRoute> = HashMap::new();
 
     // Exit node forwarder — TCP/UDP connection tracking + IP NAT
     let exit_ip = crate::forwarder::detect_local_ip();
@@ -1600,9 +1490,6 @@ pub async fn run_node_typed_with_monitor(
     let forwarder = crate::forwarder::ExitForwarder::new(exit_ip)
         .with_socket(socket.clone())
         .with_acct_metrics(acct_metrics.clone());
-    // Channel for forwarded replies: (circuit_id, ip_packet, upstream_addr)
-    let (fwd_reply_tx, mut fwd_reply_rx) =
-        tokio::sync::mpsc::channel::<(u32, Vec<u8>, std::net::SocketAddr)>(256);
     println!("[{}] Exit forwarder ready (local IP: {})", bind, exit_ip);
     // P3-3/P3-6: this relay is V3-only. The classical (pre-V3) plane and the
     // classical exit's direct ZERO_PROXY TCP listener have been removed.
@@ -1685,27 +1572,12 @@ pub async fn run_node_typed_with_monitor(
         });
     }
 
-    'packet: loop {
-        // Drain any pending forwarded replies before blocking on recv
-        while let Ok((cid, ip_pkt, upstream)) = fwd_reply_rx.try_recv() {
-            // Look up the circuit for this reply
-            if let Some(state) = circuits.get(&cid) {
-                let padded = crate::packet::pad_to_cell(&ip_pkt);
-                send_reply(
-                    &socket,
-                    &mut mix_queue,
-                    &policy,
-                    &state.session,
-                    cid,
-                    &padded,
-                    upstream,
-                    bind,
-                    morph_enabled && morphed_peers.contains(&upstream),
-                )
-                .await;
-            }
-        }
-
+    // PACKET-DISPATCH-LOOP — the per-datagram dispatch loop every relay
+    // runs. `hot_path_no_client_metadata_logging_tests` anchors its scan on
+    // this marker; do not reword it without updating that test. (It used to
+    // anchor on the loop's `'packet:` label, which P3-10 left unused when
+    // the classical `continue 'packet` arms were deleted.)
+    loop {
         let recv_timeout = if policy.mixing_enabled {
             mix_queue
                 .iter()
@@ -1914,6 +1786,34 @@ pub async fn run_node_typed_with_monitor(
                             continue;
                         }
                     }
+                    // spec/handshake.md §7 relay step 1 / §229: an
+                    // unsupported `protocol_version` or `suite_id` MAY be
+                    // answered with RETRY rather than silently discarded.
+                    // RETRY carries no capability information — its only
+                    // role here is to tell a legitimate but mismatched
+                    // client that the relay is reachable at this address.
+                    // Checked from the raw payload bytes (§3 offsets 1..3
+                    // and 3..5) strictly before any asymmetric work, so a
+                    // mismatched CREATE costs the relay one BLAKE2b-128 and
+                    // one 1320-byte reply — 1:1, never an amplifier.
+                    {
+                        let ver = u16::from_be_bytes([cell.payload[1], cell.payload[2]]);
+                        let suite = u16::from_be_bytes([cell.payload[3], cell.payload[4]]);
+                        if ver != crate::handshake_codec::PROTOCOL_VERSION_ZP3
+                            || suite != crate::handshake_codec::SUITE_ZP3_A
+                        {
+                            let now_unix = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            if let Some(cookie) = retry_keys.issue(from, now_unix) {
+                                let retry =
+                                    crate::retry::build_retry_cell(cell.routing.cid, cookie);
+                                let _ = socket.send_to(&retry.serialize(), from).await;
+                            }
+                            continue;
+                        }
+                    }
                     // Runtime-2 (relay mirror fix): bind the transcript to a
                     // verified, non-zero, UNEXPIRED consensus hash only. No
                     // zero/default substitution — if this relay's own
@@ -1970,7 +1870,6 @@ pub async fn run_node_typed_with_monitor(
                                 extended_bwd_replay: crate::replay::BoundedSequenceReplaySet::new(
                                     crate::circuit::EXTENDED_REPLAY_CAPACITY,
                                 ),
-                                created_at: Instant::now(),
                                 last_active: Instant::now(),
                                 // ADR 0028: telescoping means the backward
                                 // cells a single upstream relay's own
@@ -2026,23 +1925,6 @@ pub async fn run_node_typed_with_monitor(
                             node_metrics
                                 .circuits_active
                                 .store(v3_relay_sessions.len() as u64, Ordering::Relaxed);
-
-                            // Transitional SessionKeys for compatibility with intermediate routing
-                            let transitional_session = crypto::SessionKeys {
-                                transport_send: v3_keys.fwd,
-                                transport_recv: v3_keys.bwd,
-                                circuit_key: v3_keys.hdr,
-                            };
-                            insert_pending(
-                                &mut pending,
-                                &mut pending_order,
-                                from,
-                                transitional_session.clone(),
-                            );
-                            let cid_u32 = u32::from_be_bytes(
-                                cell.routing.cid[..4].try_into().unwrap_or([0u8; 4]),
-                            );
-                            pending_cid.insert(cid_u32, transitional_session);
 
                             crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
                             continue;
@@ -2208,7 +2090,6 @@ pub async fn run_node_typed_with_monitor(
                         let next_hop_index = sess.hop_index + 1;
                         let epoch = cell.routing.epoch;
                         let sess_cid = sess.cid;
-                        let sess_upstream = sess.upstream;
                         let sess_hop_index = sess.hop_index;
                         let bwd_seq = sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
 
@@ -3065,8 +2946,8 @@ pub async fn run_node_typed_with_monitor(
 
 // ---------------------------------------------------------------------------
 // Final-audit hot-path logging invariant. Earlier work found and fixed 7
-// call sites inside the 'packet: loop (the per-datagram dispatch loop every
-// relay runs) that logged the sender's socket address, a circuit ID, or a
+// call sites inside the packet-dispatch loop (the per-datagram dispatch loop
+// every relay runs) that logged the sender's socket address, a circuit ID, or a
 // per-circuit byte count — all on CLAUDE.md's forbidden-telemetry list,
 // despite the payload/protocol content itself never being logged. This test
 // asserts the invariant holds going forward: no eprintln!/println! call
@@ -3186,7 +3067,7 @@ mod hot_path_no_client_metadata_logging_tests {
     #[test]
     fn packet_dispatch_loop_never_logs_peer_address_circuit_id_or_byte_counts() {
         let src = include_str!("node_loop.rs");
-        let block = extract_balanced_block(src, "'packet: loop {");
+        let block = extract_balanced_block(src, "// PACKET-DISPATCH-LOOP");
         let calls = extract_log_call_args(block);
         assert!(
             calls.len() > 3,
@@ -3206,61 +3087,6 @@ mod hot_path_no_client_metadata_logging_tests {
                 );
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::proxy_bind_addr;
-
-    #[test]
-    fn proxy_bind_addr_loopback() {
-        // Case 1: loopback bind → loopback proxy address
-        let addr = proxy_bind_addr("127.0.0.1:9000", 10000);
-        assert_eq!(addr, "127.0.0.1:10000");
-        assert!(!addr.starts_with("0.0.0.0"));
-    }
-
-    #[test]
-    fn proxy_bind_addr_private_ip() {
-        // Case 2: private IP bind → same IP in proxy address
-        let addr = proxy_bind_addr("10.7.0.1:9000", 10000);
-        assert_eq!(addr, "10.7.0.1:10000");
-        assert!(!addr.starts_with("0.0.0.0"));
-    }
-
-    #[test]
-    fn proxy_bind_addr_never_wildcard() {
-        // Case 3: for any valid bind address, proxy never binds 0.0.0.0
-        let cases = &[
-            "127.0.0.1:9000",
-            "10.7.0.1:9050",
-            "192.168.1.1:9004",
-            "203.0.113.1:9100",
-        ];
-        for bind in cases {
-            let addr = proxy_bind_addr(bind, 10000);
-            assert!(
-                !addr.starts_with("0.0.0.0"),
-                "wildcard leaked for bind={}: got {}",
-                bind,
-                addr
-            );
-        }
-    }
-
-    #[test]
-    fn proxy_bind_addr_port_is_base_plus_offset() {
-        let addr = proxy_bind_addr("10.7.0.1:9050", 10050);
-        assert_eq!(addr, "10.7.0.1:10050");
-    }
-
-    #[test]
-    fn proxy_bind_addr_fallback_is_loopback_not_wildcard() {
-        // Malformed bind string must fall back to 127.0.0.1, not 0.0.0.0
-        let addr = proxy_bind_addr("not-a-valid-addr", 10000);
-        assert_eq!(addr, "127.0.0.1:10000");
-        assert!(!addr.starts_with("0.0.0.0"));
     }
 }
 
@@ -3383,7 +3209,6 @@ mod bprime_wire_tests {
             extended_bwd_replay: BoundedSequenceReplaySet::new(
                 crate::circuit::EXTENDED_REPLAY_CAPACITY,
             ),
-            created_at: Instant::now(),
             last_active: Instant::now(),
             bwd_sequence: Arc::new(AtomicU64::new(1)),
             last_backward_sent: None,

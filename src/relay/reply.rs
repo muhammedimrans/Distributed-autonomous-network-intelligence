@@ -1,10 +1,10 @@
-//! Reply and forward helpers: send_reply and forward.
+//! Forward helper for the relay's mix queue.
+//!
+//! P3-10: `send_reply` (the classical `RelayCell` + `onion_encrypt` reply
+//! path) is deleted along with the rest of the classical plane. V3 backward
+//! cells are built and sent by `onion_bwd`/`node_loop` directly.
 use crate::mix_local::{flush_mix_queue, QueueEntry};
-use crate::{
-    crypto::{self, SessionKeys},
-    packet::RelayCell,
-    privacy::MixPolicy,
-};
+use crate::privacy::MixPolicy;
 use rand_distr::{Distribution, Exp};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -74,33 +74,6 @@ pub(crate) async fn forward(
             0
         });
     }
-}
-
-// ---------------------------------------------------------------------------
-// send_reply — shared by Data and Tun exit paths
-// ---------------------------------------------------------------------------
-
-pub(crate) async fn send_reply(
-    socket: &UdpSocket,
-    mix_queue: &mut VecDeque<QueueEntry>,
-    policy: &MixPolicy,
-    session: &SessionKeys,
-    cid: u32,
-    payload: &[u8],
-    upstream: SocketAddr,
-    bind: &str,
-    morph: bool,
-) {
-    let nonce: [u8; 24] = rand::random();
-    let reply_onion = crypto::onion_encrypt(&session.circuit_key, payload, Some(&nonce));
-    let reply_cell =
-        crypto::encrypt_cell_with_nonce(&session.transport_send, cid, 0, &reply_onion, nonce);
-    let relay = RelayCell {
-        circuit_id: cid,
-        blob: reply_cell.serialize(),
-    }
-    .serialize();
-    forward(socket, mix_queue, policy, relay, upstream, bind, morph).await;
 }
 
 #[cfg(test)]

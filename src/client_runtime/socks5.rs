@@ -199,7 +199,7 @@ pub async fn start_socks5_proxy(
     exit_addr: SocketAddr,
     dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
     cancel: tokio_util::sync::CancellationToken,
-    v3: Option<Socks5V3Context>,
+    v3: Socks5V3Context,
 ) {
     let bind = format!("127.0.0.1:{}", SOCKS5_PORT);
     let listener = match TcpListener::bind(&bind).await {
@@ -238,7 +238,7 @@ async fn handle_socks5(
     mut client: TcpStream,
     exit_addr: SocketAddr,
     dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
-    v3: Option<Socks5V3Context>,
+    v3: Socks5V3Context,
 ) -> Result<(), String> {
     let mut buf = [0u8; 256];
     let n = client.read(&mut buf).await.map_err(|e| e.to_string())?;
@@ -362,61 +362,10 @@ async fn handle_socks5(
         return handle_zero_domain(&mut client, &host, port, exit_addr, dht.as_ref()).await;
     }
 
-    // V3 bridge: require_v3 circuits must never reach the direct
-    // `TcpStream::connect(exit_addr)` path below — that is the exact
-    // TCP-bypasses-Sphinx defect class this remediation removes for SOCKS5.
-    // See docs/migration/CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
-    if let Some(ref v3_ctx) = v3 {
-        return handle_connect_v3(&mut client, &host, port, v3_ctx).await;
-    }
-
-    let mut exit = match tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        TcpStream::connect(exit_addr),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Err(format!("exit connect failed: {}", e));
-        }
-        Err(_) => {
-            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Err("exit connect timeout".into());
-        }
-    };
-
-    let req = format!("ZERO_PROXY {} {}\r\n", host, port);
-    exit.write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut resp = [0u8; 64];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(10), exit.read(&mut resp))
-        .await
-        .map_err(|_| "exit resp timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-
-    let resp_str = String::from_utf8_lossy(&resp[..n]);
-    if !resp_str.starts_with("OK") {
-        let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-        return Err(format!("exit refused: {}", resp_str.trim()));
-    }
-
-    client
-        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await
-        .map_err(|e| e.to_string())?;
-    println!("[socks5] tunnel open");
-
-    let (mut cr, mut cw) = client.into_split();
-    let (mut er, mut ew) = exit.into_split();
-    let t1 = tokio::spawn(async move { tokio::io::copy(&mut cr, &mut ew).await });
-    let t2 = tokio::spawn(async move { tokio::io::copy(&mut er, &mut cw).await });
-    let _ = tokio::join!(t1, t2);
-    println!("[socks5] tunnel closed");
-    Ok(())
+    // P3-5: every SOCKS5 CONNECT goes through the real V3 onion path. The
+    // classical direct `TcpStream::connect(exit_addr)` + `ZERO_PROXY` exit
+    // shortcut (which bypassed Guard/Mix1/Mix2 entirely) is deleted.
+    handle_connect_v3(&mut client, &host, port, &v3).await
 }
 
 /// Bridge a SOCKS5 CONNECT into the real V3 onion-forward/backward data

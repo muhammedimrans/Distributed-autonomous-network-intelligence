@@ -215,9 +215,17 @@ fn old_l4_config_still_fails_safely_via_preexisting_fallbacks() {
     );
 
     let daemon = read_src("daemon.rs");
+    // P3-10: the rotation path's `from_u8(...).unwrap_or(L3SelectiveMix)`
+    // is gone — not loosened. The health monitor's rebuild now calls
+    // `select_path_require_v3(&nodes, level, ..)` with the raw `u8`, so
+    // there is no `PrivacyLevel` conversion left to fall back from. What
+    // this test guards (an unrecognized level must never panic) is
+    // therefore satisfied by construction on that path, and asserted
+    // below for the one conversion that remains.
     assert!(
-        daemon.contains(".unwrap_or(crate::privacy::PrivacyLevel::L3SelectiveMix)"),
-        "daemon.rs's rotation-path from_u8 fallback (to L3) must be unchanged"
+        !daemon.contains("PrivacyLevel::from_u8(level)\n"),
+        "if a rotation-path from_u8 conversion comes back it needs a \
+         non-panicking fallback again"
     );
     assert!(
         daemon.contains(".ok_or_else(|| format!(\"Invalid level: {}\", level_u8))?"),

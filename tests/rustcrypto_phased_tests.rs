@@ -238,62 +238,12 @@ fn nonce_size_is_24_bytes() {
     assert_eq!(size_of::<[u8; 24]>(), 24);
 }
 
-// ── D-4: Cell / wire format ───────────────────────────────────────────────────
-
-/// Cell::serialize / Cell::deserialize round-trips with [u8; 24] nonce field.
-#[test]
-fn cell_serialize_deserialize_roundtrip() {
-    use zero_protocol::packet::Cell;
-    let nonce: [u8; 24] = rand::random();
-    let ct = vec![0xABu8; 48]; // fake ciphertext ≥ 16 bytes
-    let cell = Cell {
-        circuit_id: 0xDEAD_BEEF,
-        epoch: 42,
-        nonce,
-        ciphertext: ct.clone(),
-    };
-    let bytes = cell.serialize();
-    let recovered = Cell::deserialize(&bytes).expect("Cell::deserialize failed");
-    assert_eq!(recovered.circuit_id, 0xDEAD_BEEF);
-    assert_eq!(recovered.epoch, 42);
-    assert_eq!(recovered.nonce, nonce);
-    assert_eq!(recovered.ciphertext, ct);
-}
-
-/// The nonce bytes at serialized positions [7..31] match the raw [u8; 24] field exactly.
-#[test]
-fn cell_nonce_bytes_on_wire_are_raw_24() {
-    use zero_protocol::packet::Cell;
-    let nonce: [u8; 24] = rand::random();
-    let cell = Cell {
-        circuit_id: 1,
-        epoch: 0,
-        nonce,
-        ciphertext: vec![0u8; 16],
-    };
-    let bytes = cell.serialize();
-    // Wire layout: [0x02][cid 4B][epoch 2B][nonce 24B][ct ...]
-    assert_eq!(
-        &bytes[7..31],
-        &nonce,
-        "nonce bytes on wire must equal raw [u8; 24]"
-    );
-}
-
-/// encrypt_cell_with_nonce → decrypt_cell round-trips correctly.
-#[test]
-fn cell_encrypt_decrypt_roundtrip() {
-    use zero_protocol::crypto::{decrypt_cell, encrypt_cell_with_nonce};
-    let key = [0x55u8; 32];
-    let nonce: [u8; 24] = rand::random();
-    let payload = b"cell encrypt/decrypt integration test";
-    let cell = encrypt_cell_with_nonce(&key, 0x1234, 7, payload, nonce);
-    assert_eq!(cell.circuit_id, 0x1234);
-    assert_eq!(cell.epoch, 7);
-    assert_eq!(cell.nonce, nonce);
-    let recovered = decrypt_cell(&key, &cell).expect("decrypt_cell failed");
-    assert_eq!(recovered, payload);
-}
+// ── D-4: Cell / wire format — REMOVED (P3-10) ────────────────────────────────
+//
+// `packet::Cell`, `crypto::encrypt_cell_with_nonce` and `crypto::decrypt_cell`
+// were the classical transport cell. They are deleted with the rest of the
+// classical plane; the V3 wire cell has its own vector-pinned coverage in
+// `src/v3/wire_cell.rs` against `spec/vectors/`.
 
 // ── D-5: Replay window ────────────────────────────────────────────────────────
 
@@ -459,50 +409,14 @@ fn key_protect_wrong_passphrase_returns_none() {
     );
 }
 
-// ── D-8: onion_encrypt / onion_decrypt ───────────────────────────────────────
-
-/// onion_encrypt → onion_decrypt round-trip.
-#[test]
-fn onion_encrypt_decrypt_roundtrip() {
-    use zero_protocol::crypto::{onion_decrypt, onion_encrypt};
-    let key = [0xF0u8; 32];
-    let payload = b"onion payload test";
-    let enc = onion_encrypt(&key, payload, None);
-    assert!(enc.len() >= 24 + 16, "enc must have nonce + tag at minimum");
-    let dec = onion_decrypt(&key, &enc).expect("onion_decrypt failed");
-    assert_eq!(dec, payload);
-}
-
-/// onion_encrypt with bound nonce matches sodiumoxide for the same (key, nonce, payload).
-#[test]
-fn onion_encrypt_with_bound_nonce_matches_sodiumoxide() {
-    use zero_protocol::crypto::onion_encrypt;
-    let key = [0x0Fu8; 32];
-    let nonce: [u8; 24] = [0x1Eu8; 24];
-    let payload = b"bound nonce payload";
-
-    let enc = onion_encrypt(&key, payload, Some(&nonce));
-    // onion_encrypt format: [nonce 24B][ciphertext]
-    let enc_nonce: [u8; 24] = enc[..24].try_into().unwrap();
-    let enc_ct = &enc[24..];
-
-    assert_eq!(enc_nonce, nonce, "prepended nonce must equal bound nonce");
-    // sodiumoxide seal with same (key, nonce, payload) must match
-    let so_ct = so_seal(&key, &nonce, payload);
-    assert_eq!(
-        enc_ct,
-        so_ct.as_slice(),
-        "ciphertext must match sodiumoxide"
-    );
-}
-
-/// onion_decrypt on data shorter than 24 bytes returns None.
-#[test]
-fn onion_decrypt_truncated_returns_none() {
-    use zero_protocol::crypto::onion_decrypt;
-    assert!(onion_decrypt(&[0u8; 32], &[]).is_none());
-    assert!(onion_decrypt(&[0u8; 32], &[0u8; 23]).is_none());
-}
+// ── D-8: onion_encrypt / onion_decrypt — REMOVED (P3-10) ────────────────────
+//
+// The classical XChaCha20-Poly1305 onion layer is deleted. V3's forward
+// (Adiantum) and backward (ChaCha20) layers are covered by
+// `src/v3/onion_fwd.rs` / `src/v3/onion_bwd.rs` against `spec/vectors/`.
+// The raw RustCrypto AEAD equivalence this section existed to prove is
+// still covered by the D-1/D-2 sections above, which call the primitive
+// directly rather than through the deleted wrapper.
 
 // ── D-9: Determinism ──────────────────────────────────────────────────────────
 

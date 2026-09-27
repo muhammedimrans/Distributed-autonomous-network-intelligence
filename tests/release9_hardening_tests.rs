@@ -39,29 +39,16 @@ fn ipc_module_uses_constant_time_eq() {
 }
 
 // ---------------------------------------------------------------------------
-// CRYPTO-08: CongestionController pending eviction
+// CRYPTO-08: CongestionController pending eviction — REMOVED (P3-10)
 // ---------------------------------------------------------------------------
-
-#[test]
-fn daemon_has_evict_stale() {
-    // Verify the evict_stale method is present in daemon.rs source.
-    let daemon_src = include_str!("../src/client_runtime/daemon.rs");
-    assert!(
-        daemon_src.contains("evict_stale"),
-        "daemon.rs must contain evict_stale() for CRYPTO-08 pending HashMap eviction"
-    );
-}
-
-#[test]
-fn daemon_calls_evict_stale_on_pong() {
-    // Verify evict_stale is called in the pong handler.
-    let daemon_src = include_str!("../src/client_runtime/daemon.rs");
-    // The evict_stale call should appear before or around the on_pong call.
-    assert!(
-        daemon_src.contains("ctrl.evict_stale()"),
-        "daemon.rs must call ctrl.evict_stale() to evict stale pending pings"
-    );
-}
+//
+// CRYPTO-08 was an unbounded-growth fix for `CongestionController::pending`,
+// the map of in-flight RELAY_PING sequence numbers. Both the controller and
+// the RELAY_PING/RELAY_PONG probe it measured are part of the classical
+// plane and are deleted, so there is no map left to evict from. V3 circuit
+// liveness is the loop cell (ADR 0038 §5), whose bookkeeping is bounded by
+// construction — see `daemon.rs`'s loop-cell tracker and the health
+// monitor's `MAX_MISSED_PINGS` cycle.
 
 // ---------------------------------------------------------------------------
 // API-07: std::sync::Mutex in forwarder is documented as intentional

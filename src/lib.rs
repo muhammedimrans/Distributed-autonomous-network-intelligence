@@ -12,8 +12,6 @@ pub mod bootstrap_registry;
 pub mod bridge;
 #[path = "v3/bwd_reassembly.rs"]
 pub mod bwd_reassembly;
-#[path = "identity/cert.rs"]
-pub mod cert;
 #[path = "v3/circuit_control.rs"]
 pub mod circuit_control;
 pub mod config;
