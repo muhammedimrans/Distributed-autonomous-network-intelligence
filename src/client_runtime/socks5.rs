@@ -603,7 +603,7 @@ async fn handle_connect_v3(
     println!("[socks5-v3] tunnel closed on synthetic port {}", local_port);
     Ok(())
 }
-/// A SOCKS5 CONNECT to a `.zero` hidden-service domain.
+/// Handle a SOCKS5 CONNECT to a `.zero` hidden service domain.
 ///
 /// P4-6 (ADR 0039): the classical intro/rendezvous client transport
 /// (`intro_circuit`/`rendezvous_circuit`/`hs_circuit`, `crypto::onion_*`,
