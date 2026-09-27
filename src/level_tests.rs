@@ -17,9 +17,12 @@ mod tests {
 
     // ── Hop counts ─────────────────────────────────────────────────────────────
 
+    /// L1 is Guard → Exit: two hops, two onion layers. It was one hop on the
+    /// classical plane, whose direct-to-exit path is deleted (P3-4/P3-5);
+    /// V3's `PathProfile::L1LowLatency` builds two.
     #[test]
-    fn l1_has_one_hop() {
-        assert_eq!(PrivacyLevel::L1Direct.onion_layers(), 1);
+    fn l1_has_two_hops() {
+        assert_eq!(PrivacyLevel::L1Direct.onion_layers(), 2);
     }
 
     #[test]
