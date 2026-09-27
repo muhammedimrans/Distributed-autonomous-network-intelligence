@@ -361,9 +361,9 @@ Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circ
 - **Spec:** architecture §13.1, §13.5.
 - **Completed:**
 
-### [ ] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
+### [~] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
 - **Depends on:** P4-4.
-- **Completed:**
+- **Completed:** 2026-09-27 — Classical HS client/service transport removed: deleted hs_listener/intro_circuit/rendezvous_circuit (used crypto::onion_*/client_session/RelayCell); socks5 .zero and daemon service start/stop/list refuse with a pointer to the V3 CLI; dropped DaemonState hidden_services/intro_managers; 18 classical HS integration tests removed. Relay-side hs_relay/hs_circuit/hs_crypto go with the classical data plane (P3-6/P3-7). Commit 5f5ae84.
 
 ### [x] P4-7 — Live end-to-end hidden-service test
 - **Depends on:** P4-4.
@@ -557,6 +557,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-27 — P4-6 — Classical HS client/service transport removed (P4-6 partial; relay side with P3-7) — 5f5ae84
 - 2026-09-27 — P4-4 — V3 backward-layer + e2e HS reply path, live (P4-4) — 7f39a6d
 - 2026-09-27 — P4-2 — Intro/rendezvous circuits on the telescoping V3 builder, live (P4-2) — 7f39a6d
 - 2026-09-27 — P4-7 — Live end-to-end V3 hidden service across processes (P4-7) — 7f39a6d
