@@ -204,6 +204,100 @@ impl CircuitCore {
             .unwrap_or_else(|e| e.into_inner())
             .check_and_insert(seq)
     }
+
+    /// ADR 0039: send one forward DATA cell carrying `body` with the given
+    /// exit-layer `flags` (`FLAG_INTRO`/`FLAG_RENDEZVOUS`, or 0 for spliced
+    /// application data), onion-wrapped for this circuit and sent to the
+    /// guard. `false` if the circuit has no send slot (torn down) or `body`
+    /// is too large for one cell.
+    pub async fn send_v3_control(&self, flags: u16, body: &[u8]) -> bool {
+        let Some(slot) = self.v3_next_send() else {
+            return false;
+        };
+        let Ok(payload) = crate::onion_fwd::build_client_forward_payload_with_flags(
+            &slot.keys,
+            slot.epoch,
+            slot.sequence,
+            body,
+            flags,
+        ) else {
+            return false;
+        };
+        let Some(guard) = slot.keys.first() else {
+            return false;
+        };
+        let cell = crate::onion_fwd::build_forward_data_cell(
+            guard,
+            self.v3_cid,
+            slot.epoch,
+            slot.sequence,
+            payload,
+        );
+        self.send_to_guard(&cell.serialize()).await;
+        true
+    }
+
+    /// ADR 0039: block up to `timeout` for one backward DATA cell from the
+    /// guard on this circuit's own socket, authenticate + peel + open it, and
+    /// return `(exit-layer flags, body)`. Link-padding and loop cells are
+    /// consumed and skipped. `None` on timeout, a torn-down circuit, or a
+    /// TLS-transport circuit (whose reads are owned elsewhere). UDP only —
+    /// the dev testnet and every HS circuit use UDP.
+    pub async fn recv_v3_backward(&self, timeout: std::time::Duration) -> Option<(u16, Vec<u8>)> {
+        if self.tls_write.is_some() {
+            return None;
+        }
+        let guard_addr = self.path.hops.first()?.address;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut buf = [0u8; 4096];
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (n, from) = tokio::time::timeout(remaining, self.socket.recv_from(&mut buf))
+                .await
+                .ok()?
+                .ok()?;
+            if from != guard_addr || n != crate::wire_cell::CELL_TOTAL_LEN {
+                continue;
+            }
+            let Ok(cell) = crate::wire_cell::WireCell::parse(&buf[..n]) else {
+                continue;
+            };
+            if cell.transport.packet_type != crate::wire_cell::WirePacketType::Data {
+                continue;
+            }
+            let Some(v3_sess) = self.v3_keys_for_epoch(cell.routing.epoch) else {
+                continue;
+            };
+            let v3_sess = v3_sess.as_slice();
+            if v3_sess.is_empty()
+                || !crate::wire_cell::verify_header_mac(
+                    &v3_sess[0].hdr,
+                    &cell.transport,
+                    &cell.routing,
+                )
+            {
+                continue;
+            }
+            if self.v3_consume_backward_padding(&v3_sess[0], &cell) {
+                continue;
+            }
+            if !self.check_v3_bwd_replay(cell.routing.sequence) {
+                continue;
+            }
+            match crate::onion_bwd::client_peel_and_open_return_cell(v3_sess, &cell) {
+                Ok((hdr, chunk)) => {
+                    if hdr.flags & crate::onion_fwd::FLAG_LOOP != 0 {
+                        continue;
+                    }
+                    return Some((hdr.flags, chunk));
+                }
+                Err(_) => continue,
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for CircuitCore {

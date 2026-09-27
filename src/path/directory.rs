@@ -1103,6 +1103,57 @@ impl std::fmt::Display for V3PathError {
 
 impl std::error::Error for V3PathError {}
 
+/// ADR 0039: build a V3 circuit path whose *terminal* hop is a chosen relay —
+/// an introduction point or a rendezvous point for a hidden service. Reuses
+/// [`select_path_require_v3`] for a diverse guard + middle(s) (so guard
+/// pinning, consensus-only keys and V3 filtering all apply), then pins the
+/// last hop to the relay at `terminal_addr` (looked up in the verified node
+/// list, re-bound from its consensus record, required V3-capable and distinct
+/// from the guard). Fail-closed: any miss is an error, never a fallback.
+pub fn select_hs_path_to(
+    nodes: &NodeList,
+    terminal_addr: std::net::SocketAddr,
+    level: u8,
+    rep: Option<&crate::reputation::ReputationStore>,
+) -> Result<CircuitPath, V3PathError> {
+    let mut path = select_path_require_v3(nodes, level, rep)?;
+    let term = nodes
+        .guards
+        .iter()
+        .chain(nodes.mix_nodes.iter())
+        .chain(nodes.relays.iter())
+        .chain(nodes.exits.iter())
+        .find(|n| n.address.parse::<std::net::SocketAddr>().ok() == Some(terminal_addr))
+        .ok_or_else(|| V3PathError::HopNotInConsensus {
+            fingerprint_or_address: terminal_addr.to_string(),
+        })?;
+    if !ml_kem_768_hex_is_valid(&term.ml_kem_768) {
+        return Err(V3PathError::NonV3HopSelected {
+            fingerprint_or_address: terminal_addr.to_string(),
+        });
+    }
+    if path.hops.first().map(|h| h.address) == Some(terminal_addr) {
+        // The terminal must not be this circuit's own guard.
+        return Err(V3PathError::NonV3HopSelected {
+            fingerprint_or_address: format!("{terminal_addr} is the guard"),
+        });
+    }
+    let term_hop = HopInfo {
+        address: terminal_addr,
+        public_key: term.public_key.clone(),
+        node_type: term.node_type.clone(),
+        ed25519_pk: term.ed25519_pk.clone(),
+        ml_dsa65_pk: term.ml_dsa65_pk.clone(),
+        x25519_pk: term.x25519_pk.clone(),
+        ml_kem_768: term.ml_kem_768.clone(),
+        fingerprint: term.fingerprint.clone(),
+    };
+    if let Some(last) = path.hops.last_mut() {
+        *last = term_hop;
+    }
+    Ok(path)
+}
+
 /// `require_v3` path selection (C3-5/C3-6, P0-4, P0-5).
 ///
 /// Uses the same diversity/weighting engine as `select_path`

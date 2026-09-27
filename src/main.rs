@@ -167,6 +167,8 @@ mod hs_crypto;
 mod hs_listener;
 #[path = "hs/hs_relay_v3.rs"]
 mod hs_relay_v3;
+#[path = "hs/hs_v3_conn.rs"]
+mod hs_v3_conn;
 #[path = "hs/hs_vanguard.rs"]
 mod hs_vanguard;
 #[path = "identity/identity.rs"]
@@ -972,6 +974,74 @@ async fn main() {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     }
                     daemon::run_daemon(&dir_url).await;
+                }
+            }
+        }
+
+        // ── V3-native hidden services (ADR 0039, P4-7) ────────────────────
+        Some("hs-serve") => {
+            // zero hs-serve <intro_addr> --dir <url> [--pubkey-out <file>]
+            let Some(intro) = args
+                .get(2)
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            else {
+                eprintln!("usage: zero hs-serve <intro_addr> --dir <url> [--pubkey-out <file>] [--seed N]");
+                std::process::exit(2);
+            };
+            let pubkey_out = args
+                .windows(2)
+                .find(|w| w[0] == "--pubkey-out")
+                .map(|w| w[1].clone());
+            let seed = args
+                .windows(2)
+                .find(|w| w[0] == "--seed")
+                .and_then(|w| w[1].parse::<u8>().ok());
+            #[cfg(feature = "dev-fixtures")]
+            let identity = match seed {
+                Some(n) => hidden_service::HsIdentity::from_seed(n),
+                None => hidden_service::HsIdentity::generate(),
+            };
+            #[cfg(not(feature = "dev-fixtures"))]
+            let identity = {
+                if seed.is_some() {
+                    eprintln!(
+                        "[hs-serve] --seed requires a dev-fixtures build; using a fresh identity"
+                    );
+                }
+                hidden_service::HsIdentity::generate()
+            };
+            if let Some(path) = &pubkey_out {
+                let _ = std::fs::write(path, hex::encode(identity.dh_pubkey));
+            }
+            if let Err(e) = hs_v3_conn::serve(&dir_url, intro, identity).await {
+                eprintln!("[hs-serve] {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("hs-connect") => {
+            // zero hs-connect <intro_addr> <rp_addr> <service_pubkey_hex> <request> --dir <url>
+            let intro = args
+                .get(2)
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok());
+            let rp = args
+                .get(3)
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok());
+            let pk = args
+                .get(4)
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b).ok());
+            let request = args.get(5).cloned().unwrap_or_else(|| "ping".to_string());
+            let (Some(intro), Some(rp), Some(pk)) = (intro, rp, pk) else {
+                eprintln!("usage: zero hs-connect <intro_addr> <rp_addr> <service_pubkey_hex> <request> --dir <url>");
+                std::process::exit(2);
+            };
+            match hs_v3_conn::connect(&dir_url, intro, rp, pk, request.as_bytes()).await {
+                Ok(resp) => {
+                    println!("[hs-connect] response: {}", String::from_utf8_lossy(&resp));
+                }
+                Err(e) => {
+                    eprintln!("[hs-connect] {e}");
+                    std::process::exit(1);
                 }
             }
         }

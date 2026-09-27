@@ -57,6 +57,37 @@ impl HsIdentity {
         }
     }
 
+    /// Deterministic identity from a single-byte seed — dev/testnet only, so
+    /// a client can be handed the service's DH public key out of band without
+    /// a descriptor exchange. Never a production key path.
+    #[cfg(any(test, feature = "dev-fixtures"))]
+    pub fn from_seed(seed: u8) -> Self {
+        use blake2::{Blake2b, Digest};
+        type Blake2b32 = Blake2b<blake2::digest::consts::U32>;
+        let ed_seed: [u8; 32] = {
+            let mut h = Blake2b32::new();
+            h.update(b"zero-hs-dev-ed25519");
+            h.update([seed]);
+            h.finalize().into()
+        };
+        let dh_seed: [u8; 32] = {
+            let mut h = Blake2b32::new();
+            h.update(b"zero-hs-dev-x25519");
+            h.update([seed]);
+            h.finalize().into()
+        };
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let verifying_key = signing_key.verifying_key().to_bytes();
+        let dh_secret = x25519_dalek::StaticSecret::from(dh_seed);
+        let dh_pubkey = x25519_dalek::PublicKey::from(&dh_secret).to_bytes();
+        Self {
+            signing_key,
+            verifying_key,
+            dh_secret,
+            dh_pubkey,
+        }
+    }
+
     /// Load a persistent hidden service identity from disk, or generate and save a new one.
     ///
     /// Storage: `{data_dir}/hs/<sanitized_domain>.key`

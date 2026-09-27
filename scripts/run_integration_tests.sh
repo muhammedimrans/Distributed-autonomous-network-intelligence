@@ -23,6 +23,7 @@ MULTIPROCESS=(
   adr0028_extend_fail_closed_tests
   authority_outage_valid_cache_test
   guard_pinning_v3_capability_test
+  hs_v3_live_test
   l3_nat_punch_real_traffic_test
   pg5_multiprocess_dev_test
   pg5_v3_node_environment_test
