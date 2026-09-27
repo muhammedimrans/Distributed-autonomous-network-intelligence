@@ -18,7 +18,12 @@
 //! Same real bring-up as `pg5_v3_node_environment_test.rs` (real PG-5
 //! authority chain, real installed relay identities, real Guard/Mix1/
 //! Mix2/Exit processes, real client daemon) — the ONLY difference is this
-//! test does NOT set `ZERO_REQUIRE_V3`.
+//! test explicitly sets `ZERO_REQUIRE_V3=0` (since ADR 0037 flipped
+//! `require_v3`'s config default to true, the "ordinary, non-require_v3"
+//! path this test targets is no longer merely "the env var unset" — it
+//! must be pinned explicitly, or this test would silently start
+//! exercising the same require_v3=true path as
+//! `pg5_v3_node_environment_test.rs`).
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -381,8 +386,12 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
         );
     }
 
-    // Client daemon — deliberately NO ZERO_REQUIRE_V3 env var. Guard
-    // pinning (`crate::guard::load_or_construct_set`) is exercised via the
+    // Client daemon — ADR 0037 flipped require_v3's config default to
+    // true, so exercising the "ordinary, non-require_v3" path (as
+    // distinct from `pg5_v3_node_environment_test.rs`'s explicit
+    // ZERO_REQUIRE_V3=1) now needs an explicit ZERO_REQUIRE_V3=0, not
+    // merely the env var's absence. Guard pinning
+    // (`crate::guard::load_or_construct_set`) is exercised via the
     // ordinary, non-require_v3 circuit-build path (`daemon.rs`'s
     // `else` branch at the `zero_cfg.require_v3` check).
     let client_home = homes.join("client");
@@ -393,12 +402,19 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
             .join("dirauth_roots.toml"),
         &roster_toml,
     );
-    let _client_child = KillOnDrop(spawn_logged(
-        &bin,
-        &["daemon", "--no-local-nodes", "--dir", &dir_url, "2"],
-        &logs.join("client.log"),
-        Some(&client_home),
-    ));
+    let client_log = logs.join("client.log");
+    let client_out = std::fs::File::create(&client_log).expect("create client log file");
+    let client_err = client_out.try_clone().expect("clone client log fd");
+    let _client_child = KillOnDrop(
+        Command::new(&bin)
+            .args(["daemon", "--no-local-nodes", "--dir", &dir_url, "2"])
+            .env("HOME", &client_home)
+            .env("ZERO_REQUIRE_V3", "0")
+            .stdout(Stdio::from(client_out))
+            .stderr(Stdio::from(client_err))
+            .spawn()
+            .expect("spawn client daemon"),
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
     let connect_out = Command::new(&bin)
         .args(["daemon", "--connect", "2"])
