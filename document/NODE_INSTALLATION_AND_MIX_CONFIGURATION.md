@@ -12,6 +12,14 @@
 > repository code access required. Sections §3 (build from source) and
 > §5.2 (`node.toml` reference) were also corrected against the CLI/config
 > the shipped binary actually implements — see the accuracy notes inline.
+>
+> **Proposed future direction (not implemented, not started):**
+> `document/decisions/0041-node-onboarding-portal.md` (Status: **Proposed**) records a
+> maintainer-proposed self-service web onboarding portal (request → review → access
+> code → install → admission) that would sit in front of §7's manual admission process
+> below. Everything in this document describes the current, fully manual CLI process
+> and remains accurate; nothing here changes unless and until ADR 0041 is accepted and
+> a follow-up implementation ADR ships.
 
 ## Table of Contents
 

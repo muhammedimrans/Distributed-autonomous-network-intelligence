@@ -238,6 +238,7 @@ code) driving a `DEV_TEST_ONLY` vote-producing wrapper.
 | Real probing (reachability/liveness checks) | `NOT_IMPLEMENTED` |
 | Slashing | `NOT_IMPLEMENTED` — no economic-penalty mechanism exists anywhere in `dirauth/` |
 | Guard-set construction (bandwidth-weighted guard selection, ADR 0005/0013-adjacent) | `NOT_IMPLEMENTED` in the admin-DA layer — path-selection weighting exists client-side (`directory.rs::select_path`), not as an authority-side function |
+| Self-service web onboarding portal (request → Developer review → Admin-issued access code → guided install → admission), replacing the current fingerprint-exchanged-out-of-band → `relay-admission admit` → `submit-descriptor --token` sequence | `NOT_IMPLEMENTED` — proposed only, `document/decisions/0041-node-onboarding-portal.md` (Status: Proposed). Would sit in front of, not replace, the `RelayAdmissionRoster` mechanism described above; ADR 0041 explicitly leaves two design decisions open (a new bootstrap secret vs. redesigning this section's token, and how a not-yet-generated fingerprint gets bound to an admission grant) |
 
 ---
 
