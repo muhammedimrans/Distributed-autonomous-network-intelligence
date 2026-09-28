@@ -293,6 +293,13 @@ enum AfterFirstRoundTrip {
     /// classical handshake gets no reply and the exit has no ZERO_PROXY
     /// listener.
     V3OnlyRelays,
+    /// P2-14 / architecture §12.3 rule 2: the client runs with the slot
+    /// scheduler on at the given rate-ladder step, so a packet arriving
+    /// from the TUN device is enqueued and only the scheduler transmits.
+    /// Real forward and return traffic must still work end to end, and
+    /// the round trip is timed so the latency cost of pacing at that step
+    /// is on the record rather than guessed at.
+    SlotScheduled(u8),
 }
 
 /// The dataset the `Attribution` pass gives its Admin DA — one AS per relay.
@@ -671,6 +678,12 @@ async fn run_traffic_pass_with(
     if let AfterFirstRoundTrip::Padding(on) = after {
         client_env.push(("ZERO_LINK_PADDING", if on { "1" } else { "0" }));
     }
+    let emission_step_str;
+    if let AfterFirstRoundTrip::SlotScheduled(step) = after {
+        emission_step_str = step.to_string();
+        client_env.push(("ZERO_EMISSION_SCHEDULER", "1"));
+        client_env.push(("ZERO_EMISSION_STEP", emission_step_str.as_str()));
+    }
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
         &["daemon", "--no-local-nodes", "--dir", &dir_url, level],
@@ -947,6 +960,32 @@ async fn run_traffic_pass_with(
         after_ok = second_ok && rolled;
     }
 
+    // P2-14: the scheduler is the only thing that may transmit, so the
+    // proof it works is that real traffic still arrives at all. The second
+    // round trip is timed: at 50 cells/s a slot is 20 ms, so a handful of
+    // packets pays tens of milliseconds, and the number below is what
+    // "measure before switching it on by default" means in practice.
+    if let (AfterFirstRoundTrip::SlotScheduled(step), true) =
+        (after, http_ok && response_contains_marker)
+    {
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let started = std::time::Instant::now();
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let elapsed = started.elapsed();
+        let second_ok =
+            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        let scheduled = std::fs::read_to_string(logs.join("client.log"))
+            .map(|c| c.contains("[v3] emission: slot-scheduled"))
+            .unwrap_or(false);
+        eprintln!(
+            "[{run_label}] slot-scheduled emission (ladder step {step}): \
+             scheduler_logged={scheduled} second_roundtrip={second_ok} \
+             roundtrip_latency_ms={}",
+            elapsed.as_millis()
+        );
+        after_ok = scheduled && second_ok;
+    }
+
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
         let tail = log_tail(&content, 4000);
         eprintln!("[{run_label}] === client.log (last 4000 bytes) ===\n{tail}");
@@ -1107,6 +1146,29 @@ async fn test_real_l3_loop_cells_return() {
     assert!(
         loops_ok,
         "loop cells must be echoed by the exit with none lost"
+    );
+}
+
+/// P2-14 / architecture §12.3 rule 2: a real client with the slot
+/// scheduler on — arrival enqueues, only the scheduler transmits — still
+/// carries real forward and return traffic end to end over the real
+/// 4-hop V3 circuit, at the default rate-ladder step 0 (50 cells/s, 20 ms
+/// slots). The round-trip latency under pacing is printed, which is the
+/// measurement the switch's default-off state is waiting on.
+#[tokio::test]
+async fn test_real_traffic_over_slot_scheduled_emission() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, scheduled_ok) =
+        run_traffic_pass_with("slot-scheduled", AfterFirstRoundTrip::SlotScheduled(0)).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(
+        http_ok && marker,
+        "the first round trip must work with the scheduler on"
+    );
+    assert!(
+        scheduled_ok,
+        "the client must log that emission is slot-scheduled, and real traffic must still \
+         complete a round trip when only the scheduler may transmit"
     );
 }
 

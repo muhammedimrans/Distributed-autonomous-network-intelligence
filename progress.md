@@ -24,19 +24,19 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 
 ## Dashboard
 
-*Re-counted and re-verified against the code on 2026-09-27 (audit, HEAD `9991036`).*
+*Re-counted and re-verified against the code on 2026-09-27 (audit, HEAD `9991036`); P2-13 and P2-14 ticked 2026-09-28, which empties the regression-anchor `OPEN_DEFECTS` register.*
 
 | Workstream | Items | Done | Open |
 |---|---:|---:|---|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 | — |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 8 | P1-8 live re-verify, P1-9 intermittent AuthTagMismatch |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 9 | P2-9, P2-11, P2-12 (decision), P2-13, P2-14 |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 6 | P4-5 intro-point PoW + v3 addressing |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 4 | P5-3, P5-4, P5-6 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
 | [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
-| **Total** | **78** | **63** | **15** |
+| **Total** | **78** | **65** | **13** |
 
 Update the **Done** column when you tick items.
 
@@ -301,10 +301,16 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Policy, recorded in ADR 0041 §3:** failure to install refuses the connection (`containment = true` by default). Connecting while reporting protection that is not installed is worse than refusing. The opt-out is explicit and prints an ERROR line every time; macOS (pf) and Windows (WFP) are not implemented and return `Unsupported`, so they need the flag until they are.
 - **Tests:** 6 unit (policy, without root: default-drop preserved on an empty peer list, IPv6 uses `ip6 daddr`, interface names that could break out of the ruleset refused, idempotent re-install) + 1 behavioural process-death test. EDS-007-T01 re-pointed (it grepped for names the implementation does not use; adding them would have been gaming it) and added to CI's must-pass anchors.
 
-### [ ] P2-14 — Slot-scheduled emission (EDS-006-T02)
+### [x] P2-14 — Slot-scheduled emission (EDS-006-T02)
 - **Evidence:** regression anchor EDS-006-T02 (open). P2-4 link padding tops the link up to ≥50 cells/s, but real cells are still sent on arrival rather than only in scheduled slots, so bursts above the rate are visible.
 - **Done when:** outbound V3 cells go through an emission scheduler that sends exactly one cell per slot at the current rate-ladder step (real if queued, else padding), with step changes held ≥60 s; latency and throughput measured before switching it on by default.
-- **Completed:**
+- **Completed:** 2026-09-28 — ADR 0042. A packet arriving from the TUN device is now enqueued and nothing else; `spawn_emission_scheduler` (the former `spawn_link_padding`) is the only thing that transmits. `src/v3/emission.rs` holds the bounded per-circuit `EmissionQueue`; `CircuitCore::v3_emit_slots` fills each owed slot with the oldest queued packet if there is one and a PADDING cell if there is not; `LinkShaper::next_slot` makes that choice and keeps the link-aggregate counts.
+- **This was mostly wiring, not invention.** `LinkShaper` already implemented §12.3 rules 2 and 4 — the real→loop→padding priority and the 60 s minimum hold on a ladder-step change — but the daemon used only `RateLadderStep` and `LoopScheduler` from that module, which is the narrower sense in which the 2026-09-27 audit called P5-7 wired. `LinkShaper` itself is now live. What was added is the queue, the arrival-side change, and the accounting that joins them.
+- **The queue holds IP packets, not built cells,** because a V3 cell's epoch and sequence are drawn when it is built: building at enqueue time would let a PADDING cell overtake a queued packet's sequence number. Building at emission time makes emission order and wire order the same. Bounded at 64 packets (~1.3 s at step 0) with a tail drop — a head drop would reorder a TCP flow — and deliberately **no fallback send** when full, since a direct transmit is exactly the arrival-to-emission edge being removed.
+- **Default off, on purpose** (`emission_scheduler = false`, `ZERO_EMISSION_SCHEDULER=1`; step via `emission_step` / `ZERO_EMISSION_STEP=0..3`). Step 0's 50 cells/s is ~0.5 Mbit/s, so the done-when's "latency and throughput measured before switching it on by default" is not yet satisfied and the flip is not claimed. Off does **not** mean unprotected: the scheduler still runs, the link still holds the ladder's constant rate, and idle slots are still padded — the only difference is that a real packet leaves on arrival rather than on its slot, i.e. exactly P2-4.
+- **Tests:** 5 unit on `EmissionQueue` (order, bound, tail drop, refill, zero-capacity clamp), 2 on `LinkShaper::next_slot` (rule 2's priority; the decision path and the byte path account identically), 9 in `tests/phase6_emission_scheduler_tests.rs` driving the queue + `padding_shortfall` + shaper exactly as `v3_emit_slots` does — every owed slot carries something, the cell count is identical busy vs idle (rules 1/4), padding substitutes and never adds (rule 5), a long stall is forgiven rather than burst out, a flood is bounded and counted, and the step cannot move inside 60 s. Plus `test_real_traffic_over_slot_scheduled_emission` in the multiprocess suite: a real client with the scheduler on at step 0 carries real forward and return traffic over the real 4-hop circuit, and prints the round-trip latency under pacing.
+- **Known gap, said out loud rather than found later (ADR 0042 §4):** B′'s forward-cell observation hangs off the TUN arrival path, which the scheduler bypasses, so with both enabled B′ would silently stop counting. Neither is on by default (B′ also needs `payments_bprime` + `ZERO_BPRIME_DEV_TEST`), and the daemon prints a `[security] ERROR` when it sees both. Moving that observation onto `v3_emit_slots` is a precondition for the default flip, alongside the measurement.
+- **EDS-006-T02 closed and re-pointed** (it grepped only for the existence of the name; it now also asserts arrival hands packets to the queue and that the scheduler drains it). **`OPEN_DEFECTS` is now empty** — every anchored defect is fixed, and `anchor_open_defects_match_register` fails the build for any that comes back. All 12 anchors are in CI's must-pass set.
 
 ---
 
@@ -457,7 +463,7 @@ These have zero production callers today. Tests and ADRs still reference several
 - [ ] **P5-4** `transport_selector.rs`, `quic_transport.rs`, `bridge.rs` — still reachable only from each other; zero `crate::transport_selector` / `crate::quic_transport` / `crate::bridge::` references elsewhere in `src/` (ADR 0012 Proposed). **Genuinely open.** Note ADR 0040 §4: if bridges are built, they must not expose the CREATE version/suite RETRY branch on a raw port. **Completed:**
 - [x] **P5-5** `mtu.rs` — **wired** by P0-3; `crate::mtu::` is called from the daemon's TUN splitter. **Completed:** 2026-09-27 (audit) — resolved by 9c5dbbd.
 - [ ] **P5-6** `zdil/` (10 files, ~5k LoC) — **still unwired.** Its only referrers are `transports/transport_selector.rs` (itself unwired, P5-4) and `path/traffic_shaping.rs`. The latter *is* now wired into the daemon, but only through `RateLadderStep`/`LoopScheduler`; the zdil-taking entry point (`sample_with_zdil_params`) has no runtime caller, so zdil is not transitively live. ADRs 0019–0026 Approved. **Genuinely open.** **Completed:**
-- [x] **P5-7** `traffic_shaping.rs` — **wired** by P2-4/P2-5: the daemon uses `RateLadderStep::Step0_50` for the padding slot interval and rate, and `LoopScheduler` for L3 loop cells. **Completed:** 2026-09-27 (audit) — resolved by 5afec0c and 106d4f3.
+- [x] **P5-7** `traffic_shaping.rs` — **wired** by P2-4/P2-5: the daemon uses `RateLadderStep::Step0_50` for the padding slot interval and rate, and `LoopScheduler` for L3 loop cells. **Completed:** 2026-09-27 (audit) — resolved by 5afec0c and 106d4f3. P2-14 then wired `LinkShaper` itself, which was the one substantial type in the module still unreferenced; `sample_with_zdil_params` remains the only dead entry point, and it is P5-6's (zdil) to resolve.
 
 ---
 

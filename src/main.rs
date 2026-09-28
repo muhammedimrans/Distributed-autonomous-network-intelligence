@@ -39,6 +39,8 @@ mod dht;
 mod dirauth;
 #[path = "path/directory.rs"]
 mod directory;
+#[path = "v3/emission.rs"]
+mod emission;
 #[path = "v3/handshake_codec.rs"]
 mod handshake_codec;
 #[path = "v3/handshake_engine.rs"]

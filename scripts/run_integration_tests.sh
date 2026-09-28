@@ -72,13 +72,18 @@ else
 fi
 
 if [ "$MODE" = unprivileged ]; then
-  # The open-defect register guard, the log-pairing guard, and every anchor
-  # whose defect is closed (these must pass; add an anchor here when its
-  # defect comes off OPEN_DEFECTS).
+  # Every anchor, plus the open-defect register guard: OPEN_DEFECTS is
+  # empty, so there is no anchor left whose defect is still open and which
+  # would therefore be expected to fail.
   cargo test --features "$FEATURES" --test regression_anchors -- \
     anchor_open_defects_match_register \
     anchor_obs_t01_no_log_record_pairs_two_peers \
+    anchor_eds_001_t01_packet_size_invariant_across_hops \
+    anchor_eds_002_t03_no_unauthenticated_handshake_fallback \
+    anchor_eds_003_t01_return_traffic_differs_per_link \
     anchor_eds_006_t01_emission_rate_independent_of_traffic \
+    anchor_eds_006_t02_no_arrival_to_emission_path \
+    anchor_eds_008_t03_replay_memory_independent_of_sessions \
     anchor_eds_008_t01_relay_retains_no_linkage_state \
     anchor_eds_007_t01_containment_survives_abnormal_termination \
     anchor_eds_009_t01_single_egress_enforcement_point \

@@ -59,6 +59,12 @@ pub(crate) struct CircuitCore {
     /// `std::sync::Mutex` for interior mutability, since this circuit is
     /// normally accessed through a `RwLock` read guard.
     v3_bwd_replay: Arc<std::sync::Mutex<crate::replay::SlidingReplayWindow>>,
+    /// P2-14: packets waiting for an emission slot on this circuit.
+    /// Always present; used only when the slot scheduler is on
+    /// (`ZeroConfig::emission_scheduler`), in which case arrival from the
+    /// TUN device enqueues here and nothing else, and
+    /// `spawn_emission_scheduler` is the only thing that transmits.
+    pub(crate) emission: Arc<crate::emission::EmissionQueue>,
 }
 
 impl CircuitCore {
@@ -103,29 +109,69 @@ impl CircuitCore {
         }
     }
 
-    /// Link padding (ADR 0038 §4): `slots` step-0 slots have elapsed since
-    /// the circuit's forward-cell total was `last_total`; send PADDING cells
-    /// for the slots that carried nothing (`padding_shortfall`). Returns the
-    /// new total to compare against next time.
-    pub async fn v3_top_up_padding(&self, last_total: u64, slots: u64) -> u64 {
+    /// Slot-scheduled emission (P2-14, architecture §12.3 rule 2; the
+    /// padding cell itself is ADR 0038 §4).
+    ///
+    /// `slots` rate-ladder slots have elapsed since this circuit's
+    /// forward-cell total was `last_total`. Cells that already went out in
+    /// those slots — real data on the unscheduled path, loop cells, control
+    /// cells — pay for their own slots. Every slot still owed carries the
+    /// oldest queued packet if the emission queue has one, and PADDING
+    /// otherwise: *a slot is never skipped and never empty*, which is the
+    /// whole of rule 2. Returns the new total to compare against next time.
+    ///
+    /// `shaper` makes the real-vs-padding decision and keeps the
+    /// link-aggregate counts; it is shared across circuits because §12.3 is
+    /// a property of the client↔guard link, not of one circuit.
+    pub async fn v3_emit_slots(
+        &self,
+        last_total: u64,
+        slots: u64,
+        shaper: &mut crate::traffic_shaping::LinkShaper,
+    ) -> u64 {
         let Some(e) = &self.v3_epochs else {
             return last_total;
         };
-        let real = e.sends_total().saturating_sub(last_total);
-        for _ in 0..crate::circuit_control::padding_shortfall(slots, real) {
+        let already_sent = e.sends_total().saturating_sub(last_total);
+        for _ in 0..crate::circuit_control::padding_shortfall(slots, already_sent) {
+            // Popped before the decision, and the cell is built *after* it:
+            // epoch and sequence are drawn at transmit time, so a padding
+            // cell can never overtake a queued packet's sequence number.
+            let queued = self.emission.pop();
             let Some(slot) = e.next_send(std::time::Instant::now()) else {
                 break;
             };
             let Some(guard) = slot.keys.first() else {
                 break;
             };
-            if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
-                guard,
-                self.v3_cid,
-                slot.epoch,
-                slot.sequence,
-            ) {
-                self.send_to_guard(&cell.serialize()).await;
+            match shaper.next_slot(queued.is_some(), false) {
+                crate::traffic_shaping::SlotKind::Real => {
+                    let Some(packet) = queued else { break };
+                    if let Ok(cell) = crate::onion_fwd::build_client_forward_cell(
+                        &slot.keys,
+                        self.v3_cid,
+                        slot.epoch,
+                        slot.sequence,
+                        &packet,
+                    ) {
+                        self.send_to_guard(&cell.serialize()).await;
+                    }
+                }
+                // Loop cells have their own scheduler (`spawn_loop_cells`)
+                // and consume slots through `sends_total` above, so this
+                // shaper is never told a loop is due and the arm is the
+                // padding arm.
+                crate::traffic_shaping::SlotKind::Loop
+                | crate::traffic_shaping::SlotKind::Padding => {
+                    if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
+                        guard,
+                        self.v3_cid,
+                        slot.epoch,
+                        slot.sequence,
+                    ) {
+                        self.send_to_guard(&cell.serialize()).await;
+                    }
+                }
             }
         }
         e.sends_total()
@@ -848,13 +894,32 @@ fn spawn_consensus_refresh(
     });
 }
 
-/// ADR 0038 §4: every rate-ladder step-0 slot (20 ms), each V3 circuit that
-/// sent no forward cell during the slot sends one PADDING cell to its guard,
-/// so the client→guard link never drops below 50 cells/s per circuit. The
-/// guard answers with backward padding when its return direction was idle.
-fn spawn_link_padding(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken) {
-    let slot = crate::traffic_shaping::RateLadderStep::Step0_50.slot_interval();
+/// Slot-scheduled emission (P2-14, architecture §12.3; ADR 0038 §4).
+///
+/// Every `step` slot (20 ms at step 0), each V3 circuit that owes the link
+/// a cell for that slot sends one: the oldest packet waiting in its
+/// emission queue if there is one, and PADDING otherwise (§12.3 rule 2).
+/// The rate comes from the ladder step alone and never from demand (rule
+/// 4) — a busy circuit and an idle one emit the same number of cells per
+/// second, and the queue only changes *what* the slot carries.
+///
+/// With `ZeroConfig::emission_scheduler` off (the default), nothing is
+/// ever in the queue — arrival transmits directly, from the TUN task —
+/// and this degenerates to the link padding top-up it grew out of.
+///
+/// The [`LinkShaper`](crate::traffic_shaping::LinkShaper) is one per link,
+/// not one per circuit: it holds the ladder step (and the 60 s minimum
+/// hold on changing it, §12.3 rule 4) and the aggregate real/padding
+/// counts. Only link totals are logged — never a per-circuit count, which
+/// is on CLAUDE.md's forbidden list.
+fn spawn_emission_scheduler(
+    core: Arc<RwLock<MultiCircuit>>,
+    cancel: CancellationToken,
+    step: crate::traffic_shaping::RateLadderStep,
+) {
+    let slot = step.slot_interval();
     tokio::spawn(async move {
+        let mut shaper = crate::traffic_shaping::LinkShaper::new(step, std::time::Instant::now());
         let mut tick = tokio::time::interval(slot);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Per circuit: forward-cell total at the last accounted slot, and
@@ -893,7 +958,7 @@ fn spawn_link_padding(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken
                 if slots == 0 {
                     continue;
                 }
-                let new_total = circ.v3_top_up_padding(total, slots).await;
+                let new_total = circ.v3_emit_slots(total, slots, &mut shaper).await;
                 let next_boundary = if slots > crate::circuit_control::MAX_PADDING_BACKLOG_SLOTS {
                     now
                 } else {
@@ -2571,6 +2636,21 @@ async fn start_vpn(
         // stays disabled (byte-for-byte the prior `dev_test_only()`
         // behavior) unless `ZERO_BPRIME_DEV_TEST` is explicitly set.
         let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_from_env();
+        if bprime_config.enabled && zero_cfg.emission_scheduler {
+            // Known gap, recorded in ADR 0042 §4: B′'s forward-cell
+            // observation hangs off the TUN arrival path, which the slot
+            // scheduler bypasses (arrival enqueues, the scheduler
+            // transmits). With both on, B′ would silently stop counting
+            // forward cells. Said out loud rather than left to be
+            // discovered — "never downgrade silently" — and it must be
+            // resolved before the scheduler's default can flip.
+            eprintln!(
+                "[security] ERROR: B\u{2032} accounting and the slot emission scheduler are both \
+                 enabled. B\u{2032} forward-cell observation runs on the arrival path, which the \
+                 scheduler bypasses, so forward cells will not be counted (ADR 0042 \u{a7}4). Turn \
+                 one of them off."
+            );
+        }
         if bprime_config.enabled {
             // Paired with the circuit's real `v3_cid` (not just the bare
             // `GuardId` list) so `set_stream_cid` below can give every
@@ -2664,14 +2744,30 @@ async fn start_vpn(
     }
     // ADR 0008: keep the consensus fresh; in-network fallback via the guard.
     spawn_consensus_refresh(core.clone(), cancel.clone(), dir_url.to_string());
-    // ADR 0038 §4–5: client↔guard link padding on V3 circuits. Always an
-    // explicit, logged decision — never silently off.
-    if zero_cfg.link_padding {
-        spawn_link_padding(core.clone(), cancel.clone());
-        eprintln!(
-            "[v3] link padding: on ({} cells/s per V3 circuit; ZERO_LINK_PADDING=0 turns it off)",
-            crate::traffic_shaping::RateLadderStep::Step0_50.cells_per_sec()
-        );
+    // ADR 0038 §4–5 link padding and P2-14 slot-scheduled emission share
+    // one task: both are "what does this slot carry". Always an explicit,
+    // logged decision — never silently off.
+    //
+    // With the scheduler on, the task is also the only thing that
+    // transmits real data, so it must run even if link padding was turned
+    // off — otherwise queued packets would never reach the wire.
+    let emission_step = crate::traffic_shaping::RateLadderStep::from_step(zero_cfg.emission_step)
+        .unwrap_or(crate::traffic_shaping::RateLadderStep::Step0_50);
+    let slot_scheduled_emission = zero_cfg.emission_scheduler;
+    if zero_cfg.link_padding || slot_scheduled_emission {
+        spawn_emission_scheduler(core.clone(), cancel.clone(), emission_step);
+        if slot_scheduled_emission {
+            eprintln!(
+                "[v3] emission: slot-scheduled (§12.3 rule 2) at ladder step {} = {} cells/s                  per V3 circuit; real traffic leaves on its slot, not on arrival                  (ZERO_EMISSION_SCHEDULER=0 turns it off)",
+                emission_step.step_number(),
+                emission_step.cells_per_sec()
+            );
+        } else {
+            eprintln!(
+                "[v3] link padding: on ({} cells/s per V3 circuit; ZERO_LINK_PADDING=0 turns it                  off). Emission is arrival-driven: ZERO_EMISSION_SCHEDULER=1 paces real traffic                  onto slots too.",
+                emission_step.cells_per_sec()
+            );
+        }
     } else {
         eprintln!("[v3] link padding: OFF (link_padding=false / ZERO_LINK_PADDING=0)");
     }
@@ -2834,6 +2930,26 @@ async fn start_vpn(
 
                         // ── Zero Protocol V3 Forward Data Path ──────────────────────────────
                         if circ.is_v3_ready() {
+                            // P2-14 / architecture §12.3 rule 2: with the
+                            // slot scheduler on, arrival enqueues and does
+                            // nothing else. There is deliberately no
+                            // fallback send when the queue is full — a
+                            // direct transmit here is exactly the
+                            // arrival-to-emission edge the scheduler
+                            // exists to remove, so a full queue drops the
+                            // packet (bounded, counted) and lets the
+                            // transport retransmit.
+                            if slot_scheduled_emission {
+                                if !circ.emission.try_enqueue(ip_pkt) {
+                                    let (_, dropped) = circ.emission.counters();
+                                    if dropped.is_power_of_two() {
+                                        eprintln!(
+                                            "[v3] emission queue full — {dropped} packets dropped                                              so far (raise ZERO_EMISSION_STEP for more slots/s)"
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             if let Some(slot) = circ.v3_next_send() {
                                 let cid = circ.v3_cid;
                                 match crate::onion_fwd::build_client_forward_cell(&slot.keys, cid, slot.epoch, slot.sequence, &ip_pkt) {
@@ -3856,6 +3972,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         socket,
         tls_write,
         cid,
+        emission: Arc::new(crate::emission::EmissionQueue::new()),
         v3_bwd_replay: Arc::new(std::sync::Mutex::new(
             crate::replay::SlidingReplayWindow::new(),
         )),
