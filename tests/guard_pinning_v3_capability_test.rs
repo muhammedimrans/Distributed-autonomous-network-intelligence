@@ -440,11 +440,11 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
         eprintln!("=== client.log (last 4000 bytes) ===\n{tail}");
     }
     eprintln!(
-        "[test] ZERO_REQUIRE_V3 not set — guard-pinning path only: circuit_built={circuit_built} vpn_connected={vpn_connected} \
+        "[test] ZERO_REQUIRE_V3=0 (explicit, ADR 0037) — guard-pinning path only: circuit_built={circuit_built} vpn_connected={vpn_connected} \
          (evidence dir: {})",
         logs.display()
     );
 
     let _ = std::fs::remove_dir_all(&base);
-    assert!(circuit_built && vpn_connected, "guard-pinning alone (no ZERO_REQUIRE_V3) must now build a real V3 circuit after the GuardSetMember ml_kem_768 fix");
+    assert!(circuit_built && vpn_connected, "guard-pinning alone (ZERO_REQUIRE_V3=0) must now build a real V3 circuit after the GuardSetMember ml_kem_768 fix");
 }
