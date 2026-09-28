@@ -101,6 +101,18 @@ pub struct ZeroConfig {
     /// Env override `ZERO_LOOP_CELLS=0|1` (session-only).
     #[serde(default = "default_true")]
     pub loop_cells: bool,
+    /// Kernel-level containment (architecture §14.2, P2-13): a packet
+    /// filter whose lifetime is independent of the daemon, so traffic
+    /// cannot leave in the clear if the process dies.
+    ///
+    /// Default **on**, and a failure to install is a refusal to connect —
+    /// telling a user they are protected while they are not is the failure
+    /// mode this guards against. Set `false` (or `ZERO_CONTAINMENT=0`) to
+    /// connect anyway; the daemon says loudly that it is doing so, per
+    /// CLAUDE.md's "never downgrade silently". Platforms with no
+    /// implementation yet (macOS pf, Windows WFP) need this to connect.
+    #[serde(default = "default_true")]
+    pub containment: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +146,7 @@ impl Default for ZeroConfig {
             require_v3: true,
             link_padding: true,
             loop_cells: true,
+            containment: true,
         }
     }
 }
@@ -220,6 +233,9 @@ impl ZeroConfig {
         }
         if let Some(on) = env_switch("ZERO_LOOP_CELLS") {
             cfg.loop_cells = on;
+        }
+        if let Some(on) = env_switch("ZERO_CONTAINMENT") {
+            cfg.containment = on;
         }
         cfg
     }

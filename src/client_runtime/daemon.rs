@@ -2293,6 +2293,73 @@ async fn start_vpn(
         t_vpn.elapsed().as_millis()
     );
 
+    // ── P2-13 / EDS-007-T01: containment that outlives this process ────────
+    //
+    // Installed once the tunnel interface exists and before any application
+    // traffic can flow. The filter is kernel state, not process state, so a
+    // crash or `kill -9` leaves it standing — which is the entire point: the
+    // TUN device dies with the process, its routes are withdrawn, and
+    // without this the very next packet would leave in the clear.
+    //
+    // Only the Guards are allowlisted. Under ADR 0028 the Guard is the
+    // client's one direct peer; Mix and Exit are reached through the
+    // circuit and must not have holes.
+    {
+        let peers: Vec<crate::containment::AllowedPeer> = circuit_cores
+            .iter()
+            .filter_map(|c| c.path.hops.first())
+            .map(|g| crate::containment::AllowedPeer {
+                addr: g.address,
+                proto: crate::containment::Proto::Udp,
+            })
+            .collect();
+        let mut spec = crate::containment::ContainmentSpec {
+            tun_interface: interface.clone(),
+            peers,
+        };
+        // The TLS Guard leg (opt-in) dials tls_guard_port over TCP.
+        if zero_cfg.use_real_tls {
+            let tls_peers: Vec<_> = circuit_cores
+                .iter()
+                .filter_map(|c| c.path.hops.first())
+                .map(|g| crate::containment::AllowedPeer {
+                    addr: std::net::SocketAddr::new(g.address.ip(), zero_cfg.tls_guard_port),
+                    proto: crate::containment::Proto::Tcp,
+                })
+                .collect();
+            spec.peers.extend(tls_peers);
+        }
+
+        if zero_cfg.containment {
+            match crate::containment::install(&spec) {
+                Ok(()) => {
+                    println!(
+                        "[containment] active — only loopback, {} and {} guard endpoint(s) \
+                         can leave this host; survives daemon death until an explicit disconnect",
+                        interface,
+                        spec.peers.len()
+                    );
+                }
+                Err(e) => {
+                    // Fail closed. Connecting now would leave the user
+                    // believing in protection that is not installed.
+                    return Err(format!(
+                        "containment could not be installed ({e}) — refusing to connect. \
+                         Traffic would leave in the clear if this daemon died. \
+                         Set containment = false in config.toml (or ZERO_CONTAINMENT=0) \
+                         to connect without it."
+                    ));
+                }
+            }
+        } else {
+            eprintln!(
+                "[containment] ERROR: DISABLED by configuration — if this daemon dies, \
+                 traffic will leave this host in the clear from your real address. \
+                 This is not a supported configuration."
+            );
+        }
+    }
+
     // ── Fix 1: Install split-default routes with interface pinning + verify ──
     // Bypass routes must cover ALL circuit hop IPs — not just the 4 hardcoded
     // seed IPs — so that circuits[1,2] can send Sphinx packets directly to their
@@ -2319,12 +2386,13 @@ async fn start_vpn(
                     bypass_set.insert(guard_ip);
                 }
             }
-            if let Some(last_hop) = core.path.hops.last() {
-                let exit_ip = last_hop.address.ip().to_string();
-                if !exit_ip.is_empty() {
-                    bypass_set.insert(exit_ip);
-                }
-            }
+            // P2-13: the Exit is deliberately NOT bypassed. It used to be,
+            // so the classical `connect_exit()`/ZERO_PROXY path could dial
+            // it directly — both deleted in P3-4/P3-5. Under ADR 0028 the
+            // Guard is the client's only direct peer; a bypass route for
+            // the Exit is a hole that lets traffic addressed to it leave
+            // outside the tunnel, and containment below would have to
+            // whitelist it to match.
         }
 
         let bypass_strings: Vec<String> = bypass_set.into_iter().collect();
@@ -3858,6 +3926,18 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
                 t_disc.elapsed().as_millis()
             );
             crate::tun::disable_kill_switch("zp0", &node_ips);
+            // P2-13: an explicit disconnect is the ONLY thing that takes
+            // containment down. Idempotent, so a disconnect with nothing
+            // installed (or after a crash-and-restart) is not an error.
+            match crate::containment::remove() {
+                Ok(()) => println!("[containment] removed (explicit disconnect)"),
+                Err(e) => eprintln!(
+                    "[containment] WARNING: could not remove the filter ({e}) — \
+                     this host may still be restricted to the tunnel. \
+                     Remove it with: nft delete table inet {}",
+                    crate::containment::TABLE
+                ),
+            }
             eprintln!(
                 "[TIMING][disc] +{}ms disable_kill_switch finish",
                 t_disc.elapsed().as_millis()

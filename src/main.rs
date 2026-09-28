@@ -23,6 +23,8 @@ mod bwd_reassembly;
 #[path = "v3/circuit_control.rs"]
 mod circuit_control;
 mod config;
+#[path = "client_runtime/containment.rs"]
+mod containment;
 mod crypto;
 #[path = "client_runtime/daemon.rs"]
 mod daemon;

@@ -80,6 +80,7 @@ if [ "$MODE" = unprivileged ]; then
     anchor_obs_t01_no_log_record_pairs_two_peers \
     anchor_eds_006_t01_emission_rate_independent_of_traffic \
     anchor_eds_008_t01_relay_retains_no_linkage_state \
+    anchor_eds_007_t01_containment_survives_abnormal_termination \
     anchor_eds_009_t01_single_egress_enforcement_point \
     anchor_eds_009_t06_flow_attributes_randomly_allocated || status=$?
 fi
