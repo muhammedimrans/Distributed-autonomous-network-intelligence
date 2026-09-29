@@ -3160,6 +3160,7 @@ mod bprime_wire_tests {
             admission_token: None,
             dir_url: String::new(),
             log_level: "info".to_string(),
+            announce_addr: String::new(),
         };
         std::fs::write(dir.join("node.toml"), toml::to_string_pretty(&cfg).unwrap()).unwrap();
         load_node_identity_for_bprime_from(&dir).expect("real dual-sign identity must load")

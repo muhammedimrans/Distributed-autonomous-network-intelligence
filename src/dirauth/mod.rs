@@ -5,6 +5,7 @@
 pub mod consensus;
 pub mod intake;
 pub mod observation;
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod relay_admission;
 pub mod sr;
 pub mod trust;
@@ -34,6 +35,8 @@ pub mod dev_pg5_process;
 pub mod dev_pg5_service;
 #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 pub mod dev_trust_anchor;
+#[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
+pub mod enrollment_review;
 
 pub use consensus::{
     aggregate, AggregateContext, AggregateError, ConsensusDocument, PARAM_DEFAULTS,

@@ -1,8 +1,9 @@
 # 0041 — Node Enrollment Executable (`zero node enroll`, distributed via an `npx`-style wrapper)
 
 **Date:** 2026-09-29 (revision 3; rev 1 proposed a web portal, rev 2 an installer package)
-**Status:** Proposed — **this ADR authorizes no implementation.** It fixes the approved
-workflow, traces it against the current code, and lists the minimum missing pieces.
+**Status:** Proposed — the maintainer has directed implementation of the Rust CLI (working tree
+of branch `feat/node-enrollment`, **uncommitted, awaiting explicit approval**). See "12.
+Implementation status". The npm wrapper, release publication and signing are **not** started.
 **Approved direction (maintainer):** an executable enrollment package with the **Rust
 binary as the authoritative implementation**. No portal, no web application. npm/npx is a
 distribution/bootstrap wrapper only.
@@ -296,6 +297,37 @@ new tests under `tests/`.
 3. Request hand-off: file (v1) or a future Admin-DA pending-queue endpoint (needs its own ADR)?
 4. Which network profile ships first (testnet only)?
 5. Is per-endpoint uniqueness required, or fingerprint uniqueness only?
+
+## 12. Implementation status (working tree, not committed)
+
+Implemented in Rust, reusing the existing identity, descriptor, admission and consensus code:
+
+| Design item | Where |
+|---|---|
+| D3 listen vs. advertised address; `--announce`; wildcard bind refused without it | `ops/node_install.rs` (`InstallOptions`, `install_node_with`, `resolve_announce_addr`, `validate_listen_addr`); `identity/relay_publish.rs` (`build_self_descriptor_for`) |
+| Service unit `--dir`; dead `node.toml` `dir_url` now written and documented; legacy hint replaced | `ops/node_install.rs` (`generate_systemd_unit_with`, `print_install_summary_with`) |
+| D5 network profile, roots-fingerprint confirmation, atomic no-overwrite root install | `ops/enrollment.rs` (`NetworkProfile`, `roots_fingerprint`, `install_network_profile`); `zero node enroll fingerprint` (network operator publishes the value) |
+| D2 request artifact (signed public descriptor + metadata; no secrets), operator state | `ops/enrollment.rs` (`EnrollmentRequest`, `LocalState`) |
+| Steps 1-5 | `zero node enroll init` |
+| Steps 6-7 | `dirauth/enrollment_review.rs`; `zero relay-admission request import\|list\|show\|review\|approve\|reject` (`authority-live`) |
+| D1 one credential, extended | `dirauth/relay_admission.rs`: optional `expires_at`, `redeemed_at`, `request_id`, `approved_role`, `approved_endpoint`; `issue`, `check_submission`, `redeem`/`unredeem`; atomic 0600 `save`; claim/release in `dirauth/dev_pg5_service.rs` |
+| Step 8 | `zero relay-admission issue <id> --ttl <dur> [--code-file <path>]` |
+| Steps 9-12 | `zero node enroll activate` (stdin / 0600 file / no-echo prompt; secrets on argv refused); ungated submit client `relay_publish::submit_descriptor_over_http` |
+| Steps 13-14, D8 | `zero node enroll status` -> `DirectoryClient::fetch_nodes`; `classify_status` |
+| D10 operator binary | authority code absent from a default-feature build (verified with `strings`); `relay_admission` is now compiled only with `dev-fixtures`/`authority-live` |
+| `install.sh` | runs the installer as root with `HOME` set to the service home (an unprivileged run could not write the systemd unit); passphrase only via the environment; `--announce`; optional `--network/--roots-fingerprint/--contact` drive `enroll init` |
+
+**Deviations from the text above.** `--network` takes a profile *file path*, not a name.
+`request approve` requires a stored, non-failing review (not just a fresh local check). The
+`fingerprint` subcommand was added because the network operator otherwise has no way to
+compute the value operators must confirm. `install.sh` no longer drops to the `zero` user for
+the install step.
+
+**Not done / remaining:** `install.ps1` enrollment integration; the npm wrapper; a published,
+signed release; TLS or a reverse proxy in front of the Admin DA (the token still travels in
+cleartext HTTP, mitigated by one-time use and request binding); a cross-process lock on the
+roster (writes are atomic, and a process-local mutex serialises the Admin DA); endpoint-level
+duplicate detection covers open requests and the consensus only; macOS remains unsupported.
 
 ## Related ADRs
 Builds on ADR 0034 (extended, not replaced). ADR 0040 (reachability probe reused).

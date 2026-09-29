@@ -54,6 +54,7 @@ async fn respond(
         400 => "Bad Request",
         403 => "Forbidden",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let resp = format!(
@@ -171,28 +172,52 @@ async fn handle_submit_conn(
     // it. `None` (admission not required by this Admin DA's config)
     // skips this block entirely, preserving pre-ADR-0034 behavior byte
     // for byte.
-    if let Some(roster_path) = &admission {
-        let check = RelayAdmissionRoster::load(roster_path)
-            .map_err(|e| e.to_string())
-            .and_then(|roster| {
-                roster
-                    .check(&desc.fingerprint, auth_token.as_deref())
-                    .map_err(|e| e.to_string())
-            });
-        if let Err(reason) = check {
-            let _ = respond(
-                &mut conn,
-                403,
-                format!("admission denied: {reason}").as_bytes(),
-            )
-            .await;
-            return;
-        }
-    }
+    //
+    // ADR 0041: a one-time token is CLAIMED (marked redeemed) here, under the
+    // roster lock, before the descriptor pipeline runs, so two concurrent
+    // submissions cannot both use it. If the pipeline then refuses the descriptor
+    // (rate limit, staleness), the claim is released so the operator can retry.
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let mut claimed: Option<(PathBuf, String)> = None;
+    if let Some(roster_path) = &admission {
+        let outcome: Result<bool, (u16, String)> = {
+            let _guard = crate::dirauth::relay_admission::roster_lock();
+            match RelayAdmissionRoster::load(roster_path) {
+                Err(e) => Err((403, e.to_string())),
+                Ok(mut roster) => {
+                    match roster.check_submission(&desc, auth_token.as_deref(), now_unix) {
+                        Err(e) => Err((403, e.to_string())),
+                        Ok(()) => {
+                            if roster.redeem(&desc.fingerprint, now_unix) {
+                                match roster.save(roster_path) {
+                                    Ok(()) => Ok(true),
+                                    Err(e) => Err((503, format!("roster write failed: {e}"))),
+                                }
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            Err((status, reason)) => {
+                let body = if status == 403 {
+                    format!("admission denied: {reason}")
+                } else {
+                    reason
+                };
+                let _ = respond(&mut conn, status, body.as_bytes()).await;
+                return;
+            }
+            Ok(true) => claimed = Some((roster_path.clone(), desc.fingerprint.clone())),
+            Ok(false) => {}
+        }
+    }
     let result = {
         let mut s = state.lock().expect("admin-DA state mutex poisoned");
         let result = s.submit_descriptor(&desc, now_unix);
@@ -218,6 +243,15 @@ async fn handle_submit_conn(
             let _ = respond(&mut conn, 200, b"accepted").await;
         }
         Err(e) => {
+            // Release a one-time claim: the descriptor was not accepted, so the same
+            // access code may be retried.
+            if let Some((roster_path, fingerprint)) = claimed {
+                let _guard = crate::dirauth::relay_admission::roster_lock();
+                if let Ok(mut roster) = RelayAdmissionRoster::load(&roster_path) {
+                    roster.unredeem(&fingerprint, now_unix);
+                    let _ = roster.save(&roster_path);
+                }
+            }
             let _ = respond(&mut conn, 429, format!("{e:?}").as_bytes()).await;
         }
     }
@@ -279,27 +313,7 @@ pub async fn submit_descriptor_over_http(
     descriptor: &RelayDescriptor,
     token: Option<&str>,
 ) -> std::io::Result<u16> {
-    let body = serde_json::to_vec(descriptor).expect("RelayDescriptor serializes");
-    let mut conn = tokio::net::TcpStream::connect(addr).await?;
-    let auth_header = match token {
-        Some(t) => format!("authorization: Bearer {t}\r\n"),
-        None => String::new(),
-    };
-    let req = format!(
-        "POST /submit HTTP/1.1\r\ncontent-length: {}\r\n{auth_header}connection: close\r\n\r\n",
-        body.len()
-    );
-    conn.write_all(req.as_bytes()).await?;
-    conn.write_all(&body).await?;
-    let mut buf = vec![0u8; 4096];
-    let n = conn.read(&mut buf).await?;
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    let status = resp
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    Ok(status)
+    crate::relay_publish::submit_descriptor_over_http(addr, descriptor, token).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1877,5 +1891,390 @@ mod tests {
     fn test_b_prime_remains_unchanged() {
         assert!(!crate::payments_bprime::config::PRODUCTION_SETTLEMENT_ENABLED);
         assert!(!crate::payments_bprime::config::BPrimeConfig::default().enabled);
+    }
+
+    // -----------------------------------------------------------------
+    // ADR 0041 — enrollment access codes over the real submission endpoint,
+    // and the ACTIVE decision over a real signed, served consensus.
+    // -----------------------------------------------------------------
+    use crate::dirauth::relay_admission::{IssueBinding, RelayAdmissionRoster};
+
+    fn enroll_desc(role: NodeRole, announce: &str) -> RelayDescriptor {
+        let id = generate_identity(role, "0.0.0.0:9001".to_string());
+        crate::relay_publish::build_self_descriptor_for(&id, announce).expect("build")
+    }
+
+    fn enroll_binding(d: &RelayDescriptor) -> IssueBinding {
+        IssueBinding {
+            request_id: "ab".repeat(32),
+            role: d.roles[0].clone(),
+            endpoint: format!("{}:{}", d.endpoints[0].ip, d.endpoints[0].port),
+        }
+    }
+
+    fn enroll_roster_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "zero_enroll_http_{tag}_{}_{}.toml",
+            std::process::id(),
+            now()
+        ))
+    }
+
+    async fn enroll_server(
+        roster: &std::path::Path,
+    ) -> (std::net::SocketAddr, Arc<Mutex<DevAdminDaState>>) {
+        let state = Arc::new(Mutex::new(DevAdminDaState::new(
+            DevAdminDaIdentity::dev_fixture(1),
+        )));
+        let (addr, _h) = AdminDaSubmissionServer::start(
+            "127.0.0.1:0",
+            state.clone(),
+            None,
+            Some(roster.to_path_buf()),
+        )
+        .await
+        .expect("bind");
+        (addr, state)
+    }
+
+    #[tokio::test]
+    async fn enroll_code_is_accepted_once_then_refused() {
+        let d = enroll_desc(NodeRole::Guard, "203.0.130.7:9001");
+        let path = enroll_roster_path("once");
+        let mut roster = RelayAdmissionRoster::default();
+        let (token, _) = roster.issue(
+            d.fingerprint.clone(),
+            "t".into(),
+            enroll_binding(&d),
+            1800,
+            now(),
+        );
+        roster.save(&path).unwrap();
+        let (addr, state) = enroll_server(&path).await;
+
+        // wrong token: refused, nothing consumed
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, Some(&"0".repeat(64)))
+                .await
+                .unwrap(),
+            403
+        );
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, None).await.unwrap(),
+            403
+        );
+        assert!(RelayAdmissionRoster::load(&path).unwrap().entries[0]
+            .redeemed_at
+            .is_none());
+        assert_eq!(state.lock().unwrap().accepted_count(), 0);
+
+        // right token: accepted, and the code is now spent
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, Some(&token))
+                .await
+                .unwrap(),
+            200
+        );
+        assert_eq!(state.lock().unwrap().accepted_count(), 1);
+        let r = RelayAdmissionRoster::load(&path).unwrap();
+        assert!(r.entries[0].redeemed_at.is_some());
+        assert!(
+            r.is_active(&d.fingerprint),
+            "admission persists after redemption"
+        );
+
+        // reuse of the same code is refused, even with a fresh descriptor
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let again = {
+            let mut c = d.clone();
+            c.published = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            c
+        };
+        assert_eq!(
+            submit_descriptor_over_http(addr, &again, Some(&token))
+                .await
+                .unwrap(),
+            403
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn enroll_code_wrong_fingerprint_role_or_endpoint_is_refused() {
+        let d = enroll_desc(NodeRole::Guard, "203.0.130.8:9001");
+        let other = enroll_desc(NodeRole::Guard, "203.0.130.9:9001");
+        let path = enroll_roster_path("binding");
+        let mut roster = RelayAdmissionRoster::default();
+        let (token, _) = roster.issue(
+            d.fingerprint.clone(),
+            "t".into(),
+            enroll_binding(&d),
+            1800,
+            now(),
+        );
+        roster.save(&path).unwrap();
+        let (addr, state) = enroll_server(&path).await;
+
+        // a different identity presenting this code
+        assert_eq!(
+            submit_descriptor_over_http(addr, &other, Some(&token))
+                .await
+                .unwrap(),
+            403
+        );
+
+        // approved for "mix" but the descriptor says "guard"
+        let mut roster = RelayAdmissionRoster::default();
+        let mut b = enroll_binding(&d);
+        b.role = "mix".into();
+        let (t_role, _) = roster.issue(d.fingerprint.clone(), "t".into(), b, 1800, now());
+        roster.save(&path).unwrap();
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, Some(&t_role))
+                .await
+                .unwrap(),
+            403
+        );
+
+        // approved for a different endpoint
+        let mut roster = RelayAdmissionRoster::default();
+        let mut b = enroll_binding(&d);
+        b.endpoint = "203.0.130.200:9001".into();
+        let (t_ep, _) = roster.issue(d.fingerprint.clone(), "t".into(), b, 1800, now());
+        roster.save(&path).unwrap();
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, Some(&t_ep))
+                .await
+                .unwrap(),
+            403
+        );
+
+        assert_eq!(state.lock().unwrap().accepted_count(), 0);
+        assert!(RelayAdmissionRoster::load(&path).unwrap().entries[0]
+            .redeemed_at
+            .is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn enroll_expired_code_is_refused() {
+        let d = enroll_desc(NodeRole::Exit, "203.0.130.10:9004");
+        let path = enroll_roster_path("expired");
+        let mut roster = RelayAdmissionRoster::default();
+        // issued two hours ago with a 60 s lifetime
+        let (token, _) = roster.issue(
+            d.fingerprint.clone(),
+            "t".into(),
+            enroll_binding(&d),
+            60,
+            now() - 7200,
+        );
+        roster.save(&path).unwrap();
+        let (addr, state) = enroll_server(&path).await;
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, Some(&token))
+                .await
+                .unwrap(),
+            403
+        );
+        assert_eq!(state.lock().unwrap().accepted_count(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn enroll_claim_is_released_when_the_descriptor_pipeline_refuses() {
+        let d = enroll_desc(NodeRole::Mix, "203.0.130.11:9002");
+        let path = enroll_roster_path("release");
+        let mut roster = RelayAdmissionRoster::default();
+        let (token, _) = roster.issue(
+            d.fingerprint.clone(),
+            "t".into(),
+            enroll_binding(&d),
+            1800,
+            now(),
+        );
+        roster.save(&path).unwrap();
+        let (addr, state) = enroll_server(&path).await;
+        // The same descriptor is already accepted, so the pipeline refuses it as not fresher.
+        state
+            .lock()
+            .unwrap()
+            .submit_descriptor(&d, now())
+            .expect("prime");
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, Some(&token))
+                .await
+                .unwrap(),
+            429
+        );
+        assert!(
+            RelayAdmissionRoster::load(&path).unwrap().entries[0]
+                .redeemed_at
+                .is_none(),
+            "a refused submission must not burn the one-time code"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn legacy_admission_token_still_works_repeatedly() {
+        let d = enroll_desc(NodeRole::Guard, "203.0.130.12:9001");
+        let path = enroll_roster_path("legacy");
+        let mut roster = RelayAdmissionRoster::default();
+        let token = roster.admit(d.fingerprint.clone(), "legacy".into());
+        roster.save(&path).unwrap();
+        let (addr, _state) = enroll_server(&path).await;
+        assert_eq!(
+            submit_descriptor_over_http(addr, &d, Some(&token))
+                .await
+                .unwrap(),
+            200
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mut newer = d.clone();
+        newer.published = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // Re-sign is not needed for this check: admission runs before signature
+        // verification, and this proves the legacy token was not consumed.
+        let status = submit_descriptor_over_http(addr, &newer, Some(&token))
+            .await
+            .unwrap();
+        assert_ne!(
+            status, 403,
+            "a legacy token must remain usable after a successful submission"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // The process-wide consensus singletons must stay serialised across the
+    // verified fetch (same pattern as the neighbouring consensus tests).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn active_only_from_a_verified_signed_consensus() {
+        use crate::enrollment::{classify_status, directory_client_for, Stage, StatusView};
+        let _singleton_guard = CONSENSUS_SINGLETON_LOCK.lock().unwrap();
+        reset_shared_consensus_state();
+        let listed = enroll_desc(NodeRole::Guard, "203.0.131.5:9001");
+        let unlisted = enroll_desc(NodeRole::Mix, "203.0.131.6:9002");
+        let outcome = run_pg5_round(
+            std::slice::from_ref(&listed),
+            5,
+            &all_online(5),
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        )
+        .expect("round");
+        let (addr, _state, _handle) =
+            start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
+                .await
+                .expect("bind");
+        let url = format!("http://{addr}");
+        let roster = trust_anchor_roster(5);
+
+        let client = with_temp_home_containing_trust_roots(&roster, || directory_client_for(&url))
+            .expect("client");
+        let nodes = client.fetch_nodes().await.expect("verified fetch");
+        let ok: Result<_, String> = Ok(nodes);
+        assert_eq!(
+            classify_status(Stage::AuthorityAccepted, &listed.fingerprint, &ok),
+            StatusView::Active,
+            "present in the verified consensus"
+        );
+        assert_eq!(
+            classify_status(Stage::AuthorityAccepted, &unlisted.fingerprint, &ok),
+            StatusView::WaitingForConsensus,
+            "accepted by the Authority but not published: never ACTIVE"
+        );
+        assert_eq!(
+            classify_status(Stage::RequestCreated, &listed.fingerprint, &ok),
+            StatusView::RequestCreated
+        );
+        reset_shared_consensus_state();
+    }
+
+    // The process-wide consensus singletons must stay serialised across the
+    // verified fetch (same pattern as the neighbouring consensus tests).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn tampered_or_untrusted_consensus_never_yields_active() {
+        use crate::enrollment::{classify_status, directory_client_for, Stage, StatusView};
+        let _singleton_guard = CONSENSUS_SINGLETON_LOCK.lock().unwrap();
+        reset_shared_consensus_state();
+        let listed = enroll_desc(NodeRole::Guard, "203.0.131.7:9001");
+        let outcome = run_pg5_round(
+            std::slice::from_ref(&listed),
+            5,
+            &all_online(5),
+            5,
+            &all_online(5),
+            current_period(),
+            now(),
+        )
+        .expect("round");
+
+        // (a) tampered after signing: the listed fingerprint is swapped for another
+        let mut forged = outcome.signed_doc.clone();
+        forged.relays[0].fingerprint = "b2:".to_string() + &"1".repeat(64);
+        let (addr, _s, _h) = start_publication_server("127.0.0.1:0", forged)
+            .await
+            .expect("bind");
+        let url = format!("http://{addr}");
+        let roster = trust_anchor_roster(5);
+        let client = with_temp_home_containing_trust_roots(&roster, || directory_client_for(&url))
+            .expect("client");
+        let res: Result<_, String> = client.fetch_nodes().await.map_err(|e| e.to_string());
+        assert!(res.is_err(), "tampered consensus must fail verification");
+        assert!(matches!(
+            classify_status(Stage::AuthorityAccepted, &listed.fingerprint, &res),
+            StatusView::Unverifiable(_)
+        ));
+
+        // (b) genuine document, but the client trusts a different authority set
+        reset_shared_consensus_state();
+        let (addr, _s, _h) = start_publication_server("127.0.0.1:0", outcome.signed_doc.clone())
+            .await
+            .expect("bind");
+        let url = format!("http://{addr}");
+        // Three authorities that did NOT sign this document (fixture indexes 6..=8).
+        let untrusted = TrustedAuthoritySet {
+            authorities: (6u8..=8)
+                .map(|i| DevTrustAnchorIdentity::dev_fixture(i).as_trusted_authority())
+                .collect(),
+            k: 2,
+        };
+        let client =
+            with_temp_home_containing_trust_roots(&untrusted, || directory_client_for(&url))
+                .expect("client");
+        let res: Result<_, String> = client.fetch_nodes().await.map_err(|e| e.to_string());
+        assert!(
+            res.is_err(),
+            "a consensus signed by other authorities must not verify"
+        );
+        assert!(matches!(
+            classify_status(Stage::AuthorityAccepted, &listed.fingerprint, &res),
+            StatusView::Unverifiable(_)
+        ));
+        reset_shared_consensus_state();
+    }
+
+    #[test]
+    fn directory_client_for_errors_instead_of_panicking() {
+        // no trust roots in a clean HOME -> Err, never a panic
+        let _g = HOME_ENV_MUTEX.lock().unwrap();
+        let tmp =
+            std::env::temp_dir().join(format!("zero-cleanhome-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prev = std::env::var("HOME").ok();
+        std::env::set_var("HOME", &tmp);
+        let missing_roots = crate::enrollment::directory_client_for("http://127.0.0.1:9");
+        let insecure = crate::enrollment::directory_client_for("http://203.0.113.9:8080");
+        match prev {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(missing_roots.is_err());
+        assert!(insecure.is_err());
     }
 }

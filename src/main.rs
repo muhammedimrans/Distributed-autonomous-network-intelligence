@@ -143,6 +143,8 @@ mod admission;
 mod alpha_validation;
 #[path = "discovery/bootstrap_registry.rs"]
 mod bootstrap_registry;
+#[path = "ops/enrollment.rs"]
+mod enrollment;
 #[path = "hs/hidden_service.rs"]
 mod hidden_service;
 #[path = "hs/hs_client.rs"]
@@ -224,6 +226,13 @@ async fn main() {
             node_upgrade(&args).await;
         }
 
+        // ADR 0041: `zero node enroll init | activate | status`. Ungated — part of the
+        // operator's normal release binary.
+        Some("node") if args.get(2).map(String::as_str) == Some("enroll") => {
+            let code = enrollment::run_enroll(&args).await;
+            std::process::exit(code);
+        }
+
         Some("node") if args.get(2).map(String::as_str) == Some("install") => {
             if args[3..].iter().any(|a| a == "--help" || a == "-h") {
                 print_node_usage();
@@ -239,9 +248,28 @@ async fn main() {
                 .find(|w| w[0] == "--bind")
                 .map(|w| w[1].as_str())
                 .unwrap_or("0.0.0.0:9001");
+            // ADR 0041: --announce is the externally reachable ip:port advertised in
+            // the descriptor; --bind is only the local listen address. --dir is
+            // written into the service unit only when given explicitly (the global
+            // `dir_url` above always has a default and must not be persisted).
+            let announce = args
+                .windows(2)
+                .find(|w| w[0] == "--announce")
+                .map(|w| w[1].clone());
+            let explicit_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--dir")
+                .map(|w| w[1].clone());
+            let write_service = !args.iter().any(|a| a == "--no-service");
             match node_install::NodeRole::from_str(role_str) {
                 Some(role) => {
-                    if let Err(e) = node_install::install_node(role, bind) {
+                    let opts = node_install::InstallOptions {
+                        bind_addr: bind.to_string(),
+                        announce_addr: announce,
+                        dir_url: explicit_dir,
+                        write_service,
+                    };
+                    if let Err(e) = node_install::install_node_with(role, &opts) {
                         eprintln!("install error: {}", e);
                         std::process::exit(1);
                     }
@@ -839,6 +867,13 @@ async fn main() {
                         }
                         println!("[relay-admission] revoked {fingerprint}");
                     }
+                    // ADR 0041: reviewer/Admin enrollment commands (local files only).
+                    Some("request") => {
+                        std::process::exit(dirauth::enrollment_review::run_request(&args).await);
+                    }
+                    Some("issue") => {
+                        std::process::exit(dirauth::enrollment_review::run_issue(&args));
+                    }
                     Some("list") => {
                         let roster = match RelayAdmissionRoster::load(&roster_path) {
                             Ok(r) => r,
@@ -855,7 +890,9 @@ async fn main() {
                         }
                     }
                     _ => {
-                        eprintln!("Usage: zero relay-admission <admit|revoke|list> ...");
+                        eprintln!(
+                            "Usage: zero relay-admission <admit|revoke|list|request|issue> ..."
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -1842,7 +1879,8 @@ fn parse_level(s: &str) -> PrivacyLevel {
 fn print_node_usage() {
     eprintln!("\nUsage:");
     eprintln!("  zero node <bind_addr> [level] [--type guard|mix|exit] [--dir <url>] [--monitor-port <port>]");
-    eprintln!("  zero node install --type <guard|mix|exit> --bind <ip:port>");
+    eprintln!("  zero node install --type <guard|mix|exit> --bind <addr> [--announce <public-ip:port>] [--dir <https-url>] [--no-service]");
+    eprintln!("  zero node enroll init|activate|status     (see `zero node enroll`)");
     eprintln!("  zero node upgrade [--check | --rollback]");
     eprintln!("  zero node register");
     eprintln!(

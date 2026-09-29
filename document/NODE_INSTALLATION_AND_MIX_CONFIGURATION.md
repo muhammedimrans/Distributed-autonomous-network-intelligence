@@ -2,7 +2,7 @@
 
 > **Target Audience:** Network Operators, Systems Engineers, and Privacy Node Runners.  
 > **Protocol Reference:** Zero Protocol v3.0 (`0.1.0-alpha.1`) | ADRs 0001–0017 | Architecture §1–§18  
-> **Supported OS:** Linux (Debian 12+, Ubuntu 22.04+, RHEL 9+, Arch), macOS 13+, Windows Server 2022+
+> **Supported OS (node installation):** Linux with systemd (Debian 12+, Ubuntu 22.04+, RHEL 9+, Arch) and Windows Server 2022+. macOS is **not** supported for node installation: there is no macOS release binary and no launchd service unit.
 
 ---
 
@@ -143,49 +143,55 @@ the checksum doesn't match.
 
 ---
 
-### 0.5 Proposed: executable enrollment package (NOT IMPLEMENTED)
+### 0.5 Node enrollment (`zero node enroll`)
 
-> **Status: Proposed — nothing in this section exists yet.** Authoritative design, code
-> trace and open questions: `document/decisions/0041-node-installer-package.md`. Commands
-> below are the intended shape, not a working CLI. There is no portal or web application.
+> **Status: implemented in the Rust CLI on branch `feat/node-enrollment`; not yet released.**
+> No release is published, so the one-line installers in §0.2-§0.3 still cannot resolve
+> one. There is no portal or web application, and no npm wrapper yet (it would only
+> select and run this binary). Design and trace: `document/decisions/0041-node-installer-package.md`.
 
-The Rust binary owns all logic; an npm-style wrapper (`zero-node`) only selects and runs
-it (no `postinstall`, no automatic service start). `install.sh` / `install.ps1` remain the
-no-Node.js path and call the same commands.
+Prerequisites from the network operator, obtained over independent channels:
+a `network-profile.toml` (consensus URL, Admin DA submission URL, DirAuth trust roots) and
+the **roots fingerprint** (`zero node enroll fingerprint --network profile.toml`, run by
+the network operator and published separately from the profile).
 
-```text
-Operator (on the server)
-  zero node enroll init --role guard --announce <public-ip:port> \
-       --network testnet --roots-fingerprint <hex from the Admin>
-    -> identity generated locally (fingerprint now exists) -> network profile
-       (roots + --dir) installed -> service started -> enrollment-request.json
-       (public signed descriptor + contact; NO private keys)  -> send it to the Developer
+```bash
+# 1. Operator, on the server. --bind is the LOCAL listen address; --announce is the public
+#    ip:port written into the signed descriptor. The key passphrase comes from the
+#    environment (export ZERO_KEY_PASSPHRASE) - never from an argument.
+zero node enroll init --role guard --bind 0.0.0.0:9001 --announce 203.0.113.10:9001 \
+     --network network-profile.toml --roots-fingerprint <hex> --contact ops@example.net
+#    -> identity + fingerprint generated locally, trust roots installed only if the
+#       fingerprint matches, service unit gets --dir, and enrollment-request.json is
+#       written (public signed descriptor + contact; no private keys).
+#    Start the node (systemctl start zero-guard.service) and send the request file to the
+#    Developer.
 
-Developer   zero relay-admission request review <id>    # role, IP:port, UDP reachability,
-            zero relay-admission request approve <id>   # /16 diversity (advisory), duplicates
-            (or: reject <id> --reason ...)
+# 2. Developer / Admin on the authority host (built with --features authority-live)
+zero relay-admission request import enrollment-request.json
+zero relay-admission request review  <id> [--dir https://consensus.example]
+zero relay-admission request approve <id> --reviewer <name>     # or: reject <id> --reviewer <name> --reason <text>
+zero relay-admission issue <id> --ttl 30m --code-file code.txt  # short-lived, one-time code
 
-Admin       zero relay-admission issue <id> --ttl 30m   # short-lived, one-time code,
-                                                        # bound to request + fingerprint
-
-Operator    zero node enroll activate --access-code-stdin   # never as a CLI argument
-            zero node enroll status    # ACTIVE only when present in the verified consensus
+# 3. Operator: the code goes on stdin, from a 0600 file, or a hidden prompt - never argv
+zero node enroll activate --access-code-stdin
+zero node enroll status     # ACTIVE only when the node is in the signature-verified consensus
 ```
 
-| Piece | Today | Needed |
-|---|---|---|
-| Published release | none | tag + signed artifacts |
-| Operator binary | default features; has no `submit-descriptor` (gated) | ungated relay-side submit client; **not** `authority-live` |
-| `enroll init/activate/status`, `request/issue` | absent | new subcommands |
-| Listen vs. advertised address | one field; `0.0.0.0` rejected | `--bind` + `--announce` |
-| `dirauth_roots.toml` + service `--dir` | never installed (unit has no `--dir`) | pinned network profile + fingerprint check |
-| Access code | admission token has no expiry/single-use/binding | optional fields on the existing token (no second system) |
-| Next-step hint | prints legacy `zero admission add` | point at `enroll` |
-| Platforms | Linux + Windows | macOS is **not** supported (no binary or launchd unit) |
+`review` checks the requested role, IP:port, UDP reachability (IPv4), the /16 (IPv6 /32)
+overlap against a verified consensus (advisory), and duplicate fingerprints/endpoints. The
+code is the existing admission token, additionally bound to the approved request,
+fingerprint, role and endpoint, with an expiry, and redeemable once. Acceptance by the
+Authority is immediate; publication takes up to about an hour in production, and `status`
+reports `WAITING_FOR_CONSENSUS` until then.
 
-Acceptance by the authority is immediate; appearing in the published consensus waits for
-the next Trust-Anchor round (up to about an hour in production). `status` reports that as
-`WAITING_FOR_CONSENSUS`, not as failure, and `ACTIVE` only from the verified consensus.
+| Item | State |
+|---|---|
+| `zero node enroll init / activate / status / fingerprint` | implemented (operator binary, default features) |
+| `zero relay-admission request ... / issue` | implemented (authority build only) |
+| Published, signed release; `install.ps1` enrollment; npm wrapper | not started |
+| Access code transport to the Admin DA | plain HTTP (mitigated by one-time use and binding); put TLS in front |
+| Platforms | Linux (systemd) and Windows only. macOS is **not** supported (no binary, no launchd unit) |
 
 ---
 

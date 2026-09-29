@@ -33,6 +33,7 @@ fn sample_config(identity: NodeIdentity) -> NodeConfig {
         admission_token: None,
         dir_url: "https://dir.zero.network".to_string(),
         log_level: "info".to_string(),
+        announce_addr: String::new(),
     }
 }
 

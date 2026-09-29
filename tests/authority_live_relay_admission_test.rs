@@ -124,6 +124,7 @@ fn admin_da_config(
         state_dir: dir.join("admin-state"),
         require_relay_admission,
         relay_admission_path,
+        network_attribution_dataset: None,
     }
 }
 

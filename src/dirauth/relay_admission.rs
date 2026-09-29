@@ -45,6 +45,34 @@ pub struct RelayAdmissionEntry {
     pub label: String,
     #[serde(default)]
     pub revoked: bool,
+    // --- ADR 0041 extension: all optional, all `None` for a legacy entry, which then
+    // behaves exactly as before (no expiry, reusable, unbound). They are the SAME
+    // credential as the legacy token, not a second one: `issue` stores one hashed
+    // token in this entry and `check_submission` verifies it through the same
+    // constant-time path.
+    /// Unix time at/after which the token is no longer accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// Set on the first accepted submission; a redeemed one-time token is invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeemed_at: Option<u64>,
+    /// The enrollment request this token was issued for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// The single role the submitted descriptor must carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_role: Option<String>,
+    /// The single `ip:port` the submitted descriptor must advertise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_endpoint: Option<String>,
+}
+
+/// What an issued (short-lived, one-time) token is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueBinding {
+    pub request_id: String,
+    pub role: String,
+    pub endpoint: String,
 }
 
 /// The full relay-admission roster, as loaded from/saved to
@@ -69,6 +97,13 @@ pub enum AdmissionError {
     /// A token was presented but its hash does not match the roster
     /// entry's stored hash for this fingerprint.
     TokenMismatch,
+    /// (ADR 0041) valid token, but past its `expires_at`.
+    Expired,
+    /// (ADR 0041) valid one-time token that was already redeemed.
+    AlreadyRedeemed,
+    /// (ADR 0041) valid token, but the descriptor's role/endpoint differ from the
+    /// approved request.
+    BindingMismatch,
 }
 
 impl std::fmt::Display for AdmissionError {
@@ -83,6 +118,9 @@ impl std::fmt::Display for AdmissionError {
             Self::Revoked => write!(f, "relay admission entry is revoked"),
             Self::NoToken => write!(f, "no admission token presented"),
             Self::TokenMismatch => write!(f, "admission token does not match this fingerprint's entry"),
+            Self::Expired => write!(f, "admission token has expired"),
+            Self::AlreadyRedeemed => write!(f, "admission token was already redeemed"),
+            Self::BindingMismatch => write!(f, "descriptor does not match the approved request"),
         }
     }
 }
@@ -124,6 +162,14 @@ fn hashes_match(a_hex: &str, b_hex: &str) -> bool {
     a.ct_eq(&b).into()
 }
 
+static ROSTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serialises load-modify-save cycles on the roster within this process (Admin DA
+/// request handlers). Cross-process writers are protected by the atomic `save`.
+pub fn roster_lock() -> std::sync::MutexGuard<'static, ()> {
+    ROSTER_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 impl RelayAdmissionRoster {
     pub fn default_path() -> PathBuf {
         dirs_next::home_dir()
@@ -143,12 +189,12 @@ impl RelayAdmissionRoster {
         })
     }
 
+    /// Atomic (temp file + rename), mode 0600 on Unix. The Admin DA and the
+    /// `relay-admission` CLI both write this file; a torn write would otherwise
+    /// make the fail-closed loader reject every relay.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let s = toml::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))?;
-        std::fs::write(path, s)
+        crate::enrollment::write_atomic(path, s.as_bytes(), 0o600)
     }
 
     /// Verify `fingerprint` is admitted, not revoked, and that `token`
@@ -210,8 +256,124 @@ impl RelayAdmissionRoster {
             token_hash_hex: hash_token(&token),
             label,
             revoked: false,
+            expires_at: None,
+            redeemed_at: None,
+            request_id: None,
+            approved_role: None,
+            approved_endpoint: None,
         });
         token
+    }
+
+    /// (ADR 0041) Like [`Self::admit`], but the token is short-lived, one-time, and
+    /// bound to an approved request (role + endpoint). Replaces any prior entry for
+    /// the fingerprint — re-issuing rotates the token. Returns the plaintext token
+    /// exactly once, and its `expires_at`.
+    pub fn issue(
+        &mut self,
+        fingerprint: String,
+        label: String,
+        binding: IssueBinding,
+        ttl_secs: u64,
+        now: u64,
+    ) -> (String, u64) {
+        let token = generate_token();
+        let expires_at = now.saturating_add(ttl_secs);
+        self.entries.retain(|e| e.fingerprint != fingerprint);
+        self.entries.push(RelayAdmissionEntry {
+            fingerprint,
+            token_hash_hex: hash_token(&token),
+            label,
+            revoked: false,
+            expires_at: Some(expires_at),
+            redeemed_at: None,
+            request_id: Some(binding.request_id),
+            approved_role: Some(binding.role),
+            approved_endpoint: Some(binding.endpoint),
+        });
+        (token, expires_at)
+    }
+
+    /// (ADR 0041) Full submission check: the legacy fingerprint/revoked/token check
+    /// (constant-time), then expiry, single-use and the request binding. The extra
+    /// conditions are evaluated only AFTER the token matched, so an unauthenticated
+    /// caller learns nothing about an entry's state. Legacy entries (no ADR 0041
+    /// fields) pass exactly as under [`Self::check`].
+    pub fn check_submission(
+        &self,
+        desc: &crate::descriptor::RelayDescriptor,
+        token: Option<&str>,
+        now: u64,
+    ) -> Result<(), AdmissionError> {
+        self.check(&desc.fingerprint, token)?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.fingerprint == desc.fingerprint)
+            .ok_or(AdmissionError::UnknownFingerprint)?;
+        if let Some(exp) = entry.expires_at {
+            if now >= exp {
+                return Err(AdmissionError::Expired);
+            }
+        }
+        if entry.redeemed_at.is_some() {
+            return Err(AdmissionError::AlreadyRedeemed);
+        }
+        if let Some(role) = &entry.approved_role {
+            if desc.roles.len() != 1 || &desc.roles[0] != role {
+                return Err(AdmissionError::BindingMismatch);
+            }
+        }
+        if let Some(ep) = &entry.approved_endpoint {
+            let matches = desc.endpoints.len() == 1
+                && crate::enrollment::endpoint_string(
+                    &desc.endpoints[0].ip,
+                    desc.endpoints[0].port,
+                )
+                .as_deref()
+                    == Some(ep.as_str());
+            if !matches {
+                return Err(AdmissionError::BindingMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this entry is a one-time (ADR 0041) credential.
+    pub fn is_one_time(entry: &RelayAdmissionEntry) -> bool {
+        entry.expires_at.is_some() || entry.request_id.is_some()
+    }
+
+    /// Mark a one-time token redeemed. Returns `true` if it was claimed now; legacy
+    /// (reusable) entries and already-redeemed ones return `false`. Admission
+    /// itself (`is_active`) is unaffected: redemption only retires the credential.
+    pub fn redeem(&mut self, fingerprint: &str, now: u64) -> bool {
+        match self
+            .entries
+            .iter_mut()
+            .find(|e| e.fingerprint == fingerprint)
+        {
+            Some(e) if Self::is_one_time(e) && e.redeemed_at.is_none() => {
+                e.redeemed_at = Some(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Undo a claim made by [`Self::redeem`] at exactly `claimed_at` (used when the
+    /// downstream submission was refused, so the operator may retry with the same
+    /// code). Does nothing if the entry was redeemed at a different time.
+    pub fn unredeem(&mut self, fingerprint: &str, claimed_at: u64) {
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.fingerprint == fingerprint)
+        {
+            if e.redeemed_at == Some(claimed_at) {
+                e.redeemed_at = None;
+            }
+        }
     }
 
     /// Mark every entry for `fingerprint` revoked. Entries are never
@@ -409,5 +571,240 @@ mod tests {
         roster.admit("b2:guard".to_string(), "guard-01".to_string());
         assert_eq!(roster.check("b2:guard", None), Err(AdmissionError::NoToken));
         assert!(roster.is_active("b2:guard"));
+    }
+
+    // ---- ADR 0041 extension ------------------------------------------------
+
+    fn desc_for(
+        role: crate::node_install::NodeRole,
+        addr: &str,
+    ) -> crate::descriptor::RelayDescriptor {
+        let id = crate::node_install::generate_identity(role, "0.0.0.0:9001".to_string());
+        crate::relay_publish::build_self_descriptor_for(&id, addr).unwrap()
+    }
+
+    fn binding(d: &crate::descriptor::RelayDescriptor, rid: &str) -> IssueBinding {
+        IssueBinding {
+            request_id: rid.to_string(),
+            role: d.roles[0].clone(),
+            endpoint: format!("{}:{}", d.endpoints[0].ip, d.endpoints[0].port),
+        }
+    }
+
+    #[test]
+    fn legacy_roster_files_parse_and_stay_reusable() {
+        let legacy = r#"
+[[entries]]
+fingerprint = "b2:aa"
+token_hash_hex = "00"
+label = "old"
+revoked = false
+"#;
+        let r: RelayAdmissionRoster = toml::from_str(legacy).unwrap();
+        let e = &r.entries[0];
+        assert!(e.expires_at.is_none() && e.redeemed_at.is_none() && e.request_id.is_none());
+        assert!(!RelayAdmissionRoster::is_one_time(e));
+        // and legacy entries serialize without the new keys
+        let out = toml::to_string_pretty(&r).unwrap();
+        assert!(!out.contains("expires_at") && !out.contains("redeemed_at"));
+    }
+
+    #[test]
+    fn legacy_admit_token_is_multi_use_and_unbound() {
+        let d = desc_for(crate::node_install::NodeRole::Guard, "203.0.113.60:9001");
+        let mut r = RelayAdmissionRoster::default();
+        let tok = r.admit(d.fingerprint.clone(), "legacy".into());
+        for now in [1u64, 10, 10_000_000_000] {
+            assert!(r.check_submission(&d, Some(&tok), now).is_ok());
+        }
+        assert!(
+            !r.redeem(&d.fingerprint, 5),
+            "legacy entries are never redeemed"
+        );
+        assert!(r.check_submission(&d, Some(&tok), 6).is_ok());
+    }
+
+    #[test]
+    fn issued_token_valid_until_expiry_then_rejected() {
+        let d = desc_for(crate::node_install::NodeRole::Guard, "203.0.113.61:9001");
+        let mut r = RelayAdmissionRoster::default();
+        let (tok, exp) = r.issue(
+            d.fingerprint.clone(),
+            "x".into(),
+            binding(&d, "rid"),
+            100,
+            1_000,
+        );
+        assert_eq!(exp, 1_100);
+        assert!(r.check_submission(&d, Some(&tok), 1_000).is_ok());
+        assert!(r.check_submission(&d, Some(&tok), 1_099).is_ok());
+        assert_eq!(
+            r.check_submission(&d, Some(&tok), 1_100),
+            Err(AdmissionError::Expired)
+        );
+        assert_eq!(
+            r.check_submission(&d, Some(&tok), 9_999),
+            Err(AdmissionError::Expired)
+        );
+    }
+
+    #[test]
+    fn issued_token_is_single_use() {
+        let d = desc_for(crate::node_install::NodeRole::Mix, "203.0.113.62:9002");
+        let mut r = RelayAdmissionRoster::default();
+        let (tok, _) = r.issue(
+            d.fingerprint.clone(),
+            "x".into(),
+            binding(&d, "rid"),
+            600,
+            1_000,
+        );
+        assert!(r.check_submission(&d, Some(&tok), 1_001).is_ok());
+        assert!(r.redeem(&d.fingerprint, 1_001));
+        assert!(!r.redeem(&d.fingerprint, 1_002), "second claim must fail");
+        assert_eq!(
+            r.check_submission(&d, Some(&tok), 1_003),
+            Err(AdmissionError::AlreadyRedeemed)
+        );
+        // admission itself persists after redemption
+        assert!(r.is_active(&d.fingerprint));
+        // a released claim can be retried, but only by the claimant
+        let (tok2, _) = r.issue(
+            d.fingerprint.clone(),
+            "x".into(),
+            binding(&d, "rid"),
+            600,
+            2_000,
+        );
+        assert!(r.redeem(&d.fingerprint, 2_001));
+        r.unredeem(&d.fingerprint, 9_999); // wrong claim time: no effect
+        assert_eq!(
+            r.check_submission(&d, Some(&tok2), 2_002),
+            Err(AdmissionError::AlreadyRedeemed)
+        );
+        r.unredeem(&d.fingerprint, 2_001);
+        assert!(r.check_submission(&d, Some(&tok2), 2_002).is_ok());
+    }
+
+    #[test]
+    fn invalid_wrong_fingerprint_and_missing_tokens_are_rejected() {
+        let d = desc_for(crate::node_install::NodeRole::Guard, "203.0.113.63:9001");
+        let other = desc_for(crate::node_install::NodeRole::Guard, "203.0.113.64:9001");
+        let mut r = RelayAdmissionRoster::default();
+        let (tok, _) = r.issue(
+            d.fingerprint.clone(),
+            "x".into(),
+            binding(&d, "rid"),
+            600,
+            1_000,
+        );
+        assert_eq!(
+            r.check_submission(&d, None, 1_001),
+            Err(AdmissionError::NoToken)
+        );
+        assert_eq!(
+            r.check_submission(&d, Some("wrong"), 1_001),
+            Err(AdmissionError::TokenMismatch)
+        );
+        assert_eq!(
+            r.check_submission(&d, Some(&"0".repeat(64)), 1_001),
+            Err(AdmissionError::TokenMismatch)
+        );
+        // the right token presented for a different fingerprint
+        assert_eq!(
+            r.check_submission(&other, Some(&tok), 1_001),
+            Err(AdmissionError::UnknownFingerprint)
+        );
+        r.revoke(&d.fingerprint);
+        assert_eq!(
+            r.check_submission(&d, Some(&tok), 1_001),
+            Err(AdmissionError::Revoked)
+        );
+    }
+
+    #[test]
+    fn issued_token_is_bound_to_role_and_endpoint() {
+        let d = desc_for(crate::node_install::NodeRole::Guard, "203.0.113.65:9001");
+        let mut r = RelayAdmissionRoster::default();
+        let mut b = binding(&d, "rid");
+        b.role = "exit".into();
+        let (tok, _) = r.issue(d.fingerprint.clone(), "x".into(), b, 600, 1_000);
+        assert_eq!(
+            r.check_submission(&d, Some(&tok), 1_001),
+            Err(AdmissionError::BindingMismatch)
+        );
+
+        let mut r = RelayAdmissionRoster::default();
+        let mut b = binding(&d, "rid");
+        b.endpoint = "203.0.113.99:9001".into();
+        let (tok, _) = r.issue(d.fingerprint.clone(), "x".into(), b, 600, 1_000);
+        assert_eq!(
+            r.check_submission(&d, Some(&tok), 1_001),
+            Err(AdmissionError::BindingMismatch)
+        );
+
+        let mut r = RelayAdmissionRoster::default();
+        let (tok, _) = r.issue(
+            d.fingerprint.clone(),
+            "x".into(),
+            binding(&d, "rid"),
+            600,
+            1_000,
+        );
+        assert!(r.check_submission(&d, Some(&tok), 1_001).is_ok());
+    }
+
+    #[test]
+    fn reissue_rotates_the_token_and_clears_redemption() {
+        let d = desc_for(crate::node_install::NodeRole::Guard, "203.0.113.66:9001");
+        let mut r = RelayAdmissionRoster::default();
+        let (t1, _) = r.issue(
+            d.fingerprint.clone(),
+            "x".into(),
+            binding(&d, "rid"),
+            600,
+            1_000,
+        );
+        let (t2, _) = r.issue(
+            d.fingerprint.clone(),
+            "x".into(),
+            binding(&d, "rid"),
+            600,
+            1_010,
+        );
+        assert_ne!(t1, t2);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(
+            r.check_submission(&d, Some(&t1), 1_011),
+            Err(AdmissionError::TokenMismatch)
+        );
+        assert!(r.check_submission(&d, Some(&t2), 1_011).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_is_atomic_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp_path("atomic_private");
+        let mut r = RelayAdmissionRoster::default();
+        r.admit("b2:aa".into(), "x".into());
+        r.save(&path).unwrap();
+        r.admit("b2:bb".into(), "y".into());
+        r.save(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(RelayAdmissionRoster::load(&path).unwrap().entries.len(), 2);
+        let dir = path.parent().unwrap();
+        let stem = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(!std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!(".{stem}.tmp."))));
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -36,6 +36,8 @@ pub mod dirauth;
 pub mod directory;
 #[path = "v3/emission.rs"]
 pub mod emission;
+#[path = "ops/enrollment.rs"]
+pub mod enrollment;
 #[path = "path/guard.rs"]
 pub mod guard;
 #[path = "transports/guard_link.rs"]

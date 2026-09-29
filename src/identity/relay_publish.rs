@@ -109,8 +109,18 @@ fn default_capabilities(role: &node_install::NodeRole) -> Vec<String> {
 /// Build and dual-sign this relay's real self-descriptor from its persisted
 /// identity. `onion_keys.ml_kem_768` is `identity.ml_kem_768_pk` verbatim —
 /// the relay's actual, real ML-KEM-768 encapsulation key, not a stand-in.
+#[allow(dead_code)]
 pub fn build_self_descriptor(
     identity: &NodeIdentity,
+) -> Result<RelayDescriptor, DescriptorPublishError> {
+    build_self_descriptor_for(identity, &identity.bind_addr)
+}
+
+/// Like [`build_self_descriptor`], advertising `announce_addr` (the externally
+/// reachable `ip:port`) instead of the local bind address (ADR 0041).
+pub fn build_self_descriptor_for(
+    identity: &NodeIdentity,
+    announce_addr: &str,
 ) -> Result<RelayDescriptor, DescriptorPublishError> {
     if identity.ml_kem_768_pk.is_empty() {
         return Err(DescriptorPublishError::MissingMlKem768);
@@ -150,7 +160,7 @@ pub fn build_self_descriptor(
             x25519: identity.x25519_pk.clone(),
             ml_kem_768: identity.ml_kem_768_pk.clone(),
         },
-        vec![endpoint_from_bind_addr(&identity.bind_addr, "raw-udp")],
+        vec![endpoint_from_bind_addr(announce_addr, "raw-udp")],
         default_capabilities(&identity.role),
         ExitPolicy {
             allow: vec![],
@@ -201,6 +211,44 @@ pub fn read_self_descriptor() -> Option<RelayDescriptor> {
     let path = node_install::config_dir().join(SELF_DESCRIPTOR_FILENAME);
     let s = std::fs::read_to_string(path).ok()?;
     RelayDescriptor::from_json(&s).ok()
+}
+
+/// POST `descriptor` to an Admin DA's `POST /submit` endpoint at `addr`, returning
+/// the HTTP status code. `token`, when `Some`, is sent as
+/// `Authorization: Bearer <token>` (ADR 0034).
+///
+/// This is the relay-side half of the existing submission wire (same JSON body,
+/// same route, same header the Admin DA already parses in
+/// `dirauth::dev_pg5_service`). It is deliberately NOT feature-gated: an operator's
+/// release binary needs to submit a descriptor without also carrying the Admin DA /
+/// Trust Anchor server code (`authority-live`). The token is never logged.
+pub async fn submit_descriptor_over_http(
+    addr: std::net::SocketAddr,
+    descriptor: &RelayDescriptor,
+    token: Option<&str>,
+) -> std::io::Result<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let body = serde_json::to_vec(descriptor).map_err(std::io::Error::other)?;
+    let mut conn = tokio::net::TcpStream::connect(addr).await?;
+    let auth_header = match token {
+        Some(t) => format!("authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "POST /submit HTTP/1.1\r\ncontent-length: {}\r\n{auth_header}connection: close\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(req.as_bytes()).await?;
+    conn.write_all(&body).await?;
+    let mut buf = vec![0u8; 4096];
+    let n = conn.read(&mut buf).await?;
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    Ok(resp
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0))
 }
 
 #[cfg(test)]

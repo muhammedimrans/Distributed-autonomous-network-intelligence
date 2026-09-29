@@ -69,8 +69,16 @@ pub struct NodeIdentity {
 pub struct NodeConfig {
     pub identity: NodeIdentity,
     pub admission_token: Option<String>,
+    /// Directory (consensus) URL. Empty when the node was installed without a
+    /// network profile — the runtime does not read this field; the service unit's
+    /// `--dir` argument is what the node process actually uses.
     pub dir_url: String,
     pub log_level: String,
+    /// Externally reachable `ip:port` advertised in the signed descriptor (ADR 0041).
+    /// Distinct from `identity.bind_addr`, the local listen address (which may be
+    /// `0.0.0.0`). Empty on pre-ADR-0041 configs, meaning "same as bind_addr".
+    #[serde(default)]
+    pub announce_addr: String,
 }
 
 /// F9: wrap a raw secret key with `key_protect::protect` for the on-disk
@@ -262,8 +270,28 @@ pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
 }
 
 /// Validate a bind address using the existing validate_announce_addr logic.
+///
+/// This is the strict, legacy check: the address must be publicly routable. It is
+/// still what `install_node` applies when no separate announce address is given.
 pub fn validate_bind_addr(addr: &str) -> Result<(), String> {
     crate::zero_dns::validate_announce_addr(addr).map_err(|e| e.to_string())
+}
+
+/// Validate a *local listen* address (ADR 0041): any parseable `ip:port` with a
+/// non-zero port, including `0.0.0.0`. The externally reachable address is checked
+/// separately, with `validate_bind_addr`/`validate_announce_addr`.
+pub fn validate_listen_addr(addr: &str) -> Result<(), String> {
+    let sa: std::net::SocketAddr = addr.parse().map_err(|_| "malformed address".to_string())?;
+    if sa.port() == 0 {
+        return Err("port 0 is not valid".to_string());
+    }
+    Ok(())
+}
+
+/// Load `node.toml` from the config directory, if present and parseable.
+pub fn load_node_config() -> Option<NodeConfig> {
+    let content = std::fs::read_to_string(config_dir().join("node.toml")).ok()?;
+    toml::from_str(&content).ok()
 }
 
 /// Return the config directory path.
@@ -280,14 +308,31 @@ pub fn write_node_config(config: &NodeConfig) -> std::io::Result<()> {
     let path = dir.join("node.toml");
     let toml_str =
         toml::to_string_pretty(config).map_err(|e| std::io::Error::other(e.to_string()))?;
-    std::fs::write(&path, toml_str)?;
+    // node.toml holds the identity secret keys (wrapped by key_protect only when a
+    // passphrase/DPAPI is available), so it is created owner-only, atomically.
+    crate::enrollment::write_atomic(&path, toml_str.as_bytes(), 0o600)?;
     eprintln!("[install] node config written to {}", path.display());
     Ok(())
 }
 
 /// Generate a hardened systemd service unit file content for the node.
 pub fn generate_systemd_unit(role: &NodeRole, bind_addr: &str) -> String {
+    generate_systemd_unit_with(role, bind_addr, None)
+}
+
+/// Like [`generate_systemd_unit`], but with an explicit `--dir <url>` so the service
+/// does not fall back to `DEFAULT_DIRECTORY_URL` (`http://127.0.0.1:8080`). The URL
+/// must already have passed `validate_directory_url` and contain no whitespace.
+pub fn generate_systemd_unit_with(
+    role: &NodeRole,
+    bind_addr: &str,
+    dir_url: Option<&str>,
+) -> String {
     let role_str = role.as_str();
+    let dir_arg = match dir_url {
+        Some(u) if !u.is_empty() => format!(" --dir {u}"),
+        _ => String::new(),
+    };
     let exe = std::env::current_exe()
         .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/zero"))
         .display()
@@ -299,7 +344,7 @@ pub fn generate_systemd_unit(role: &NodeRole, bind_addr: &str) -> String {
         Wants=network-online.target\n\
         \n\
         [Service]\n\
-        ExecStart={exe} node {bind_addr} --type {role}\n\
+        ExecStart={exe} node {bind_addr} --type {role}{dir_arg}\n\
         Restart=on-failure\n\
         RestartSec=5s\n\
         RestartLimitIntervalSec=60s\n\
@@ -316,6 +361,7 @@ pub fn generate_systemd_unit(role: &NodeRole, bind_addr: &str) -> String {
         role = role_str,
         exe = exe,
         bind_addr = bind_addr,
+        dir_arg = dir_arg,
     )
 }
 
@@ -409,6 +455,24 @@ pub fn print_install_summary(
     unit_path: Option<&std::path::Path>,
     service_enabled: bool,
 ) {
+    print_install_summary_with(
+        identity,
+        &identity.bind_addr,
+        config_path,
+        unit_path,
+        service_enabled,
+    )
+}
+
+/// Like [`print_install_summary`], showing the announce address when it differs
+/// from the local bind address.
+pub fn print_install_summary_with(
+    identity: &NodeIdentity,
+    announce_addr: &str,
+    config_path: &std::path::Path,
+    unit_path: Option<&std::path::Path>,
+    service_enabled: bool,
+) {
     println!("\n+--------------------------------------------------------------+");
     println!("|         Zero Protocol Node Installation Complete             |");
     println!("+--------------------------------------------------------------+");
@@ -447,10 +511,24 @@ pub fn print_install_summary(
         println!("  SystemD    : {} — {}", unit.display(), enabled_label);
     }
     println!();
+    if identity.bind_addr != announce_addr {
+        println!(
+            "  Announce   : {} (advertised in the descriptor)",
+            announce_addr
+        );
+    }
+    println!();
     println!("  Next steps:");
-    println!("    1. zero node start              -- start the node");
-    println!("    2. zero admission add <token>   -- add admission token");
-    println!("    3. zero node status             -- verify DHT registration");
+    println!(
+        "    1. systemctl start zero-{}.service   -- start the node",
+        identity.role.as_str()
+    );
+    println!(
+        "    2. zero node enroll init --role {} --announce <public-ip:port> \\",
+        identity.role.as_str()
+    );
+    println!("         --network <profile.toml> --roots-fingerprint <hex>   -- request admission");
+    println!("    3. zero node enroll status      -- shows ACTIVE once the node is in the verified consensus");
     if !service_enabled {
         println!(
             "    NOTE: run 'systemctl enable zero-{}.service' to enable on reboot",
@@ -581,11 +659,83 @@ pub fn write_timer_units(name: &str, timer: &str, service: &str) -> Result<PathB
     }
 }
 
+/// Inputs to [`install_node_with`] (ADR 0041).
+#[derive(Debug, Clone, Default)]
+pub struct InstallOptions {
+    /// Local listen address. May be `0.0.0.0:<port>`.
+    pub bind_addr: String,
+    /// Externally reachable `ip:port` advertised in the signed descriptor. When
+    /// `None`, the bind address is used and must itself be publicly routable —
+    /// exactly the pre-ADR-0041 behaviour of [`install_node`].
+    pub announce_addr: Option<String>,
+    /// Directory URL written into the service unit as `--dir` (and into
+    /// `node.toml`). Must pass `validate_directory_url`.
+    pub dir_url: Option<String>,
+    /// Write and enable the systemd unit and timers. `false` for containers,
+    /// non-systemd hosts and tests.
+    pub write_service: bool,
+}
+
+/// Validate the address pair and return the announce address to advertise.
+pub fn resolve_announce_addr(
+    bind_addr: &str,
+    announce_addr: Option<&str>,
+) -> Result<String, String> {
+    match announce_addr {
+        Some(announce) => {
+            validate_listen_addr(bind_addr)
+                .map_err(|e| format!("invalid bind address '{}': {}", bind_addr, e))?;
+            validate_bind_addr(announce)
+                .map_err(|e| format!("invalid announce address '{}': {}", announce, e))?;
+            Ok(announce.to_string())
+        }
+        None => {
+            validate_bind_addr(bind_addr).map_err(|e| {
+                format!(
+                    "invalid bind address '{}': {} — if this is a local listen address, \
+                     pass the public address with --announce <ip:port>",
+                    bind_addr, e
+                )
+            })?;
+            Ok(bind_addr.to_string())
+        }
+    }
+}
+
+/// Validate a `--dir` value destined for a service unit: valid directory URL,
+/// no whitespace/control characters (it is interpolated into `ExecStart=`).
+pub fn validate_unit_dir_url(url: &str) -> Result<(), String> {
+    crate::url_validation::validate_directory_url(url)?;
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("directory URL must not contain whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
 /// Top-level install workflow. Returns (identity, config_path).
 pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, PathBuf), String> {
-    // 1. Validate bind address
-    validate_bind_addr(bind_addr)
-        .map_err(|e| format!("invalid bind address '{}': {}", bind_addr, e))?;
+    install_node_with(
+        role,
+        &InstallOptions {
+            bind_addr: bind_addr.to_string(),
+            announce_addr: None,
+            dir_url: None,
+            write_service: true,
+        },
+    )
+}
+
+/// Install workflow with a separate announce address and directory URL.
+pub fn install_node_with(
+    role: NodeRole,
+    opts: &InstallOptions,
+) -> Result<(NodeIdentity, PathBuf), String> {
+    let bind_addr = opts.bind_addr.as_str();
+    // 1. Validate the listen / announce pair
+    let announce = resolve_announce_addr(bind_addr, opts.announce_addr.as_deref())?;
+    if let Some(dir) = opts.dir_url.as_deref() {
+        validate_unit_dir_url(dir).map_err(|e| format!("invalid directory URL: {e}"))?;
+    }
 
     // 2. Generate identity
     let identity = generate_identity(role.clone(), bind_addr.to_string());
@@ -606,8 +756,9 @@ pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, Pa
             created_at: identity.created_at,
         },
         admission_token: None,
-        dir_url: "https://dir.zero.network".to_string(),
+        dir_url: opts.dir_url.clone().unwrap_or_default(),
         log_level: "info".to_string(),
+        announce_addr: announce.clone(),
     };
 
     // 4. Write config
@@ -615,29 +766,32 @@ pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, Pa
 
     let config_path = config_dir().join("node.toml");
 
-    // 5. Generate and write systemd unit
-    let unit_content = generate_systemd_unit(&role, bind_addr);
-    let unit_path = write_systemd_unit(&role, &unit_content).ok();
+    let mut unit_path = None;
+    let mut service_enabled = false;
+    if opts.write_service {
+        // 5. Generate and write systemd unit
+        let unit_content = generate_systemd_unit_with(&role, bind_addr, opts.dir_url.as_deref());
+        unit_path = write_systemd_unit(&role, &unit_content).ok();
 
-    // 6. Enable the service unit so it starts on reboot (best-effort)
-    let service_enabled = enable_systemd_unit(&role).is_ok();
+        // 6. Enable the service unit so it starts on reboot (best-effort)
+        service_enabled = enable_systemd_unit(&role).is_ok();
 
-    // 7. Write timer units (best-effort — ignore errors so install succeeds on non-Linux)
-    let (backup_timer, backup_svc) = generate_backup_timer();
-    let _ = write_timer_units("backup", &backup_timer, &backup_svc);
-    let (doctor_timer, doctor_svc) = generate_doctor_timer();
-    let _ = write_timer_units("doctor", &doctor_timer, &doctor_svc);
-    let (metrics_timer, metrics_svc) = generate_metrics_timer();
-    let _ = write_timer_units("metrics", &metrics_timer, &metrics_svc);
-    enable_timer_units();
+        // 7. Write timer units (best-effort — ignore errors so install succeeds on non-Linux)
+        let (backup_timer, backup_svc) = generate_backup_timer();
+        let _ = write_timer_units("backup", &backup_timer, &backup_svc);
+        let (doctor_timer, doctor_svc) = generate_doctor_timer();
+        let _ = write_timer_units("doctor", &doctor_timer, &doctor_svc);
+        let (metrics_timer, metrics_svc) = generate_metrics_timer();
+        let _ = write_timer_units("metrics", &metrics_timer, &metrics_svc);
+        enable_timer_units();
+    }
 
     // 8. Build, dual-sign, and persist this relay's real self-descriptor
     // (architecture §3.3: "...publish descriptor to DirAuths + DHT").
-    // Best-effort: a descriptor-publish failure must not fail the install
-    // (the classical Ed25519/X25519 identity above is already valid and
-    // usable regardless), but is never silent — see C3-2's completion
-    // report for why no network submission happens here.
-    match crate::relay_publish::build_self_descriptor(&identity) {
+    // The descriptor advertises the ANNOUNCE address, never the local bind.
+    // Best-effort here: the classical identity above is already valid; the
+    // enrollment flow (`ops/enrollment.rs`) rebuilds it strictly and fails hard.
+    match crate::relay_publish::build_self_descriptor_for(&identity, &announce) {
         Ok(desc) => match crate::relay_publish::write_self_descriptor(&desc) {
             Ok(path) => {
                 println!(
@@ -656,8 +810,9 @@ pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, Pa
     }
 
     // 9. Print summary
-    print_install_summary(
+    print_install_summary_with(
         &identity,
+        &announce,
         &config_path,
         unit_path.as_deref(),
         service_enabled,
@@ -738,6 +893,7 @@ mod bprime_identity_tests {
             admission_token: None,
             dir_url: String::new(),
             log_level: "info".to_string(),
+            announce_addr: String::new(),
         };
         let toml_str = toml::to_string_pretty(&cfg).unwrap();
         std::fs::write(dir.join("node.toml"), toml_str).unwrap();

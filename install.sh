@@ -7,7 +7,14 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/install.sh \
-#     | sudo bash -s -- --role guard|mix|exit [--version vX.Y.Z] [--bind 0.0.0.0:PORT]
+#     | sudo bash -s -- --role guard|mix|exit --announce PUBLIC_IP:PORT \
+#         [--version vX.Y.Z] [--bind 0.0.0.0:PORT] \
+#         [--network PROFILE.toml --roots-fingerprint HEX --contact TEXT]
+#
+# --bind is the LOCAL listen address (default 0.0.0.0:PORT); --announce is the
+# externally reachable ip:port written into the signed descriptor. The key
+# passphrase is never placed on a command line: it is read from the environment
+# (ZERO_KEY_PASSPHRASE) or generated into /etc/zero_protocol/env (mode 600).
 # =============================================================================
 set -euo pipefail
 
@@ -15,6 +22,12 @@ GITHUB_REPO="muhammedimrans/Distributed-autonomous-network-intelligence"
 VERSION="latest"
 NODE_ROLE=""
 BIND_ADDR=""
+ANNOUNCE_ADDR=""
+NETWORK_PROFILE=""
+ROOTS_FINGERPRINT=""
+CONTACT=""
+PROVIDER=""
+REGION=""
 INSTALL_DIR="/usr/local/bin"
 ENV_DIR="/etc/zero_protocol"
 ENV_FILE="${ENV_DIR}/env"
@@ -36,9 +49,38 @@ while [[ $# -gt 0 ]]; do
       BIND_ADDR="$2"
       shift 2
       ;;
+    --announce)
+      ANNOUNCE_ADDR="$2"
+      shift 2
+      ;;
+    --network)
+      NETWORK_PROFILE="$2"
+      shift 2
+      ;;
+    --roots-fingerprint)
+      ROOTS_FINGERPRINT="$2"
+      shift 2
+      ;;
+    --contact)
+      CONTACT="$2"
+      shift 2
+      ;;
+    --provider)
+      PROVIDER="$2"
+      shift 2
+      ;;
+    --region)
+      REGION="$2"
+      shift 2
+      ;;
+    --passphrase|--key-passphrase|--password)
+      echo "Error: $1 is not accepted — secrets must not be passed as command-line arguments." >&2
+      echo "Export ZERO_KEY_PASSPHRASE in the environment instead, or omit it to have one generated." >&2
+      exit 1
+      ;;
     *)
       echo "Unknown option: $1"
-      echo "Usage: sudo bash install.sh --role guard|mix|exit [--version vX.Y.Z] [--bind 0.0.0.0:PORT]"
+      echo "Usage: sudo bash install.sh --role guard|mix|exit --announce PUBLIC_IP:PORT [--version vX.Y.Z] [--bind 0.0.0.0:PORT]"
       exit 1
       ;;
   esac
@@ -57,9 +99,32 @@ case "$NODE_ROLE" in
 esac
 BIND_ADDR="${BIND_ADDR:-0.0.0.0:${DEFAULT_PORT}}"
 
+if [ -n "$NETWORK_PROFILE" ]; then
+  if [ -z "$ANNOUNCE_ADDR" ] || [ -z "$ROOTS_FINGERPRINT" ] || [ -z "$CONTACT" ]; then
+    echo "Error: --network requires --announce, --roots-fingerprint and --contact." >&2
+    exit 1
+  fi
+  if [ ! -f "$NETWORK_PROFILE" ]; then
+    echo "Error: network profile not found: ${NETWORK_PROFILE}" >&2
+    exit 1
+  fi
+fi
+
+# The descriptor must advertise a routable address. A wildcard listen address is
+# fine for --bind, but then --announce is required (zero rejects 0.0.0.0 as an
+# announced endpoint).
+case "$BIND_ADDR" in
+  0.0.0.0:*|\[::\]:*)
+    if [ -z "$ANNOUNCE_ADDR" ]; then
+      echo "Error: --bind ${BIND_ADDR} is a wildcard listen address; pass the public address with --announce IP:PORT." >&2
+      exit 1
+    fi
+    ;;
+esac
+
 echo "================================================================="
 echo "   Zero Protocol Node Installer"
-echo "   Role: ${NODE_ROLE}   Bind: ${BIND_ADDR}   Version: ${VERSION}"
+echo "   Role: ${NODE_ROLE}   Bind: ${BIND_ADDR}   Announce: ${ANNOUNCE_ADDR:-<same as bind>}   Version: ${VERSION}"
 echo "================================================================="
 
 # 2. Check root privileges
@@ -156,14 +221,38 @@ fi
 ZERO_KEY_PASSPHRASE=$(grep '^ZERO_KEY_PASSPHRASE=' "$ENV_FILE" | cut -d'"' -f2)
 export ZERO_KEY_PASSPHRASE
 
-# 9. Run the real installer as the service user, so ~/.zero_protocol resolves
-# to the service account's home directory and matches the systemd unit's
-# User=zero (zero node install itself generates identity keys, writes
-# node.toml, and creates+enables the systemd unit and timers).
-echo "[7/8] Running 'zero node install --type ${NODE_ROLE} --bind ${BIND_ADDR}'..."
+# 9. Run the real installer. It must run as root because it writes the systemd
+# unit under /etc/systemd/system (an unprivileged user cannot, and the failure is
+# silent). HOME is pointed at the service account's home so identity keys and
+# node.toml land in ~zero/.zero_protocol, matching the unit's User=zero; ownership
+# is handed to that account afterwards, and a restrictive umask keeps key files
+# private in the meantime.
+#
+# The passphrase travels ONLY in this process's environment, never in argv:
+# `env VAR=value cmd` or `sudo -u u env VAR=... cmd` would expose it to every
+# local user through /proc/<pid>/cmdline for the duration of the install.
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "$SERVICE_HOME"
-sudo -u "$SERVICE_USER" -H env ZERO_KEY_PASSPHRASE="$ZERO_KEY_PASSPHRASE" \
-  "${INSTALL_DIR}/zero" node install --type "$NODE_ROLE" --bind "$BIND_ADDR"
+export HOME="$SERVICE_HOME"
+export ZERO_KEY_PASSPHRASE
+if [ -n "$NETWORK_PROFILE" ]; then
+  # ADR 0041: identity + network profile + signed enrollment request.
+  echo "[7/8] Running 'zero node enroll init' (role ${NODE_ROLE}, network profile ${NETWORK_PROFILE})..."
+  ENROLL_ARGS=(node enroll init --role "$NODE_ROLE" --bind "$BIND_ADDR"
+    --announce "$ANNOUNCE_ADDR" --network "$NETWORK_PROFILE"
+    --roots-fingerprint "$ROOTS_FINGERPRINT" --contact "$CONTACT")
+  [ -n "$PROVIDER" ] && ENROLL_ARGS+=(--provider "$PROVIDER")
+  [ -n "$REGION" ] && ENROLL_ARGS+=(--region "$REGION")
+  ( umask 077; "${INSTALL_DIR}/zero" "${ENROLL_ARGS[@]}" )
+else
+  echo "[7/8] Running 'zero node install --type ${NODE_ROLE} --bind ${BIND_ADDR}'..."
+  INSTALL_ARGS=(node install --type "$NODE_ROLE" --bind "$BIND_ADDR")
+  if [ -n "$ANNOUNCE_ADDR" ]; then
+    INSTALL_ARGS+=(--announce "$ANNOUNCE_ADDR")
+  fi
+  ( umask 077; "${INSTALL_DIR}/zero" "${INSTALL_ARGS[@]}" )
+fi
+unset ZERO_KEY_PASSPHRASE
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "$SERVICE_HOME"
 
 # 10. Start the service (zero node install already ran systemctl enable)
 echo "[8/8] Starting zero-${NODE_ROLE}.service..."
@@ -181,3 +270,14 @@ echo "================================================================="
 echo
 echo "Remember to open UDP port ${BIND_ADDR##*:} on your firewall (ufw/firewalld/iptables) —"
 echo "this script does not modify firewall rules for you."
+echo
+if [ -n "$NETWORK_PROFILE" ]; then
+  echo "Enrollment request: ${SERVICE_HOME}/.zero_protocol/enrollment/enrollment-request.json"
+  echo "Send that file (it contains no secrets) to the Developer. When the Admin sends you"
+  echo "an access code, activate as the service user, entering the code on stdin:"
+  echo "  sudo -H -u ${SERVICE_USER} ${INSTALL_DIR}/zero node enroll activate --access-code-stdin"
+  echo "  sudo -H -u ${SERVICE_USER} ${INSTALL_DIR}/zero node enroll status"
+else
+  echo "Next: run this installer again with --network/--roots-fingerprint/--contact, or run"
+  echo "'zero node enroll init' yourself, to request admission (see the installation guide)."
+fi
