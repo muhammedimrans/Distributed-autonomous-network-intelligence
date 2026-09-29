@@ -12,6 +12,7 @@ pub mod memory;
 pub mod params;
 pub mod privacy_filter;
 pub mod ring_buffer;
+pub mod runtime;
 pub mod sync;
 pub mod types;
 
@@ -49,6 +50,10 @@ pub use privacy_filter::{
 pub use ring_buffer::{
     EphemeralRingBuffer, RingBufferEntry, RingBufferStats, TIER1_DEFAULT_CAPACITY,
     TIER1_MAX_CAPACITY, TIER1_MAX_TTL_SECS, TIER1_MIN_TTL_SECS,
+};
+pub use runtime::{
+    active as active_zdil_params, adopt_verified_knowledge_state, apply_consensus_knowledge_root,
+    KnowledgeUpdate,
 };
 pub use sync::{
     KnowledgeSnapshotVerifier, KnowledgeStateSynchronizer, KnowledgeSyncError,

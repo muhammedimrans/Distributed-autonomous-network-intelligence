@@ -601,6 +601,14 @@ impl DirectoryClient {
             doc.period, doc.valid_until, self.trusted.k
         );
 
+        // P5-6 / ADR 0023: the one place a consensus becomes trusted is the
+        // one place ZDIL parameters may change. Reaching here means the
+        // dual-signature and period checks above have all passed; this call
+        // then decides whether the document's knowledge root is enough to
+        // put new parameters in force (it is not, on its own — see
+        // `zdil::runtime`).
+        crate::zdil::apply_consensus_knowledge_root(doc.merkle_knowledge_root.as_deref());
+
         // Update chain state after successful verify (step 8 "load").
         // Hash computation delegates to `ConsensusDocument::chain_hash_bytes()`
         // (single source of truth shared with any Authority-side

@@ -137,6 +137,21 @@ pub struct ZeroConfig {
     /// Env override `ZERO_EMISSION_STEP=0..3` (session-only).
     #[serde(default)]
     pub emission_step: u8,
+    /// ZDIL Poisson mixing delay on the outbound data path (ADR 0024,
+    /// P5-6): hold each packet for a memoryless delay whose mean comes
+    /// from the verified consensus, instead of the fixed 0–5 ms uniform
+    /// jitter.
+    ///
+    /// Default **off**, and the reason is latency, not safety. The
+    /// parameter is bounded to [25, 75] ms (ADR 0024 §3.1) with a 40 ms
+    /// default, so turning this on replaces a ~2.5 ms mean hold with a
+    /// ~40 ms one — a real anonymity gain (memoryless spacing defeats the
+    /// timing correlation that uniform jitter only blurs) bought with a
+    /// per-packet latency cost that has to be measured before it can be
+    /// anyone's default.
+    /// Env override `ZERO_ZDIL_POISSON_MIXING=0|1` (session-only).
+    #[serde(default)]
+    pub zdil_poisson_mixing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +188,7 @@ impl Default for ZeroConfig {
             containment: true,
             emission_scheduler: false,
             emission_step: 0,
+            zdil_poisson_mixing: false,
         }
     }
 }
@@ -266,6 +282,9 @@ impl ZeroConfig {
         // P2-14 slot-scheduled emission: off unless explicitly asked for.
         if let Some(on) = env_switch("ZERO_EMISSION_SCHEDULER") {
             cfg.emission_scheduler = on;
+        }
+        if let Some(on) = env_switch("ZERO_ZDIL_POISSON_MIXING") {
+            cfg.zdil_poisson_mixing = on;
         }
         if let Some(step) = std::env::var("ZERO_EMISSION_STEP")
             .ok()
