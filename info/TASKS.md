@@ -62,7 +62,7 @@ sequenced and gated — do not reorder.**
 | 18 | Replace or remove the no-op `package.json` lint/build scripts | P2 | Not started | `package.json` — `"lint"` and `"build"` are `console.log` stubs that always succeed |
 | 19 | Add MSRV and pin the toolchain | P2 | Not started | No `rust-version` in `Cargo.toml`; no `rust-toolchain*` file |
 | 20 | Confirm the `CLAUDE.md` acceptance test exists — ">99% of payload bytes differ between two consecutive links" | P2 | UNKNOWN | `CLAUDE.md` § "Test that proves the protocol works"; no test of that description identified by name during derivation |
-| 24 | Design and (if approved) build a self-service node onboarding web portal (request → Developer review → Admin-issued access code → guided install → admission), in front of the existing `relay-admission`/`submit-descriptor` CLI flow | P2 — new capability, not a fix | **Proposed** — ADR written, two design decisions deliberately left open, no implementation authorized | `document/decisions/0041-node-onboarding-portal.md` |
+| 24 | Build an executable node installer package (`npx`-style: `enroll` → reviewer approval → `activate`), in front of the existing `relay-admission`/`submit-descriptor` flow. Prerequisites: a published release built with `authority-live`, new `enroll`/`activate`/`status` subcommands, network-profile bootstrap | P2 — new capability | **Proposed** — ADR 0041 revised (web portal dropped); no implementation authorized | `document/decisions/0041-node-installer-package.md` |
 
 ---
 
@@ -77,4 +77,4 @@ sequenced and gated — do not reorder.**
 | 21 | Implement ADR 0010 §3 population mechanism | Product/ops decision | Requires choosing and standing up a real AS/geoip dataset per DirAuth operator (ADR 0010 §3) — an operational commitment, not just code |
 | 6 | Wire or retire ZDIL | Product decision | Eight ADRs (0019–0026) describe a subsystem the runtime does not use; only a human can say whether it is dormant-by-design or abandoned |
 | 20 | Confirm the acceptance test | Verification pass | Requires reading all 128 `tests/*.rs` files; not completed during derivation |
-| 24 | Onboarding portal design/build | Product decision | ADR 0041's two open decisions — new bootstrap-secret type vs. redesigning ADR 0034's admission token; how a not-yet-generated fingerprint gets bound to an admission grant — need maintainer answers before any implementing ADR |
+| 24 | Node installer package | Product decision + release | ADR 0041's open questions (binary-first vs npm-first, side-channel vs pending queue, target network, platforms) and a first published `authority-live` release |
