@@ -1,8 +1,9 @@
 {
   "_meta": {
-    "spec": "spec/wire.md \u00a711 Transport Adaptation and Bridges (ADR 0012)",
+    "spec": "spec/wire.md §11 Transport Adaptation and Bridges (ADR 0012)",
     "version": "3.0",
-    "description": "Deterministic test vectors for Phase 4 transports, framing, obfuscation, bridge authentication, and fallback state transitions."
+    "description": "Deterministic test vectors for Phase 4 transports, framing, obfuscation, bridge authentication, and fallback state transitions.",
+    "amended": "2026-09-29 (ADR 0044): the QUIC transport entry and the TRYING_QUIC fallback step are removed. What implemented them was not QUIC -- a raw UDP socket with a constant 3-byte prefix and a constant 1323-byte datagram, which fingerprints a client more sharply than the raw UDP it claimed to disguise. TransportId 0x04 stays RESERVED (it is vocabulary shared with ZDIL transport rankings and bridge descriptors) but has no implementation and is refused if selected. Re-adding it requires a real QUIC stack and a new ADR."
   },
   "transports": [
     {
@@ -29,16 +30,11 @@
       "is_stream": true,
       "record_header_hex": "0528",
       "expected_record_payload_length": 1320,
-      "alpn": ["h2", "http/1.1"],
+      "alpn": [
+        "h2",
+        "http/1.1"
+      ],
       "default_sni": "cdn.zero-relay-mesh.net"
-    },
-    {
-      "id": 4,
-      "name": "QUIC",
-      "wire_overhead_bytes": 3,
-      "is_stream": false,
-      "datagram_frame_type": "0x30",
-      "expected_datagram_size": 1320
     }
   ],
   "bridge_verification_cases": [
@@ -71,18 +67,11 @@
       "step": 1,
       "state": "TRYING_RAW_UDP",
       "action": "TIMEOUT",
-      "next_state": "TRYING_QUIC",
+      "next_state": "TRYING_TLS13",
       "timeout_ms": 3000
     },
     {
       "step": 2,
-      "state": "TRYING_QUIC",
-      "action": "TIMEOUT",
-      "next_state": "TRYING_TLS13",
-      "timeout_ms": 4000
-    },
-    {
-      "step": 3,
       "state": "TRYING_TLS13",
       "action": "TIMEOUT",
       "next_state": "FALLBACK_BRIDGE",

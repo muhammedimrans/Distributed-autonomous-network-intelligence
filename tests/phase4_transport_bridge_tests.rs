@@ -17,7 +17,6 @@ use zero_protocol::bridge::{
     BRIDGE_DOC_TYPE, BRIDGE_SCHEMA_VERSION,
 };
 use zero_protocol::crypto::{ed25519_generate_keypair, ml_dsa65_generate_keypair};
-use zero_protocol::quic_transport::{QuicTransport, QUIC_DATAGRAM_FRAME_TYPE, QUIC_FRAME_TOTAL};
 use zero_protocol::tls_transport::{TlsTransport, ACTIVE_PROBE_DECOY_RESPONSE};
 use zero_protocol::transport::{
     derive_obfs_mask_key, ObfsTransport, RawUdpTransport, TransportConn, TransportError,
@@ -79,20 +78,46 @@ fn test_vector_tls13_conformance() {
     assert_eq!(zero_protocol::tls_transport::STREAM_FRAME_LEN, 1320);
 }
 
+/// ADR 0044. The former `test_vector_quic_conformance` round-tripped the
+/// hand-rolled framing through itself and called that conformance; it
+/// conformed to nothing external, because no QUIC implementation was ever
+/// involved — there is not even a QUIC library in `Cargo.toml`. What sat
+/// behind `TransportId::Quic` was a raw UDP socket with a constant
+/// three-byte prefix and a constant 1323-byte datagram: a sharper
+/// fingerprint than the raw UDP it claimed to disguise.
+///
+/// So the assertion that matters now is the opposite one — that the trap is
+/// closed and cannot be reopened by accident.
 #[test]
-fn test_vector_quic_conformance() {
-    let transport = QuicTransport::new();
-    assert_eq!(transport.id(), TransportId::Quic);
-    assert_eq!(transport.wire_overhead(), 3);
-    assert!(!transport.is_stream());
+fn selecting_quic_fails_closed_instead_of_substituting_another_carrier() {
+    let refused = TransportSelector::create_transport(TransportId::Quic, None);
+    assert!(
+        refused.is_err(),
+        "TransportId::Quic has no implementation; it must be refused, never quietly \
+         served by a different transport than the one named"
+    );
+}
 
-    let sample_cell = [0x77u8; CELL_TOTAL_LEN];
-    let frame = QuicTransport::encapsulate_datagram(&sample_cell);
-    assert_eq!(frame.len(), QUIC_FRAME_TOTAL);
-    assert_eq!(frame[2], QUIC_DATAGRAM_FRAME_TYPE);
+/// The identifier itself stays reserved: it is vocabulary shared with
+/// ZDIL's consensus-supplied transport rankings and with the bridge
+/// descriptor schema, so removing the variant would ripple into a wire
+/// format. Reserved-without-implementation is the correct state.
+#[test]
+fn the_quic_identifier_stays_reserved_even_though_nothing_implements_it() {
+    assert_eq!(TransportId::from_u8(0x04), Some(TransportId::Quic));
+    assert!(TransportSelector::create_transport(TransportId::Quic, None).is_err());
+}
 
-    let recovered = QuicTransport::decapsulate_datagram(&frame).expect("decapsulation failed");
-    assert_eq!(recovered, sample_cell);
+/// Every id that IS in the fallback ladder must actually be constructible —
+/// otherwise the ladder has a rung that always breaks.
+#[test]
+fn every_transport_in_the_fallback_ladder_is_implemented() {
+    for id in FALLBACK_ORDER {
+        assert!(
+            TransportSelector::create_transport(id, Some([0u8; 32])).is_ok(),
+            "{id:?} is in FALLBACK_ORDER but cannot be constructed"
+        );
+    }
 }
 
 #[test]
@@ -167,9 +192,14 @@ fn test_bridge_partition_slicing() {
 
 #[test]
 fn test_fallback_order_hierarchy() {
-    assert_eq!(FALLBACK_ORDER[0], TransportId::RawUdp);
-    assert_eq!(FALLBACK_ORDER[1], TransportId::Quic);
-    assert_eq!(FALLBACK_ORDER[2], TransportId::Tls13);
+    // Two tiers since ADR 0044 removed the "QUIC" rung. Raw UDP first for
+    // throughput, TLS 1.3 second because HTTPS/443 is the carrier most
+    // likely to survive a middlebox.
+    assert_eq!(FALLBACK_ORDER, [TransportId::RawUdp, TransportId::Tls13]);
+    assert!(
+        !FALLBACK_ORDER.contains(&TransportId::Quic),
+        "the removed fingerprinting tier must not come back into the ladder"
+    );
 }
 
 #[test]
