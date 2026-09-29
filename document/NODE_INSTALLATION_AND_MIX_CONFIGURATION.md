@@ -14,12 +14,18 @@
 > the shipped binary actually implements — see the accuracy notes inline.
 >
 > **Proposed future direction (not implemented, not started):**
-> `document/decisions/0041-node-onboarding-portal.md` (Status: **Proposed**) records a
-> maintainer-proposed self-service web onboarding portal (request → review → access
-> code → install → admission) that would sit in front of §7's manual admission process
-> below. Everything in this document describes the current, fully manual CLI process
-> and remains accurate; nothing here changes unless and until ADR 0041 is accepted and
-> a follow-up implementation ADR ships.
+> `document/decisions/0041-node-installer-package.md` (Status: **Proposed**) records a
+> maintainer-directed **executable installer package** (`npx`-style: `enroll` →
+> reviewer approval → `activate`) that would replace the manual admission steps in §7.
+> It is *not* a web portal. See §0.5 below for the proposed flow and what is missing.
+> Everything else in this document describes the current, fully manual CLI process and
+> remains accurate; nothing changes unless and until ADR 0041 is accepted and a
+> follow-up implementation lands.
+>
+> **Accuracy note (2026-09-29):** no GitHub Release has been published yet, so the
+> Quick Install scripts in §0.2–§0.3 cannot resolve a release today, and the release
+> workflow builds default features only (the `submit-descriptor` / `relay-admission`
+> commands need `authority-live`).
 
 ## Table of Contents
 
@@ -134,6 +140,47 @@ Every release carries `SHA256SUMS.txt` — always verify against it before
 running a downloaded binary (`sha256sum -c` on Linux, `Get-FileHash` on
 Windows, both shown above). Both installer scripts refuse to proceed if
 the checksum doesn't match.
+
+---
+
+### 0.5 Proposed: executable installer package (NOT IMPLEMENTED)
+
+> **Status: Proposed — nothing in this section exists yet.** Design and open questions:
+> `document/decisions/0041-node-installer-package.md`. Commands below are the intended
+> shape, not a working CLI.
+
+The binary owns the logic; an npm-style wrapper (`zero-node`) only fetches and runs it
+(platform packages, no `postinstall` download, provenance-checked). `install.sh` /
+`install.ps1` remain the no-Node.js fallback and call the same commands.
+
+```bash
+# On the VPS — identity is generated locally FIRST, so the request carries a real fingerprint
+npx zero-node enroll --role guard --bind 0.0.0.0:9001
+#   preflight → install binary → `zero node install` → signed enrollment-request.json
+#   → start service → "send this request to your reviewer"
+
+# Reviewer (Admin-DA operator) — checks signature, diversity, duplicates, live UDP reachability
+zero relay-admission review enrollment-request.json     # proposed
+zero relay-admission admit --fingerprint <fp> --label <name>   # exists today (authority-live)
+
+# On the VPS — submit descriptor with the token, then wait for consensus
+npx zero-node activate --token <token>
+npx zero-node status        # INSTALLED → REQUESTED → ADMITTED → ACCEPTED → WAITING_FOR_CONSENSUS → ACTIVE
+```
+
+| Piece | Today | Needed |
+|---|---|---|
+| Published release | none | tag + signed artifacts |
+| `authority-live` in release binary | no (`default = []`) | build with the feature |
+| `enroll` / `activate` / `status` | absent | new subcommands |
+| `relay-admission review` | absent | new subcommand |
+| `dirauth_roots.toml` + `--dir` bootstrap | not set by `zero node install` | pinned network profile |
+| Next-step hint | `zero node install` prints legacy `zero admission add` | point at `submit-descriptor --token` |
+| macOS | doc claims support; no asset/unit | asset + launchd, or drop the claim |
+
+Acceptance by the authority is immediate; appearing in the published consensus waits for
+the next Trust-Anchor round (up to about an hour in production) — `status` reports this
+as `WAITING_FOR_CONSENSUS`, not as failure.
 
 ---
 
