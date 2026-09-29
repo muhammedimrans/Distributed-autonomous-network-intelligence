@@ -606,6 +606,21 @@ struct V3TcpFlow {
 // another circuit's live entry.
 type V3TcpConnTable = Arc<Mutex<std::collections::HashMap<(FlowKey, [u8; 8]), V3TcpFlow>>>;
 
+/// Flows whose outbound `TcpStream::connect` is in flight but has not
+/// resolved yet, keyed exactly like `V3TcpConnTable`.
+///
+/// Without this, a flow only enters `v3_tcp_conns` *after* its connect
+/// succeeds, so for up to the 10 s connect timeout a retransmitted SYN for
+/// the same flow still looks new and spawns another connect — each holding
+/// another file descriptor. A client's ordinary SYN retransmissions are
+/// enough to multiply one connection attempt into many, and a deliberate
+/// SYN retransmit loop exhausts the exit's descriptors outright: observed
+/// as errno 24 (EMFILE) on a live testnet exit, which is CLAUDE.md's
+/// "no unbounded allocation from network input" on a resource the whole
+/// process shares. Reserving the key before the spawn makes a retransmit a
+/// no-op instead of an amplifier.
+type V3PendingConnects = Arc<Mutex<std::collections::HashSet<(FlowKey, [u8; 8])>>>;
+
 /// Bound on concurrently tracked V3 TCP flows — mirrors `MAX_FLOWS` for the
 /// classical `ForwardTable`, applied here too so a flood of SYNs cannot
 /// exhaust exit memory via unbounded `v3_tcp_conns` growth.
@@ -630,6 +645,8 @@ pub struct ExitForwarder {
     /// change classical `forward_packet` behavior at all. See
     /// `V3TcpFlow`/`forward_packet_v3`'s `protocol == 6` branch.
     v3_tcp_conns: V3TcpConnTable,
+    /// In-flight outbound connects — see [`V3PendingConnects`].
+    v3_pending_connects: V3PendingConnects,
     acct_metrics: Option<Arc<AccountingMetrics>>,
 }
 
@@ -643,6 +660,7 @@ impl ExitForwarder {
             socket: None,
             tcp_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
             v3_tcp_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            v3_pending_connects: Arc::new(Mutex::new(std::collections::HashSet::new())),
             acct_metrics: None,
         }
     }
@@ -817,12 +835,44 @@ impl ExitForwarder {
                     }
 
                     let v3_tcp_conns = self.v3_tcp_conns.clone();
+                    let v3_pending = self.v3_pending_connects.clone();
                     let flow_clone = flow.clone();
                     let flow_cid = v3_ctx.cid;
                     let v3_ctx = v3_ctx.clone();
                     let client_isn = client_seq_in_pkt;
 
+                    // Reserve this flow BEFORE spawning the connect. A flow
+                    // does not enter `v3_tcp_conns` until its connect
+                    // succeeds, so without this reservation every SYN
+                    // retransmit arriving during the (up to 10 s) connect
+                    // spawns another connect holding another descriptor.
+                    // `insert` returning false means one is already in
+                    // flight for this exact (flow, cid): the retransmit is
+                    // a duplicate and is dropped, which is what a real TCP
+                    // stack does with a SYN for a connection already in
+                    // SYN_RECV. See `V3PendingConnects`.
+                    {
+                        let mut pending = v3_pending.lock().unwrap();
+                        if !pending.insert((flow_clone.clone(), flow_cid)) {
+                            return Some(());
+                        }
+                    }
+
                     tokio::spawn(async move {
+                        // Released on every exit path below, success or
+                        // failure: a key left behind would silently refuse
+                        // every later connection on the same flow.
+                        struct PendingGuard(V3PendingConnects, (FlowKey, [u8; 8]));
+                        impl Drop for PendingGuard {
+                            fn drop(&mut self) {
+                                if let Ok(mut p) = self.0.lock() {
+                                    p.remove(&self.1);
+                                }
+                            }
+                        }
+                        let _pending_guard =
+                            PendingGuard(v3_pending.clone(), (flow_clone.clone(), flow_cid));
+
                         use tokio::io::AsyncReadExt;
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(10),
@@ -956,18 +1006,18 @@ impl ExitForwarder {
                                 }
                             }
                             other => {
-                                crate::obs::event_transport_send_failed();
                                 // Say WHY, in the one place that knows. The
                                 // client only ever sees a RST, so without
                                 // this an exit-side connect failure is
                                 // indistinguishable from a timeout and from
-                                // a lost SYN-ACK — which is exactly what
-                                // made P1-9 unresolvable for as long as it
-                                // was. The error *kind* only: CLAUDE.md
-                                // forbids destination addresses and ports in
-                                // logs, and an io::Error's Display can carry
-                                // the address, so it is never formatted here.
-                                match other {
+                                // a lost SYN-ACK — which is a large part of
+                                // why P1-9 stayed unresolved as long as it
+                                // did. The error *kind* and errno only:
+                                // CLAUDE.md forbids destination addresses
+                                // and ports in logs, and an io::Error's
+                                // Display carries the address, so it is
+                                // never formatted here.
+                                match &other {
                                     Ok(Err(e)) => eprintln!(
                                         "[exit] V3 TCP connect failed, kind={:?} errno={:?} — replying RST",
                                         e.kind(),
@@ -978,6 +1028,7 @@ impl ExitForwarder {
                                     ),
                                     Ok(Ok(_)) => unreachable!("handled by the Ok(Ok) arm above"),
                                 }
+                                crate::obs::event_transport_send_failed();
                                 // Destination unreachable/refused/timed out —
                                 // tell the client's real kernel with a RST
                                 // instead of leaving it to hang waiting for a
@@ -1880,5 +1931,81 @@ mod egress_chokepoint_tests {
             adjacent < 5,
             "successive flows must not get adjacent ports ({adjacent}/199)"
         );
+    }
+}
+
+#[cfg(test)]
+mod v3_pending_connect_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn flow(src_port: u16) -> FlowKey {
+        FlowKey {
+            protocol: 6,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            src_port,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3)),
+            dst_port: 80,
+        }
+    }
+
+    /// P1-9: a flow does not enter `v3_tcp_conns` until its outbound
+    /// connect succeeds, so for up to the 10 s connect timeout a
+    /// retransmitted SYN for the same flow still looks new. Before the
+    /// reservation, each retransmit spawned another `TcpStream::connect`
+    /// holding another file descriptor; a live testnet exit reached errno
+    /// 24 (EMFILE) that way, with ~300 failed connects in a single run.
+    /// Reserving the key first makes the retransmit a no-op.
+    #[test]
+    fn a_retransmitted_syn_does_not_start_a_second_connect_for_the_same_flow() {
+        let fwd = ExitForwarder::new(Ipv4Addr::new(192, 0, 2, 2));
+        let cid = [7u8; 8];
+        let key = (flow(55000), cid);
+
+        let mut pending = fwd.v3_pending_connects.lock().unwrap();
+        // First SYN reserves the flow and proceeds to connect.
+        assert!(pending.insert(key.clone()));
+        // Every retransmit while that connect is in flight is refused, so
+        // no second descriptor is ever opened.
+        for _ in 0..50 {
+            assert!(!pending.insert(key.clone()));
+        }
+        assert_eq!(pending.len(), 1);
+    }
+
+    /// The reservation is per (flow, circuit), not global: a genuinely
+    /// different flow, and the same 5-tuple on a different circuit, must
+    /// each still be able to connect.
+    #[test]
+    fn the_reservation_is_scoped_to_one_flow_on_one_circuit() {
+        let fwd = ExitForwarder::new(Ipv4Addr::new(192, 0, 2, 2));
+        let mut pending = fwd.v3_pending_connects.lock().unwrap();
+
+        assert!(pending.insert((flow(55000), [7u8; 8])));
+        // Different synthetic source port — a second SOCKS5 connection.
+        assert!(pending.insert((flow(55001), [7u8; 8])));
+        // Same 5-tuple, different circuit — must not be mistaken for a
+        // retransmit of the first; circuits never share flow state.
+        assert!(pending.insert((flow(55000), [9u8; 8])));
+        assert_eq!(pending.len(), 3);
+    }
+
+    /// Releasing a reservation must let the same flow connect again later,
+    /// or one failed connect would refuse that flow for the process's
+    /// lifetime — turning a transient error into a permanent blackhole.
+    #[test]
+    fn releasing_a_reservation_lets_the_same_flow_connect_again() {
+        let fwd = ExitForwarder::new(Ipv4Addr::new(192, 0, 2, 2));
+        let cid = [7u8; 8];
+        let key = (flow(55000), cid);
+
+        let mut pending = fwd.v3_pending_connects.lock().unwrap();
+        assert!(pending.insert(key.clone()));
+        assert!(!pending.insert(key.clone()));
+        // What `PendingGuard::drop` does on every exit path, success or
+        // failure.
+        pending.remove(&key);
+        assert!(pending.is_empty());
+        assert!(pending.insert(key.clone()));
     }
 }

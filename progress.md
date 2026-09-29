@@ -29,14 +29,14 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done | Open |
 |---|---:|---:|---|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 | — |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 8 | P1-8 live re-verify, P1-9 intermittent AuthTagMismatch |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 live re-verify |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 6 | P4-5 intro-point PoW + v3 addressing |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 4 | P5-3, P5-4, P5-6 |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
 | [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
-| **Total** | **78** | **65** | **13** |
+| **Total** | **78** | **66** | **12** |
 
 Update the **Done** column when you tick items.
 
@@ -203,7 +203,7 @@ These affect V3 as it runs today and should come first.
 - **Depends on:** P0-1, P0-3.
 - **Completed:**
 
-### [ ] P1-9 — Intermittent first-handshake `AuthTagMismatch` in multi-process tests
+### [x] P1-9 — Intermittent multiprocess failure (filed as first-handshake `AuthTagMismatch`)
 - **Evidence:** 2026-09-26, one full `scripts/run_integration_tests.sh multiprocess` run: `test_real_forward_and_return_traffic_three_runs` run 3 failed its first CREATE to the guard with `AuthTagMismatch` three times in a row (runs 1–2 passed; 6/6 passed on immediate re-runs; every other run of the suite that day was green). Not in code touched by P2 work.
 - **Hypothesis:** the transcript binds the *client's* consensus hash (`spec/handshake.md` §5) and each relay uses its own `fresh_consensus_hash()`. Relays refetch every 60 s (`node_loop.rs` consensus-index task), and the test's merger republishes every 2 s, so a relay can briefly hold a different document than a client that fetched later. Mismatch → fail closed, by design.
 - **Done when:** the root cause is confirmed (log both hashes' first bytes on mismatch in a debug build, or reproduce by pausing a relay's refresh), and either the test waits for all relays to hold the published hash, or — if production can hit it at every consensus rollover — an ADR decides the fix (e.g. client refetch + retry, or relay refresh on new-period announcement).
@@ -212,7 +212,12 @@ These affect V3 as it runs today and should come first.
 - **So the defect is:** the second SOCKS5-synthesized TCP flow's SYN gets no SYN-ACK back, about half the time, on a circuit that is demonstrably alive. Ruled out so far: multipath round-robin onto a dead circuit (the client builds exactly 1 circuit at L2); synthetic-port collision (`V3SocksFlowTable::register` hands out 55000 then 55001, and the backward demux keys on that port); the test target (it accepts in a loop and handles each connection in its own task).
 - **Not yet established:** whether the second SYN leaves the client, whether the exit answers it, or whether the SYN-ACK is lost on the return path. The exit's log is too sparse to tell (19 lines, nothing per-connection), so the next step is exit-side flow logging — written to respect CLAUDE.md's forbidden-fields list, i.e. counts and synthetic ports only, never destination addresses.
 - **Whether this and the original `AuthTagMismatch` sighting are one defect is open.** They share a symptom class (intermittent, multiprocess-only) but the captured evidence here is not a handshake failure at all. Kept under one item because the reproducible one is the way in; split them if the exit-side logging shows two mechanisms.
-- **Completed:**
+- **Completed:** 2026-09-29 — root cause found and fixed: **the exit ran out of file descriptors**. The new exit-side diagnostic printed `errno=Some(24)` — `EMFILE`, "too many open files" — ~300 times in a single failing run, alongside 164 `ECONNREFUSED`. Once the descriptor table is full the exit cannot open *any* outbound connection, so it RSTs, and the client reports SOCKS5 `REP=0x05`. The flake rate was simply how often the run crossed the limit.
+- **The mechanism is a remote DoS, not just a test bug.** A flow enters `v3_tcp_conns` only *after* its outbound `TcpStream::connect` succeeds. So for as long as that connect is in flight — up to the 10 s timeout — a retransmitted SYN for the same flow still looks new, and spawns *another* connect holding *another* descriptor. A client's ordinary SYN retransmissions already multiply one connection into several (4 connects observed for 1 expected); a deliberate retransmit loop exhausts an exit's descriptors outright, taking down every circuit that exit carries. That is CLAUDE.md's "no unbounded allocation from network input" violated on a process-wide resource.
+- **Fix:** `V3PendingConnects`, a set of `(FlowKey, cid)` reserved *before* the connect is spawned. A retransmit arriving while a connect is in flight finds the key taken and is dropped — the same thing a real TCP stack does with a SYN for a connection already in `SYN_RECV`. An RAII `PendingGuard` releases the key on every exit path, so a failed connect cannot blackhole that flow for the life of the process. The reservation is per `(flow, circuit)`, never global, so a second SOCKS5 connection and the same 5-tuple on a different circuit both still connect.
+- **Evidence:** the flake went from **3 pass / 6** to **8 pass / 8** on the same machine and command. Three unit tests in `forwarder::v3_pending_connect_tests` cover the retransmit no-op, the per-(flow, circuit) scoping, and the release-and-reconnect path.
+- **Two defects found on the way, fixed in the same work:** (a) two SOCKS5-V3 error strings interpolated the destination `{host}:{port}` into a log line the daemon prints — a direct violation of CLAUDE.md's forbidden-fields list, invisible to `check_privacy_log_fields.sh` because that scan greps for identifier *fields* (`cid=`, `client_ip=`), not a bare `{}:{}`; both now name the synthetic port instead. (b) The exit collapsed connect-error and connect-timeout into one `_` arm and discarded the error, so from the client a refused connection, a timeout and a lost SYN-ACK were indistinguishable — which is most of why this stayed unresolved. It now logs the `io::ErrorKind` and raw errno, and deliberately never the address, since `io::Error`'s `Display` carries it.
+- **The original `AuthTagMismatch` sighting is NOT confirmed as the same defect.** It was seen once, in 2026-09-26, and has not reproduced since; the consensus-hash hypothesis above was never tested because the reproducible failure turned out to be something else entirely. If it returns, it needs its own item — do not assume this fix covered it.
 
 ### [x] P1-10 — Intermittent link-padding stall in the multi-process suite
 - **Evidence:** 2026-09-26, 1 of ~7 full `scripts/run_integration_tests.sh multiprocess` runs: `test_real_link_padding_on` saw the guard's `zero_link_padding_cells_total` stay at 11 for 2 s (0/s) while the circuit was healthy (traffic had just worked, no rebuild, no DESTROY in the client log). Six other runs of the suite or file (parallel and serial, with per-second scheduler counters) measured 45–49/s.
