@@ -955,8 +955,29 @@ impl ExitForwarder {
                                     }
                                 }
                             }
-                            _ => {
+                            other => {
                                 crate::obs::event_transport_send_failed();
+                                // Say WHY, in the one place that knows. The
+                                // client only ever sees a RST, so without
+                                // this an exit-side connect failure is
+                                // indistinguishable from a timeout and from
+                                // a lost SYN-ACK — which is exactly what
+                                // made P1-9 unresolvable for as long as it
+                                // was. The error *kind* only: CLAUDE.md
+                                // forbids destination addresses and ports in
+                                // logs, and an io::Error's Display can carry
+                                // the address, so it is never formatted here.
+                                match other {
+                                    Ok(Err(e)) => eprintln!(
+                                        "[exit] V3 TCP connect failed, kind={:?} errno={:?} — replying RST",
+                                        e.kind(),
+                                        e.raw_os_error()
+                                    ),
+                                    Err(_) => eprintln!(
+                                        "[exit] V3 TCP connect timed out after 10s — replying RST"
+                                    ),
+                                    Ok(Ok(_)) => unreachable!("handled by the Ok(Ok) arm above"),
+                                }
                                 // Destination unreachable/refused/timed out —
                                 // tell the client's real kernel with a RST
                                 // instead of leaving it to hang waiting for a
