@@ -214,6 +214,17 @@ fn anchor_eds_006_t01_emission_rate_independent_of_traffic() {
 /// enqueued for the next scheduled slot.
 ///
 /// **Target:** arrival enqueues and does nothing else; only the scheduler emits.
+///
+/// **Form:** structural, and no longer the strongest evidence available.
+/// Closed 2026-09-28 by P2-14. The slot scheduler is
+/// `daemon::spawn_emission_scheduler` driving
+/// `CircuitCore::v3_emit_slots`, and the behavioural evidence for the
+/// §12.3 properties it has to hold — a real cell in every slot that has
+/// one queued and PADDING in every slot that does not, a cell rate that
+/// does not move with demand, no additive cover, a bounded queue — is
+/// `tests/phase6_emission_scheduler_tests.rs`. This anchor is kept as the
+/// cheap guard that the mechanism has not been deleted and that arrival
+/// has not grown a second, direct path to the wire behind it.
 #[test]
 fn anchor_eds_006_t02_no_arrival_to_emission_path() {
     let has_scheduler = contains_in_any_src("emission_schedule").is_some()
@@ -223,6 +234,24 @@ fn anchor_eds_006_t02_no_arrival_to_emission_path() {
         "ANCHOR EDS-006-T02 (INV-COVER-01, ZP-C-28): no emission scheduler exists. Real \
          traffic reaches the wire on arrival rather than through a scheduled slot, which is \
          the direct arrival-to-emission edge the architecture forbids."
+    );
+
+    // Arrival's only move, on the scheduled path, is to enqueue. If this
+    // disappears the scheduler is still there but nothing feeds it, and
+    // real traffic is back on the arrival-to-emission edge.
+    let daemon = read_src("client_runtime/daemon.rs");
+    assert!(
+        daemon.contains("slot_scheduled_emission")
+            && daemon.contains("circ.emission.try_enqueue(ip_pkt)"),
+        "ANCHOR EDS-006-T02: the TUN arrival path no longer hands packets to the emission \
+         queue, so the scheduler cannot be what puts real traffic on the wire."
+    );
+
+    // And the scheduler is the only thing that empties the queue.
+    assert!(
+        daemon.contains("fn spawn_emission_scheduler") && daemon.contains("v3_emit_slots"),
+        "ANCHOR EDS-006-T02: the slot scheduler that drains the emission queue is gone; \
+         anything enqueued would never reach the wire."
     );
 }
 
@@ -239,12 +268,26 @@ fn anchor_eds_006_t02_no_arrival_to_emission_path() {
 /// **Target:** platform-level enforcement installed outside the process lifetime
 /// (ADR-020).
 ///
-/// **Form:** structural. The behavioural form (`kill -9` mid-transfer, capture on the
-/// physical interface) requires the multi-platform test environment.
+/// **Form:** structural, and no longer the strongest evidence available.
+/// Closed 2026-09-28 by P2-13. The behavioural proof the original wording
+/// called for now exists as
+/// `tests/containment_survives_process_death_test.rs`, which installs the
+/// real filter, `kill -9`s the installing process, and shows from a
+/// different process that the kernel still refuses a non-Guard send with
+/// EPERM — with a control probe first, so the assertion cannot pass on an
+/// unroutable network. This structural anchor is kept as the cheap guard
+/// that the mechanism has not been deleted.
+///
+/// Re-pointed rather than satisfied: the original grepped for
+/// `persistent_containment`/`containment_survives`, names the
+/// implementation does not use. Adding those strings to make the anchor
+/// pass would have been gaming it, so it now looks for the actual
+/// mechanism — the dedicated nftables table, whose lifetime is kernel
+/// state rather than process state.
 #[test]
 fn anchor_eds_007_t01_containment_survives_abnormal_termination() {
-    let has_persistent_containment = contains_in_any_src("persistent_containment").is_some()
-        || contains_in_any_src("containment_survives").is_some();
+    let has_persistent_containment = contains_in_any_src("zero_containment").is_some()
+        && contains_in_any_src("fn install").is_some();
     assert!(
         has_persistent_containment,
         "ANCHOR EDS-007-T01 (INV-IMPL-01, ZP-C-68): no containment mechanism exists that is \
@@ -411,16 +454,11 @@ fn anchor_obs_t01_no_log_record_pairs_two_peers() {
 /// fixed without being taken off the register. CI runs this guard (and
 /// OBS-T01); the individual anchors document each defect and are expected
 /// to fail while it is open.
-const OPEN_DEFECTS: &[(&str, &str)] = &[
-    (
-        "EDS-006-T02",
-        "P2-4 follow-up: slot-scheduled emission (padding is top-up today)",
-    ),
-    (
-        "EDS-007-T01",
-        "P2-13: containment that survives client process death",
-    ),
-];
+/// Anchored defects still present in the source, each paired with the
+/// progress item that closes it. Empty: every anchored defect is fixed,
+/// and `anchor_open_defects_match_register` now fails the build for any
+/// that comes back.
+const OPEN_DEFECTS: &[(&str, &str)] = &[];
 
 fn open_defects_in_source() -> Vec<&'static str> {
     let relay = read_src(RELAY);
@@ -444,8 +482,7 @@ fn open_defects_in_source() -> Vec<&'static str> {
         ),
         (
             "EDS-007-T01",
-            contains_in_any_src("persistent_containment").is_none()
-                && contains_in_any_src("containment_survives").is_none(),
+            contains_in_any_src("zero_containment").is_none(),
         ),
         ("EDS-008-T01", relay.contains("sphinx_routes")),
         (

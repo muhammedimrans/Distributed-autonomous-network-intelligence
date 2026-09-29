@@ -21,6 +21,8 @@ pub mod consensus_fetch;
 pub mod consensus_index;
 #[path = "v3/consensus_params.rs"]
 pub mod consensus_params;
+#[path = "client_runtime/containment.rs"]
+pub mod containment;
 pub mod crypto;
 #[path = "identity/descriptor.rs"]
 pub mod descriptor;
@@ -32,6 +34,8 @@ pub mod dht;
 pub mod dirauth;
 #[path = "path/directory.rs"]
 pub mod directory;
+#[path = "v3/emission.rs"]
+pub mod emission;
 #[path = "path/guard.rs"]
 pub mod guard;
 #[path = "transports/guard_link.rs"]

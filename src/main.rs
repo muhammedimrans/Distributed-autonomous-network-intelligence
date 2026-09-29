@@ -23,6 +23,8 @@ mod bwd_reassembly;
 #[path = "v3/circuit_control.rs"]
 mod circuit_control;
 mod config;
+#[path = "client_runtime/containment.rs"]
+mod containment;
 mod crypto;
 #[path = "client_runtime/daemon.rs"]
 mod daemon;
@@ -37,6 +39,8 @@ mod dht;
 mod dirauth;
 #[path = "path/directory.rs"]
 mod directory;
+#[path = "v3/emission.rs"]
+mod emission;
 #[path = "v3/handshake_codec.rs"]
 mod handshake_codec;
 #[path = "v3/handshake_engine.rs"]

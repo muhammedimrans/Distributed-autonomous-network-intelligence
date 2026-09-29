@@ -246,6 +246,23 @@ impl ChaffGenerator {
 // Link Shaper Slot Decision
 // ---------------------------------------------------------------------------
 
+/// What a shaping slot carries, as a decision separate from the bytes.
+///
+/// The V3 data plane builds its own wire cells (`circuit_control`,
+/// `onion_fwd`) with the epoch and sequence drawn at transmit time, so it
+/// needs the §12.3 rule-2 decision without [`ShapedSlot`]'s pre-built
+/// chaff. [`LinkShaper::next_slot`] is that decision; [`ShapedSlot`] is
+/// the same decision with the legacy chaff bytes attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotKind {
+    /// A real user cell was queued, so the slot carries it.
+    Real,
+    /// Nothing real was queued and a loop cell is due.
+    Loop,
+    /// Nothing real was queued and no loop is due: PADDING.
+    Padding,
+}
+
 /// The payload dispatched into a link-level shaping slot.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ShapedSlot {
@@ -337,18 +354,42 @@ impl LinkShaper {
         is_loop_due: bool,
         loop_return_tag: Option<[u8; 16]>,
     ) -> ShapedSlot {
+        // Taken apart this way so there is no arm in which a `Real`
+        // decision has no bytes to go with it.
         if let Some(data) = queued_data {
+            self.next_slot(true, is_loop_due);
+            return ShapedSlot::RealData(data);
+        }
+        match self.next_slot(false, is_loop_due) {
+            SlotKind::Loop => {
+                let tag = loop_return_tag.unwrap_or([0u8; 16]);
+                ShapedSlot::LoopChaff(ChaffGenerator::build_loop_cell(&tag))
+            }
+            SlotKind::Real | SlotKind::Padding => {
+                ShapedSlot::DummyPadding(ChaffGenerator::build_dummy_cell())
+            }
+        }
+    }
+
+    /// Decide what this slot carries, and count it.
+    ///
+    /// This is §12.3 rule 2 on its own: a slot carries a real cell when one
+    /// is queued, and otherwise it still carries something. There is no
+    /// branch in which a slot goes empty, and none in which the queue's
+    /// depth changes *when* the slot happens — the rate comes from the
+    /// ladder, never from demand (rule 4).
+    ///
+    /// Priority: real user data, then a due loop cell, then PADDING.
+    pub fn next_slot(&mut self, has_real: bool, is_loop_due: bool) -> SlotKind {
+        if has_real {
             self.real_cells_count += 1;
-            ShapedSlot::RealData(data)
+            SlotKind::Real
         } else if is_loop_due {
             self.loop_cells_count += 1;
-            let tag = loop_return_tag.unwrap_or([0u8; 16]);
-            let loop_cell = ChaffGenerator::build_loop_cell(&tag);
-            ShapedSlot::LoopChaff(loop_cell)
+            SlotKind::Loop
         } else {
             self.padding_cells_count += 1;
-            let dummy_cell = ChaffGenerator::build_dummy_cell();
-            ShapedSlot::DummyPadding(dummy_cell)
+            SlotKind::Padding
         }
     }
 
@@ -413,6 +454,38 @@ mod tests {
         // Clamping test: U = 0.001 -> sample = -ln(0.001) * 20 = 6.907 * 20 = ~138ms -> clamped to 50ms
         let clamped = PoissonDelay::sample_delay(20.0, Duration::from_millis(50), 0.001);
         assert_eq!(clamped, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn next_slot_prefers_real_data_and_never_leaves_a_slot_empty() {
+        let t0 = Instant::now();
+        let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
+
+        // §12.3 rule 2: a real cell when one is queued ...
+        assert_eq!(shaper.next_slot(true, false), SlotKind::Real);
+        assert_eq!(shaper.next_slot(true, true), SlotKind::Real);
+        // ... a loop cell when one is due and nothing real is queued ...
+        assert_eq!(shaper.next_slot(false, true), SlotKind::Loop);
+        // ... and PADDING otherwise. There is no fourth answer, so no slot
+        // goes empty and the gaps carry the ladder, not the user.
+        assert_eq!(shaper.next_slot(false, false), SlotKind::Padding);
+
+        let (real, loops, padding) = shaper.metrics();
+        assert_eq!((real, loops, padding), (2, 1, 1));
+    }
+
+    #[test]
+    fn a_slot_is_accounted_the_same_whether_the_caller_wants_bytes_or_a_decision() {
+        let t0 = Instant::now();
+        let mut decisions = LinkShaper::new(RateLadderStep::Step0_50, t0);
+        let mut bytes = LinkShaper::new(RateLadderStep::Step0_50, t0);
+
+        for (has_real, loop_due) in [(true, false), (false, true), (false, false)] {
+            decisions.next_slot(has_real, loop_due);
+            let queued = has_real.then(|| vec![0u8; 8]);
+            bytes.schedule_slot(queued, loop_due, None);
+        }
+        assert_eq!(decisions.metrics(), bytes.metrics());
     }
 
     #[test]

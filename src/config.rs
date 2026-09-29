@@ -101,6 +101,42 @@ pub struct ZeroConfig {
     /// Env override `ZERO_LOOP_CELLS=0|1` (session-only).
     #[serde(default = "default_true")]
     pub loop_cells: bool,
+    /// Kernel-level containment (architecture §14.2, P2-13): a packet
+    /// filter whose lifetime is independent of the daemon, so traffic
+    /// cannot leave in the clear if the process dies.
+    ///
+    /// Default **on**, and a failure to install is a refusal to connect —
+    /// telling a user they are protected while they are not is the failure
+    /// mode this guards against. Set `false` (or `ZERO_CONTAINMENT=0`) to
+    /// connect anyway; the daemon says loudly that it is doing so, per
+    /// CLAUDE.md's "never downgrade silently". Platforms with no
+    /// implementation yet (macOS pf, Windows WFP) need this to connect.
+    #[serde(default = "default_true")]
+    pub containment: bool,
+    /// Slot-scheduled emission (architecture §12.3 rule 2, P2-14): a
+    /// packet arriving from the TUN device is enqueued and nothing else;
+    /// the slot scheduler is the only thing that transmits, so the gaps
+    /// between cells carry the ladder's rate rather than the shape of the
+    /// user's traffic.
+    ///
+    /// Default **off**. Turning it on caps the tunnel at
+    /// `emission_step`'s cell rate — 50 cells/s at step 0 is ~0.5 Mbit/s —
+    /// so the throughput and latency cost has to be measured, per rate
+    /// step, before this can become the default. It is a privacy/latency
+    /// trade, not a correctness one: with it off the link still runs at a
+    /// constant cell rate (link padding tops up idle slots), but a real
+    /// packet leaves on arrival rather than on its slot.
+    /// Env override `ZERO_EMISSION_SCHEDULER=0|1` (session-only).
+    #[serde(default)]
+    pub emission_scheduler: bool,
+    /// Rate-ladder step for the emission scheduler and for link padding:
+    /// `0` = 50 cells/s (20 ms slots), `1` = 200, `2` = 800, `3` = 3200.
+    /// Out-of-range values fall back to `0`. The step is fixed for the
+    /// session — §12.3 rule 4 forbids the rate tracking demand, and a
+    /// change costs a 60 s hold.
+    /// Env override `ZERO_EMISSION_STEP=0..3` (session-only).
+    #[serde(default)]
+    pub emission_step: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +170,9 @@ impl Default for ZeroConfig {
             require_v3: true,
             link_padding: true,
             loop_cells: true,
+            containment: true,
+            emission_scheduler: false,
+            emission_step: 0,
         }
     }
 }
@@ -220,6 +259,19 @@ impl ZeroConfig {
         }
         if let Some(on) = env_switch("ZERO_LOOP_CELLS") {
             cfg.loop_cells = on;
+        }
+        if let Some(on) = env_switch("ZERO_CONTAINMENT") {
+            cfg.containment = on;
+        }
+        // P2-14 slot-scheduled emission: off unless explicitly asked for.
+        if let Some(on) = env_switch("ZERO_EMISSION_SCHEDULER") {
+            cfg.emission_scheduler = on;
+        }
+        if let Some(step) = std::env::var("ZERO_EMISSION_STEP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+        {
+            cfg.emission_step = step;
         }
         cfg
     }
