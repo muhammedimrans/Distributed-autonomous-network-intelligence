@@ -29,14 +29,14 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done | Open |
 |---|---:|---:|---|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 | — |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 live re-verify |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 8 | P1-8 live re-verify; P1-10 reopened (link-padding starvation under full-suite load) |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 6 | P4-5 intro-point PoW + v3 addressing |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 4 | P5-3; P5-4 and P5-6 partial (ADRs 0044, 0043) |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
 | [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
-| **Total** | **78** | **66** | **12** |
+| **Total** | **78** | **65** | **13** |
 
 Update the **Done** column when you tick items.
 
@@ -219,11 +219,16 @@ These affect V3 as it runs today and should come first.
 - **Two defects found on the way, fixed in the same work:** (a) two SOCKS5-V3 error strings interpolated the destination `{host}:{port}` into a log line the daemon prints — a direct violation of CLAUDE.md's forbidden-fields list, invisible to `check_privacy_log_fields.sh` because that scan greps for identifier *fields* (`cid=`, `client_ip=`), not a bare `{}:{}`; both now name the synthetic port instead. (b) The exit collapsed connect-error and connect-timeout into one `_` arm and discarded the error, so from the client a refused connection, a timeout and a lost SYN-ACK were indistinguishable — which is most of why this stayed unresolved. It now logs the `io::ErrorKind` and raw errno, and deliberately never the address, since `io::Error`'s `Display` carries it.
 - **The original `AuthTagMismatch` sighting is NOT confirmed as the same defect.** It was seen once, in 2026-09-26, and has not reproduced since; the consensus-hash hypothesis above was never tested because the reproducible failure turned out to be something else entirely. If it returns, it needs its own item — do not assume this fix covered it.
 
-### [x] P1-10 — Intermittent link-padding stall in the multi-process suite
+### [~] P1-10 — Intermittent link-padding stall in the multi-process suite (REOPENED 2026-09-29)
 - **Evidence:** 2026-09-26, 1 of ~7 full `scripts/run_integration_tests.sh multiprocess` runs: `test_real_link_padding_on` saw the guard's `zero_link_padding_cells_total` stay at 11 for 2 s (0/s) while the circuit was healthy (traffic had just worked, no rebuild, no DESTROY in the client log). Six other runs of the suite or file (parallel and serial, with per-second scheduler counters) measured 45–49/s.
 - **Ruled out:** a second forward-sequence counter (all V3 forward cells, SOCKS5 included, allocate from `ClientEpochs`); load-induced slot loss (fixed in P2-8's scheduler change: elapsed-slot accounting with rounding).
 - **Root cause & fix (2026-09-26):** not a functional break — padding kept flowing (~18/s) but the 20 ms scheduler was CPU-starved under the full 11-way parallel multi-process suite, below the test's 25/s floor, and the catch-up burst cap (5) could not restore the average after long scheduler gaps. Raised `circuit_control::MAX_PADDING_BURST` 5→10 (equal to the backlog window, so a delayed wake catches missed slots back up to the average rate), widened the padding test to a 4 s window with a 12/s floor (off stays strictly 0). Green across subsequent full-suite runs.
 - **Completed:** 2026-09-26 — Fixed: padding was CPU-starved under 11-way parallel load, not broken. MAX_PADDING_BURST 5→10 restores average rate after delayed wakes; padding test widened to a 4 s / 12-per-second-floor window (off strictly 0). Commit 4200bcd.
+- **REOPENED 2026-09-29.** `test_real_link_padding_on` failed the **full** `multiprocess` suite twice in a row while passing **3/3 in isolation**, on the same tree and command. That is the original signature, so the 2026-09-26 marker was optimistic rather than wrong: `MAX_PADDING_BURST` 5→10 raised the bar without removing the starvation, and the suite has since grown (12 tests in `pg5_v3_real_traffic_test`, up from 11, after P2-14's slot-scheduled emission test).
+- **Measured, not assumed:** isolated 3/3 pass; full-suite 0/2. Found while verifying P5-4, which cannot be the cause — it touches only unwired modules, a deleted file, two test files and a spec vector, and the daemon never constructs a `TransportSelector`.
+- **What this means for the marker:** a `[x]` that the evidence contradicts is worse than an open item, because the next person trusts it. The honest state is that the failure mode is understood (a 20 ms scheduler starved of CPU under the full serial suite, measured below the test's floor) and the mitigation is partial.
+- **Done when:** the padding scheduler holds its rate under full-suite load without widening the test further — widening the window again would be moving the goalposts, not fixing the starvation. The likely fix is giving the emission scheduler its own runtime or a higher-priority task rather than competing with 4 relay processes on a shared pool, which is worth doing anyway before the P2-14 scheduler can ever default on.
+- **Completed:**
 
 ---
 
