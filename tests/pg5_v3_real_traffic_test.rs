@@ -1002,7 +1002,13 @@ async fn run_traffic_pass_with(
         logs.display()
     );
 
-    let _ = std::fs::remove_dir_all(&base);
+    // `ZERO_KEEP_EVIDENCE=1` keeps the run's logs. These are multi-process
+    // tests whose only record of what went wrong is in those logs, and a
+    // failure that deletes its own evidence costs a whole extra run to
+    // reproduce.
+    if std::env::var("ZERO_KEEP_EVIDENCE").is_err() {
+        let _ = std::fs::remove_dir_all(&base);
+    }
     (
         circuit_built,
         vpn_connected,
