@@ -238,7 +238,7 @@ code) driving a `DEV_TEST_ONLY` vote-producing wrapper.
 | Real probing (reachability/liveness checks) | `NOT_IMPLEMENTED` |
 | Slashing | `NOT_IMPLEMENTED` — no economic-penalty mechanism exists anywhere in `dirauth/` |
 | Guard-set construction (bandwidth-weighted guard selection, ADR 0005/0013-adjacent) | `NOT_IMPLEMENTED` in the admin-DA layer — path-selection weighting exists client-side (`directory.rs::select_path`), not as an authority-side function |
-| Executable node installer package (`npx`-style `enroll` → reviewer `relay-admission review`/`admit` → `activate`), replacing the current fingerprint-exchanged-out-of-band → `relay-admission admit` → `submit-descriptor --token` sequence | `NOT_IMPLEMENTED` — proposed only, `document/decisions/0041-node-installer-package.md` (Status: Proposed). Uses the `RelayAdmissionRoster` token from ADR 0034 unmodified; needs a published `authority-live` release, new `enroll`/`activate`/`status` subcommands and a network-profile bootstrap first |
+| Executable node installer package (`npx`-style `enroll` → reviewer `relay-admission review`/`admit` → `activate`), replacing the current fingerprint-exchanged-out-of-band → `relay-admission admit` → `submit-descriptor --token` sequence | `NOT_IMPLEMENTED` — proposed only, `document/decisions/0041-node-installer-package.md` (Status: Proposed). Uses the `RelayAdmissionRoster` token from ADR 0034 unmodified; needs a published signed release, an ungated relay-side submit client, new `enroll`/`request`/`issue` subcommands, token expiry/single-use/binding fields and a network-profile bootstrap first |
 
 ---
 

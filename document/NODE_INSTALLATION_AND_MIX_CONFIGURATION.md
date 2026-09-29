@@ -15,8 +15,8 @@
 >
 > **Proposed future direction (not implemented, not started):**
 > `document/decisions/0041-node-installer-package.md` (Status: **Proposed**) records a
-> maintainer-directed **executable installer package** (`npx`-style: `enroll` →
-> reviewer approval → `activate`) that would replace the manual admission steps in §7.
+> maintainer-directed **executable enrollment package** (`npx`-style wrapper around
+> `zero node enroll`: init → developer review → admin-issued code → activate) that would replace the manual admission steps in §7.
 > It is *not* a web portal. See §0.5 below for the proposed flow and what is missing.
 > Everything else in this document describes the current, fully manual CLI process and
 > remains accurate; nothing changes unless and until ADR 0041 is accepted and a
@@ -143,44 +143,49 @@ the checksum doesn't match.
 
 ---
 
-### 0.5 Proposed: executable installer package (NOT IMPLEMENTED)
+### 0.5 Proposed: executable enrollment package (NOT IMPLEMENTED)
 
-> **Status: Proposed — nothing in this section exists yet.** Design and open questions:
-> `document/decisions/0041-node-installer-package.md`. Commands below are the intended
-> shape, not a working CLI.
+> **Status: Proposed — nothing in this section exists yet.** Authoritative design, code
+> trace and open questions: `document/decisions/0041-node-installer-package.md`. Commands
+> below are the intended shape, not a working CLI. There is no portal or web application.
 
-The binary owns the logic; an npm-style wrapper (`zero-node`) only fetches and runs it
-(platform packages, no `postinstall` download, provenance-checked). `install.sh` /
-`install.ps1` remain the no-Node.js fallback and call the same commands.
+The Rust binary owns all logic; an npm-style wrapper (`zero-node`) only selects and runs
+it (no `postinstall`, no automatic service start). `install.sh` / `install.ps1` remain the
+no-Node.js path and call the same commands.
 
-```bash
-# On the VPS — identity is generated locally FIRST, so the request carries a real fingerprint
-npx zero-node enroll --role guard --bind 0.0.0.0:9001
-#   preflight → install binary → `zero node install` → signed enrollment-request.json
-#   → start service → "send this request to your reviewer"
+```text
+Operator (on the server)
+  zero node enroll init --role guard --announce <public-ip:port> \
+       --network testnet --roots-fingerprint <hex from the Admin>
+    -> identity generated locally (fingerprint now exists) -> network profile
+       (roots + --dir) installed -> service started -> enrollment-request.json
+       (public signed descriptor + contact; NO private keys)  -> send it to the Developer
 
-# Reviewer (Admin-DA operator) — checks signature, diversity, duplicates, live UDP reachability
-zero relay-admission review enrollment-request.json     # proposed
-zero relay-admission admit --fingerprint <fp> --label <name>   # exists today (authority-live)
+Developer   zero relay-admission request review <id>    # role, IP:port, UDP reachability,
+            zero relay-admission request approve <id>   # /16 diversity (advisory), duplicates
+            (or: reject <id> --reason ...)
 
-# On the VPS — submit descriptor with the token, then wait for consensus
-npx zero-node activate --token <token>
-npx zero-node status        # INSTALLED → REQUESTED → ADMITTED → ACCEPTED → WAITING_FOR_CONSENSUS → ACTIVE
+Admin       zero relay-admission issue <id> --ttl 30m   # short-lived, one-time code,
+                                                        # bound to request + fingerprint
+
+Operator    zero node enroll activate --access-code-stdin   # never as a CLI argument
+            zero node enroll status    # ACTIVE only when present in the verified consensus
 ```
 
 | Piece | Today | Needed |
 |---|---|---|
 | Published release | none | tag + signed artifacts |
-| `authority-live` in release binary | no (`default = []`) | build with the feature |
-| `enroll` / `activate` / `status` | absent | new subcommands |
-| `relay-admission review` | absent | new subcommand |
-| `dirauth_roots.toml` + `--dir` bootstrap | not set by `zero node install` | pinned network profile |
-| Next-step hint | `zero node install` prints legacy `zero admission add` | point at `submit-descriptor --token` |
-| macOS | doc claims support; no asset/unit | asset + launchd, or drop the claim |
+| Operator binary | default features; has no `submit-descriptor` (gated) | ungated relay-side submit client; **not** `authority-live` |
+| `enroll init/activate/status`, `request/issue` | absent | new subcommands |
+| Listen vs. advertised address | one field; `0.0.0.0` rejected | `--bind` + `--announce` |
+| `dirauth_roots.toml` + service `--dir` | never installed (unit has no `--dir`) | pinned network profile + fingerprint check |
+| Access code | admission token has no expiry/single-use/binding | optional fields on the existing token (no second system) |
+| Next-step hint | prints legacy `zero admission add` | point at `enroll` |
+| Platforms | Linux + Windows | macOS is **not** supported (no binary or launchd unit) |
 
 Acceptance by the authority is immediate; appearing in the published consensus waits for
-the next Trust-Anchor round (up to about an hour in production) — `status` reports this
-as `WAITING_FOR_CONSENSUS`, not as failure.
+the next Trust-Anchor round (up to about an hour in production). `status` reports that as
+`WAITING_FOR_CONSENSUS`, not as failure, and `ACTIVE` only from the verified consensus.
 
 ---
 

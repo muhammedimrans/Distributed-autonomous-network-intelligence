@@ -1,160 +1,302 @@
-# 0041 — Node Installer Package (`npx`-style executable: install → enroll → activate)
+# 0041 — Node Enrollment Executable (`zero node enroll`, distributed via an `npx`-style wrapper)
 
-**Date:** 2026-09-29 (revision 2; revision 1, 2026-09-28, proposed a web portal)
-**Status:** Proposed — **this ADR authorizes no implementation.** It records the
-maintainer's direction (an executable package, *not* a web portal), checks it against
-what exists in this repository today, and lists what must exist first.
-**Revision note:** revision 1 of this ADR (`0041-node-onboarding-portal.md`) proposed a
-request/review/access-code web portal. The maintainer replaced that with an executable
-package the operator runs on their own machine. The portal's two open decisions (a new
-access-code secret vs. redesigning ADR 0034's token; binding a grant to a fingerprint
-that does not exist yet) largely dissolve under this design — see "Why this is simpler".
-**Affects (if accepted and implemented, not by this ADR):** a new `zero node enroll` /
-`zero node activate` / `zero node status` subcommand set in the Rust binary; a new
-`relay-admission review` reviewer command; a distribution wrapper package (working
-name `zero-node`) and its release pipeline (`.github/workflows/release.yml`); an
-`authority-live` build of the released binary.
-**Does not affect:** `RelayAdmissionRoster` and ADR 0034's token model (used as-is);
-wire formats, consensus schema, cryptography; the node runtime (`zero node <addr> …`);
-existing `install.sh`/`install.ps1` (kept as the no-Node.js fallback path).
-**Spec sections:** none.
+**Date:** 2026-09-29 (revision 3; rev 1 proposed a web portal, rev 2 an installer package)
+**Status:** Proposed — **this ADR authorizes no implementation.** It fixes the approved
+workflow, traces it against the current code, and lists the minimum missing pieces.
+**Approved direction (maintainer):** an executable enrollment package with the **Rust
+binary as the authoritative implementation**. No portal, no web application. npm/npx is a
+distribution/bootstrap wrapper only.
+**Affects (if implemented, not by this ADR):** `zero node enroll …` subcommands;
+`zero relay-admission request|issue …` subcommands; `RelayAdmissionEntry`
+(backward-compatible optional fields); `POST /submit` admission check; `node_install`
+(announce endpoint, `--dir` in the service unit); `release.yml`; `install.sh`/`install.ps1`;
+a new wrapper package under `packaging/npm/` (not in `src/`).
+**Does not affect:** wire formats, consensus schema, cryptographic primitives, the node
+runtime loop, path selection, `spec/`. No new protocol feature is introduced.
 
 ---
 
-## Problem
+## 1. The approved workflow (fixed by this ADR)
 
-Getting a Guard/Mix/Exit relay from "operator has a VPS" to "in the published consensus"
-is today, checked against source:
+| # | Step | Actor | Command (proposed) | Existing mechanism reused |
+|---|---|---|---|---|
+| 1 | Run the package on the server | Operator | `npx zero-node enroll init …` → execs `zero node enroll init` | `install.sh` fetch logic |
+| 2 | Generate identity locally | Rust | inside `init` | `node_install::generate_identity` |
+| 3 | Fingerprint exists before any request | Rust | inside `init` | `RelayDescriptor::from_parts` (fingerprint derived from ML-DSA-65 pk) |
+| 4 | Prepare node + endpoint for checks | Rust | inside `init` | `install_node`, systemd unit, `stun::discover_on_socket` (proposal only) |
+| 5 | Submit request details | Operator | sends `enrollment-request.json` | signed self-descriptor (proof of possession) |
+| 6 | Developer reviews | Developer | `zero relay-admission request review <id>` | `path::guard::is_reachable`, `net_prefix::same_subnet`, roster/durable state |
+| 7 | Approve / reject | Developer | `… request approve <id>` / `reject <id> --reason` | new small state file |
+| 8 | Issue short-lived one-time code | Admin | `zero relay-admission issue <id> --ttl 30m` | `RelayAdmissionRoster::admit` (extended, **not** a second token system) |
+| 9 | Supply the code | Operator | `zero node enroll activate --access-code-stdin` | — |
+| 10 | Validate code + request binding | Rust | inside `activate` and on the Admin DA | extended `RelayAdmissionRoster::check` |
+| 11 | Submit descriptor | Rust | inside `activate` | existing `POST /submit` + `Authorization: Bearer` |
+| 12 | Authority accepts | Admin DA | (server) | `DevAdminDaState::submit_descriptor` + durable state |
+| 13 | Wait for next consensus | Rust | `zero node enroll status` | Trust-Anchor round (hourly in production) |
+| 14 | ACTIVE only when in consensus | Rust | `zero node enroll status` | `DirectoryClient::fetch_nodes` (dual-signature verified) |
 
-1. **Binary install is scripted but not usable.** `install.sh`/`install.ps1` resolve
-   `/releases/latest`, and **no GitHub release has ever been published** (`list_releases`
-   returns `[]`; `release.yml` fires only on a `v*` tag). Both scripts fail at step 1.
-2. **The released binary cannot finish admission.** `release.yml` runs plain `cargo
-   build --release` with `default = []`; `zero node submit-descriptor` and every
-   `relay-admission` subcommand are gated on `dev-fixtures` or `authority-live`
-   (`src/main.rs:280`, `src/dirauth/mod.rs`). An operator gets a running node that cannot
-   submit its descriptor.
-3. **Admission is manual, two-human and out-of-band** (ADR 0034): the operator sends a
-   fingerprint to an Admin-DA operator, who runs `zero relay-admission admit` and hands
-   back a token, which the operator feeds to `zero node submit-descriptor --token`.
-4. **`zero node install` prints the wrong next step**: `src/ops/node_install.rs:452`
-   tells the operator to run `zero admission add <token>` — the legacy fail-open
-   `AdmissionConfig` that ADR 0034 rejected — not `submit-descriptor`.
-5. **A new node has no bootstrap** for `dirauth_roots.toml` or a `--dir` URL; nothing in
-   the install path sets them, so it cannot verify a consensus.
-6. **Acceptance ≠ active.** Durable acceptance is immediate; appearance in a signed
-   `ConsensusDocument` waits for the next Trust-Anchor round (hourly in production).
-7. **Platform gaps.** Release builds Linux x86_64/aarch64 and Windows only; the guide
-   claims macOS 13+, but there is no macOS asset or launchd unit. The systemd unit is
-   Linux-only (`node_install.rs`).
+Actors: the **Developer** decides technical acceptability; the **Admin** controls
+authorization (issues the code); the **Authority** decides network membership; the
+**Consensus** is the only source of "active".
 
-## Decision (proposed)
+## 2. Traceability (current `main`, `fae2c28`)
 
-Ship node onboarding as **an executable the operator runs locally**, in three layers,
-strictly in this order of authority:
+### A. Node install path
+- `zero node install --type <r> --bind <addr>` → `node_install::install_node`
+  (`src/ops/node_install.rs:585-667`): validates the bind address, generates the four-key
+  identity (`generate_identity`, :219), writes `node.toml` (:594-614, keys protected by
+  `key_protect`), writes the systemd unit and timers, and builds + dual-signs + writes the
+  self-descriptor to `descriptor.json` (:640, `identity/relay_publish.rs:112-197`).
+  Nothing is transmitted (module doc, `relay_publish.rs:10-23`).
+- **`validate_bind_addr` reuses `validate_announce_addr`** (`node_install.rs:265`,
+  `discovery/zero_dns.rs:934`), which **rejects `0.0.0.0`, loopback, private ranges**. The
+  descriptor endpoint is derived from that same bind string (`relay_publish.rs:76-88,153`).
+  Consequences: `install.sh`'s default `--bind 0.0.0.0:PORT` fails at `zero node install`;
+  and a VPS whose public IP is NAT-mapped (not on an interface) cannot bind it. There is
+  **one address field where two are needed** (listen vs. advertised).
+- The service unit runs `zero node {bind} --type {role}` with **no `--dir`**
+  (`node_install.rs:289-323`), so a service falls back to
+  `DEFAULT_DIRECTORY_URL = http://127.0.0.1:8080` (`path/directory.rs:10`, `main.rs:198-203`).
+  `node.toml`'s `dir_url = "https://dir.zero.network"` (`node_install.rs:609`) is written but
+  **read by nothing at runtime** (only `client_runtime` uses unrelated `dir_url` params).
+- `print_install_summary` (`node_install.rs:452`) tells the operator to run
+  `zero admission add <token>` — the legacy fail-open `AdmissionConfig` ADR 0034 rejected.
 
-1. **The Rust binary owns all logic.** New subcommands, not a rewrite of anything
-   existing:
-   - `zero node enroll --role <guard|mix|exit> [--bind …] [--network <profile>]` —
-     preflight checks, `zero node install` (identity + descriptor already exist there),
-     then writes a **signed enrollment request** and prints it.
-   - `zero node activate --token <t>` — installs the network profile
-     (`dirauth_roots.toml`, `--dir`), runs the existing `submit-descriptor --token`.
-   - `zero node status` — polls the consensus and reports
-     `INSTALLED → REQUESTED → ADMITTED → ACCEPTED → WAITING_FOR_CONSENSUS → ACTIVE`.
-2. **A thin distribution wrapper (`zero-node`, npm-style) only fetches and execs.**
-   No enrollment logic in JavaScript. Use the platform-package pattern (one
-   `optionalDependencies` package per OS/arch carrying the binary — as esbuild/swc do),
-   **no `postinstall` download**, published with npm provenance, so the binary is
-   covered by the registry's integrity + provenance rather than a same-origin checksum.
-   Self-elevates with an explicit `sudo` prompt; `sudo npx` is not the documented path.
-3. **`install.sh`/`install.ps1` stay as the no-Node.js fallback** and call the same
-   `zero node enroll`. One flow, two delivery mechanisms.
+### B. `relay-admission` and `submit-descriptor`
+- `RelayAdmissionEntry { fingerprint, token_hash_hex, label, revoked }`
+  (`dirauth/relay_admission.rs:38-48`). Token = 256-bit `OsRng`, stored as BLAKE2b-256,
+  compared with `subtle` (:93-125). `admit` rotates the token and returns it once (:205-215).
+- **No expiry, no single-use, no request binding.** `check(fingerprint, token)`
+  (:160-174) is run on **every** `POST /submit`, roster reloaded from disk each time
+  (`dev_pg5_service.rs:174-191`); any failure is a plain `403`.
+- `is_active(fingerprint)` = present and not revoked (:194-198); it feeds
+  `produce_vote(..., active_fingerprints)` (`dirauth/dev_admin_da.rs:436-449`). Accepted
+  descriptors are **never aged out** of votes; only revocation removes them.
+- Nothing in the repository re-submits a descriptor periodically (grep of every
+  `submit_descriptor_over_http` caller: tests/orchestration only). A one-time credential is
+  therefore viable: admission persists in the roster, not in the token.
+- `zero node submit-descriptor --admin-da <url> [--token <t>]` (`main.rs:279+`) posts
+  `read_self_descriptor()` via `submit_descriptor_over_http` (`dev_pg5_service.rs:277-303`,
+  raw `TcpStream`, cleartext HTTP). **The token is an argv value** (shell history, `ps`).
+- **Feature gating:** `submit-descriptor`, all `relay-admission` subcommands, and the whole
+  `dirauth::dev_pg5_*` module tree require `dev-fixtures` or `authority-live`
+  (`main.rs:280,752`, `dirauth/mod.rs`). The released binary is built with
+  `default = []` (`release.yml`), so it contains none of them.
+- Admin DA refuses a non-loopback `submission_bind` without `require_relay_admission`
+  (`dev_pg5_process.rs:508-520`).
 
-### Operator flow
+### C. How a fresh node gets `dirauth_roots.toml` and directory config
+- **It does not.** `TrustedAuthoritySet::load()` reads
+  `~/.zero_protocol/dirauth_roots.toml` and fails closed if absent (`dirauth/trust.rs:101-118`);
+  `DirectoryClient::new` calls it (`path/directory.rs:238`). Nothing in `install_node`,
+  `install.sh` or `install.ps1` creates the file or chooses a directory URL.
+- `validate_directory_url` requires `https://` for any non-loopback host
+  (`url_validation.rs:9-35`), so the directory URL in a network profile must be HTTPS.
+- `--admin-da` is a caller-supplied `http://host:port/submit` string; nothing stores it.
 
-```
-npx zero-node enroll --role guard          # on the VPS
-   1 preflight: OS/arch, root, systemd, port free, public IP, clock, disk/RAM,
-     outbound reachability to the authority; firewall is reported, not changed
-   2 fetch + verify binary (platform package; provenance-checked)
-   3 zero node install  -> keys + descriptor.json  (fingerprint now exists)
-   4 write enrollment-request.json: role, bind, detected IP, self-declared
-     region/provider, contact, descriptor hash, fingerprint — signed by the
-     node identity key (proof of possession)
-   5 start the node service; print the request + "send this to your reviewer"
+### D. Determining ACTIVE from consensus
+- `DirectoryClient::fetch_nodes()` GETs `{dir}/api/v1/consensus` and only returns a
+  `NodeList` after `verify_consensus_raw` passes (≥ k distinct trusted authorities,
+  dual ML-DSA-65 + Ed25519, period/prev_hash/validity window) (`path/directory.rs:527-600`).
+  `nodelist_from_consensus` (:778) builds guards/relays/mix/exits with `RemoteNode.fingerprint`
+  (:64) and honors `revocations`.
+- Acceptance by the Admin DA (HTTP 200, `admin_durable_state.json`) is **not** consensus
+  presence; publication waits for the next Trust-Anchor round (production `period =
+  unix_hour`).
 
-reviewer (existing Admin-DA operator, one human or two):
-   zero relay-admission review enrollment-request.json     # NEW
-      verifies the signature, diversity (net_prefix / DiversityValidator),
-      duplicate fingerprint/IP, and a live UDP reachability probe — possible now
-      because the node is already running
-   zero relay-admission admit --fingerprint <fp> --label <name>   # existing, ADR 0034
-      -> prints the token once; sent back to the operator
+### E. Reachability, diversity, duplicates
+- **Reachability:** `path::guard::is_reachable(addr)` (`path/guard.rs:2954`, ADR 0040) sends
+  one V3 `CREATE` with an unsupported suite and treats the relay's `RETRY` as "reachable".
+  UDP, **IPv4 only**, unauthenticated (proves reachability, never identity), needs no
+  consensus: the relay answers RETRY before any consensus-dependent work
+  (`relay/node_loop.rs:1752` vs. `:1836`). Works for guard, mix and exit alike.
+- **Diversity:** `path::net_prefix::same_subnet` (`net_prefix.rs:69`) is a pure function of two
+  addresses (IPv4 /16, IPv6 /32). `DiversityValidator::check_diversity` is path-level and is
+  **not** wired into admission. Rules 4/5 and the country rule need `network_attribution`,
+  populated only when DirAuths have a dataset configured (CLAUDE.md, ADR 0010).
+- **Duplicates:** the durable `accepted` map is keyed by fingerprint
+  (`dev_admin_da.rs:272-282`); there is **no** endpoint-duplicate check anywhere.
+- STUN exists but only for NodeAd announce (`relay/node_loop.rs:601-632`), not for the descriptor.
 
-npx zero-node activate --token <t>         # on the VPS
-   installs the network profile, runs submit-descriptor, then `status` until ACTIVE
-```
+## 3. Reusable components
 
-Phase 2 (optional): `enroll` POSTs the signed request to an Admin-DA `pending` queue so
-the reviewer needs no side channel. Not required for the first version.
-
-### Why this is simpler than the portal
-
-- **Fingerprint first.** Identity is generated locally before any request exists, so the
-  request and the eventual `admit` bind to a real fingerprint. The portal's "grant with
-  nothing to bind to" problem disappears.
-- **No new secret.** The token is ADR 0034's existing admission token, used unmodified.
-  The separate short-lived "access code" is not needed for v1.
-- **Reachability is checkable** at review time (the node is up), unlike the portal.
-- **No new internet-facing stateful service, database, or operator-PII store.**
-
-## Missing today — must exist before this is executable
-
-| # | Missing | Evidence |
+| Need | Reuse | Change needed |
 |---|---|---|
-| 1 | A published, signed release (none exists) | `list_releases` → `[]` |
-| 2 | Released binary built with `authority-live` | `release.yml` builds default features only |
-| 3 | `enroll` / `activate` / `status` subcommands; `relay-admission review` | absent from `src/main.rs` |
-| 4 | Network-profile bootstrap (`dirauth_roots.toml`, `--dir`) with pinned trust roots | nothing in `node_install.rs` |
-| 5 | Fix stale next-step hint (`zero admission add`) | `node_install.rs:452` |
-| 6 | macOS asset + launchd unit, or an explicit "Linux/Windows only" statement | release matrix; guide claims macOS |
-| 7 | Binary signing (cosign/minisign or npm provenance) — a same-release `SHA256SUMS.txt` proves nothing against a compromised release | `release.yml` |
-| 8 | Reinstall / IP-change handling (new vs. reused fingerprint) | undefined |
-| 9 | Client-side "am I active?" status against the published consensus | absent |
-| 10 | Test evidence: clean-VM matrix + end-to-end against a real Admin DA | none |
+| Identity, keys, at-rest protection | `generate_identity`, `key_protect` | none |
+| Signed request artifact | `RelayDescriptor` (dual-signed) | none — embed it; no new signing code |
+| Admission credential | `RelayAdmissionRoster` + `POST /submit` bearer | add optional fields (§5) |
+| Reachability | `path::guard::is_reachable` | expose to reviewer command |
+| Subnet check | `net_prefix::same_subnet` | none |
+| ACTIVE check | `DirectoryClient::fetch_nodes` | none (optionally a thin `is_fingerprint_listed` helper) |
+| Service install (Linux/Windows) | `install_node`, `install.ps1` task | add `--dir`; announce endpoint |
+| Binary fetch/verify | `install.sh`/`install.ps1` | signing; call `enroll` |
 
-## Risks
+## 4. Exact gaps (minimum missing pieces)
 
-- **Trust-root delivery.** If `dirauth_roots.toml` ships inside the package, a package
-  compromise substitutes the authority set. Mitigate: print the root-set hash for the
-  operator to compare against an out-of-band value; sign the profile.
-- **npm supply chain.** No install scripts; provenance required; pin platform-package
-  versions to the wrapper version.
-- **Operator needs root and, for the npm path, Node.js on a server** that may not have
-  it — the reason the curl path is retained.
-- **Diversity/cap checks are weak until ADR 0029/0031 land.** The reviewer checks
-  subnet/duplicate today; per-operator caps need `OperatorID`. Contact email is not an
-  identity.
-- **Secrets.** The key passphrase (`/etc/zero_protocol/env`, mode 600) must never appear
-  in the enrollment request, logs, or wrapper output (CLAUDE.md forbids logging
-  credential tokens).
+1. **Listen vs. advertised address** are one field; `0.0.0.0` is rejected (§2A).
+2. **Service has no `--dir`; roots are never installed** (§2A, §2C) — the node cannot
+   verify a consensus, so it cannot serve real handshakes.
+3. **No network profile** (dir URL, Admin-DA submit URL, trust roots, roots fingerprint).
+4. **Credential model lacks expiry, single-use, request/role/endpoint binding** (§2B).
+5. **Operator binary lacks the submit client** (gated behind `authority-live`).
+6. **Token is an argv value**; new path must read it from stdin/file/TTY only.
+7. **No request/review/approve/reject state** and no reviewer commands.
+8. **No endpoint-duplicate check; no admission-time diversity check.**
+9. **No membership helper/command** for ACTIVE; local state file for pre-consensus states.
+10. **Legacy hint** at `node_install.rs:452`; dead `node.toml` `dir_url`.
+11. **Release:** no published release, no artifact signing, no macOS binary/unit.
+12. **`install.sh` puts `ZERO_KEY_PASSPHRASE` in argv** (`env ZERO_KEY_PASSPHRASE=… zero …`,
+    line 165), visible via `/proc/<pid>/cmdline` during install.
 
-## What this ADR is not
+## 5. Design decisions
 
-It does not authorize building anything, cutting a release, or changing any CLI. It does
-not redesign ADR 0034. It does not implement ADR 0029–0033.
+**D1. One token system, extended — not replaced.** `RelayAdmissionEntry` gains
+`#[serde(default)]` optional fields: `expires_at`, `redeemed_at`, `request_id`,
+`approved_role`, `approved_endpoint`. Old roster files parse unchanged and behave as today
+(no expiry, not single-use). The "access code" is the existing 256-bit token wrapped in a
+small envelope (`request_id`, `expires_at`, token) so the client can pre-check request match
+and expiry; **the Admin DA is authoritative**. New `check_submission(&descriptor, token, now)`:
+constant-time token match; not revoked; not expired; not redeemed; `fingerprint`, first role
+and advertised endpoint equal the approved request. Any failure → the same plain `403`.
+On the first `200`, the entry is marked `redeemed_at`; `is_active` stays "not revoked", so
+admission persists. **Consequence:** key rotation or IP change requires a new request and
+new code (fingerprint or endpoint changes); stated, not hidden.
+Roster writes from the server and the CLI must become atomic (temp file + rename, lock).
 
-## Open questions for the maintainer
+**D2. Request = signed descriptor + metadata; no secrets.** `enrollment-request.json`:
+`request_id` (BLAKE2b-256 of the canonical rest), `created_at`, `role`, `announce_endpoint`,
+`contact`, optional `provider`/`region`/`notes`, and the dual-signed `RelayDescriptor`
+(public keys only). Proof of possession comes from the descriptor signature already
+produced by `build_self_descriptor`. The reviewer trusts only descriptor-derived fields;
+metadata is informational. Private keys, `node.toml`, and the passphrase are never read into
+the request.
 
-1. Ship enrollment in the Rust binary with npm as a wrapper (recommended), or npm-first?
-2. Is a side-channel request/token hand-off acceptable for v1, or is the Admin-DA
-   `pending` queue (Phase 2) required at launch?
-3. Which networks does the first package target (testnet only, or mainnet roots too)?
-4. Supported platforms for v1: Linux only, Linux + Windows, or add macOS?
-5. Who is the reviewer — the same person as the Admin-DA operator?
+**D3. Two addresses.** `--bind` (local listen, may be `0.0.0.0`) and `--announce` (public
+IPv4:port, must pass `validate_announce_addr`). The descriptor endpoint and the reviewer's
+probe use `--announce`. STUN may *propose* the announce address; the operator confirms — never
+silently adopted.
+
+**D4. Preparation before request (step 4).** `enroll init` installs the network profile
+(roots + `--dir`), writes the unit with `--dir`, starts the service, and prints a local
+preflight. The node is then probe-able (`RETRY` needs no consensus). True external
+reachability can only be measured from outside, so it is the **reviewer's** check (step 6),
+not the operator's.
+
+**D5. Network profile.** A package-shipped `network-profile.toml`: `name`, HTTPS `dir_url`,
+`admin_da_submit_url`, roots, `roots_fingerprint`. `enroll init` prints the roots fingerprint
+and requires `--roots-fingerprint <hex>` (public, obtained from the Admin out of band) before
+writing `dirauth_roots.toml`. A compromised package therefore cannot silently substitute the
+authority set.
+
+**D6. Reviewer checks (step 6), report-only until approved.** Requested role; IP/port
+(`validate_announce_addr`); reachability (`is_reachable`, IPv4, UDP); descriptor signature and
+fingerprint; duplicates (fingerprint in roster/accepted state; endpoint in current consensus
+and in other pending requests — new small logic); `same_subnet` against every current
+consensus relay; existing admission requirements (roster state, descriptor validity). The
+diversity result is **advisory by default** because the current testnet places Mix1/Mix2/Exit
+in one /16 by design (CLAUDE.md); enforcement is an Open question. Rules 4/5/country are
+reported "not evaluable" unless the consensus carries `network_attribution`.
+
+**D7. Separation of duties.** `approve`/`reject` (Developer) write a request state file;
+`issue` (Admin) refuses unless the request is `APPROVED`. In v1 the split is an
+operational/OS-permission boundary, **not** cryptographic; signed approvals are an Open
+question, not assumed.
+
+**D8. ACTIVE (step 14).** `status` performs a verified consensus fetch and reports `ACTIVE`
+only if the local fingerprint is in the verified `NodeList`, is not in `revocations`, and the
+local service is running. It never reads Admin-DA state as "active".
+
+**D9. Wrapper rules.** `zero-node` (npm) only selects and execs the platform binary
+(esbuild-style per-platform `optionalDependencies`), with **no `postinstall`**, no automatic
+service start, npm provenance, and an explicit `sudo` prompt (no `sudo npx`). The access code
+reaches the binary only via TTY/stdin. `install.sh`/`install.ps1` remain the no-Node.js path
+and call the same `zero node enroll`.
+
+**D10. Release binary features.** Operators must **not** need `authority-live` (it ships the
+Admin DA and Trust Anchor; CLAUDE.md forbids combining it with `dev-fixtures`). The relay-side
+`POST /submit` client (~20 lines, same wire) moves to an ungated module; the authority stack
+and reviewer commands stay behind `authority-live` on authority hosts. This corrects rev 2's
+"build the release with `authority-live`".
+
+**D11. Platforms.** Linux (systemd) and Windows (Scheduled Task, `wintun.dll`) only. **No
+macOS claim**: there is no macOS release asset and no launchd unit; the guide's "macOS 13+"
+line must be corrected or backed by real artifacts first.
+
+## 6. Proposed CLI
+
+Operator (default build, ungated):
+`zero node enroll init --role <guard|mix|exit> --announce <ip:port> [--bind <addr>] --network <profile> --roots-fingerprint <hex>` ·
+`zero node enroll activate (--access-code-stdin | --access-code-file <path>)` ·
+`zero node enroll status`.
+Reviewer/Admin (`authority-live`):
+`zero relay-admission request import <file>` · `request list` · `request show <id>` ·
+`request review <id>` · `request approve <id> --reviewer <name>` ·
+`request reject <id> --reason <text>` · `issue <id> --ttl <dur>`.
+Existing `admit`/`revoke`/`list` stay; `issue` calls the same roster code.
+The code is never accepted as an argv value. `submit-descriptor --token` is legacy and
+should gain the same stdin/file forms.
+
+## 7. State machine
+
+Operator-local (`enrollment_state.json`, no secrets) and reviewer-side request file:
+
+```
+IDENTITY_CREATED → NODE_PREPARED → REQUEST_CREATED        (operator, init)
+   → PENDING_REVIEW                                        (reviewer imports)
+   → APPROVED | REJECTED(reason, terminal)                 (Developer)
+   → CODE_ISSUED(expires_at) → CODE_EXPIRED (re-issue only)(Admin)
+   → CODE_REDEEMED = AUTHORITY_ACCEPTED (HTTP 200)         (activate)
+   → WAITING_FOR_CONSENSUS → ACTIVE                        (status: verified consensus only)
+failures: AUTHORITY_REJECTED (403/429), REVOKED, SUPERSEDED (re-enrollment)
+```
+`REJECTED`/`APPROVED`/`CODE_ISSUED` reach the operator out of band in v1 (the code arriving
+is the signal); only `WAITING_FOR_CONSENSUS`/`ACTIVE` are derived from the network.
+
+## 8. Security risks
+
+- **Cleartext bearer token** to the Admin DA (raw HTTP). Mitigated by D1 binding
+  (token useless for any other descriptor, one-time, short-lived) but TLS/reverse proxy
+  (ADR 0034) is still recommended.
+- **Secrets in history/argv/logs/packages:** D9/§6 (stdin/TTY only); fix `install.sh` :165;
+  no credential tokens in logs (CLAUDE.md).
+- **Trust-root substitution** via package compromise: D5 fingerprint confirmation.
+- **Roster race/corruption** with server + CLI writers: atomic writes.
+- **Reachability ≠ identity** and IPv4-only (ADR 0040): a hijacked address can answer RETRY;
+  descriptor signature + roster binding carry identity.
+- **Weak operator identity** until ADR 0029/0031: contact is not an identity; per-operator
+  caps are not enforced.
+- **Endpoint spoofing** at request time: the reviewer probes the *announced* endpoint and the
+  approval binds `approved_endpoint`; a later change fails `check_submission`.
+- **No liveness eviction** of accepted relays (ADR 0032 unimplemented).
+- **No private key leaves the host:** the request contains the public, signed descriptor only.
+
+## 9. Files that would change (not changed by this ADR)
+
+`src/main.rs` (subcommands) · `src/ops/node_install.rs` (announce, `--dir`, hint :452, dead
+`dir_url`) · `src/identity/relay_publish.rs` (endpoint from announce; ungated submit client) ·
+`src/dirauth/relay_admission.rs` (fields, `check_submission`, redeem, atomic save) ·
+`src/dirauth/dev_pg5_service.rs` (pass descriptor to check; redeem on 200) ·
+`src/dirauth/mod.rs` (gating) · new `src/ops/enrollment.rs` and
+`src/dirauth/enrollment_review.rs` · `src/path/directory.rs` (optional listed-fingerprint
+helper) · `install.sh`, `install.ps1`, `.github/workflows/release.yml` (build, signing) ·
+new `packaging/npm/` · `document/NODE_INSTALLATION_AND_MIX_CONFIGURATION.md`, `info/TASKS.md` ·
+new tests under `tests/`.
+
+## 10. To verify before implementation (not assumed)
+
+- Relay behavior when started with **no** roots/consensus (RETRY confirmed; full handshake
+  fails closed — confirm the service does not exit).
+- Windows path for `--dir`/announce and Scheduled Task arguments.
+- Whether `verify_consensus_raw` at tip 0 in a one-shot `status` needs any extra state.
+
+## 11. Open questions for the maintainer
+
+1. Diversity: advisory (recommended for the current testnet) or enforcing?
+2. Approvals: OS-permission separation (v1) or signed approvals?
+3. Request hand-off: file (v1) or a future Admin-DA pending-queue endpoint (needs its own ADR)?
+4. Which network profile ships first (testnet only)?
+5. Is per-endpoint uniqueness required, or fingerprint uniqueness only?
 
 ## Related ADRs
-
-Builds on ADR 0034 (accepted; token and roster used unmodified). Would benefit from, but
-does not depend on, ADR 0029/0030/0031/0033. Supersedes revision 1 of this ADR.
+Builds on ADR 0034 (extended, not replaced). ADR 0040 (reachability probe reused).
+ADR 0029/0031/0032/0033 unimplemented; this design does not depend on them.
