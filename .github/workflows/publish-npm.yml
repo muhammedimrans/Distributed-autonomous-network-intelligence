@@ -1,0 +1,230 @@
+name: Publish npm packages
+
+# ADR 0041 D9. Publishes @zero-protocol/node (launcher) and its Linux platform
+# packages from an ALREADY-PUBLISHED GitHub release. It never builds the binary
+# and never runs on a tag push, on a schedule or on a pull request: publishing is
+# a manual, reviewed step.
+#
+#   1. `build` (no secrets, read-only): downloads the release assets, builds the
+#      three packages with packaging/npm/scripts/build-packages.mjs (which checks
+#      every tarball against SHA256SUMS.txt) and uploads them as an artifact.
+#      Runs with dry_run = true by default and stops here.
+#   2. `publish` (only when dry_run is false): gated by the `npm-publish` GitHub
+#      Environment, which must be configured with required reviewers. Publishes
+#      with npm provenance. Platform packages first, the launcher last, because
+#      the launcher pins them to an exact version.
+#
+# Setup the maintainers must do once (nothing here does it for them):
+#   - Own the @zero-protocol npm organisation (see packaging/npm/README.md).
+#   - Create the `npm-publish` Environment with required reviewers.
+#   - First publish of each package name cannot use trusted publishing (the package
+#     must exist first): run once with auth = token and an NPM_TOKEN environment
+#     secret, then configure each package's Trusted Publisher on npmjs.com
+#     (this repository, workflow file publish-npm.yml, environment npm-publish)
+#     and use auth = oidc from then on. Delete the token afterwards.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to package, e.g. v0.1.0-alpha.1"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and audit only; do not publish"
+        required: true
+        type: boolean
+        default: true
+      auth:
+        description: "oidc = npm trusted publishing (normal); token = first publish only (needs NPM_TOKEN secret)"
+        required: true
+        type: choice
+        options:
+          - oidc
+          - token
+        default: oidc
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and audit packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # checkout + read the release assets
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+    steps:
+      - name: Validate the tag input
+        id: meta
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "tag must look like v1.2.3 or v1.2.3-alpha.1 (got: $TAG)" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A prerelease must not become `latest`.
+          if [[ "$version" == *-* ]]; then dist_tag=next; else dist_tag=latest; fi
+          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: The tag must match the crate version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          crate=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "$crate" != "$VERSION" ]; then
+            echo "Cargo.toml version ($crate) does not match the tag ($VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Test the launcher and builder
+        working-directory: packaging/npm
+        run: node --test test/*.test.mjs
+
+      - name: Download the release assets
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release \
+            --pattern "zero-${TAG}-linux-x86_64.tar.gz" \
+            --pattern "zero-${TAG}-linux-aarch64.tar.gz" \
+            --pattern "SHA256SUMS.txt"
+          ls -l release
+
+      - name: Build the packages (verifies SHA256SUMS.txt)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: node packaging/npm/scripts/build-packages.mjs --release-dir release --version "$VERSION" --tag "$TAG" --out dist
+
+      - name: Audit what would be published
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for d in node-linux-x64 node-linux-arm64 node; do
+            echo "::group::npm pack --dry-run ($d)"
+            (cd "dist/$d" && npm pack --dry-run --ignore-scripts 2>&1)
+            echo "::endgroup::"
+          done
+          # No lifecycle scripts anywhere, launcher carries no binary, exact platform pins.
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.VERSION;
+            const banned = ["preinstall","install","postinstall","prepare","prepublish","prepack","postpack","publish","postpublish"];
+            for (const d of ["node","node-linux-x64","node-linux-arm64"]) {
+              const j = JSON.parse(fs.readFileSync(`dist/${d}/package.json`,"utf8"));
+              if (j.version !== ver) throw new Error(`${d}: version ${j.version} != ${ver}`);
+              for (const b of banned) if (j.scripts && j.scripts[b]) throw new Error(`${d} defines ${b}`);
+            }
+            const m = JSON.parse(fs.readFileSync("dist/node/package.json","utf8"));
+            for (const [n, v] of Object.entries(m.optionalDependencies)) if (v !== ver) throw new Error(`${n} is not pinned to ${ver}`);
+            if (fs.existsSync("dist/node/bin/zero")) throw new Error("launcher package must not contain a binary");
+            console.log("audit ok");
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish (manual approval)
+    needs: build
+    if: ${{ inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    # Required reviewers on this Environment are the manual gate.
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write # npm provenance + trusted publishing (OIDC)
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm >= 11.5.1.
+      - name: Use a recent npm
+        run: npm install -g "npm@^11.5.1" && npm --version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: dist
+
+      - name: Re-verify the pinned checksums against the packages to be published
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const pins = JSON.parse(fs.readFileSync("dist/node/lib/checksums.json","utf8")).binaries;
+            for (const [key, want] of Object.entries(pins)) {
+              const got = crypto.createHash("sha256").update(fs.readFileSync(`dist/node-${key}/bin/zero`)).digest("hex");
+              if (got !== want) throw new Error(`${key}: bin/zero does not match the pinned SHA-256`);
+              console.log(key, got);
+            }
+          '
+
+      # Platform packages first, launcher last. Re-runnable: a version that is
+      # already on the registry is skipped, so a partial failure can be resumed.
+      - name: Publish (trusted publishing)
+        if: ${{ inputs.auth == 'oidc' }}
+        run: |
+          set -euo pipefail
+          for d in node-linux-x64 node-linux-arm64 node; do
+            name=$(node -p "require('./dist/$d/package.json').name")
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name@$VERSION is already published; skipping"
+              continue
+            fi
+            (cd "dist/$d" && npm publish --provenance --access public --tag "$DIST_TAG" --ignore-scripts)
+          done
+
+      - name: Publish (first publish, npm token)
+        if: ${{ inputs.auth == 'token' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          for d in node-linux-x64 node-linux-arm64 node; do
+            name=$(node -p "require('./dist/$d/package.json').name")
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name@$VERSION is already published; skipping"
+              continue
+            fi
+            (cd "dist/$d" && npm publish --provenance --access public --tag "$DIST_TAG" --ignore-scripts)
+          done
+
+      - name: Confirm what is on the registry
+        run: |
+          set -euo pipefail
+          for n in @zero-protocol/node-linux-x64 @zero-protocol/node-linux-arm64 @zero-protocol/node; do
+            npm view "$n@$VERSION" name version dist.integrity
+          done

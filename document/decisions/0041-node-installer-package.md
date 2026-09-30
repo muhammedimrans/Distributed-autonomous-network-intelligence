@@ -389,8 +389,11 @@ release tarball against `SHA256SUMS.txt`, allow-lists archive members and checks
 scoped names are used; the `@zero-protocol` organisation must be claimed before publishing.
 Linux only (D11). Tests: `node --test packaging/npm/test/*.test.mjs` (19, including the real
 operator binary run through the launcher and a check that `--access-code <value>` is refused
-without echoing the value), run in CI as `npm-launcher`. **Not done:** publishing, provenance
-job, a signed release, Windows.
+without echoing the value), run in CI as `npm-launcher`. `.github/workflows/publish-npm.yml` is a
+manual (`workflow_dispatch`) build-then-publish workflow: the build job is secret-free and
+dry-run by default, the publish job needs the `npm-publish` Environment approval and publishes
+with provenance, platform packages first. It has not been run. **Not done:** claiming the npm
+organisation, running the workflow, a signed release, Windows.
 
 ## Related ADRs
 Builds on ADR 0034 (extended, not replaced). ADR 0040 (reachability probe reused).

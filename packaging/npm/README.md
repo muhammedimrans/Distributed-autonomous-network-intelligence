@@ -47,7 +47,13 @@ The script never downloads or publishes anything.
    `node/lib/launcher.js`.
 2. **A published, signed release.** The builder consumes one; none exists yet, and
    release signing is not started.
-3. **Publish job.** Provenance (`publishConfig.provenance`) needs a CI publish job with
-   OIDC trusted publishing. It is deliberately not added: publishing is a manual,
-   reviewed step for now.
+3. **Publish job: written, never run.** `.github/workflows/publish-npm.yml` is
+   `workflow_dispatch` only (inputs: release tag, `dry_run` defaulting to true, `auth`).
+   The `build` job has no secrets and stops after auditing the packages. The `publish`
+   job runs only when `dry_run` is false and is gated by a `npm-publish` GitHub
+   Environment, which you must create with required reviewers. Provenance needs npm
+   trusted publishing: the very first publish of each package name has to use
+   `auth = token` (an `NPM_TOKEN` environment secret), after which each package's
+   Trusted Publisher is configured on npmjs.com and `auth = oidc` is used. The workflow
+   has not been run on GitHub; run it as a dry run first.
 4. **Windows/macOS.** Out of scope until enrollment there is validated.
