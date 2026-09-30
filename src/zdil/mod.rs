@@ -8,6 +8,7 @@
 pub mod aggregation;
 pub mod canary;
 pub mod delta;
+pub mod fetch;
 pub mod memory;
 pub mod params;
 pub mod privacy_filter;
@@ -30,6 +31,9 @@ pub use canary::{
 pub use delta::{
     AdmittedNodeRegistry, DeltaError, DeltaReplayTracker, InMemoryNodeRegistry,
     KnowledgeDeltaSigner, KnowledgeDeltaVerifier,
+};
+pub use fetch::{
+    fetch_and_adopt as fetch_and_adopt_knowledge, KnowledgeFetchOutcome, KNOWLEDGE_PATH,
 };
 pub use memory::{
     tier3_default_transport_rankings, tier3_fallback_state, MultiTierMemoryStore,

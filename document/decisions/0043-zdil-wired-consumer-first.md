@@ -135,3 +135,94 @@ able to run at once. Each delays a packet on its way out, and together they
 compose into a distribution neither ADR analysed. Today both default off, so
 nothing is decided by accident — but before either flips, the interaction
 needs an answer, and it may be that the scheduler subsumes the hold entirely.
+
+---
+
+## 6. Amendment, 2026-09-30 — the commitment can now be opened
+
+§4 listed "the knowledge-state fetch and verification (`zdil::sync`)" among
+what remained. That step now exists, which changes the honest description of
+the consuming end from *unreachable* to *reachable but off by default*.
+
+### 6.1 What was added
+
+`src/zdil/fetch.rs`. Given a root and period from an already-verified
+consensus, it fetches the knowledge snapshot the root commits to, hands it
+to `KnowledgeSnapshotVerifier::verify_snapshot_raw`, and calls
+`adopt_verified_knowledge_state` if and only if that returns `Ok`. It is
+wired into `DirectoryClient::fetch_nodes` — after the consensus verifies,
+never before — behind `zdil_knowledge_sync` / `ZERO_ZDIL_KNOWLEDGE_SYNC`,
+default off.
+
+Before this, `adopt_verified_knowledge_state` had no caller outside tests, so
+§3's claim that "there is no code path from a bare root to a live parameter"
+was true in the trivial way: there was no code path to a live parameter at
+all. It is now true in the intended way — there is a path, and it runs
+through verification.
+
+### 6.2 Why the fetch is a separate request, and separately verified
+
+The knowledge state is not in the signed consensus document; the document
+carries a 32-byte commitment to it. So opening that commitment means
+trusting a second response from the directory, and ADR 0026 is explicit that
+the knowledge path is attacker-influenceable. Three things follow, all
+implemented:
+
+  * The root and period are read **only** from a document that
+    `verify_consensus_raw` accepted. `DirectoryClient` records them at the
+    same place it calls `apply_consensus_knowledge_root`, which is the one
+    line a rejected document cannot reach.
+  * The response body is read with a hard ceiling applied *as bytes arrive*
+    (`MAX_KNOWLEDGE_SNAPSHOT_BYTES`, 512 KiB), chunk by chunk.
+    `Content-Length` is deliberately not consulted: it is a claim by the
+    same party that would be lying, and the hot-path rule against unbounded
+    allocation from network input applies here as much as in a forwarder.
+  * A failed fetch is a no-op, never a partial adoption. Unreachable,
+    error status, oversized, unparseable, wrong root, wrong epoch, rollback
+    — every one of them leaves in force exactly what
+    `apply_consensus_knowledge_root` set when the consensus verified.
+
+### 6.3 A finding: the bound is enforced twice, and the outer one is stricter
+
+Writing the tests turned up something worth recording, because it was not
+what §3 assumed. ADR 0024 §3.1's `[25, 75] ms` window is enforced in two
+places, and they do different things. `MerkleKnowledgeState::validate`
+**rejects** a lambda outside the window as malformed, so a DirAuth majority
+publishing 600 000 ms does not move the client to 75 ms — the snapshot is
+refused outright and the fallback stays. `ActiveZdilParameters::
+from_knowledge_state_safe` then **clamps** whatever does reach it, which
+matters only for a caller that adopts without going through the verifier.
+
+Both are kept. The clamp is not redundant: it is what makes
+`adopt_verified_knowledge_state` safe to call from a future producer-side or
+test path that has not been through `verify_snapshot_raw`. Both behaviours
+are now pinned by tests, so neither can be removed as dead belt-and-braces.
+
+### 6.4 Why default off
+
+One extra request per consensus refresh, to a directory the client is
+already talking to, adds no new party — so the argument for off is not about
+exposure. It is that until the DirAuths publish a root the request can only
+fail, and nothing should begin consuming an attacker-influenceable input by
+accident. With the switch off the client runs on the compiled-in fallback,
+which is what it did before ZDIL existed.
+
+### 6.5 What P5-6 still does not have
+
+  * **The producer half** (ADRs 0020–0023): relay telemetry → privacy filter
+    → signed knowledge delta → DirAuth aggregation → root publication. No
+    DirAuth in this tree computes a `merkle_knowledge_root`, so in practice
+    every consensus still carries `None` and the consuming end idles on the
+    fallback. `TelemetryPrivacyPipeline`, `EphemeralRingBuffer`,
+    `KnowledgeDeltaSigner`/`Verifier` and `DirAuthKnowledgeAggregator` remain
+    referenced only within `src/zdil/`.
+  * **Tier 2 persistence.** This step uses the pure
+    `KnowledgeSnapshotVerifier`, not `KnowledgeStateSynchronizer`, so a
+    verified state is held in memory for the life of the process and not
+    committed to the multi-tier store. `KnowledgeStateSynchronizer` and
+    `MultiTierMemoryStore` are therefore still unwired. That is a cache, not
+    a correctness property — a restart re-fetches — but it is the next thing
+    to wire, not a thing that is done.
+  * **The canary rollout controller** (ADR 0025).
+  * §5's open question is unchanged: the Poisson hold and P2-14's emission
+    scheduler still must not be assumed composable.
