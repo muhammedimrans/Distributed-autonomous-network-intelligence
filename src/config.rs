@@ -152,6 +152,22 @@ pub struct ZeroConfig {
     /// Env override `ZERO_ZDIL_POISSON_MIXING=0|1` (session-only).
     #[serde(default)]
     pub zdil_poisson_mixing: bool,
+    /// P5-6 / ADR 0023: after verifying a consensus that advertises a
+    /// `merkle_knowledge_root`, fetch the knowledge state that root
+    /// commits to, verify it against the root, and adopt its bounded
+    /// parameters.
+    ///
+    /// Off by default, and the default is the conservative one in both
+    /// directions. It is one extra request per consensus refresh to the
+    /// directory the client is already talking to, so it adds no new
+    /// party — but until the DirAuths actually publish a root it would
+    /// be a request that can only fail, and ADR 0026 treats the
+    /// knowledge path as attacker-influenceable, so nothing should start
+    /// consuming it by accident. With this off the client runs on the
+    /// compiled-in fallback, which is what it did before ZDIL existed.
+    /// Env override `ZERO_ZDIL_KNOWLEDGE_SYNC=0|1` (session-only).
+    #[serde(default)]
+    pub zdil_knowledge_sync: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +205,7 @@ impl Default for ZeroConfig {
             emission_scheduler: false,
             emission_step: 0,
             zdil_poisson_mixing: false,
+            zdil_knowledge_sync: false,
         }
     }
 }
@@ -285,6 +302,10 @@ impl ZeroConfig {
         }
         if let Some(on) = env_switch("ZERO_ZDIL_POISSON_MIXING") {
             cfg.zdil_poisson_mixing = on;
+        }
+        // P5-6 knowledge-state fetch: off unless explicitly asked for.
+        if let Some(on) = env_switch("ZERO_ZDIL_KNOWLEDGE_SYNC") {
+            cfg.zdil_knowledge_sync = on;
         }
         if let Some(step) = std::env::var("ZERO_EMISSION_STEP")
             .ok()
