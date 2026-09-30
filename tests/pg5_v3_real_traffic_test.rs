@@ -829,11 +829,24 @@ async fn run_traffic_pass_with(
         )
         .await;
         let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let started = std::time::Instant::now();
         let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let elapsed_ms = started.elapsed().as_millis();
         let second_ok =
             matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
+        // P1-9: how the second round trip failed matters as much as that it
+        // did — a fast error and a 15 s SYN-ACK stall are different defects.
+        let how = match &second {
+            Ok(b) => format!(
+                "ok, {} bytes: {:?}",
+                b.len(),
+                String::from_utf8_lossy(&b[..b.len().min(80)])
+            ),
+            Err(e) => format!("error: {e}"),
+        };
         eprintln!(
-            "[{run_label}] in-network consensus: refreshed={refreshed} traffic_after={second_ok}"
+            "[{run_label}] in-network consensus: refreshed={refreshed} traffic_after={second_ok} \
+             second_roundtrip_ms={elapsed_ms} second_result={how}"
         );
         after_ok = refreshed && second_ok;
     }

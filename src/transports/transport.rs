@@ -36,7 +36,12 @@ pub enum TransportId {
     Obfs = 0x02,
     /// TLS 1.3 HTTPS carrier with constant 1320 B record framing.
     Tls13 = 0x03,
-    /// QUIC datagrams (RFC 9221) over UDP port 443.
+    /// QUIC datagrams (RFC 9221) over UDP port 443. **Reserved, with no
+    /// implementation** — see ADR 0044. The identifier stays because it is
+    /// vocabulary shared with ZDIL's transport rankings and the bridge
+    /// descriptor schema; what was removed is a hand-rolled "QUIC" that was
+    /// not QUIC. Selecting it fails closed
+    /// (`TransportSelector::create_transport`).
     Quic = 0x04,
 }
 

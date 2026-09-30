@@ -12,7 +12,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::BridgeDescriptor;
-use crate::quic_transport::QuicTransport;
 use crate::tls_transport::TlsTransport;
 use crate::transport::{
     ObfsTransport, RawUdpTransport, TransportConn, TransportError, TransportId, ZeroTransport,
@@ -26,10 +25,20 @@ pub const BASE_BACKOFF_MS: u64 = 150;
 pub const MAX_BACKOFF_MS: u64 = 2000;
 
 /// Sequential transport fallback hierarchy (§11.4).
-pub const FALLBACK_ORDER: [TransportId; 3] = [
+///
+/// `Quic` was tier 2 and is gone — see ADR 0044. What stood there was not
+/// QUIC: a raw UDP socket with a constant three-byte prefix and a constant
+/// 1323-byte datagram, which is a *sharper* fingerprint than the raw UDP it
+/// sat above, not a disguise. A tier that makes a client easier to identify
+/// has no place in a fallback ladder whose purpose is reachability under
+/// censorship.
+///
+/// Falling through these tiers is not a downgrade in CLAUDE.md's sense:
+/// every tier carries the same V3 cells with the same crypto, and only the
+/// carrier differs.
+pub const FALLBACK_ORDER: [TransportId; 2] = [
     TransportId::RawUdp, // Tier 1: 0-overhead raw datagrams
-    TransportId::Quic,   // Tier 2: UDP 443 datagrams
-    TransportId::Tls13,  // Tier 3: HTTPS 443 streams
+    TransportId::Tls13,  // Tier 2: HTTPS 443 streams
 ];
 
 // ── Persistent State ─────────────────────────────────────────────────────────
@@ -112,16 +121,33 @@ impl TransportSelector {
         Duration::from_millis(raw_ms + jitter)
     }
 
-    /// Instantiate transport instance by ID.
+    /// Instantiate a transport by ID, or refuse if that ID has no
+    /// implementation.
+    ///
+    /// Fallible on purpose. `TransportId` is vocabulary shared with ZDIL's
+    /// consensus-supplied rankings and with bridge descriptors, so an id
+    /// can arrive from off-machine naming a transport this build does not
+    /// have. The answer is to refuse it and let the caller move to the next
+    /// tier — never to quietly substitute a different carrier than the one
+    /// named, which would put a client on a transport it did not choose.
     pub fn create_transport(
         id: TransportId,
         node_secret: Option<[u8; 32]>,
-    ) -> Box<dyn ZeroTransport> {
+    ) -> Result<Box<dyn ZeroTransport>, TransportError> {
         match id {
-            TransportId::RawUdp => Box::new(RawUdpTransport::new()),
-            TransportId::Obfs => Box::new(ObfsTransport::new(node_secret.unwrap_or([0u8; 32]))),
-            TransportId::Tls13 => Box::new(TlsTransport::client_only()),
-            TransportId::Quic => Box::new(QuicTransport::new()),
+            TransportId::RawUdp => Ok(Box::new(RawUdpTransport::new())),
+            TransportId::Obfs => Ok(Box::new(ObfsTransport::new(
+                node_secret.unwrap_or([0u8; 32]),
+            ))),
+            TransportId::Tls13 => Ok(Box::new(TlsTransport::client_only())),
+            // ADR 0044: removed rather than shipped. Re-adding this arm
+            // means a real QUIC stack (a library, not hand-rolled framing)
+            // and a new ADR.
+            TransportId::Quic => Err(TransportError::Quic(
+                "QUIC transport is not implemented (ADR 0044) — refusing rather than \
+                 substituting another carrier"
+                    .into(),
+            )),
         }
     }
 
@@ -161,13 +187,16 @@ impl TransportSelector {
     ) -> Result<(Box<dyn TransportConn>, TransportId), TransportError> {
         // 1. Check persistent cache: if a transport worked recently, try it first
         if let Some(cached) = self.cache.nodes.get(node_id) {
-            let transport = Self::create_transport(cached.last_working_transport, node_secret);
-            if let Ok(conn) =
-                tokio::time::timeout(self.probe_timeout, transport.connect(target_addr, sni))
-                    .await
-                    .unwrap_or(Err(TransportError::Timeout))
+            if let Ok(transport) =
+                Self::create_transport(cached.last_working_transport, node_secret)
             {
-                return Ok((conn, cached.last_working_transport));
+                if let Ok(conn) =
+                    tokio::time::timeout(self.probe_timeout, transport.connect(target_addr, sni))
+                        .await
+                        .unwrap_or(Err(TransportError::Timeout))
+                {
+                    return Ok((conn, cached.last_working_transport));
+                }
             }
         }
 
@@ -179,7 +208,11 @@ impl TransportSelector {
                     tokio::time::sleep(Self::calculate_backoff(attempt)).await;
                 }
 
-                let transport = Self::create_transport(transport_id, node_secret);
+                let Ok(transport) = Self::create_transport(transport_id, node_secret) else {
+                    // No implementation for this id — skip the tier
+                    // entirely rather than retrying it.
+                    break;
+                };
                 match tokio::time::timeout(self.probe_timeout, transport.connect(target_addr, sni))
                     .await
                 {
@@ -209,7 +242,9 @@ impl TransportSelector {
             for entry in &bridge.content.transports {
                 if let Some(t_id) = TransportId::from_u8(entry.id) {
                     if let Ok(bridge_addr) = entry.endpoint.parse::<SocketAddr>() {
-                        let transport = Self::create_transport(t_id, node_secret);
+                        let Ok(transport) = Self::create_transport(t_id, node_secret) else {
+                            continue;
+                        };
                         if let Ok(Ok(conn)) = tokio::time::timeout(
                             self.probe_timeout,
                             transport.connect(bridge_addr, sni),

@@ -98,8 +98,6 @@ pub mod path_selection;
 pub mod payments_bprime;
 #[path = "path/privacy.rs"]
 pub mod privacy;
-#[path = "transports/quic_transport.rs"]
-pub mod quic_transport;
 #[path = "identity/relay_publish.rs"]
 pub mod relay_publish;
 #[path = "ops/release_manager.rs"]

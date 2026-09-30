@@ -453,9 +453,14 @@ async fn handle_connect_v3(
             Ok(Some(V3Socks5Event::Refused)) => {
                 v3.flows.deregister(local_port);
                 let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                // No destination host/port: CLAUDE.md's forbidden-fields
+                // list covers "destination addresses or ports", and this
+                // string reaches the daemon's log via the caller's
+                // `[socks5] connection failed: {e}`. The synthetic port is
+                // a process-local flow id, not a network address, so it is
+                // the identifier that belongs here.
                 return Err(format!(
-                    "[socks5-v3] connection refused by exit for {}:{}",
-                    host, port
+                    "[socks5-v3] exit refused the connection on synthetic port {local_port}"
                 ));
             }
             Ok(Some(_)) | Ok(None) => {
@@ -466,7 +471,9 @@ async fn handle_connect_v3(
             Err(_) => {
                 v3.flows.deregister(local_port);
                 let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                return Err(format!("[socks5-v3] connect timeout for {}:{}", host, port));
+                return Err(format!(
+                    "[socks5-v3] no SYN-ACK from the exit within 15s on synthetic port {local_port}"
+                ));
             }
         };
 
