@@ -145,6 +145,9 @@ fn spawn_logged(
 
 static SINGLETON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[path = "common/link_capture.rs"]
+mod link_capture;
+
 const ROLES: [(&str, &str, &str); 4] = [
     ("guard", "192.0.2.2:19001", "guard"),
     ("mix", "198.51.100.2:19002", "mix1"),
@@ -156,6 +159,7 @@ const ROLES: [(&str, &str, &str); 4] = [
 /// response body — proves the bytes a test observer reads back actually
 /// came from this specific process (not a cached/local echo shortcut).
 const RESPONSE_MARKER: &str = "ZERO-V3-TESTNET-REAL-TRAFFIC-9f3c2e7a";
+const TLS_TARGET_SNI: &str = "zero-v3-https-target";
 
 /// Bind a plain HTTP-speaking TCP listener on the given address (must be
 /// an address the Exit's default policy does not block — see module doc)
@@ -195,6 +199,131 @@ async fn start_test_target(bind_addr: &str) -> u16 {
     port
 }
 
+/// rustls needs one process-wide crypto provider before any config is
+/// built. The daemon installs it in `main`; this test process is a
+/// different process, so it installs its own. Idempotent: a second call
+/// returns an error that means "already installed", which is not a
+/// failure here.
+fn install_rustls_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// A real HTTPS origin: TLS 1.3 only, self-signed, bound where the exit
+/// policy allows (`198.18.0.0/15`). Returns `(port, cert_der)` so the
+/// client side can pin exactly this certificate — the point of the test is
+/// the tunnel, not the PKI.
+async fn start_tls_test_target(bind_addr: &str) -> (u16, Vec<u8>) {
+    use rcgen::{generate_simple_self_signed, CertifiedKey};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+    install_rustls_provider();
+
+    let CertifiedKey { cert, key_pair } =
+        generate_simple_self_signed(vec![TLS_TARGET_SNI.to_string()])
+            .expect("rcgen self-signed cert");
+    let cert_der = cert.der().to_vec();
+    let key_der = key_pair.serialize_der();
+
+    let server_config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
+        &tokio_rustls::rustls::version::TLS13,
+    ])
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert_der.clone())],
+        PrivatePkcs8KeyDer::from(key_der).into(),
+    )
+    .expect("TLS server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .expect("bind TLS test target");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                continue;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf)).await;
+                let body =
+                    format!("hello over real TLS 1.3 through the circuit: {RESPONSE_MARKER}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (port, cert_der)
+}
+
+/// Drive a real TLS 1.3 session to `target_ip:target_port` *through* the
+/// daemon's SOCKS5 proxy, i.e. through the live V3 circuit, and return the
+/// decrypted HTTP response. Returns the negotiated protocol version too,
+/// so the test can assert it really was TLS 1.3 and not something the
+/// tunnel quietly downgraded.
+async fn https_roundtrip_through_socks5(
+    target_ip: [u8; 4],
+    target_port: u16,
+    cert_der: Vec<u8>,
+) -> std::io::Result<(String, Option<tokio_rustls::rustls::ProtocolVersion>)> {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+
+    install_rustls_provider();
+
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(cert_der).into_owned())
+        .map_err(std::io::Error::other)?;
+    let config = tokio_rustls::rustls::ClientConfig::builder_with_protocol_versions(&[
+        &tokio_rustls::rustls::version::TLS13,
+    ])
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let name = ServerName::try_from(TLS_TARGET_SNI).map_err(std::io::Error::other)?;
+
+    // The one line that matters: the TCP stream under this TLS session is
+    // the SOCKS5 tunnel, so every handshake flight and every record crosses
+    // Client -> Guard -> Mix1 -> Mix2 -> Exit and back.
+    let tunnel = socks5_connect(target_ip, target_port).await?;
+    let mut tls = tokio::time::timeout(
+        Duration::from_secs(20),
+        connector.connect(name.to_owned(), tunnel),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("TLS handshake through the circuit timed out"))??;
+    let version = tls.get_ref().1.protocol_version();
+
+    tls.write_all(
+        format!("GET / HTTP/1.1\r\nHost: {TLS_TARGET_SNI}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), tls.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok((String::from_utf8_lossy(&out).into_owned(), version))
+}
+
 /// Speak raw SOCKS5 (RFC 1928) to the client daemon's real `127.0.0.1:1080`
 /// proxy: no-auth greeting, CONNECT to `target_ip:target_port` (ATYP=1
 /// IPv4 — IPv6 is rejected by this codebase's SOCKS5 implementation, and
@@ -206,6 +335,28 @@ async fn socks5_connect_and_roundtrip(
     target_port: u16,
     send: &[u8],
 ) -> std::io::Result<Vec<u8>> {
+    let mut s = socks5_connect(target_ip, target_port).await?;
+    s.write_all(send).await?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(8), s.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => break, // read timeout — return whatever arrived so far
+        }
+    }
+    Ok(out)
+}
+
+/// The SOCKS5 CONNECT half on its own, handing back the live stream. A
+/// caller that wants to run a real protocol over the circuit — TLS, say —
+/// needs the socket, not a request/response pair.
+async fn socks5_connect(
+    target_ip: [u8; 4],
+    target_port: u16,
+) -> std::io::Result<tokio::net::TcpStream> {
     let mut s = tokio::net::TcpStream::connect("127.0.0.1:1080").await?;
     s.write_all(&[0x05, 0x01, 0x00]).await?; // ver 5, 1 method, no-auth
     let mut greet = [0u8; 2];
@@ -227,18 +378,7 @@ async fn socks5_connect_and_roundtrip(
             reply[1]
         )));
     }
-    s.write_all(send).await?;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match tokio::time::timeout(Duration::from_secs(8), s.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
-            Ok(Err(e)) => return Err(e),
-            Err(_) => break, // read timeout — return whatever arrived so far
-        }
-    }
-    Ok(out)
+    Ok(s)
 }
 
 /// One full run: bring up the real PG-5 authority chain + real Guard/
@@ -300,6 +440,20 @@ enum AfterFirstRoundTrip {
     /// the round trip is timed so the latency cost of pacing at that step
     /// is on the record rather than guessed at.
     SlotScheduled(u8),
+    /// P1-8 / CLAUDE.md's proof test: capture two consecutive links of one
+    /// live circuit off the wire and compare the payload bytes. This is
+    /// the capture the in-process `onion_fwd` test cannot be — it reads
+    /// what the guard actually puts on its socket, not what the builder
+    /// produced in memory.
+    LinkCapture,
+    /// P1-8: a real TLS 1.3 session, end to end through the circuit, to a
+    /// real HTTPS origin. `testing.readme.md` §31 had HTTPS marked
+    /// "re-verify live" against nothing but a plain-HTTP round trip; a
+    /// single small GET says very little about a data plane, because it
+    /// fits in one cell each way. A TLS handshake does not: it is several
+    /// bidirectional flights with records far larger than one payload, so
+    /// it exercises fragmentation, ordering and the return path properly.
+    HttpsRoundTrip,
 }
 
 /// The dataset the `Attribution` pass gives its Admin DA — one AS per relay.
@@ -789,6 +943,166 @@ async fn run_traffic_pass_with(
         // P3-6: the relay is unconditionally V3-only — a classical handshake
         // is dropped with no reply and the classical exit listener is gone.
         after_ok = !answered && !proxy_open && logged;
+    }
+
+    if let (AfterFirstRoundTrip::LinkCapture, true) = (after, http_ok && response_contains_marker) {
+        // CLAUDE.md's proof test, off the wire: "Capture two consecutive
+        // links of one circuit. Payload bytes MUST differ in >99% of
+        // positions. If they match, onion routing is not implemented,
+        // regardless of what else passes."
+        //
+        // Link 1 is client -> Guard (192.0.2.2:19001), link 2 is
+        // Guard -> Mix1 (198.51.100.2:19002). Both are real UDP on `lo`
+        // between the /32 aliases this suite already installs, so one
+        // AF_PACKET reader sees both. What this proves that the
+        // in-process test cannot: the bytes the guard *writes to its
+        // socket* are a re-encrypted cell, not a pass-through of the
+        // bytes it read.
+        let guard_addr: std::net::SocketAddr = ROLES[0].1.parse().unwrap();
+        let mix1_addr: std::net::SocketAddr = ROLES[1].1.parse().unwrap();
+        let cap = link_capture::start(&[guard_addr.port(), mix1_addr.port()]);
+        let Some(cap) = cap else {
+            panic!(
+                "[{run_label}] could not open an AF_PACKET capture socket on lo. \
+                 This test needs CAP_NET_RAW, like the `ip addr add` aliases the \
+                 multiprocess suite already relies on — it is not an optional \
+                 capability here, because without the capture there is no proof."
+            );
+        };
+        // Drive real traffic while the capture is open. Padding alone
+        // would not do: forward padding terminates at the guard and is
+        // never forwarded, so link 2 only carries cells if real data
+        // flows.
+        let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
+        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
+        let second_ok = second
+            .as_ref()
+            .map(|r| String::from_utf8_lossy(r).contains(RESPONSE_MARKER))
+            .unwrap_or(false);
+        let frames = cap.finish();
+
+        // Keep only full 1320 B cells. Handshake and consensus traffic
+        // uses other sizes, and comparing a cell against a non-cell would
+        // prove nothing. Dedup because loopback delivers a datagram to the
+        // capture on both the send and the receive side.
+        let collect = |ip: [u8; 4], port: u16| -> Vec<Vec<u8>> {
+            let mut seen: Vec<Vec<u8>> = Vec::new();
+            for f in frames.iter() {
+                if f.dst_ip == ip
+                    && f.dst_port == port
+                    && f.payload.len() == zero_protocol::wire_cell::CELL_TOTAL_LEN
+                    && !seen.contains(&f.payload)
+                {
+                    seen.push(f.payload.clone());
+                }
+            }
+            seen
+        };
+        let octets = |a: std::net::SocketAddr| match a.ip() {
+            std::net::IpAddr::V4(v4) => v4.octets(),
+            std::net::IpAddr::V6(_) => unreachable!("ROLES are IPv4"),
+        };
+        let link1 = collect(octets(guard_addr), guard_addr.port());
+        let link2 = collect(octets(mix1_addr), mix1_addr.port());
+
+        // Cap the comparison set. All-pairs is quadratic, and a couple of
+        // dozen cells per link already makes the claim decisively.
+        const MAX_PER_LINK: usize = 24;
+        let a_set = &link1[..link1.len().min(MAX_PER_LINK)];
+        let b_set = &link2[..link2.len().min(MAX_PER_LINK)];
+
+        // The payload region only: transport 16 B + routing 24 B of header
+        // come first, and those are *meant* to differ per link (CID, MAC),
+        // so including them would flatter the result.
+        const OFF: usize = zero_protocol::wire_cell::TRANSPORT_HEADER_LEN
+            + zero_protocol::wire_cell::ROUTING_HEADER_LEN;
+        let mut total_positions = 0usize;
+        let mut total_differing = 0usize;
+        let mut worst = 1.0f64;
+        let mut identical_pairs = 0usize;
+        for a in a_set {
+            for b in b_set {
+                let (pa, pb) = (&a[OFF..], &b[OFF..]);
+                let frac = link_capture::differing_fraction(pa, pb)
+                    .expect("both slices are one cell payload long");
+                total_positions += pa.len();
+                total_differing += pa.iter().zip(pb.iter()).filter(|(x, y)| x != y).count();
+                if frac < worst {
+                    worst = frac;
+                }
+                if frac == 0.0 {
+                    identical_pairs += 1;
+                }
+            }
+        }
+        let aggregate = if total_positions == 0 {
+            0.0
+        } else {
+            total_differing as f64 / total_positions as f64
+        };
+        eprintln!(
+            "[{run_label}] wire capture: link1(client->guard)={} cells link2(guard->mix1)={} cells \
+             compared={}x{} aggregate_differing={:.4}% worst_cell_pair={:.4}% identical_pairs={} \
+             second_roundtrip_ok={second_ok}",
+            link1.len(),
+            link2.len(),
+            a_set.len(),
+            b_set.len(),
+            aggregate * 100.0,
+            worst * 100.0,
+            identical_pairs,
+        );
+
+        // Two thresholds, for two different claims.
+        //
+        // AGGREGATE > 99% is CLAUDE.md's rule, applied across every
+        // position compared. Independent ciphertext coincides by chance at
+        // 1/256, so the expected figure is 99.61%, and over tens of
+        // thousands of positions the spread around it is a rounding error.
+        //
+        // PER-PAIR > 97% is the extra assertion that no *single* cell is a
+        // pass-through. It is deliberately not 99%: for one 1280-byte
+        // payload, 99% allows only 12 coincidences against an expected 5
+        // with sigma 2.2 — about 3 sigma, so a per-cell 99% gate would
+        // fail a few runs in a thousand *while the protocol is correct*.
+        // That is precisely the mistake P1-10 was. At 97% (38 allowed
+        // coincidences, ~15 sigma) chance cannot reach the threshold,
+        // while a pass-through cell scores 0% and is caught outright.
+        let enough_cells = a_set.len() >= 4 && b_set.len() >= 4;
+        after_ok =
+            second_ok && enough_cells && identical_pairs == 0 && aggregate > 0.99 && worst > 0.97;
+        assert!(
+            enough_cells,
+            "[{run_label}] captured too few cells to prove anything: link1={} link2={}",
+            link1.len(),
+            link2.len()
+        );
+    }
+
+    if let (AfterFirstRoundTrip::HttpsRoundTrip, true) =
+        (after, http_ok && response_contains_marker)
+    {
+        let (tls_port, cert_der) = start_tls_test_target("198.18.0.3:0").await;
+        match https_roundtrip_through_socks5([198, 18, 0, 3], tls_port, cert_der).await {
+            Ok((body, version)) => {
+                let ok_status = body.starts_with("HTTP/1.1 200 OK");
+                let marker = body.contains(RESPONSE_MARKER);
+                // TLS 1.3 or nothing. The client config offers only 1.3, so
+                // anything else means the tunnel did not carry what we think
+                // it carried.
+                let tls13 = version == Some(tokio_rustls::rustls::ProtocolVersion::TLSv1_3);
+                eprintln!(
+                    "[{run_label}] HTTPS through the circuit: status_ok={ok_status} \
+                     marker={marker} version={version:?} bytes={}",
+                    body.len()
+                );
+                after_ok = ok_status && marker && tls13;
+            }
+            Err(e) => {
+                eprintln!("[{run_label}] HTTPS through the circuit failed: {e}");
+                after_ok = false;
+            }
+        }
     }
 
     if let AfterFirstRoundTrip::AttributionSameAs = after {
@@ -1285,5 +1599,55 @@ async fn test_real_v3_only_relays_refuse_classical() {
     assert!(
         ok,
         "classical handshake refused and counted, no ZERO_PROXY listener"
+    );
+}
+
+/// CLAUDE.md's proof test, against real captured wire bytes rather than
+/// in-process buffers: two consecutive links of one live circuit, read off
+/// `lo` with an `AF_PACKET` socket while real traffic flows, must not share
+/// payload bytes.
+///
+/// P1-8. The in-process twin
+/// (`onion_fwd::two_consecutive_links_differ_in_over_99_percent_of_payload_bytes`)
+/// proves the cell *builder* onion-encrypts. It cannot prove that a running
+/// guard re-encrypts before forwarding, because it never looks at a socket.
+/// This one does, so a guard that passed cells through unchanged would fail
+/// here and pass there.
+#[tokio::test]
+async fn test_real_wire_capture_two_consecutive_links_differ() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, onion_proven) =
+        run_traffic_pass_with("wire-capture", AfterFirstRoundTrip::LinkCapture).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "traffic must work");
+    assert!(
+        onion_proven,
+        "captured payload bytes on client->guard and guard->mix1 must differ \
+         in >99% of positions in aggregate, with no single cell pair below 97% \
+         and none identical — otherwise onion routing is not happening on the wire"
+    );
+}
+
+/// P1-8: real HTTPS over the live circuit. `testing.readme.md` §31 listed
+/// "TUN HTTPS / SOCKS HTTPS" as re-verify-live and nothing had ever
+/// exercised them; the closest evidence was a one-cell plain-HTTP GET.
+///
+/// This runs a genuine TLS 1.3 handshake and HTTP exchange to a genuine
+/// HTTPS origin, with the SOCKS5 tunnel as the TLS session's transport, so
+/// every flight crosses Client -> Guard -> Mix1 -> Mix2 -> Exit and back.
+/// A data plane that mangles ordering, drops a fragment or loses bytes on
+/// the return path cannot complete a TLS handshake at all, which is what
+/// makes this worth more than another GET.
+#[tokio::test]
+async fn test_real_https_roundtrip_through_the_circuit() {
+    let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (built, vpn, http_ok, marker, https_ok) =
+        run_traffic_pass_with("https", AfterFirstRoundTrip::HttpsRoundTrip).await;
+    assert!(built && vpn, "circuit must build");
+    assert!(http_ok && marker, "plain HTTP must work first");
+    assert!(
+        https_ok,
+        "a real TLS 1.3 session to a real HTTPS origin must complete through the circuit \
+         and return the expected body"
     );
 }

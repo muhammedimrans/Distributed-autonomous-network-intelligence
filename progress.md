@@ -29,7 +29,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | Workstream | Items | Done | Open |
 |---|---:|---:|---|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 | — |
-| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 live re-verify |
+| [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 partial: wire capture + SOCKS HTTPS automated; TUN HTTPS and the live re-witness still open |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 6 | P4-5 intro-point PoW + v3 addressing |
@@ -67,9 +67,9 @@ Measured, not estimated. Every figure below was produced by running the command 
 - **Multiprocess suite** (`… multiprocess`): green, 11/11 in `pg5_v3_real_traffic_test`, including link padding, loop cells, epoch rekey, circuit rotation, DESTROY and the live hidden-service round trip.
 - **Gate:** `cargo fmt --check`, `cargo clippy --lib -D warnings` and `scripts/check_privacy_log_fields.sh` all clean.
 - **Wire constants** match CLAUDE.md's frozen table exactly: version `0x30`, transport header 16 B, routing header 24 B, cell total 1320 B, inner MTU 1220 B.
-- **CLAUDE.md's proof test** (two consecutive links differ in >99 % of payload bytes) exists and passes as `onion_fwd::two_consecutive_links_differ_in_over_99_percent_of_payload_bytes` — in-process only. A live packet capture is still P1-8.
+- **CLAUDE.md's proof test** (two consecutive links differ in >99 % of payload bytes) passes twice over: in-process as `onion_fwd::two_consecutive_links_differ_in_over_99_percent_of_payload_bytes`, and **off the wire** as `pg5_v3_real_traffic_test::test_real_wire_capture_two_consecutive_links_differ`, which reads client→Guard and Guard→Mix1 off `lo` with an `AF_PACKET` socket while real traffic flows (first run: aggregate 99.6441 % of payload positions differing, no identical cell pairs).
 - **Known test-environment trap:** several tests depend on `~/.zero_protocol` state and pass on a developer machine while failing on a clean checkout. This masked the guard-pinning defect (GUARD-REP) for the life of the branch. **Run the suites with a fresh `HOME` before believing them.**
-- **Live evidence:** unchanged since the baseline — Hetzner 4-hop L3, ping and TUN plain HTTP only. HTTPS and SOCKS remain "re-verify live" (P1-8).
+- **Live evidence:** the Hetzner 4-hop L3 run is unchanged since the baseline (ping and TUN plain HTTP), and cannot be re-witnessed from a sandboxed container — outbound goes through an allowlisting egress proxy that cannot reach the testnet relays. Two of its "re-verify live" rows no longer depend on it: SOCKS HTTP and SOCKS HTTPS now have automated real-process evidence. TUN HTTPS is the one row still resting on recollection (P1-8).
 
 ---
 
@@ -197,11 +197,19 @@ These affect V3 as it runs today and should come first.
 - **Depends on:** P2-4, P3 items for the classical ones.
 - **Completed:** 2026-09-26 — Anchors re-pointed to current files and rescoped; guard is now `anchor_open_defects_match_register` (explicit OPEN_DEFECTS register, each with its closing item). Closed EDS-009-T01 (single `check_egress`, which also fixed the classical exit path having no exit policy) and EDS-009-T06 (random exit ports). 7 open, owned by P3 / P2-13 / P2-14. CI runs the guard + closed anchors. Commit e97f4e9.
 
-### [ ] P1-8 — Re-verify V3 end-to-end on the live testnet
+### [~] P1-8 — Re-verify V3 end-to-end on the live testnet
 - **Evidence:** `testing.readme.md` §31 records ping and TUN HTTP only; TUN HTTPS, SOCKS HTTP and SOCKS HTTPS are marked "re-verify live". CLAUDE.md's proof test (capture two consecutive links, payload must differ in >99% of positions) exists only in-process (`onion_fwd.rs:821`).
 - **Done when:** a recorded live run shows TUN HTTPS, SOCKS HTTP and SOCKS HTTPS passing, plus a real packet capture of two consecutive links meeting the >99% rule.
 - **Depends on:** P0-1, P0-3.
-- **Completed:**
+- **2026-09-30 — two of the four items closed, with automated evidence that runs on every multiprocess suite instead of resting on one recollected session.** Both new tests live in `tests/pg5_v3_real_traffic_test.rs`, against the same real Guard/Mix1/Mix2/Exit OS processes as the rest of that file.
+  - **The packet capture** — `test_real_wire_capture_two_consecutive_links_differ`, backed by `tests/common/link_capture.rs` (an `AF_PACKET`/`SOCK_DGRAM` reader on `lo`, no pcap dependency). It captures client→Guard (`192.0.2.2:19001`) and Guard→Mix1 (`198.51.100.2:19002`) while real traffic flows and compares the 1280-byte payload regions. This is the thing the in-process twin cannot be: `onion_fwd`'s version proves the cell *builder* onion-encrypts, and would still pass if a running guard forwarded the bytes it received unchanged. First recorded run: 6 cells per link, **aggregate 99.6441 %** of positions differing, worst single pair 99.4531 %, no identical pairs.
+  - **SOCKS HTTPS** — `test_real_https_roundtrip_through_the_circuit`. A real TLS 1.3 handshake and HTTP exchange to a real HTTPS origin, with the SOCKS5 tunnel as the TLS session's transport, asserting the negotiated version rather than assuming it. Worth more than another GET: a single plain-HTTP request fits in one cell each way, whereas a TLS handshake is several bidirectional flights with records larger than one payload, so a data plane that mis-orders, drops a fragment or loses return bytes cannot complete it at all.
+  - **SOCKS HTTP** was already covered by `test_real_forward_and_return_traffic_three_runs`; §31's row now says so.
+- **On the two thresholds in the capture test.** Aggregate > 99 % is CLAUDE.md's rule. The per-cell-pair floor is deliberately 97 %, not 99 %, and the reason is arithmetic rather than convenience: independent ciphertext coincides at 1/256, so for one 1280-byte payload the expected number of coinciding positions is 5 with sigma 2.2, and a 99 % gate allows only 12 — about 3 sigma, i.e. a few failures per thousand runs **while the protocol is correct**. That is the same class of mistake as P1-10. At 97 % (38 coincidences, ~15 sigma) chance cannot reach the threshold, while a pass-through cell scores 0 % and is caught outright.
+- **Still open, and why — neither is a matter of writing another assertion:**
+  - **TUN HTTPS** has no automated backing. The daemon does bring up a real `zp0` TUN with full-tunnel routes, but in a single network namespace the test target has to be a local `/32` alias, and a local route always beats the tunnel route — a client-side connect reaches it directly and never enters `zp0`. Proving the TUN data path needs separate netns for client and exit; that is its own infrastructure task, not a variation on this one.
+  - **The live Hetzner run** cannot be re-witnessed from this container: outbound access goes through an allowlisting egress proxy and the testnet relay addresses are not reachable from it (measured — TCP to `89.167.84.13:19001` and `204.168.177.167:19001` both refused, and a plain HTTPS fetch returns `connect_rejected`). That row needs an operator on a machine with real egress.
+- **Completed:** partial. Capture proof and SOCKS HTTPS done and automated; TUN HTTPS and the live-testnet re-witness remain.
 
 ### [x] P1-9 — Intermittent multiprocess failure (filed as first-handshake `AuthTagMismatch`)
 - **Evidence:** 2026-09-26, one full `scripts/run_integration_tests.sh multiprocess` run: `test_real_forward_and_return_traffic_three_runs` run 3 failed its first CREATE to the guard with `AuthTagMismatch` three times in a row (runs 1–2 passed; 6/6 passed on immediate re-runs; every other run of the suite that day was green). Not in code touched by P2 work.
@@ -587,7 +595,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 | Mix delay | B | — |
 | PQ/classical primitives | A | — |
 | SLH-DSA root | E | P2-11 |
-| Onion layers | A (in-process) / B (live) | P1-8 |
+| Onion layers | A (in-process **and** wire capture) / B (live) | P1-8 |
 | Transcript binding | A | — |
 | Telescoping CREATE/EXTEND | B | P1-4 |
 | Fail-closed handshake | A | — |
@@ -676,6 +684,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-30 — P1-8 — CLAUDE.md's proof test now runs against captured wire bytes (AF_PACKET on `lo`), and SOCKS HTTPS is proven by a real TLS 1.3 session through the circuit; TUN HTTPS and the live Hetzner re-witness stay open — (this commit)
 - 2026-09-30 — P1-10 — Link-padding "stall" resolved: the assertion was wrong, not the scheduler. New `zero_v3_forward_cells` guard counter; ON asserts total cell rate, OFF still asserts padding strictly zero — (this commit)
 - 2026-09-30 — v3/epoch — Fail closed when a due rekey cannot ratchet: the circuit is marked exhausted and replaced instead of sending on un-ratcheted keys — 141b55b
 - 2026-09-29 — P5-4 — "QUIC" transport (a UDP socket wearing a QUIC header byte) deleted; bridges kept designed and unwired — ADR 0044 — 4e050e6
