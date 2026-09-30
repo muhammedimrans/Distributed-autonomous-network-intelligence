@@ -2595,6 +2595,17 @@ pub async fn run_node_typed_with_monitor(
                         // sequence was consumed above. The return direction
                         // is topped up with backward padding unless a real
                         // backward cell already went to the client this slot.
+                        // Architecture §12.3: count EVERY forward cell a
+                        // client sends us as its guard, padding or data.
+                        // That total is what the constant-cell-rate rule
+                        // constrains; padding alone dips whenever real
+                        // traffic fills the slots, which is the rule
+                        // working, not failing.
+                        if sess.hop_index == 0 {
+                            node_metrics
+                                .v3_forward_cells
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         if sess.hop_index == 0
                             && crate::circuit_control::is_forward_padding(&keys, &cell)
                         {

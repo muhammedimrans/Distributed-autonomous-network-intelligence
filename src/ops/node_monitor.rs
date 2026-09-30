@@ -42,6 +42,17 @@ pub struct NodeMetrics {
     pub replay_window_hits: AtomicU64,
     /// ADR 0038 §4: link padding cells received from clients (aggregate).
     pub link_padding_cells: AtomicU64,
+    /// Architecture §12.3: EVERY V3 forward cell this node received as a
+    /// guard (hop 0) from a client — padding and real data alike
+    /// (aggregate, node-wide).
+    ///
+    /// `link_padding_cells` alone cannot express §12.3's guarantee. The
+    /// rule is that the client↔guard link carries a constant *cell* rate,
+    /// with padding filling only the slots real traffic did not; so a busy
+    /// link legitimately shows little or no padding. Measuring padding and
+    /// calling a dip a fault asserts something the protocol never
+    /// promised. This counter is the quantity the rule is actually about.
+    pub v3_forward_cells: AtomicU64,
     /// P3-3: classical-plane messages dropped by a V3-only relay (aggregate).
     pub classical_refused: AtomicU64,
 }
@@ -55,6 +66,7 @@ impl NodeMetrics {
             bytes_relayed: AtomicU64::new(0),
             replay_window_hits: AtomicU64::new(0),
             link_padding_cells: AtomicU64::new(0),
+            v3_forward_cells: AtomicU64::new(0),
             classical_refused: AtomicU64::new(0),
         })
     }
@@ -67,6 +79,7 @@ impl NodeMetrics {
             bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
             replay_window_hits: self.replay_window_hits.load(Ordering::Relaxed),
             link_padding_cells: self.link_padding_cells.load(Ordering::Relaxed),
+            v3_forward_cells: self.v3_forward_cells.load(Ordering::Relaxed),
             classical_refused: self.classical_refused.load(Ordering::Relaxed),
         }
     }
@@ -80,6 +93,7 @@ pub struct HotPathSnapshot {
     pub bytes_relayed: u64,
     pub replay_window_hits: u64,
     pub link_padding_cells: u64,
+    pub v3_forward_cells: u64,
     pub classical_refused: u64,
 }
 
@@ -262,6 +276,11 @@ pub fn render_prometheus(snap: &MetricsSnapshot, hot: &HotPathSnapshot) -> Strin
         hot.link_padding_cells
     );
     counter!(
+        "zero_v3_forward_cells",
+        "Total V3 forward cells received from clients at hop 0 (architecture §12.3 constant cell rate)",
+        hot.v3_forward_cells
+    );
+    counter!(
         "zero_classical_refused",
         "Classical (pre-V3) messages dropped by a V3-only relay",
         hot.classical_refused
@@ -383,11 +402,16 @@ mod tests {
             bytes_relayed: 1024 * 1024,
             replay_window_hits: 0,
             link_padding_cells: 7,
+            v3_forward_cells: 91,
             classical_refused: 2,
         };
         assert!(render_prometheus(&snap, &hot).contains("zero_classical_refused_total 2"));
         let output = render_prometheus(&snap, &hot);
         assert!(output.contains("zero_link_padding_cells_total 7"));
+        // §12.3's constant-cell-rate guarantee is about the total, of
+        // which padding is only the idle-slot filler, so the total is
+        // exported separately and is always the larger of the two.
+        assert!(output.contains("zero_v3_forward_cells_total 91"));
         assert!(output.contains("zero_reputation_entries 5"));
         assert!(output.contains("zero_accounting_earned_units 100"));
         assert!(output.contains("zero_dht_peer_count 3"));
