@@ -32,11 +32,11 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 partial: wire capture + SOCKS HTTPS automated; TUN HTTPS and the live re-witness still open |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
-| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 7 | 6 | P4-5 intro-point PoW + v3 addressing |
-| [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 4 | P5-3; P5-4 and P5-6 partial (ADRs 0044, 0043) |
+| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 8 | 6 | P4-5 partial (PoW, vanguards, `.zero` resolution); P4-8 HS descriptors still Ed25519-only |
+| [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 5 | P5-4 and P5-6 partial (ADRs 0044, 0043) |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
 | [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
-| **Total** | **78** | **65** | **13** |
+| **Total** | **79** | **66** | **13** |
 
 Update the **Done** column when you tick items.
 
@@ -462,9 +462,18 @@ Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circ
 - **Depends on:** P4-2, P4-3.
 - **Completed:** 2026-09-27 — Done: V3 backward layers + e2e AEAD replace the classical HS reply path, live over the rendezvous splice (hs_v3_conn + relay splice); tests/hs_v3_live_test.rs. Remaining classical hs_listener/hs_relay removal is P4-6. Commit 7f39a6d.
 
-### [ ] P4-5 — Wire intro-point proof-of-work and v3 addressing (`hs_v3.rs`)
+### [~] P4-5 — Wire intro-point proof-of-work and v3 addressing (`hs_v3.rs`)
 - **Evidence:** `hs_v3.rs` has no callers.
 - **Spec:** architecture §13.1, §13.5.
+- **2026-09-30 — the v3 addressing half is done** (P5-3, ADR 0045, vector `spec/vectors/hs_address_v3.json`). `HsIdentity` gained the ML-DSA-65 key the address commits to, `onion_address()` is now the self-authenticating v3 form, and the 80-bit `zero-hs-v1-addr` it replaced is deleted.
+- **Still open:** intro-point proof of work (`IntroPointPow` needs a home in the intro point's §13.5 rate limiter), `VanguardManager`, and `.zero` resolution in SOCKS5 (needs descriptor fetch over V3).
+- **Completed:** partial — v3 addressing done; PoW, vanguards and `.zero` resolution remain.
+
+### [ ] P4-8 — Hidden-service descriptors and DHT records are Ed25519-only
+- **Evidence:** found while doing P5-3 (2026-09-30). `ZeroDnsRecord::sign`/`verify` and `HiddenServiceDescriptor` use Ed25519 alone. Every other signed object in V3 — DirAuth votes, consensus documents, relay descriptors, bridge descriptors — is dual ML-DSA-65 + Ed25519.
+- **Why it matters now:** ADR 0045 made the hidden-service address commit to an ML-DSA-65 key. Until descriptors are dual-signed, that commitment has no consumer — it is real and checkable, but nothing yet signs with the key it names, so a post-quantum adversary can still forge a descriptor for a service whose address it cannot forge.
+- **Done when:** HS descriptors and the DHT records that carry them are dual-signed and dual-verified, and a client checks the ML-DSA-65 key it is given against the address's hash (`HsAddressV3::commits_to`, which already exists and is tested) before trusting it.
+- **Note:** this changes the DHT record format, so it needs its own vector and ADR before implementation.
 - **Completed:**
 
 ### [x] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
@@ -486,7 +495,18 @@ These have zero production callers today. Tests and ADRs still reference several
 
 - [x] **P5-1** `sphinx::self_test` — **removed.** `src/legacy/sphinx.rs` was deleted whole by P3-7. **Completed:** 2026-09-27 (audit) — resolved by 7b12e65.
 - [x] **P5-2** `consensus_fetch.rs` — **wired** by P2-7. Callers: `relay/node_loop.rs` (serves CONSENSUS_REQ), `client_runtime/daemon.rs` and `path/directory.rs` (guard fallback). **Completed:** 2026-09-27 (audit) — resolved by 2061e8c.
-- [ ] **P5-3** `hs_v3.rs` — still no `src` callers; one test file. **Genuinely open**, tracked by P4-5. **Completed:**
+- [x] **P5-3** `hs_v3.rs` — **wired.** 2026-09-30, ADR 0045, vector `spec/vectors/hs_address_v3.json`.
+  - **Why it was unwired turned out to be the finding.** `HsAddressV3` commits to an ML-DSA-65 key. `HsIdentity` had none — Ed25519 and X25519 only. So the module *could not* be called. Hidden services were the one identity in V3 that stayed classical, while DirAuth votes, consensus documents, relay descriptors and bridge descriptors are all dual ML-DSA-65 + Ed25519. In a protocol whose premise is that classical signatures will not hold, an adversary who breaks Ed25519 could mint a hidden-service identity indistinguishable from the real one.
+  - **What was replaced, and why it was worse.** `onion_address()` returned `zero-hs-v1-addr`: an 80-bit BLAKE2b truncation of the Ed25519 key, hex-encoded. Deleted, not kept alongside. It committed to 80 bits rather than a 256-bit key plus a 256-bit commitment; it bound nothing post-quantum; and it was **not self-authenticating** — it held a hash, so a client had to be handed the key by the directory and could only check it afterwards. A v3 address carries the Ed25519 key in full, so a descriptor is verified against a key the client already holds.
+  - **Vector first, hand-verified.** The all-zero case's 80-byte preimage hashes under BLAKE2b-256 to `2cddc767…`, first two bytes `2cdd`; decoding the published address string back to 67 bytes independently recovers the same checksum. Written before the implementation, as the rules require.
+  - **The checksum is BLAKE2b-256, not SHA-256.** The code used SHA-256 while its own module doc said BLAKE2b. Every other digest here is BLAKE2b, and the type had no callers, so the code was the error and there was no compatibility cost to fixing it.
+  - **ML-DSA-65 seed generated independently, never derived from the Ed25519 seed.** Deriving it would have kept addresses stable across the upgrade, and would have made the post-quantum key's secrecy contingent on classical key material — the dependency it exists to remove.
+  - **A stored v1 identity is upgraded, not replaced:** it keeps its Ed25519 and X25519 keys and gains an ML-DSA-65 seed. The address changes and is logged loudly with the new value. My first draft regenerated the whole identity, which throws away the service's Ed25519 key — a far worse outcome than an address change, done silently.
+  - **Found on the way: the identity file was not protected at rest.** The doc comment claimed "DPAPI/Argon2id wrapped"; the code wrote raw bytes under the umask. Now `key_protect`-wrapped and 0600, matching the node TLS key. Unprotected files are read and rewritten protected; a protected file that will not decrypt is fatal rather than regenerated, because quietly minting a new identity is how a service loses its name.
+  - **No wire impact.** INTRO/RENDEZVOUS (`spec/wire.md` §5.11–5.12, FROZEN) carry `service_pubkey(32)` in full; the address is a naming artifact. New vector, no change to an existing one, `spec/wire.md` untouched.
+  - **Tests:** 11 in `tests/phase8_hs_address_v3_tests.rs` — every vector case encodes and parses back; a one-character change at *any* of the ~104 body positions is rejected; an unknown version is refused before the checksum is consulted; an identity's address commits to both its keys and rejects a substitution of either; the ML-DSA key is real (right length, signs and verifies, differs between identities); and the retired 20-character v1 form is gone.
+  - **Still open, and NOT claimed here:** intro-point PoW and vanguards remain unwired (P4-5); `.zero` resolution in SOCKS5 still refuses pending descriptor fetch over V3 (P4-5); and **descriptors and DHT records are still Ed25519-only** — a new finding, filed as P4-8, so the address now commits to a post-quantum key that nothing yet signs with.
+  - **Completed:** 2026-09-30 — ADR 0045.
 - [~] **P5-4** `transport_selector.rs`, `quic_transport.rs`, `bridge.rs` — **one deleted as unsafe, two kept and still unwired.** **Partial, deliberately.** 2026-09-29, ADR 0044 (amends ADR 0012, Proposed). D-P4 deferred these — "not on the V3 critical path, revisit after P3" — and P3 is now 13/13, so the revisit came due.
   - **`quic_transport.rs` deleted. It was not QUIC.** A plain `UdpSocket` prefixing each cell with three constant bytes (`0x43 0x01 0x30`) for a fixed 1323-byte datagram, while its own doc claimed it was "disguised as HTTP/3 / QUIC traffic". No Initial packet, no TLS inside, no version or connection-ID negotiation, no header protection — and no QUIC library in `Cargo.toml` at all. Every datagram identical in length and starting with the same cleartext magic: a **sharper** fingerprint than the raw UDP it sat above. A user selecting it for censorship resistance would have been made easier to detect in the name of being harder to detect — CLAUDE.md's "fast path that skips a security property", in obfuscation form. Its test, `test_vector_quic_conformance`, round-tripped the framing through itself and conformed to nothing external.
   - **`TransportId::Quic = 0x04` stays reserved** — it is vocabulary shared with ZDIL's transport rankings and the bridge descriptor schema, so removing the variant would ripple into wire formats. `TransportSelector::create_transport` is now **fallible** and refuses it: an id can arrive from a consensus ranking or a bridge descriptor, and quietly substituting a different carrier than the one named would put a client on a transport it did not choose.
@@ -692,6 +712,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-30 — P5-3 — `hs_v3.rs` wired: hidden services get a post-quantum identity and the self-authenticating v3 address that commits to it; the 80-bit Ed25519-only address is deleted — ADR 0045, vector `hs_address_v3.json` — (this commit)
 - 2026-09-30 — P5-6 — ZDIL's knowledge-state fetch and verification wired (`zdil::fetch`), so a consensus commitment can finally be opened and adopted; default off, every failure a no-op — ADR 0043 §6 — (this commit)
 - 2026-09-30 — P1-8 — CLAUDE.md's proof test now runs against captured wire bytes (AF_PACKET on `lo`), and SOCKS HTTPS is proven by a real TLS 1.3 session through the circuit; TUN HTTPS and the live Hetzner re-witness stay open — (this commit)
 - 2026-09-30 — P1-10 — Link-padding "stall" resolved: the assertion was wrong, not the scheduler. New `zero_v3_forward_cells` guard counter; ON asserts total cell rate, OFF still asserts padding strictly zero — (this commit)

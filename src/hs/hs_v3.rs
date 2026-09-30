@@ -6,9 +6,18 @@
 //! 3. `IntroPointPow`: Client Proof-of-Work puzzle solver and Intro Point verification engine for DoS mitigation.
 //! 4. `.zero` Top-Level Domain routing and admission controls.
 
+use blake2::{Blake2b, Digest};
 use data_encoding::BASE32_NOPAD;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::fmt;
+
+/// BLAKE2b with a 256-bit output — the digest the rest of this protocol
+/// uses (consensus chain hash, cell header MAC, HS handshake).
+type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
+
+/// Domain separator for hashing an ML-DSA-65 verifying key down to the
+/// 32 bytes an address can carry.
+pub const HS_V3_MLDSA_PK_PREFIX: &[u8] = b"zero-hs-mldsa-pk";
 use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,19 +78,61 @@ impl HsAddressV3 {
         }
     }
 
-    /// Calculate 2-byte checksum using SHA-256 (or BLAKE2) domain-separated digest.
+    /// Two-byte checksum: the first two bytes of
+    /// `BLAKE2b-256(HS_V3_CHECKSUM_PREFIX || version || ml_dsa_pk_hash || ed25519_pk)`.
+    ///
+    /// BLAKE2b, not SHA-256. This function used SHA-256 while the module's
+    /// own doc comment said BLAKE2b; every other digest in the protocol —
+    /// the consensus chain hash, the cell header MAC, the HS handshake
+    /// KDF — is BLAKE2b, so the code was the error, not the doc. Nothing
+    /// had been published under the SHA-256 form (the type had no callers
+    /// at all), so there is no compatibility cost to fixing it.
+    ///
+    /// Pinned by `spec/vectors/hs_address_v3.json`, whose all-zero case
+    /// was verified by hand against the 80-byte preimage.
     pub fn calculate_checksum(
         version: u8,
         ml_dsa_pk_hash: &[u8; 32],
         ed25519_pk: &[u8; 32],
     ) -> [u8; 2] {
-        let mut hasher = Sha256::new();
+        let mut hasher = Blake2b256::new();
         hasher.update(HS_V3_CHECKSUM_PREFIX);
         hasher.update([version]);
         hasher.update(ml_dsa_pk_hash);
         hasher.update(ed25519_pk);
         let digest = hasher.finalize();
         [digest[0], digest[1]]
+    }
+
+    /// Hash an ML-DSA-65 verifying key (1952 B) down to the 32 bytes the
+    /// address commits to.
+    ///
+    /// The key itself is far too large to type, so the address carries a
+    /// commitment and a descriptor supplies the key. A client that fetched
+    /// a descriptor checks the key it was given against this hash before
+    /// it verifies anything with it — which is the whole reason the
+    /// address binds the post-quantum identity at all.
+    pub fn hash_ml_dsa65_pk(ml_dsa_65_pk: &[u8]) -> [u8; 32] {
+        let mut hasher = Blake2b256::new();
+        hasher.update(HS_V3_MLDSA_PK_PREFIX);
+        hasher.update(ml_dsa_65_pk);
+        hasher.finalize().into()
+    }
+
+    /// Does this address commit to the key pair a descriptor just handed
+    /// us? Both halves must match: the Ed25519 key exactly (it is carried
+    /// in full) and the ML-DSA-65 key through its hash.
+    ///
+    /// Constant-time, because a caller may well run this against
+    /// attacker-supplied descriptor bytes and the comparison should not
+    /// leak how far it got.
+    pub fn commits_to(&self, ed25519_pk: &[u8; 32], ml_dsa_65_pk: &[u8]) -> bool {
+        use subtle::ConstantTimeEq;
+        let ed_ok = self.ed25519_pk.ct_eq(ed25519_pk);
+        let ml_ok = self
+            .ml_dsa_65_pk_hash
+            .ct_eq(&Self::hash_ml_dsa65_pk(ml_dsa_65_pk));
+        (ed_ok & ml_ok).into()
     }
 
     /// Encode address into base32 string with `.zero` suffix.

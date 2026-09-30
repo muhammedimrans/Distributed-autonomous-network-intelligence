@@ -1,0 +1,70 @@
+{
+  "_meta": {
+    "name": "hs_address_v3",
+    "spec": "architecture 13.1, ADR 0016; wired by ADR 0045",
+    "status": "FROZEN",
+    "description": "Hidden-service v3 self-authenticating address. Raw layout is version(1) || ml_dsa_65_pk_hash(32) || ed25519_pk(32) || checksum(2) = 67 bytes, encoded lowercase base32 (RFC 4648, no padding) with the '.zero' suffix appended.",
+    "checksum": "BLAKE2b-256(\"zero-hs-addr-v3\" || version || ml_dsa_65_pk_hash || ed25519_pk), first 2 bytes. The preimage is exactly 80 bytes: 15 prefix + 1 version + 32 + 32.",
+    "ml_dsa_65_pk_hash": "BLAKE2b-256 over the ML-DSA-65 verifying key as encoded by crypto::ml_dsa65_keygen (1952 bytes), domain-separated with \"zero-hs-mldsa-pk\".",
+    "hand_verified": "The all-zero case was verified by hand, independently of the Rust implementation: the 80-byte preimage hashes under BLAKE2b-256 to 2cddc76774322361d13f605f06bb8e0f714fb595161fb716ae2298ff604fa912, whose first two bytes are 2cdd; decoding the published address string back to 67 bytes recovers the same checksum, an all-zero ML-DSA hash and an all-zero Ed25519 key.",
+    "notes": [
+      "The address carries the Ed25519 verifying key IN FULL, not a hash of it. That is what makes it self-authenticating: a client can verify a fetched descriptor's signature against a key it already holds, so the directory is never trusted for key authenticity.",
+      "The ML-DSA-65 key is committed to by hash rather than carried, because the key is 1952 bytes and an address has to be typeable. A descriptor supplies the key itself and the client checks it against this hash.",
+      "The checksum is BLAKE2b-256, not SHA-256. The implementation that pre-dated this vector used SHA-256 while its own module doc said BLAKE2b; BLAKE2b is what the rest of the protocol uses (chain hash, header MAC, HS handshake), so the code was the error."
+    ]
+  },
+  "cases": [
+    {
+      "name": "all_zero_keys",
+      "why": "The hand-verified entry. Also pins that an all-zero key is encodable, so the checksum is a checksum and not an accidental non-empty-input requirement.",
+      "ml_dsa_65_pk_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ed25519_pk_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "checksum_hex": "2cdd",
+      "raw_67_hex": "03000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002cdd",
+      "address": "amaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaftoq.zero"
+    },
+    {
+      "name": "repeated_bytes",
+      "why": "Distinct constant fills for the two fields, so a transposition of the ML-DSA hash and the Ed25519 key cannot pass.",
+      "ml_dsa_65_pk_hash_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "ed25519_pk_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+      "checksum_hex": "54cd",
+      "raw_67_hex": "034242424242424242424242424242424242424242424242424242424242424242555555555555555555555555555555555555555555555555555555555555555554cd",
+      "address": "anbeeqscijbeeqscijbeeqscijbeeqscijbeeqscijbeeqscijbeevkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvktgq.zero"
+    },
+    {
+      "name": "counting_bytes",
+      "why": "Every byte value 0..63 across the two fields, so an off-by-one in the field split shows up as a different address rather than a plausible one.",
+      "ml_dsa_65_pk_hash_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "ed25519_pk_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "checksum_hex": "c515",
+      "raw_67_hex": "03000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3fc515",
+      "address": "amaacaqdaqcqmbyibefawdanbyhraeiscmkbkfqxdamrugy4dupb6ibbeirsijjge4ucskrlfqws4lzqgezdgnbvgy3tqoj2hm6d2pr7yukq.zero"
+    }
+  ],
+  "reject_cases": [
+    {
+      "name": "wrong_suffix",
+      "input": "amaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaftoq.onion",
+      "reason": "no .zero suffix"
+    },
+    {
+      "name": "bad_base32",
+      "input": "not!base32.zero",
+      "reason": "invalid base32"
+    },
+    {
+      "name": "short_body",
+      "input": "aaaa.zero",
+      "reason": "decoded length is not 67 bytes"
+    },
+    {
+      "name": "unsupported_version",
+      "reason": "version byte other than 0x03 is refused before the checksum is even considered"
+    },
+    {
+      "name": "flipped_checksum",
+      "reason": "any single-character change to the encoded body must fail the checksum"
+    }
+  ]
+}
