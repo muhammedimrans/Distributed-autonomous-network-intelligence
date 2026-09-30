@@ -959,8 +959,17 @@ async fn run_traffic_pass_with(
         // socket* are a re-encrypted cell, not a pass-through of the
         // bytes it read.
         let guard_addr: std::net::SocketAddr = ROLES[0].1.parse().unwrap();
-        let mix1_addr: std::net::SocketAddr = ROLES[1].1.parse().unwrap();
-        let cap = link_capture::start(&[guard_addr.port(), mix1_addr.port()]);
+        // Capture every relay port, not just the Guard's and Mix1's. At L2
+        // the path is three hops, so the Guard's next hop is whichever of
+        // Mix1/Mix2 the client happened to select — hard-coding Mix1 makes
+        // the test fail roughly half the time for a reason that has
+        // nothing to do with onion routing. Which one it was is decided
+        // below, from the capture itself.
+        let relay_ports: Vec<u16> = ROLES
+            .iter()
+            .map(|(_, addr, _)| addr.parse::<std::net::SocketAddr>().unwrap().port())
+            .collect();
+        let cap = link_capture::start(&relay_ports);
         let Some(cap) = cap else {
             panic!(
                 "[{run_label}] could not open an AF_PACKET capture socket on lo. \
@@ -1003,7 +1012,22 @@ async fn run_traffic_pass_with(
             std::net::IpAddr::V6(_) => unreachable!("ROLES are IPv4"),
         };
         let link1 = collect(octets(guard_addr), guard_addr.port());
-        let link2 = collect(octets(mix1_addr), mix1_addr.port());
+
+        // The Guard's next hop, read off the capture rather than assumed:
+        // of the two candidate middle relays, the one that actually
+        // received cells on this circuit. Mix2 is included because the
+        // client may select either; the Exit is not, because Guard->Exit
+        // is not a pair of *consecutive* links from the client's first
+        // hop, which is what the rule is about.
+        let mut per_candidate: Vec<(&str, Vec<Vec<u8>>)> = Vec::new();
+        for (_, addr, name) in ROLES.iter().skip(1).take(2) {
+            let a: std::net::SocketAddr = addr.parse().unwrap();
+            per_candidate.push((name, collect(octets(a), a.port())));
+        }
+        let (next_hop_name, link2) = per_candidate
+            .into_iter()
+            .max_by_key(|(_, cells)| cells.len())
+            .expect("ROLES always has two candidate middle relays");
 
         // Cap the comparison set. All-pairs is quadratic, and a couple of
         // dozen cells per link already makes the claim decisively.
@@ -1041,7 +1065,8 @@ async fn run_traffic_pass_with(
             total_differing as f64 / total_positions as f64
         };
         eprintln!(
-            "[{run_label}] wire capture: link1(client->guard)={} cells link2(guard->mix1)={} cells \
+            "[{run_label}] wire capture: link1(client->guard)={} cells \
+             link2(guard->{next_hop_name})={} cells \
              compared={}x{} aggregate_differing={:.4}% worst_cell_pair={:.4}% identical_pairs={} \
              second_roundtrip_ok={second_ok}",
             link1.len(),
@@ -1073,7 +1098,7 @@ async fn run_traffic_pass_with(
             second_ok && enough_cells && identical_pairs == 0 && aggregate > 0.99 && worst > 0.97;
         assert!(
             enough_cells,
-            "[{run_label}] captured too few cells to prove anything: link1={} link2={}",
+            "[{run_label}] captured too few cells to prove anything: link1={} link2(guard->{next_hop_name})={}",
             link1.len(),
             link2.len()
         );
