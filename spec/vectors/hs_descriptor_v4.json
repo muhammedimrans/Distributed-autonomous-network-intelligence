@@ -1,0 +1,119 @@
+{
+  "_meta": {
+    "name": "hs_descriptor_v4",
+    "spec": "architecture 13.2; ADR 0046 (this format), ADR 0045 (the address it binds to)",
+    "status": "FROZEN",
+    "description": "Hidden-service descriptor version 4: v3 plus the service's ML-DSA-65 verifying key inside the signed body, and an ML-DSA-65 signature alongside the Ed25519 one. v1-v3 were Ed25519-only.",
+    "layout_unsigned": "version(1)=4 || service_pubkey(32) || service_dh_pubkey(32) || ml_kem_present(1) [|| ml_kem_pubkey(1184)] || nonce(16) || sequence(8 LE) || created_at(8 LE) || lifetime(4 LE) || enc_len(4 LE) || encrypted_intro_points || ml_dsa_65_pk(1952)",
+    "layout_signed": "unsigned || ed25519_sig(64) || ml_dsa_65_sig(3309)",
+    "why_the_pq_key_is_inside_the_signed_body": "Both signatures cover it, which cross-binds them. An adversary who can forge Ed25519 cannot swap the ML-DSA-65 key for one it holds, because the ML-DSA-65 signature also covers the key field; and an adversary who can forge ML-DSA-65 cannot swap the Ed25519 key, because service_pubkey is covered too. Appending the key AFTER the signatures would leave it unauthenticated and defeat the whole exercise.",
+    "verification_rules": [
+      "A v4 descriptor is valid only if BOTH signatures verify. Either one failing is a reject; there is no accept-on-one-signature path.",
+      "The Ed25519 signature is checked against service_pubkey, the ML-DSA-65 signature against the ml_dsa_65_pk carried in the body.",
+      "A client that knows the service's v3 address MUST additionally require that the address commits to both keys (HsAddressV3::commits_to). Without that check a descriptor is only self-consistent, not bound to the name the user asked for.",
+      "A client that knows the address MUST refuse v1-v3 for that service. Accepting an older, Ed25519-only descriptor for a service whose address commits to a post-quantum key is a silent downgrade: an adversary who breaks Ed25519 would simply publish a v3."
+    ],
+    "dht_key": "Unchanged from v1-v3: BLAKE2b-256(\"zero-hs-v1-desc\" || service_pubkey), 32 bytes. The key is not versioned, so a v4 descriptor replaces a v3 at the same location and the sequence counter continues to order them.",
+    "size_note": "A v4 descriptor is ~5.4 KiB against ~250 B for v3 (1952 + 3309 added). The DHT read buffer is 65536 bytes, so it fits in one datagram; it will IP-fragment on a 1500-byte path, which the DHT already tolerates for ML-KEM-bearing descriptors.",
+    "hand_verified": "The example unsigned body is pure concatenation of the listed fields, so it is checkable by hand from the offsets table. Its BLAKE2b-256 digest is recorded rather than 2 KB of hex. The DHT key was computed independently: BLAKE2b-256(\"zero-hs-v1-desc\" || 0x11*32)."
+  },
+  "constants": {
+    "descriptor_version_v4": 4,
+    "ml_dsa_65_pk_len": 1952,
+    "ml_dsa_65_sig_len": 3309,
+    "ed25519_sig_len": 64
+  },
+  "example_unsigned": {
+    "inputs": {
+      "service_pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "service_dh_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "ml_kem_pubkey": null,
+      "nonce_hex": "33333333333333333333333333333333",
+      "sequence": 42,
+      "created_at": 1700000000,
+      "lifetime": 86400,
+      "encrypted_intro_points_hex": "aabbccdd",
+      "ml_dsa_65_pk_rule": "byte i = (i * 7 + 3) mod 256, for i in 0..1952"
+    },
+    "field_offsets": {
+      "version": {
+        "offset": 0,
+        "len": 1
+      },
+      "service_pubkey": {
+        "offset": 1,
+        "len": 32
+      },
+      "service_dh_pubkey": {
+        "offset": 33,
+        "len": 32
+      },
+      "ml_kem_present": {
+        "offset": 65,
+        "len": 1
+      },
+      "nonce": {
+        "offset": 66,
+        "len": 16
+      },
+      "sequence": {
+        "offset": 82,
+        "len": 8
+      },
+      "created_at": {
+        "offset": 90,
+        "len": 8
+      },
+      "lifetime": {
+        "offset": 98,
+        "len": 4
+      },
+      "enc_len": {
+        "offset": 102,
+        "len": 4
+      },
+      "encrypted_intro_points": {
+        "offset": 106,
+        "len": 4
+      },
+      "ml_dsa_65_pk": {
+        "offset": 110,
+        "len": 1952
+      }
+    },
+    "total_len": 2062,
+    "blake2b256_hex": "285244a9569ec2e30004c096788488fecae2216ce470cff412e9651689aa9960",
+    "first_32_bytes_hex": "0411111111111111111111111111111111111111111111111111111111111111",
+    "last_32_bytes_hex": "838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c"
+  },
+  "dht_key": {
+    "service_pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "key_hex": "ea26f39ce598413add39b54620944f06f5a15e06da7f6a1aee623da605fc59e3"
+  },
+  "reject_cases": [
+    {
+      "name": "ed25519_sig_corrupted",
+      "reason": "both signatures are required; one failing rejects"
+    },
+    {
+      "name": "ml_dsa_sig_corrupted",
+      "reason": "both signatures are required; one failing rejects"
+    },
+    {
+      "name": "pq_key_substituted",
+      "reason": "ml_dsa_65_pk is inside the signed body, so swapping it breaks both signatures"
+    },
+    {
+      "name": "v3_descriptor_for_an_address_bearing_service",
+      "reason": "silent downgrade; must be refused by the address-bound path"
+    },
+    {
+      "name": "descriptor_not_committed_to_by_the_address",
+      "reason": "self-consistent but bound to a different name"
+    },
+    {
+      "name": "truncated_body",
+      "reason": "decoded length shorter than the v4 minimum"
+    }
+  ]
+}

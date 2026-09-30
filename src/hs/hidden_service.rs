@@ -404,12 +404,19 @@ impl HiddenService {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let desc = match HiddenServiceDescriptor::seal(
+        // v4, dual-signed (ADR 0046). A v3 descriptor would be
+        // Ed25519-only, and this service's address commits to a
+        // post-quantum key, so every client that resolved the address
+        // would reject it — correctly.
+        let desc = match HiddenServiceDescriptor::seal_v4(
             intro_points,
             &self.identity.verifying_key,
             &self.identity.dh_pubkey,
             now,
             &self.identity.signing_key,
+            0,
+            &self.identity.ml_dsa_65_seed,
+            &self.identity.ml_dsa_65_pk,
         ) {
             Some(d) => d,
             None => {

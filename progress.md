@@ -32,11 +32,11 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 partial: wire capture + SOCKS HTTPS automated; TUN HTTPS and the live re-witness still open |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
-| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 8 | 6 | P4-5 partial (PoW, vanguards, `.zero` resolution); P4-8 HS descriptors still Ed25519-only |
+| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 8 | 7 | P4-5 partial (PoW, vanguards, `.zero` resolution) |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 5 | P5-4 and P5-6 partial (ADRs 0044, 0043) |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
 | [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
-| **Total** | **79** | **66** | **13** |
+| **Total** | **79** | **67** | **12** |
 
 Update the **Done** column when you tick items.
 
@@ -469,12 +469,19 @@ Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circ
 - **Still open:** intro-point proof of work (`IntroPointPow` needs a home in the intro point's §13.5 rate limiter), `VanguardManager`, and `.zero` resolution in SOCKS5 (needs descriptor fetch over V3).
 - **Completed:** partial — v3 addressing done; PoW, vanguards and `.zero` resolution remain.
 
-### [ ] P4-8 — Hidden-service descriptors and DHT records are Ed25519-only
-- **Evidence:** found while doing P5-3 (2026-09-30). `ZeroDnsRecord::sign`/`verify` and `HiddenServiceDescriptor` use Ed25519 alone. Every other signed object in V3 — DirAuth votes, consensus documents, relay descriptors, bridge descriptors — is dual ML-DSA-65 + Ed25519.
-- **Why it matters now:** ADR 0045 made the hidden-service address commit to an ML-DSA-65 key. Until descriptors are dual-signed, that commitment has no consumer — it is real and checkable, but nothing yet signs with the key it names, so a post-quantum adversary can still forge a descriptor for a service whose address it cannot forge.
-- **Done when:** HS descriptors and the DHT records that carry them are dual-signed and dual-verified, and a client checks the ML-DSA-65 key it is given against the address's hash (`HsAddressV3::commits_to`, which already exists and is tested) before trusting it.
-- **Note:** this changes the DHT record format, so it needs its own vector and ADR before implementation.
-- **Completed:**
+### [x] P4-8 — Hidden-service descriptors are dual-signed and bound to the address
+- **Evidence:** found while doing P5-3 (2026-09-30). `HiddenServiceDescriptor` was Ed25519-only, like every version before it. Every other signed object in V3 — DirAuth votes, consensus documents, relay descriptors, bridge descriptors — is dual ML-DSA-65 + Ed25519.
+- **Why it mattered:** ADR 0045 made the address commit to an ML-DSA-65 key, and said plainly at the time that nothing signed with it. An adversary who breaks Ed25519 could not forge the *address* but could forge the *descriptor*, and the descriptor is what tells a client which introduction points to use — winning the descriptor is winning the connection.
+- **Descriptor v4 (ADR 0046, vector `spec/vectors/hs_descriptor_v4.json`).** v3's body plus `ml_dsa_65_pk(1952)`, then `ed25519_sig(64) ‖ ml_dsa_65_sig(3309)`. The format was already versioned and extended twice the same way, so v4 is the idiomatic step rather than a new object.
+- **The post-quantum key sits INSIDE the signed body, which is the load-bearing detail.** Both signatures cover it, so the two cross-bind: an adversary who can forge Ed25519 cannot swap the ML-DSA-65 key for one it holds, and vice versa for `service_pubkey`. A test re-signs the post-quantum half after substituting the key and confirms the descriptor still fails, because Ed25519 covers the field too. Appending the key after the signatures would have left it unauthenticated and made the whole thing decorative.
+- **Both signatures must verify; there is no accept-on-one path.** "One of the two held" is exactly the state an adversary who has broken a single primitive wants a verifier to accept.
+- **The downgrade that mattered, and is now closed:** a client that knows the address refuses v1–v3 for that service. Verifying a descriptor's own signatures proves self-consistency, not version. Accept a v3 for a service whose address commits to a post-quantum key and an adversary who broke Ed25519 just publishes v3 — the post-quantum key would protect nothing. `verify_for_address` enforces the version floor first and logs the refusal.
+- **`verify_for_address` is the client entry point, not `verify`.** `verify` answers "signed by the keys it names"; only the address answers "are those the right service's keys". A test confirms a perfectly valid descriptor belonging to a *different* service is refused — which `verify` alone accepts, correctly, because that is not the question it is asked.
+- **DHT key unchanged** (`BLAKE2b-256("zero-hs-v1-desc" ‖ service_pubkey)`), so v4 replaces v3 in place and the sequence counter keeps ordering them.
+- **Size:** ~5.4 KiB against ~250 B. The DHT read buffer is 65536 B so it fits one datagram; it IP-fragments on a 1500-byte path, which the DHT already tolerates for ML-KEM-bearing descriptors. That is what a post-quantum signature costs.
+- **Tests:** 12 in `tests/phase8_hs_descriptor_v4_tests.rs` — the signed body matches the vector's layout byte for byte (including that it *ends* with the ML-DSA key, i.e. the key is inside the signed region) and hashes to the vector's digest; the DHT key matches and is unversioned; round trip and verify; either signature corrupted rejects; a missing PQ key or signature rejects; substituting the PQ key breaks both signatures even after re-signing the PQ half; a descriptor verifies against its own address; a valid descriptor for a *different* service is refused; a v3 descriptor is refused for an address-bearing service; truncation does not decode as something shorter; and the publishing path really seals v4.
+- **Not done, deliberately:** v1–v3 still verify on their own terms — they are refused only on the address-bound path, because removing them breaks `from_bytes` for stored descriptors and is a separate cleanup once nothing publishes them. `ZeroDnsRecord` stays Ed25519-only: it carries generic `.zero` DNS records, and a `HIDDENSERVICE` record now points at a dual-signed descriptor, so the trust decision moved to the descriptor; putting 5 KiB of post-quantum signature on every DNS record is a different trade-off needing its own decision.
+- **Completed:** 2026-09-30 — ADR 0046.
 
 ### [x] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
 - **Depends on:** P4-4.
@@ -505,7 +512,7 @@ These have zero production callers today. Tests and ADRs still reference several
   - **Found on the way: the identity file was not protected at rest.** The doc comment claimed "DPAPI/Argon2id wrapped"; the code wrote raw bytes under the umask. Now `key_protect`-wrapped and 0600, matching the node TLS key. Unprotected files are read and rewritten protected; a protected file that will not decrypt is fatal rather than regenerated, because quietly minting a new identity is how a service loses its name.
   - **No wire impact.** INTRO/RENDEZVOUS (`spec/wire.md` §5.11–5.12, FROZEN) carry `service_pubkey(32)` in full; the address is a naming artifact. New vector, no change to an existing one, `spec/wire.md` untouched.
   - **Tests:** 11 in `tests/phase8_hs_address_v3_tests.rs` — every vector case encodes and parses back; a one-character change at *any* of the ~104 body positions is rejected; an unknown version is refused before the checksum is consulted; an identity's address commits to both its keys and rejects a substitution of either; the ML-DSA key is real (right length, signs and verifies, differs between identities); and the retired 20-character v1 form is gone.
-  - **Still open, and NOT claimed here:** intro-point PoW and vanguards remain unwired (P4-5); `.zero` resolution in SOCKS5 still refuses pending descriptor fetch over V3 (P4-5); and **descriptors and DHT records are still Ed25519-only** — a new finding, filed as P4-8, so the address now commits to a post-quantum key that nothing yet signs with.
+  - **Still open, and NOT claimed here:** intro-point PoW and vanguards remain unwired (P4-5); `.zero` resolution in SOCKS5 still refuses pending descriptor fetch over V3 (P4-5). Descriptors being Ed25519-only was the third gap, filed as P4-8 and **closed the same day** by ADR 0046 — the address's post-quantum commitment now has a consumer.
   - **Completed:** 2026-09-30 — ADR 0045.
 - [~] **P5-4** `transport_selector.rs`, `quic_transport.rs`, `bridge.rs` — **one deleted as unsafe, two kept and still unwired.** **Partial, deliberately.** 2026-09-29, ADR 0044 (amends ADR 0012, Proposed). D-P4 deferred these — "not on the V3 critical path, revisit after P3" — and P3 is now 13/13, so the revisit came due.
   - **`quic_transport.rs` deleted. It was not QUIC.** A plain `UdpSocket` prefixing each cell with three constant bytes (`0x43 0x01 0x30`) for a fixed 1323-byte datagram, while its own doc claimed it was "disguised as HTTP/3 / QUIC traffic". No Initial packet, no TLS inside, no version or connection-ID negotiation, no header protection — and no QUIC library in `Cargo.toml` at all. Every datagram identical in length and starting with the same cleartext magic: a **sharper** fingerprint than the raw UDP it sat above. A user selecting it for censorship resistance would have been made easier to detect in the name of being harder to detect — CLAUDE.md's "fast path that skips a security property", in obfuscation form. Its test, `test_vector_quic_conformance`, round-tripped the framing through itself and conformed to nothing external.
@@ -712,6 +719,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-09-30 — P4-8 — HS descriptors dual-signed (v4, ML-DSA-65 + Ed25519) with the post-quantum key inside the signed body, and bound to the v3 address so an older Ed25519-only descriptor cannot be substituted — ADR 0046, vector `hs_descriptor_v4.json` — (this commit)
 - 2026-09-30 — P5-3 — `hs_v3.rs` wired: hidden services get a post-quantum identity and the self-authenticating v3 address that commits to it; the 80-bit Ed25519-only address is deleted — ADR 0045, vector `hs_address_v3.json` — (this commit)
 - 2026-09-30 — P5-6 — ZDIL's knowledge-state fetch and verification wired (`zdil::fetch`), so a consensus commitment can finally be opened and adopted; default off, every failure a no-op — ADR 0043 §6 — (this commit)
 - 2026-09-30 — P1-8 — CLAUDE.md's proof test now runs against captured wire bytes (AF_PACKET on `lo`), and SOCKS HTTPS is proven by a real TLS 1.3 session through the circuit; TUN HTTPS and the live Hetzner re-witness stay open — (this commit)

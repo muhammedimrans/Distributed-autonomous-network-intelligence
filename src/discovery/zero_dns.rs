@@ -1064,6 +1064,11 @@ pub const DESCRIPTOR_VERSION_V2: u8 = 2;
 /// Descriptor version 3 — adds nonce(16) + sequence(8LE) for replay protection (R10A-2 / AUTH-06).
 /// Wire layout after the ml_kem block: nonce(16) || sequence(8LE) || created_at(8LE) || …
 pub const DESCRIPTOR_VERSION_V3: u8 = 3;
+/// Descriptor v4 (ADR 0046): v3 plus the service's ML-DSA-65 verifying key
+/// inside the signed body and an ML-DSA-65 signature alongside the Ed25519
+/// one. v1–v3 authenticate a hidden service with Ed25519 alone, which is
+/// the one identity in V3 that was still purely classical.
+pub const DESCRIPTOR_VERSION_V4: u8 = 4;
 
 /// Maximum age of a descriptor before verify() rejects it as stale.
 pub const DESCRIPTOR_FRESHNESS_SECS: u64 = 7200; // 2 hours
@@ -1089,6 +1094,17 @@ pub struct HiddenServiceDescriptor {
     pub lifetime: u32,
     pub encrypted_intro_points: Vec<u8>,
     pub signature: [u8; 64],
+    /// ML-DSA-65 verifying key (1952 B), v4+. `None` for v1–v3.
+    ///
+    /// Carried **inside** the signed body, so both signatures cover it.
+    /// That cross-binds them: an adversary who can forge Ed25519 still
+    /// cannot swap this key for one it holds, because the ML-DSA-65
+    /// signature covers the field too — and vice versa for
+    /// `service_pubkey`. Appending it after the signatures would leave it
+    /// unauthenticated and defeat the exercise.
+    pub ml_dsa_65_pk: Option<Vec<u8>>,
+    /// ML-DSA-65 signature (3309 B) over `to_bytes_unsigned()`, v4+.
+    pub ml_dsa_65_sig: Option<Vec<u8>>,
 }
 
 impl HiddenServiceDescriptor {
@@ -1144,13 +1160,26 @@ impl HiddenServiceDescriptor {
         let enc_len = self.encrypted_intro_points.len() as u32;
         v.extend_from_slice(&enc_len.to_le_bytes());
         v.extend_from_slice(&self.encrypted_intro_points);
+        if self.version >= DESCRIPTOR_VERSION_V4 {
+            // v4+: the ML-DSA-65 verifying key, inside the signed body.
+            if let Some(pk) = &self.ml_dsa_65_pk {
+                v.extend_from_slice(pk);
+            }
+        }
         v
     }
 
-    /// Serialize to bytes including signature (for DHT value field).
+    /// Serialize to bytes including signatures (for DHT value field).
+    ///
+    /// v4+ appends the ML-DSA-65 signature after the Ed25519 one.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = self.to_bytes_unsigned();
         v.extend_from_slice(&self.signature);
+        if self.version >= DESCRIPTOR_VERSION_V4 {
+            if let Some(sig) = &self.ml_dsa_65_sig {
+                v.extend_from_slice(sig);
+            }
+        }
         v
     }
 
@@ -1214,7 +1243,36 @@ impl HiddenServiceDescriptor {
             return None;
         }
         let encrypted_intro_points = b[off + 16..body_end].to_vec();
-        let signature = b[body_end..body_end + 64].try_into().ok()?;
+
+        // v4+: ML-DSA-65 key closes the signed body, then Ed25519 sig,
+        // then the ML-DSA-65 sig. Any short read is a reject rather than a
+        // partially-populated descriptor — a descriptor missing its
+        // post-quantum half must not decode as a valid one.
+        let (ml_dsa_65_pk, sig_start) = if version >= DESCRIPTOR_VERSION_V4 {
+            let pk_end = body_end + crate::crypto::MLDSA65_PK_LEN;
+            if b.len() < pk_end {
+                return None;
+            }
+            (Some(b[body_end..pk_end].to_vec()), pk_end)
+        } else {
+            (None, body_end)
+        };
+
+        if b.len() < sig_start + 64 {
+            return None;
+        }
+        let signature = b[sig_start..sig_start + 64].try_into().ok()?;
+
+        let ml_dsa_65_sig = if version >= DESCRIPTOR_VERSION_V4 {
+            let sig_end = sig_start + 64 + crate::crypto::MLDSA65_SIG_LEN;
+            if b.len() < sig_end {
+                return None;
+            }
+            Some(b[sig_start + 64..sig_end].to_vec())
+        } else {
+            None
+        };
+
         Some(Self {
             version,
             service_pubkey,
@@ -1226,6 +1284,8 @@ impl HiddenServiceDescriptor {
             lifetime,
             encrypted_intro_points,
             signature,
+            ml_dsa_65_pk,
+            ml_dsa_65_sig,
         })
     }
 
@@ -1255,7 +1315,61 @@ impl HiddenServiceDescriptor {
         };
         let sig = Signature::from_bytes(&self.signature);
         let msg = self.to_bytes_unsigned();
-        vk.verify(&msg, &sig).is_ok()
+        if vk.verify(&msg, &sig).is_err() {
+            return false;
+        }
+
+        // v4+: the post-quantum signature is not optional. Either
+        // signature failing is a reject; there is no accept-on-one path,
+        // because "one of the two held" is exactly the state an adversary
+        // who has broken one primitive wants a verifier to accept.
+        if self.version >= DESCRIPTOR_VERSION_V4 {
+            let (Some(pk), Some(pq_sig)) = (&self.ml_dsa_65_pk, &self.ml_dsa_65_sig) else {
+                return false;
+            };
+            if !crate::crypto::ml_dsa65_verify(pk, &msg, pq_sig) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verify this descriptor **as the descriptor for a given v3 address**.
+    ///
+    /// This is what a client should call, and it is stricter than
+    /// [`verify`] in two ways that matter:
+    ///
+    /// 1. **The version floor.** A service whose address commits to a
+    ///    post-quantum key must not be served a v1–v3 descriptor. Those
+    ///    are Ed25519-only, so accepting one would let an adversary who
+    ///    breaks Ed25519 simply publish an older version and bypass the
+    ///    post-quantum key entirely — a silent downgrade.
+    /// 2. **The name binding.** `verify` proves a descriptor is
+    ///    self-consistent: signed by the keys it names. It cannot prove
+    ///    those are the keys for the service the user asked for. The
+    ///    address commits to both, so checking it is what turns
+    ///    "a valid descriptor" into "the right service's descriptor".
+    pub fn verify_for_address(&self, address: &crate::hs_v3::HsAddressV3) -> bool {
+        if self.version < DESCRIPTOR_VERSION_V4 {
+            eprintln!(
+                "[hs_desc] refusing a v{} descriptor for an address that commits to a \
+                 post-quantum key — accepting it would be a silent downgrade to Ed25519-only \
+                 authentication (ADR 0046)",
+                self.version
+            );
+            return false;
+        }
+        let Some(pk) = &self.ml_dsa_65_pk else {
+            return false;
+        };
+        if !address.commits_to(&self.service_pubkey, pk) {
+            eprintln!(
+                "[hs_desc] descriptor keys are not the ones this address commits to — \
+                 refusing (the descriptor may be perfectly valid, for a different service)"
+            );
+            return false;
+        }
+        self.verify()
     }
 
     /// Encrypt intro points and return a signed descriptor.
@@ -1349,12 +1463,61 @@ impl HiddenServiceDescriptor {
             lifetime: DESCRIPTOR_LIFETIME_SECS,
             encrypted_intro_points,
             signature: [0u8; 64],
+            ml_dsa_65_pk: None,
+            ml_dsa_65_sig: None,
         };
 
         // Sign
         use ed25519_dalek::Signer;
         let msg = desc.to_bytes_unsigned();
         desc.signature = signing_key.sign(&msg).to_bytes();
+        Some(desc)
+    }
+
+    /// Seal a **v4** descriptor: dual-signed with Ed25519 and ML-DSA-65
+    /// (ADR 0046). This is the form a hidden service should publish, and
+    /// the only form a client that knows the service's v3 address will
+    /// accept.
+    ///
+    /// `ml_dsa_65_seed` and `ml_dsa_65_pk` must be the pair carried by the
+    /// service's `HsIdentity`, because the service's address commits to
+    /// that key — publishing under a different one produces a descriptor
+    /// that verifies on its own and is rejected by every client that
+    /// resolved the address.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_v4(
+        intro_points: &[IntroductionPoint],
+        service_pubkey: &[u8; 32],
+        service_dh_pubkey: &[u8; 32],
+        created_at: u64,
+        signing_key: &ed25519_dalek::SigningKey,
+        sequence: u64,
+        ml_dsa_65_seed: &[u8; 32],
+        ml_dsa_65_pk: &[u8],
+    ) -> Option<Self> {
+        if ml_dsa_65_pk.len() != crate::crypto::MLDSA65_PK_LEN {
+            return None;
+        }
+        let mut desc = Self::seal_with_sequence(
+            intro_points,
+            service_pubkey,
+            service_dh_pubkey,
+            created_at,
+            signing_key,
+            sequence,
+        )?;
+
+        // Upgrade to v4 and re-sign: the version byte and the ML-DSA-65
+        // key are both inside the signed body, so the Ed25519 signature
+        // computed above no longer covers what is being published.
+        desc.version = DESCRIPTOR_VERSION_V4;
+        desc.ml_dsa_65_pk = Some(ml_dsa_65_pk.to_vec());
+        let msg = desc.to_bytes_unsigned();
+        {
+            use ed25519_dalek::Signer;
+            desc.signature = signing_key.sign(&msg).to_bytes();
+        }
+        desc.ml_dsa_65_sig = Some(crate::crypto::ml_dsa65_sign(ml_dsa_65_seed, &msg)?);
         Some(desc)
     }
 
