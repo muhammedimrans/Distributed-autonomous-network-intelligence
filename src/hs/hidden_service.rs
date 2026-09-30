@@ -33,13 +33,32 @@ impl Default for HiddenServiceConfig {
 }
 
 /// Key material for a hidden service identity.
-/// Generated once and saved to disk (DPAPI/Argon2id wrapped).
+///
+/// Wrapped with `key_protect` at rest. The doc comment here used to claim
+/// that and the code did not do it — the file was written raw, with
+/// whatever the umask gave it. Both are fixed: the payload is protected
+/// and the file is 0600.
+///
+/// # The post-quantum half
+///
+/// `ml_dsa_65_*` is new (P5-3). A hidden service identity was Ed25519-only
+/// while every other identity in V3 — DirAuth, relay descriptor, bridge —
+/// is dual ML-DSA-65 + Ed25519. That gap is why `hs_v3.rs` sat unwired:
+/// the v3 address it defines commits to an ML-DSA-65 key, and there was no
+/// such key to commit to. An adversary who breaks Ed25519 could mint a
+/// service identity indistinguishable from the real one, in a protocol
+/// whose entire premise is that classical signatures will not hold.
 #[derive(Clone)]
 pub struct HsIdentity {
     pub signing_key: ed25519_dalek::SigningKey,
     pub verifying_key: [u8; 32],
     pub dh_secret: x25519_dalek::StaticSecret,
     pub dh_pubkey: [u8; 32],
+    /// ML-DSA-65 seed — the portable secret; expand with
+    /// `crypto::ml_dsa65_signing_key_from_seed`.
+    pub ml_dsa_65_seed: [u8; 32],
+    /// ML-DSA-65 verifying key (1952 B), as encoded by `ml_dsa65_generate_keypair`.
+    pub ml_dsa_65_pk: Vec<u8>,
 }
 
 impl HsIdentity {
@@ -49,12 +68,29 @@ impl HsIdentity {
         let verifying_key = signing_key.verifying_key().to_bytes();
         let dh_secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
         let dh_pubkey = x25519_dalek::PublicKey::from(&dh_secret).to_bytes();
+        // Independently generated, never derived from the Ed25519 seed.
+        // Deriving one from the other would make the post-quantum key's
+        // secrecy contingent on classical key material, which is the
+        // dependency the post-quantum key exists to remove.
+        let ml = crate::crypto::ml_dsa65_generate_keypair();
         Self {
             signing_key,
             verifying_key,
             dh_secret,
             dh_pubkey,
+            ml_dsa_65_seed: ml.seed,
+            ml_dsa_65_pk: ml.verifying_key,
         }
+    }
+
+    /// This identity's v3 self-authenticating address (architecture §13.1,
+    /// ADR 0016, wired by ADR 0045). Pinned by
+    /// `spec/vectors/hs_address_v3.json`.
+    pub fn address(&self) -> crate::hs_v3::HsAddressV3 {
+        crate::hs_v3::HsAddressV3::new(
+            crate::hs_v3::HsAddressV3::hash_ml_dsa65_pk(&self.ml_dsa_65_pk),
+            self.verifying_key,
+        )
     }
 
     /// Deterministic identity from a single-byte seed — dev/testnet only, so
@@ -76,22 +112,50 @@ impl HsIdentity {
             h.update([seed]);
             h.finalize().into()
         };
+        // Separately domain-separated, like the other two. Derivation from
+        // one `seed` byte is what makes this dev-only; what matters here
+        // is that the three keys stay independent of each other.
+        let ml_seed: [u8; 32] = {
+            let mut h = Blake2b32::new();
+            h.update(b"zero-hs-dev-mldsa65");
+            h.update([seed]);
+            h.finalize().into()
+        };
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
         let verifying_key = signing_key.verifying_key().to_bytes();
         let dh_secret = x25519_dalek::StaticSecret::from(dh_seed);
         let dh_pubkey = x25519_dalek::PublicKey::from(&dh_secret).to_bytes();
+        let ml_dsa_65_pk = {
+            use ml_dsa::{EncodedVerifyingKey, Keypair, MlDsa65};
+            let sk = crate::crypto::ml_dsa65_signing_key_from_seed(&ml_seed);
+            let vk: EncodedVerifyingKey<MlDsa65> = sk.verifying_key().encode();
+            vk.as_slice().to_vec()
+        };
         Self {
             signing_key,
             verifying_key,
             dh_secret,
             dh_pubkey,
+            ml_dsa_65_seed: ml_seed,
+            ml_dsa_65_pk,
         }
     }
 
     /// Load a persistent hidden service identity from disk, or generate and save a new one.
     ///
-    /// Storage: `{data_dir}/hs/<sanitized_domain>.key`
-    /// Format: 32 bytes Ed25519 seed || 32 bytes X25519 secret (64 bytes total, raw).
+    /// Storage: `{data_dir}/hs/<sanitized_domain>.key`, `key_protect`-wrapped, mode 0600.
+    ///
+    /// Payload (v2, 96 bytes plaintext):
+    /// `32 B Ed25519 seed || 32 B X25519 secret || 32 B ML-DSA-65 seed`.
+    ///
+    /// A v1 file is 64 bytes and has no ML-DSA-65 seed. It is migrated by
+    /// generating one and rewriting the file — which **changes the
+    /// service's address**, because a v3 address commits to the
+    /// post-quantum key. That is unavoidable and is logged loudly rather
+    /// than done quietly: a service operator has to republish. The
+    /// alternative, deriving the ML-DSA seed from the Ed25519 seed to keep
+    /// addresses stable, would tie the post-quantum key's secrecy to
+    /// classical key material and defeat the point of having it.
     pub fn load_or_generate(domain: &str) -> Self {
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
@@ -114,63 +178,177 @@ impl HsIdentity {
             .collect();
         let key_path = hs_dir.join(format!("{}.key", safe_name));
 
-        if let Ok(bytes) = std::fs::read(&key_path) {
-            if bytes.len() == 64 {
-                let ed_seed: [u8; 32] = match bytes[..32].try_into() {
-                    Ok(b) => b,
-                    Err(_) => return Self::generate_and_save(&key_path),
-                };
-                let x25519_secret: [u8; 32] = match bytes[32..].try_into() {
-                    Ok(b) => b,
-                    Err(_) => return Self::generate_and_save(&key_path),
-                };
-                let signing_key = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
-                let verifying_key = signing_key.verifying_key().to_bytes();
-                let dh_secret = x25519_dalek::StaticSecret::from(x25519_secret);
-                let dh_pubkey = x25519_dalek::PublicKey::from(&dh_secret).to_bytes();
-                eprintln!(
-                    "[hs_identity] loaded identity for {} from {:?}",
-                    domain, key_path
-                );
-                return Self {
-                    signing_key,
-                    verifying_key,
-                    dh_secret,
-                    dh_pubkey,
-                };
+        if let Ok(raw) = std::fs::read(&key_path) {
+            // Files written before this change are unprotected plaintext;
+            // files written since are wrapped. Accept both on read, always
+            // write the wrapped form, so an existing service is upgraded
+            // in place rather than locked out.
+            let was_protected = crate::key_protect::is_protected(&raw);
+            let bytes = if was_protected {
+                match crate::key_protect::unprotect(&raw) {
+                    Some(pt) => pt,
+                    None => {
+                        eprintln!(
+                            "[hs_identity] FATAL: identity for {domain} could not be decrypted — \
+                             refusing to replace it with a new one, which would silently abandon \
+                             the service's identity and change its address"
+                        );
+                        panic!("hidden service identity decryption failed");
+                    }
+                }
+            } else {
+                raw
+            };
+
+            match bytes.len() {
+                96 => {
+                    if let Some(identity) = Self::from_payload_v2(&bytes) {
+                        eprintln!(
+                            "[hs_identity] loaded identity for {} from {:?}",
+                            domain, key_path
+                        );
+                        if !was_protected {
+                            // Plaintext on disk from before this change.
+                            Self::write_identity(&identity, &key_path);
+                        }
+                        return identity;
+                    }
+                }
+                64 => {
+                    // v1: Ed25519 + X25519, no post-quantum key. Keep both
+                    // existing keys and add the missing one — regenerating
+                    // the whole identity would throw away the service's
+                    // Ed25519 key, which is a far worse outcome than the
+                    // address change.
+                    if let Some(identity) = Self::migrate_v1(&bytes) {
+                        eprintln!(
+                            "[hs_identity] {domain}: identity predates the post-quantum key \
+                             (ADR 0045). Kept the Ed25519 and X25519 keys, generated an \
+                             ML-DSA-65 key, rewrote the file. THE SERVICE ADDRESS CHANGES — a \
+                             v3 address commits to the post-quantum key — so the new address \
+                             must be republished. New address: {}",
+                            identity.onion_address()
+                        );
+                        Self::write_identity(&identity, &key_path);
+                        return identity;
+                    }
+                }
+                other => {
+                    eprintln!(
+                        "[hs_identity] {domain}: stored identity is {other} bytes, which is \
+                         neither the 64-byte pre-quantum form nor the 96-byte current one — \
+                         treating it as absent and generating a new identity"
+                    );
+                }
             }
         }
 
         Self::generate_and_save(&key_path)
     }
 
-    fn generate_and_save(key_path: &std::path::Path) -> Self {
-        let identity = Self::generate();
-        let mut bytes = Vec::with_capacity(64);
-        bytes.extend_from_slice(identity.signing_key.as_bytes());
-        bytes.extend_from_slice(&identity.dh_secret.to_bytes());
-        if let Err(e) = std::fs::write(key_path, &bytes) {
+    /// Rebuild an identity from a v2 (96-byte) payload. `None` if it does
+    /// not parse, so the caller decides what to do rather than getting a
+    /// half-populated identity.
+    fn from_payload_v2(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 96 {
+            return None;
+        }
+        let ed_seed: [u8; 32] = bytes[..32].try_into().ok()?;
+        let x25519_secret: [u8; 32] = bytes[32..64].try_into().ok()?;
+        let ml_dsa_65_seed: [u8; 32] = bytes[64..96].try_into().ok()?;
+
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let verifying_key = signing_key.verifying_key().to_bytes();
+        let dh_secret = x25519_dalek::StaticSecret::from(x25519_secret);
+        let dh_pubkey = x25519_dalek::PublicKey::from(&dh_secret).to_bytes();
+        let ml_dsa_65_pk = {
+            use ml_dsa::{EncodedVerifyingKey, Keypair, MlDsa65};
+            let sk = crate::crypto::ml_dsa65_signing_key_from_seed(&ml_dsa_65_seed);
+            let vk: EncodedVerifyingKey<MlDsa65> = sk.verifying_key().encode();
+            vk.as_slice().to_vec()
+        };
+        Some(Self {
+            signing_key,
+            verifying_key,
+            dh_secret,
+            dh_pubkey,
+            ml_dsa_65_seed,
+            ml_dsa_65_pk,
+        })
+    }
+
+    /// Upgrade a v1 (64-byte) payload: keep its Ed25519 and X25519 keys,
+    /// generate the ML-DSA-65 key it never had.
+    fn migrate_v1(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 64 {
+            return None;
+        }
+        let ml = crate::crypto::ml_dsa65_generate_keypair();
+        let mut payload = bytes.to_vec();
+        payload.extend_from_slice(&ml.seed);
+        Self::from_payload_v2(&payload)
+    }
+
+    /// The 96-byte plaintext payload this identity serialises to.
+    fn payload(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(96);
+        bytes.extend_from_slice(self.signing_key.as_bytes());
+        bytes.extend_from_slice(&self.dh_secret.to_bytes());
+        bytes.extend_from_slice(&self.ml_dsa_65_seed);
+        bytes
+    }
+
+    /// Write an identity to disk: `key_protect`-wrapped, mode 0600.
+    fn write_identity(identity: &Self, key_path: &std::path::Path) {
+        let plaintext = identity.payload();
+        let to_write = crate::key_protect::protect(&plaintext).unwrap_or_else(|| {
+            eprintln!(
+                "[hs_identity] warning: key protection unavailable — storing the identity \
+                 unwrapped, readable by anyone who can read the file"
+            );
+            plaintext.clone()
+        });
+        if let Err(e) = std::fs::write(key_path, &to_write) {
             eprintln!(
                 "[hs_identity] warning: failed to save identity to {:?}: {}",
                 key_path, e
             );
-        } else {
-            eprintln!("[hs_identity] saved new identity to {:?}", key_path);
+            return;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        eprintln!("[hs_identity] saved identity to {:?}", key_path);
+    }
+
+    fn generate_and_save(key_path: &std::path::Path) -> Self {
+        let identity = Self::generate();
+        Self::write_identity(&identity, key_path);
         identity
     }
 
-    /// Human-readable onion address derived from the Ed25519 verifying key.
-    /// Returns a 20-char hex string + ".zero".
+    /// Human-readable onion address: the v3 self-authenticating form
+    /// (architecture §13.1 / ADR 0016), wired here by ADR 0045.
+    ///
+    /// This replaces `zero-hs-v1-addr`, which was an 80-bit BLAKE2b
+    /// truncation of the Ed25519 key alone. Deleted rather than kept
+    /// alongside, per "delete the path you replaced", and it was the
+    /// weaker of the two in three separate ways:
+    ///
+    ///  * It committed to **80 bits**. A v3 address carries a 256-bit key
+    ///    and a 256-bit commitment.
+    ///  * It committed to **nothing post-quantum**. The ML-DSA-65 identity
+    ///    was unbound by the name, so breaking Ed25519 was enough to
+    ///    impersonate a service completely.
+    ///  * It was **not self-authenticating**: the address held a hash, so
+    ///    a client had to be handed the key by the directory and could
+    ///    only check it afterwards. A v3 address carries the Ed25519 key
+    ///    in full, so a descriptor is verified against a key the client
+    ///    already has and the directory is never trusted for authenticity.
     pub fn onion_address(&self) -> String {
-        use blake2::{digest::VariableOutput, Blake2bVar};
-        use std::io::Write;
-        let mut h = Blake2bVar::new(10).unwrap();
-        h.write_all(b"zero-hs-v1-addr").unwrap();
-        h.write_all(&self.verifying_key).unwrap();
-        let mut out = [0u8; 10];
-        h.finalize_variable(&mut out).unwrap();
-        hex::encode(out) + ".zero"
+        self.address().to_onion_address()
     }
 }
 

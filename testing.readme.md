@@ -1234,9 +1234,43 @@ writing session — re-run and update this section after any future full pass.
 | Tunnel interface | `zp0` |
 | Ping | 8/8, 0% loss — `[LIVE-RECORDED]` |
 | TUN HTTP | `HTTP_CODE:200` — `[LIVE-RECORDED]` (plain HTTP, port 80) |
-| TUN HTTPS | TLS 1.3 + 200 — recorded as the target/fixed state after the TCP flow affinity correction; **re-verify live before relying on this row** |
-| SOCKS HTTP | HTTP 200 — recorded as the target/fixed state; **re-verify live** |
-| SOCKS HTTPS | TLS 1.3 + 200 — recorded as the target/fixed state; **re-verify live** |
+| TUN HTTPS | TLS 1.3 + 200 — recorded as the target/fixed state after the TCP flow affinity correction; **re-verify live before relying on this row**. Still the one row with no automated backing (see below). |
+| SOCKS HTTP | HTTP 200 — recorded live, and now also proven in CI by `pg5_v3_real_traffic_test::test_real_forward_and_return_traffic_three_runs` against real Guard/Mix1/Mix2/Exit processes |
+| SOCKS HTTPS | TLS 1.3 + 200 — recorded as the target/fixed state live, and now proven in CI by `pg5_v3_real_traffic_test::test_real_https_roundtrip_through_the_circuit`: a genuine TLS 1.3 handshake and HTTP exchange to a genuine HTTPS origin, with the SOCKS5 tunnel as the TLS session's transport. Negotiated version is asserted, not assumed. |
+
+### 31.1 What P1-8 closed, and what it did not (2026-09-30)
+
+Two of the three "re-verify live" rows above now have automated, real-process
+evidence that runs on every multiprocess suite, so they no longer rest on a
+single recollected Hetzner session:
+
+- **SOCKS HTTPS** — `test_real_https_roundtrip_through_the_circuit`. A one-cell
+  plain-HTTP GET says very little about a data plane. A TLS handshake is several
+  bidirectional flights with records larger than one payload, so it exercises
+  fragmentation, ordering and the return path; a data plane that mangles any of
+  them cannot complete the handshake at all.
+- **CLAUDE.md's proof test, off the wire** —
+  `test_real_wire_capture_two_consecutive_links_differ`. An `AF_PACKET` reader on
+  `lo` captures client→Guard and Guard→Mix1 while real traffic flows, and
+  compares the captured payload bytes. The in-process twin in `onion_fwd` proves
+  the cell *builder* onion-encrypts; only a capture can prove the running guard
+  re-encrypts before forwarding rather than passing bytes through. First
+  recorded run: 6 cells per link, aggregate 99.6441 % of payload positions
+  differing, worst single cell pair 99.4531 %, no identical pairs.
+
+**Still open, and why:**
+
+- **TUN HTTPS** has no automated backing. The client daemon does create a real
+  `zp0` TUN with full-tunnel routes, but in a single network namespace the test
+  target must be a local `/32` alias, and a local route always beats the tunnel
+  route — so a client-side connect reaches it directly and never enters `zp0`.
+  Proving the TUN data path needs separate network namespaces for client and
+  exit, which is infrastructure work in its own right, not a variation on this
+  test.
+- **The live Hetzner run itself** cannot be re-witnessed from a sandboxed CI or
+  container: outbound access is limited to an allowlisting egress proxy, and the
+  testnet relay addresses are not reachable from one (measured, not assumed).
+  That row needs an operator on a machine with real egress.
 
 **What a fully green run proves:** the V3 data path — Guard through Exit, real
 onion encryption, real TCP flow affinity — works end-to-end under this test's

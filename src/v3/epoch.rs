@@ -237,8 +237,27 @@ impl ClientEpochs {
             if s.ratchet(now) {
                 // Epoch number only — no circuit identifier, no timestamp.
                 eprintln!("[v3] rekey: epoch {}", s.epoch);
-            } else if s.next_sequence >= SEQUENCE_LIMIT {
+            } else {
+                // A rekey is DUE and the ratchet could not perform it, so
+                // this circuit can never send another cell legitimately.
+                //
+                // The previous code only gave up when the sequence counter
+                // was also exhausted, and otherwise fell through and kept
+                // sending on the un-ratcheted keys — past the very limit
+                // the rekey exists to enforce, indefinitely, with nothing
+                // logged. That is a silent downgrade (CLAUDE.md invariant
+                // 6: any failure is teardown plus zeroize) and it defeats
+                // the bound on how much traffic one epoch's keys carry.
+                //
+                // Marking the circuit exhausted is what makes it visible:
+                // `needs_replacement()` becomes true, so the health monitor
+                // tears this circuit down and builds a replacement, which
+                // is the only correct response to "cannot rekey".
                 s.exhausted = true;
+                eprintln!(
+                    "[v3] rekey failed — circuit exhausted and must be replaced (epoch {})",
+                    s.epoch
+                );
                 return None;
             }
         }
@@ -460,11 +479,51 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_epoch_counter_below_limit_keeps_sending() {
+    fn a_due_rekey_that_cannot_ratchet_stops_sending_and_asks_to_be_replaced() {
+        // This assertion is the reverse of the one it replaces
+        // (`exhausted_epoch_counter_below_limit_keeps_sending`), which
+        // pinned the old behaviour: when a rekey was due and the ratchet
+        // could not perform it, `next_send` fell through and kept sending
+        // on the un-ratcheted keys as long as sequence space remained.
+        //
+        // That was wrong on three counts. It carried unbounded traffic
+        // under one epoch's keys, which is the exact bound the rekey
+        // policy exists to impose. It did it silently, against CLAUDE.md
+        // invariant 6 ("any failure is teardown plus zeroize"). And it
+        // contradicted `CircuitCore::v3_next_send`'s own documented
+        // contract — "None for ... one that hit the mandatory rekey limit
+        // and must be torn down" — so the doc and the code disagreed and
+        // the doc was right.
+        //
+        // The old test asserted what the code did, not what was required.
         let t = Instant::now();
+        // A circuit whose hops are already at the last epoch (so the
+        // ratchet cannot advance) with a rekey immediately due.
         let e = ClientEpochs::new(hops(2, u16::MAX), 1, policy(0, REKEY_CELLS), t);
-        let s = e.next_send(t).unwrap();
-        assert_eq!((s.epoch, s.sequence), (u16::MAX, 1));
+
+        assert!(
+            e.next_send(t).is_none(),
+            "a rekey is due and cannot be performed, so no further cell may be sent"
+        );
+        assert!(
+            e.needs_replacement(),
+            "and the circuit must ask to be replaced, or it becomes a zombie the \
+             health monitor never rebuilds"
+        );
+    }
+
+    /// Liveness check on the change above: a circuit that CAN still ratchet
+    /// is unaffected — the fail-closed path must not fire on an ordinary
+    /// rekey.
+    #[test]
+    fn a_due_rekey_that_can_ratchet_still_advances_the_epoch_and_keeps_sending() {
+        let t = Instant::now();
+        let e = ClientEpochs::new(hops(2, 0), 1, policy(0, REKEY_CELLS), t);
+        let s = e
+            .next_send(t)
+            .expect("an ordinary rekey must not tear the circuit down");
+        assert_eq!(s.epoch, 1, "the epoch advanced rather than being reused");
+        assert!(!e.needs_replacement());
     }
 
     #[test]
