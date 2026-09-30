@@ -164,6 +164,36 @@ fn hashes_match(a_hex: &str, b_hex: &str) -> bool {
 
 static ROSTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Why [`RelayAdmissionRoster::update`] did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    /// The closure refused (e.g. admission check failed). Nothing was written.
+    Rejected(String),
+    /// The roster could not be read (missing/empty/corrupt) — fail closed.
+    Unavailable(String),
+    /// The lock or the write failed. The roster on disk is unchanged.
+    Storage(String),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpdateError::Rejected(s) | UpdateError::Unavailable(s) | UpdateError::Storage(s) => {
+                f.write_str(s)
+            }
+        }
+    }
+}
+
+/// Sibling lock file for a roster path.
+pub fn lock_path_for(roster: &Path) -> PathBuf {
+    let name = roster
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "relay_admission.toml".to_string());
+    roster.with_file_name(format!("{name}.lock"))
+}
+
 /// Serialises load-modify-save cycles on the roster within this process (Admin DA
 /// request handlers). Cross-process writers are protected by the atomic `save`.
 pub fn roster_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -171,6 +201,41 @@ pub fn roster_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 impl RelayAdmissionRoster {
+    /// Atomically apply a change to the roster on disk: take the cross-process lock,
+    /// load the CURRENT roster, run `f`, and save only if `f` reports it changed
+    /// something. Every writer (Admin DA request handlers and every `relay-admission`
+    /// subcommand) must go through this, otherwise concurrent cycles lose updates.
+    /// `create_if_missing` allows the first-ever write to a brand-new roster; a
+    /// present-but-corrupt file is still an error (never silently overwritten).
+    pub fn update<R>(
+        path: &Path,
+        create_if_missing: bool,
+        f: impl FnOnce(&mut Self) -> Result<(R, bool), String>,
+    ) -> Result<R, UpdateError> {
+        let _proc = roster_lock();
+        let _file = crate::enrollment::lock_exclusive(&lock_path_for(path))
+            .map_err(|e| UpdateError::Storage(format!("cannot lock roster: {e}")))?;
+        let mut roster = if path.exists() {
+            Self::load(path).map_err(|e| UpdateError::Unavailable(e.to_string()))?
+        } else if create_if_missing {
+            Self::default()
+        } else {
+            return Err(UpdateError::Unavailable(
+                AdmissionError::RosterUnavailable {
+                    path: path.to_path_buf(),
+                }
+                .to_string(),
+            ));
+        };
+        let (out, changed) = f(&mut roster).map_err(UpdateError::Rejected)?;
+        if changed {
+            roster.save(path).map_err(|e| {
+                UpdateError::Storage(format!("failed to save roster {}: {e}", path.display()))
+            })?;
+        }
+        Ok(out)
+    }
+
     pub fn default_path() -> PathBuf {
         dirs_next::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -805,6 +870,93 @@ revoked = false
                 .file_name()
                 .to_string_lossy()
                 .starts_with(&format!(".{stem}.tmp."))));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_updates_preserve_every_change_including_a_redemption() {
+        let path = tmp_path("conc_update");
+        let d = desc_for(crate::node_install::NodeRole::Guard, "203.0.113.70:9001");
+        RelayAdmissionRoster::update(&path, true, |r| {
+            let _ = r.issue(
+                d.fingerprint.clone(),
+                "x".into(),
+                binding(&d, "rid"),
+                600,
+                1_000,
+            );
+            Ok(((), true))
+        })
+        .unwrap();
+
+        let path = std::sync::Arc::new(path);
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10usize {
+                    let fp = format!("b2:{:02}{:062}", t, i);
+                    RelayAdmissionRoster::update(&p, false, |r| {
+                        r.admit(fp.clone(), "c".into());
+                        Ok(((), true))
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        // a redemption racing the writers above must not be overwritten by them
+        let p = path.clone();
+        let fp = d.fingerprint.clone();
+        handles.push(std::thread::spawn(move || {
+            RelayAdmissionRoster::update(&p, false, |r| Ok((r.redeem(&fp, 1_001), true))).unwrap();
+        }));
+        for h in handles {
+            h.join().unwrap();
+        }
+        let r = RelayAdmissionRoster::load(&path).unwrap();
+        assert_eq!(
+            r.entries.len(),
+            81,
+            "1 issued + 80 admitted; none may be lost"
+        );
+        let e = r
+            .entries
+            .iter()
+            .find(|e| e.fingerprint == d.fingerprint)
+            .unwrap();
+        assert!(
+            e.redeemed_at.is_some(),
+            "the redemption must survive concurrent writers"
+        );
+        let _ = std::fs::remove_file(&*path);
+    }
+
+    #[test]
+    fn update_that_fails_writes_nothing_and_never_overwrites_a_corrupt_roster() {
+        let path = tmp_path("update_fail");
+        RelayAdmissionRoster::update(&path, true, |r| {
+            r.admit("b2:aa".into(), "x".into());
+            Ok(((), true))
+        })
+        .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let e = RelayAdmissionRoster::update(&path, false, |_| Err::<((), bool), _>("no".into()));
+        assert_eq!(e, Err(UpdateError::Rejected("no".into())));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        std::fs::write(&path, "not toml [[[").unwrap();
+        let e = RelayAdmissionRoster::update(&path, true, |r| {
+            r.admit("b2:bb".into(), "x".into());
+            Ok(((), true))
+        });
+        assert!(matches!(e, Err(UpdateError::Unavailable(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not toml [[[");
+        // a missing roster is only created when the caller says so
+        let missing = tmp_path("update_missing");
+        assert!(matches!(
+            RelayAdmissionRoster::update(&missing, false, |_| Ok(((), false))),
+            Err(UpdateError::Unavailable(_))
+        ));
         let _ = std::fs::remove_file(&path);
     }
 }

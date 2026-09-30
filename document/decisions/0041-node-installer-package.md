@@ -312,7 +312,7 @@ Implemented in Rust, reusing the existing identity, descriptor, admission and co
 | Steps 6-7 | `dirauth/enrollment_review.rs`; `zero relay-admission request import\|list\|show\|review\|approve\|reject` (`authority-live`) |
 | D1 one credential, extended | `dirauth/relay_admission.rs`: optional `expires_at`, `redeemed_at`, `request_id`, `approved_role`, `approved_endpoint`; `issue`, `check_submission`, `redeem`/`unredeem`; atomic 0600 `save`; claim/release in `dirauth/dev_pg5_service.rs` |
 | Step 8 | `zero relay-admission issue <id> --ttl <dur> [--code-file <path>]` |
-| Steps 9-12 | `zero node enroll activate` (stdin / 0600 file / no-echo prompt; secrets on argv refused); ungated submit client `relay_publish::submit_descriptor_over_http` |
+| Steps 9-12 | `zero node enroll activate` (stdin / 0600 file / no-echo prompt; secrets on argv refused); ungated submit client `relay_publish::submit_descriptor` (https, or loopback http only; the raw cleartext `submit_descriptor_over_http` is compiled out of the operator binary) |
 | Steps 13-14, D8 | `zero node enroll status` -> `DirectoryClient::fetch_nodes`; `classify_status` |
 | D10 operator binary | authority code absent from a default-feature build (verified with `strings`); `relay_admission` is now compiled only with `dev-fixtures`/`authority-live` |
 | `install.sh` | runs the installer as root with `HOME` set to the service home (an unprivileged run could not write the systemd unit); passphrase only via the environment; `--announce`; optional `--network/--roots-fingerprint/--contact` drive `enroll init` |
@@ -324,10 +324,58 @@ compute the value operators must confirm. `install.sh` no longer drops to the `z
 the install step.
 
 **Not done / remaining:** `install.ps1` enrollment integration; the npm wrapper; a published,
-signed release; TLS or a reverse proxy in front of the Admin DA (the token still travels in
-cleartext HTTP, mitigated by one-time use and request binding); a cross-process lock on the
-roster (writes are atomic, and a process-local mutex serialises the Admin DA); endpoint-level
-duplicate detection covers open requests and the consensus only; macOS remains unsupported.
+signed release; endpoint-level duplicate detection covers open requests and the consensus only;
+macOS remains unsupported. (The two items previously listed here - cleartext transport to the
+Admin DA and the missing cross-process roster lock - are addressed in section 13.)
+
+## 13. Hardening pass (transport, concurrency, status)
+
+**Transport boundary (Admin DA).** ADR 0034 deliberately keeps the Admin DA on plain HTTP
+(in-process TLS was rejected) and states the bearer token is only safe on loopback or behind an
+operator-provided TLS-terminating reverse proxy; `run_admin_da_process` refuses a non-loopback
+bind without relay admission. That boundary is unchanged and remains the only place plain HTTP
+exists. The gap was the *client*: enrollment posted the access code with a raw TCP client to any
+address. Minimum change, reusing the project's existing rule (AUTH-05, `url_validation`): the
+submission URL must be `https://` (hostnames and DNS allowed, rustls via the same `reqwest`
+stack the directory client uses) or `http://` to loopback only; credentials, queries, fragments,
+other paths and redirects are refused. Enforced when a network profile is validated (so `init`
+refuses a bad profile before writing anything), in `activate`, and in the legacy
+`zero node submit-descriptor`. Verified: an `https://` endpoint that is not a trusted TLS server
+receives no cleartext code (`access_code_never_reaches_an_untrusted_https_endpoint_in_cleartext`).
+Not verified here: a successful handshake against a real TLS-terminating proxy (no such proxy
+exists in the sandbox; the code path is the directory client's existing `reqwest`/rustls stack).
+Deployment rule: publish the Admin DA only through a TLS reverse proxy that forwards to a
+loopback `submission_bind`; enrollment never opens a listener and never exposes the Admin DA.
+
+**Roster concurrency.** Atomic replace prevents torn files, not lost updates: overlapping
+load-modify-save cycles start from one snapshot and the last rename wins. Measured before the
+fix: 24 concurrent `relay-admission admit` processes kept only 4-9 entries (15-20 lost, 3/3
+runs). Fix: one `flock`-based exclusive lock (`enrollment::lock_exclusive`, `libc` already a
+dependency; exclusive-create lock file elsewhere) taken inside
+`RelayAdmissionRoster::update`, which every writer now uses - the Admin DA claim/release,
+`admit`, `revoke`, `issue` - plus a records lock for approve/reject/review/import/issue. Lock
+order is always records lock, then roster lock. After the fix the same test keeps all entries
+3/3; further tests cover writers racing a redemption and approve racing reject.
+
+**Cold-start status.** Consensus problems are now typed (`ConsensusUnavailable`): trust roots
+or URL missing, directory unreachable, nothing published yet (HTTP 404/503), other directory
+error, and a served document that failed verification. An accepted node whose directory has
+published nothing yet reports `WAITING_FOR_CONSENSUS`; every other failure reports
+`UNVERIFIABLE` with the specific cause and exit code 3; a node that was ACTIVE is never
+declared removed from an empty directory. ACTIVE remains reachable only through a
+signature-verified consensus that lists the fingerprint.
+
+**Reachability.** `review` probes exactly the announced endpoint with the ADR 0040 liveness
+probe. It proves that something answers the V3 handshake at that address; it does not prove
+identity (any process there can answer), and the output says so. Identity rests on the
+descriptor's signature, the roster binding and the verified consensus.
+
+**Installer and release binary.** `install.sh` does not start the service when no `--network`
+profile was given (the node refuses to run without DirAuth trust roots and would crash-loop);
+it prints how to enroll instead. The raw cleartext `relay_publish::submit_descriptor_over_http`
+is compiled only for tests, `dev-fixtures` and `authority-live`; the operator release binary
+submits through `relay_publish::submit_descriptor` (https, or loopback http). The operator
+release contains `zero node enroll` and none of the roster, review or Admin DA code.
 
 ## Related ADRs
 Builds on ADR 0034 (extended, not replaced). ADR 0040 (reachability probe reused).

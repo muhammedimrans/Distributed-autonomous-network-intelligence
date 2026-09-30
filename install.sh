@@ -255,15 +255,22 @@ unset ZERO_KEY_PASSPHRASE
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "$SERVICE_HOME"
 
 # 10. Start the service (zero node install already ran systemctl enable)
-echo "[8/8] Starting zero-${NODE_ROLE}.service..."
 systemctl daemon-reload
-systemctl start "zero-${NODE_ROLE}.service"
+if [ -n "$NETWORK_PROFILE" ]; then
+  echo "[8/8] Starting zero-${NODE_ROLE}.service..."
+  systemctl start "zero-${NODE_ROLE}.service"
+else
+  # Without a network profile there are no DirAuth trust roots on this host, and
+  # the node refuses to run without them: starting it would only crash-loop.
+  echo "[8/8] Not starting zero-${NODE_ROLE}.service: no --network profile was given, so"
+  echo "      there are no DirAuth trust roots yet. Run 'zero node enroll init' first."
+fi
 
 echo "================================================================="
 echo "   Installation Complete"
 echo "   Role:        ${NODE_ROLE}"
 echo "   Bind:        ${BIND_ADDR}"
-echo "   Service:     zero-${NODE_ROLE}.service  ($(systemctl is-active "zero-${NODE_ROLE}.service" 2>/dev/null || echo unknown))"
+echo "   Service:     zero-${NODE_ROLE}.service  ($(systemctl is-active "zero-${NODE_ROLE}.service" 2>/dev/null || true))"
 echo "   Config:      ${SERVICE_HOME}/.zero_protocol/node.toml"
 echo "   Logs:        journalctl -u zero-${NODE_ROLE}.service -f"
 echo "================================================================="

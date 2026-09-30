@@ -849,3 +849,508 @@ fn rejected_requests_never_get_a_code() {
         "no roster entry may be created for a rejected request"
     );
 }
+
+/// Regression: the roster is written by several independent processes (the Admin DA
+/// serving submissions, and the operator running `admit` / `issue` / `revoke`).
+/// Atomic file replacement alone prevents torn files but NOT lost updates: two
+/// read-modify-write cycles that overlap both start from the same snapshot and the
+/// last rename wins. A burst of concurrent CLI processes must keep every entry.
+#[test]
+fn concurrent_roster_writers_do_not_lose_updates() {
+    let base = tmp("conc_admit");
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let roster = base.join("relay_admission.toml");
+    let roster_s = roster.to_str().unwrap().to_string();
+    const N: usize = 24;
+
+    let mut children = Vec::new();
+    for i in 0..N {
+        let fp = format!("b2:{:064x}", i + 1);
+        let child = Command::new(zero_bin())
+            .args([
+                "relay-admission",
+                "admit",
+                "--fingerprint",
+                &fp,
+                "--label",
+                "conc",
+                "--roster",
+                &roster_s,
+            ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        children.push(child);
+    }
+    for c in children {
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let r = RelayAdmissionRoster::load(&roster).unwrap();
+    assert_eq!(
+        r.entries.len(),
+        N,
+        "lost {} roster update(s) to concurrent writers",
+        N - r.entries.len()
+    );
+    for i in 0..N {
+        let fp = format!("b2:{:064x}", i + 1);
+        assert!(
+            r.entries.iter().any(|e| e.fingerprint == fp),
+            "missing {fp}"
+        );
+    }
+}
+
+#[test]
+fn init_refuses_a_profile_that_would_send_the_code_over_cleartext_http() {
+    let base = tmp("cleartext");
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    for bad in [
+        "http://203.0.113.9:8091/submit",
+        "http://admin.example.net/submit",
+    ] {
+        let (profile, fp) = write_profile(&base, "http://127.0.0.1:1", bad);
+        let o = run(&home, &init_args(profile.to_str().unwrap(), &fp), None);
+        assert_ne!(o.code, 0, "{bad}: {}", o.all());
+        assert!(o.all().contains("refused"), "{}", o.all());
+        assert!(
+            !home.join(".zero_protocol/node.toml").exists(),
+            "nothing may be created"
+        );
+        assert!(!home.join(".zero_protocol/dirauth_roots.toml").exists());
+    }
+}
+
+/// The access code must not leave the machine unless it travels inside TLS that
+/// validates the server. Point an `https://` profile at a listener that is not a
+/// trusted TLS server and record every byte it receives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn access_code_never_reaches_an_untrusted_https_endpoint_in_cleartext() {
+    use zero_protocol::dirauth::enrollment_review as er;
+
+    let base = tmp("tls_untrusted");
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = home.join(".zero_protocol");
+
+    // A TCP listener that speaks no valid TLS: records what the client sends, then closes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap = captured.clone();
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        // Bounded: accept for at most 12 s, then exit (never block a test forever).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut c, _)) => {
+                    c.set_nonblocking(false).ok();
+                    c.set_read_timeout(Some(std::time::Duration::from_millis(800)))
+                        .ok();
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = c.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        cap.lock().unwrap().extend_from_slice(&buf[..n]);
+                        // answer with plaintext HTTP to tempt a lenient client
+                        let _ =
+                            c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\naccepted");
+                    }
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    });
+
+    let (profile, fp) = write_profile(
+        &base,
+        "http://127.0.0.1:1",
+        &format!("https://127.0.0.1:{port}/submit"),
+    );
+    let o = run(&home, &init_args(profile.to_str().unwrap(), &fp), None);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let req =
+        EnrollmentRequest::from_file(&cfg.join("enrollment/enrollment-request.json")).unwrap();
+
+    // Authority side (library calls): import -> review -> approve -> issue a real code.
+    let reqs = base.join("requests");
+    let roster = base.join("roster.toml");
+    er::import_request(
+        &reqs,
+        &cfg.join("enrollment/enrollment-request.json"),
+        now(),
+    )
+    .unwrap();
+    er::review_request(&reqs, &req.request_id, &roster, None, true, now())
+        .await
+        .unwrap();
+    er::approve_request(&reqs, &req.request_id, &roster, "dev", now()).unwrap();
+    let (code, _) = er::issue_access_code(&reqs, &req.request_id, &roster, 1800, now()).unwrap();
+    let token = code.rsplit('.').next().unwrap().to_string();
+
+    let o = run(
+        &home,
+        &["node", "enroll", "activate", "--access-code-stdin"],
+        Some(&code),
+    );
+    assert_ne!(
+        o.code,
+        0,
+        "activation must fail against an untrusted HTTPS endpoint: {}",
+        o.all()
+    );
+    assert!(
+        !o.all().contains(&token) && !o.all().contains(&code),
+        "the code must not be echoed"
+    );
+
+    // nothing that reached the wire contains the token or a plaintext HTTP request
+    let _ = srv.join();
+    let bytes = captured.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    assert!(
+        !text.contains(&token),
+        "the access code reached the wire in cleartext"
+    );
+    assert!(!text.contains("POST /submit") && !text.to_lowercase().contains("authorization"));
+    // and the Authority never saw it: the one-time code is still unredeemed
+    let r = RelayAdmissionRoster::load(&roster).unwrap();
+    assert!(r.entries[0].redeemed_at.is_none());
+    // local state did not advance
+    assert!(std::fs::read_to_string(cfg.join("enrollment_state.json"))
+        .unwrap()
+        .contains("request_created"));
+
+    // the legacy dev command applies the same rule: no cleartext token to a remote host
+    let o = run(
+        &home,
+        &[
+            "node",
+            "submit-descriptor",
+            "--admin-da",
+            "http://203.0.113.9:8091/submit",
+        ],
+        None,
+    );
+    assert_ne!(o.code, 0);
+    assert!(o.all().contains("refused"), "{}", o.all());
+}
+
+/// A tiny directory stand-in: answers every request with a fixed status and body, and
+/// stops on its own after 90 s so a test can never hang on it.
+fn serve_static_http(status: u16, body: &'static [u8]) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut c, _)) => {
+                    c.set_nonblocking(false).ok();
+                    c.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                        .ok();
+                    let mut buf = [0u8; 2048];
+                    let _ = c.read(&mut buf);
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = c.write_all(head.as_bytes());
+                    let _ = c.write_all(body);
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(30)),
+            }
+        }
+    });
+    port
+}
+
+fn set_dir_url(cfg: &Path, url: &str) {
+    let path = cfg.join("network_profile.toml");
+    let mut prof: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    prof["dir_url"] = toml::Value::String(url.to_string());
+    std::fs::write(&path, toml::to_string(&prof).unwrap()).unwrap();
+}
+
+fn status_view(home: &Path) -> (i32, String) {
+    let o = run(home, &["node", "enroll", "status"], None);
+    (o.code, o.all())
+}
+
+/// `zero node enroll status` from a fresh HOME, before the node has any consensus:
+/// every situation must give a specific, non-ACTIVE answer - never a crash or an
+/// ambiguous failure - and ACTIVE only ever comes from a verified consensus.
+#[test]
+fn cold_start_status_is_specific_and_never_active_without_verified_consensus() {
+    let base = tmp("cold");
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = home.join(".zero_protocol");
+
+    // 0. nothing enrolled at all
+    let (code, out) = status_view(&home);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("NOT_ENROLLED"), "{out}");
+
+    let (profile, fp) = write_profile(&base, "http://127.0.0.1:1", "http://127.0.0.1:2/submit");
+    assert_eq!(
+        run(&home, &init_args(profile.to_str().unwrap(), &fp), None).code,
+        0
+    );
+
+    // 1. request created, not yet activated: no network needed, clear next step
+    let (code, out) = status_view(&home);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("REQUEST_CREATED") && out.contains("access code"),
+        "{out}"
+    );
+
+    // Pretend the Authority accepted the descriptor (local state only).
+    let mut st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg.join("enrollment_state.json")).unwrap())
+            .unwrap();
+    st["stage"] = "authority_accepted".into();
+    std::fs::write(cfg.join("enrollment_state.json"), st.to_string()).unwrap();
+
+    let not_active = |out: &str| {
+        assert!(
+            !out.contains("Status       : ACTIVE"),
+            "must not claim ACTIVE:\n{out}"
+        );
+    };
+
+    // 2. directory up but nothing published yet (404 / 503): WAITING, not an error
+    for status in [404u16, 503] {
+        let port = serve_static_http(status, b"no consensus yet");
+        set_dir_url(&cfg, &format!("http://127.0.0.1:{port}"));
+        let (code, out) = status_view(&home);
+        assert_eq!(code, 0, "HTTP {status}: {out}");
+        assert!(
+            out.contains("WAITING_FOR_CONSENSUS"),
+            "HTTP {status}: {out}"
+        );
+        assert!(out.contains("has not published a consensus yet"), "{out}");
+        not_active(&out);
+    }
+
+    // 3. directory broken (500): unverifiable, says so
+    let port = serve_static_http(500, b"boom");
+    set_dir_url(&cfg, &format!("http://127.0.0.1:{port}"));
+    let (code, out) = status_view(&home);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("UNVERIFIABLE") && out.contains("HTTP 500"),
+        "{out}"
+    );
+    not_active(&out);
+
+    // 4. directory serves garbage with 200: a document that fails verification
+    let port = serve_static_http(200, b"{\"not\":\"a consensus\"}");
+    set_dir_url(&cfg, &format!("http://127.0.0.1:{port}"));
+    let (code, out) = status_view(&home);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("UNVERIFIABLE") && out.contains("FAILED verification"),
+        "{out}"
+    );
+    assert!(out.contains("Do NOT trust"), "{out}");
+    not_active(&out);
+
+    // 5. directory unreachable
+    set_dir_url(&cfg, "http://127.0.0.1:1");
+    let (code, out) = status_view(&home);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("UNVERIFIABLE") && out.contains("unreachable"),
+        "{out}"
+    );
+    not_active(&out);
+
+    // 6. trust roots missing: local configuration problem, with the fix
+    std::fs::remove_file(cfg.join("dirauth_roots.toml")).unwrap();
+    let (code, out) = status_view(&home);
+    assert_eq!(code, 3, "{out}");
+    assert!(
+        out.contains("not configured") && out.contains("enroll init"),
+        "{out}"
+    );
+    not_active(&out);
+
+    // through all of that the local state never advanced to active
+    let st = std::fs::read_to_string(cfg.join("enrollment_state.json")).unwrap();
+    assert!(st.contains("authority_accepted") && !st.contains("\"active\""));
+}
+
+struct KillOnDrop(std::process::Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The reviewer's reachability check against a REAL `zero node` process. Needs the
+/// loopback aliases from `scripts/setup_test_ip_aliases.sh` (plus 203.0.113.10/11);
+/// without them the test reports itself skipped rather than failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_reachability_is_tied_to_the_requested_endpoint_and_is_not_identity() {
+    use zero_protocol::dirauth::enrollment_review as er;
+    use zero_protocol::enrollment::RequestMeta;
+    use zero_protocol::node_install::{generate_identity, NodeRole};
+
+    // Both addresses must be locally bindable (aliases on lo).
+    let a = "203.0.113.10";
+    let b = "203.0.113.11";
+    if std::net::UdpSocket::bind((a, 0)).is_err() || std::net::UdpSocket::bind((b, 0)).is_err() {
+        eprintln!("SKIPPED: loopback aliases {a}/{b} are not configured on this host");
+        return;
+    }
+
+    let base = tmp("reach");
+    let node_home = base.join("node_home");
+    std::fs::create_dir_all(node_home.join(".zero_protocol")).unwrap();
+    // A relay refuses to run without DirAuth trust roots (it panics at startup:
+    // "DirAuth trust roots required"), so the node gets the roots `enroll init` would install.
+    std::fs::write(
+        node_home.join(".zero_protocol/dirauth_roots.toml"),
+        toml::to_string_pretty(&trust_roots()).unwrap(),
+    )
+    .unwrap();
+    let port: u16 = 19_100 + (std::process::id() % 700) as u16;
+
+    // A real node process bound to ONE specific address (not the wildcard), so a probe
+    // to any other address must not be answered by it.
+    let log = std::fs::File::create(base.join("node.log")).unwrap();
+    let log2 = log.try_clone().unwrap();
+    let mut node = KillOnDrop(
+        Command::new(zero_bin())
+            .args([
+                "node",
+                &format!("{a}:{port}"),
+                "--type",
+                "guard",
+                "--dir",
+                "http://127.0.0.1:1",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &node_home)
+            .env("ZERO_KEY_PASSPHRASE", PASSPHRASE)
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log2))
+            .spawn()
+            .expect("spawn node"),
+    );
+    // wait (bounded, fail fast if the process exits) until the node answers the probe
+    let target = format!("{a}:{port}");
+    let mut up = false;
+    for _ in 0..30 {
+        if let Ok(Some(status)) = node.0.try_wait() {
+            panic!(
+                "the node process exited early ({status}); log:\n{}",
+                std::fs::read_to_string(base.join("node.log")).unwrap_or_default()
+            );
+        }
+        if zero_protocol::guard::is_reachable(&target).await {
+            up = true;
+            break;
+        }
+    }
+    assert!(
+        up,
+        "the real node never answered the probe; log:\n{}",
+        std::fs::read_to_string(base.join("node.log")).unwrap_or_default()
+    );
+
+    // Each request has its OWN freshly generated identity: none of them is the node's.
+    let make = |announce: &str| -> EnrollmentRequest {
+        let id = generate_identity(NodeRole::Guard, "0.0.0.0:9001".into());
+        let desc = zero_protocol::relay_publish::build_self_descriptor_for(&id, announce).unwrap();
+        EnrollmentRequest::build(
+            &NodeRole::Guard,
+            "0.0.0.0:9001",
+            announce,
+            RequestMeta {
+                contact: "ops@example.net".into(),
+                ..Default::default()
+            },
+            desc,
+            now(),
+        )
+        .unwrap()
+    };
+    let reqs = base.join("requests");
+    let roster = base.join("roster.toml");
+    let reach = |req: EnrollmentRequest| {
+        let reqs = reqs.clone();
+        let roster = roster.clone();
+        let base = base.clone();
+        async move {
+            let f = base.join(format!("{}.json", &req.request_id[..8]));
+            std::fs::write(&f, req.to_json_pretty().unwrap()).unwrap();
+            er::import_request(&reqs, &f, now()).unwrap();
+            let s = er::review_request(&reqs, &req.request_id, &roster, None, false, now())
+                .await
+                .unwrap();
+            s.checks
+                .into_iter()
+                .find(|c| c.name == "reachability")
+                .expect("reachability check present")
+        }
+    };
+    use er::CheckStatus::{Fail, Pass};
+
+    // (a) the announced endpoint IS where the node listens -> reachable
+    let c = reach(make(&format!("{a}:{port}"))).await;
+    assert_eq!(c.status, Pass, "{}", c.detail);
+    // and the result says it proves reachability only
+    assert!(c.detail.contains("not identity"), "{}", c.detail);
+
+    // (b) same host, a port where nothing listens -> unreachable
+    let c = reach(make(&format!("{a}:{}", port + 1))).await;
+    assert_eq!(c.status, Fail, "{}", c.detail);
+
+    // (c) the node is up on {a}, but the request announces {b}: the result follows the
+    //     REQUESTED endpoint, so it fails even though a node is running on this machine
+    let c = reach(make(&format!("{b}:{port}"))).await;
+    assert_eq!(c.status, Fail, "{}", c.detail);
+
+    // (d) a reachable endpoint is not proof of identity: a request whose keys are NOT the
+    //     running node's still passes the probe at (a); admission therefore rests on the
+    //     descriptor signature (proof of key possession), the roster and the token, and
+    //     the consensus - not on this check. Assert the review labels it accordingly.
+    let same_endpoint_other_key = reach(make(&format!("{a}:{port}"))).await;
+    assert_eq!(same_endpoint_other_key.status, Pass);
+    assert!(same_endpoint_other_key
+        .detail
+        .contains("proves reachability, not identity"));
+}
+
+/// Not a test: writes a fixture network profile for hand-run installer validation
+/// (`ZERO_DUMP_PROFILE_DIR=/some/dir cargo test --features dev-fixtures --test
+/// enrollment_cli_tests -- --ignored dump_profile`). Prints the roots fingerprint.
+#[test]
+#[ignore]
+fn dump_profile_for_installer_validation() {
+    let dir = PathBuf::from(std::env::var("ZERO_DUMP_PROFILE_DIR").expect("ZERO_DUMP_PROFILE_DIR"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, fp) = write_profile(
+        &dir,
+        "https://dir.example.invalid",
+        "https://admin.example.invalid:8443/submit",
+    );
+    println!("PROFILE={} FINGERPRINT={fp}", path.display());
+}

@@ -119,6 +119,14 @@ fn record_path(dir: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{id}.json")))
 }
 
+/// Serialise read-modify-write cycles on the request records across processes (a
+/// concurrent approve/reject/review/issue on one request must not overwrite another's
+/// change). Lock order everywhere: records lock first, roster lock second.
+fn records_lock(dir: &Path) -> Result<crate::enrollment::FileLock, String> {
+    crate::enrollment::lock_exclusive(&dir.join(".records.lock"))
+        .map_err(|e| format!("cannot lock request records: {e}"))
+}
+
 pub fn save_record(dir: &Path, rec: &ReviewRecord) -> Result<(), String> {
     let path = record_path(dir, &rec.request.request_id)?;
     let json = serde_json::to_vec_pretty(rec).map_err(|e| format!("serialize record: {e}"))?;
@@ -185,6 +193,7 @@ pub fn resolve_id(dir: &Path, given: &str) -> Result<String, String> {
 pub fn import_request(dir: &Path, file: &Path, now: u64) -> Result<(String, bool), String> {
     let request = EnrollmentRequest::from_file(file)?;
     let id = request.request_id.clone();
+    let _lock = records_lock(dir)?;
     if load_record(dir, &id).is_ok() {
         return Ok((id, false));
     }
@@ -463,7 +472,7 @@ pub async fn review_request(
     skip_reachability: bool,
     now: u64,
 ) -> Result<ReviewSummary, String> {
-    let mut rec = load_record(dir, id)?;
+    let rec = load_record(dir, id)?;
     if rec.state != ReviewState::Pending {
         return Err(format!(
             "request is {}; only PENDING_REVIEW requests can be reviewed",
@@ -477,6 +486,14 @@ pub async fn review_request(
         passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
         checks,
     };
+    let _lock = records_lock(dir)?;
+    let mut rec = load_record(dir, id)?;
+    if rec.state != ReviewState::Pending {
+        return Err(format!(
+            "request changed to {} while it was being reviewed",
+            rec.state.label()
+        ));
+    }
     rec.last_review = Some(summary.clone());
     save_record(dir, &rec)?;
     Ok(summary)
@@ -494,6 +511,7 @@ pub fn approve_request(
     if reviewer.trim().is_empty() || reviewer.len() > 128 {
         return Err("--reviewer <name> is required (1-128 chars)".into());
     }
+    let _lock = records_lock(dir)?;
     let mut rec = load_record(dir, id)?;
     if rec.state != ReviewState::Pending {
         return Err(format!(
@@ -536,6 +554,7 @@ pub fn reject_request(
     if reviewer.trim().is_empty() || reviewer.len() > 128 {
         return Err("--reviewer <name> is required (1-128 chars)".into());
     }
+    let _lock = records_lock(dir)?;
     let mut rec = load_record(dir, id)?;
     if rec.state != ReviewState::Pending {
         return Err(format!(
@@ -562,6 +581,7 @@ pub fn issue_access_code(
     ttl_secs: u64,
     now: u64,
 ) -> Result<(String, u64), String> {
+    let _records = records_lock(dir)?;
     let mut rec = load_record(dir, id)?;
     match rec.state {
         ReviewState::Approved { .. } | ReviewState::CodeIssued { .. } => {}
@@ -578,37 +598,38 @@ pub fn issue_access_code(
         .parse()
         .map_err(|_| "announce endpoint does not parse".to_string())?;
 
-    let _guard = super::relay_admission::roster_lock();
-    let mut roster = load_roster_if_present(roster_path)?.unwrap_or_default();
-    if let Some(e) = roster
-        .entries
-        .iter()
-        .find(|e| e.fingerprint == req.fingerprint())
-    {
-        if e.revoked {
-            return Err("this fingerprint is revoked in the roster".into());
+    // The roster change is one cross-process critical section: it must not race an
+    // Admin DA redemption or another admin command.
+    let (token, expires_at) = RelayAdmissionRoster::update(roster_path, true, |roster| {
+        if let Some(e) = roster
+            .entries
+            .iter()
+            .find(|e| e.fingerprint == req.fingerprint())
+        {
+            if e.revoked {
+                return Err("this fingerprint is revoked in the roster".to_string());
+            }
+            if e.redeemed_at.is_some() || !RelayAdmissionRoster::is_one_time(e) {
+                return Err(
+                    "this fingerprint is already admitted; a new request is required to change it"
+                        .to_string(),
+                );
+            }
         }
-        if e.redeemed_at.is_some() || !RelayAdmissionRoster::is_one_time(e) {
-            return Err(
-                "this fingerprint is already admitted; a new request is required to change it"
-                    .into(),
-            );
-        }
-    }
-    let (token, expires_at) = roster.issue(
-        req.fingerprint().to_string(),
-        format!("enroll {} {}", req.role, &req.request_id[..12]),
-        IssueBinding {
-            request_id: req.request_id.clone(),
-            role: req.role.clone(),
-            endpoint: announce.to_string(),
-        },
-        ttl_secs,
-        now,
-    );
-    roster
-        .save(roster_path)
-        .map_err(|e| format!("failed to save roster {}: {e}", roster_path.display()))?;
+        let issued = roster.issue(
+            req.fingerprint().to_string(),
+            format!("enroll {} {}", req.role, &req.request_id[..12]),
+            IssueBinding {
+                request_id: req.request_id.clone(),
+                role: req.role.clone(),
+                endpoint: announce.to_string(),
+            },
+            ttl_secs,
+            now,
+        );
+        Ok((issued, true))
+    })
+    .map_err(|e| e.to_string())?;
     rec.state = ReviewState::CodeIssued {
         issued_at: now,
         expires_at,
@@ -1026,5 +1047,30 @@ mod tests {
         assert!(issue_access_code(&reqs, &id, &roster, 1800, 106)
             .unwrap_err()
             .contains("already admitted"));
+    }
+
+    #[test]
+    fn approve_and_reject_racing_on_one_request_have_exactly_one_winner() {
+        for round in 0..6u64 {
+            let req = make_request(NodeRole::Guard, &format!("203.0.113.{}:9001", 100 + round));
+            let (reqs, roster, id) = setup(&format!("race{round}"), &req);
+            pass_review(&reqs, &id);
+            let (r1, ro1, i1) = (reqs.clone(), roster.clone(), id.clone());
+            let (r2, i2) = (reqs.clone(), id.clone());
+            let a = std::thread::spawn(move || approve_request(&r1, &i1, &ro1, "dev-a", 50));
+            let b = std::thread::spawn(move || reject_request(&r2, &i2, "dev-b", "no", 50));
+            let (ra, rb) = (a.join().unwrap(), b.join().unwrap());
+            assert!(
+                ra.is_ok() ^ rb.is_ok(),
+                "exactly one of approve/reject may win: {ra:?} {rb:?}"
+            );
+            let state = load_record(&reqs, &id).unwrap().state;
+            match (ra.is_ok(), state) {
+                (true, ReviewState::Approved { .. }) | (false, ReviewState::Rejected { .. }) => {}
+                (won_approve, s) => {
+                    panic!("record ({s:?}) disagrees with the winner (approve won: {won_approve})")
+                }
+            }
+        }
     }
 }

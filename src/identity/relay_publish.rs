@@ -219,9 +219,11 @@ pub fn read_self_descriptor() -> Option<RelayDescriptor> {
 ///
 /// This is the relay-side half of the existing submission wire (same JSON body,
 /// same route, same header the Admin DA already parses in
-/// `dirauth::dev_pg5_service`). It is deliberately NOT feature-gated: an operator's
-/// release binary needs to submit a descriptor without also carrying the Admin DA /
-/// Trust Anchor server code (`authority-live`). The token is never logged.
+/// `dirauth::dev_pg5_service`). Raw cleartext HTTP to a bare `SocketAddr`: this is the
+/// authority-side test/dev harness client only and is compiled out of the operator
+/// release binary, which submits through [`submit_descriptor`] (https, or loopback
+/// http; never a cleartext hop to a remote host). The token is never logged.
+#[cfg(any(test, feature = "dev-fixtures", feature = "authority-live"))]
 pub async fn submit_descriptor_over_http(
     addr: std::net::SocketAddr,
     descriptor: &RelayDescriptor,
@@ -249,6 +251,74 @@ pub async fn submit_descriptor_over_http(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0))
+}
+
+/// Validate and normalise an Admin DA submission URL to `<scheme>://<authority>/submit`.
+///
+/// The Admin DA speaks plain HTTP by design (ADR 0034 rejected in-process TLS): it is
+/// only safe on loopback or behind an operator-provided TLS-terminating reverse proxy.
+/// The client therefore applies the project's existing AUTH-05 rule
+/// (`url_validation::validate_directory_url`): `https://`, or `http://` to loopback
+/// only. A bearer token / access code is never sent over cleartext HTTP to a remote
+/// host. Credentials in the URL, query strings, fragments and any path other than
+/// `/submit` are refused.
+pub fn normalize_submit_url(url: &str) -> Result<String, String> {
+    let u = url.trim();
+    crate::url_validation::validate_directory_url(u)
+        .map_err(|e| format!("Admin DA submission URL refused: {e}"))?;
+    let (scheme, rest) = u
+        .split_once("://")
+        .ok_or_else(|| "Admin DA submission URL has no scheme".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Admin DA submission URL must not contain credentials".into());
+    }
+    if path.contains('?') || path.contains('#') {
+        return Err("Admin DA submission URL must not contain a query or fragment".into());
+    }
+    match path {
+        "" | "/" | "/submit" => Ok(format!("{scheme}://{authority}/submit")),
+        _ => Err("Admin DA submission URL path must be /submit".into()),
+    }
+}
+
+/// POST `descriptor` to an Admin DA submission endpoint, enforcing
+/// [`normalize_submit_url`]. HTTPS (system-independent rustls roots, hostnames and
+/// DNS supported) or loopback HTTP only; redirects are never followed, so the bearer
+/// token cannot be forwarded to another host. Returns the HTTP status code. Neither
+/// the token nor the descriptor body appears in any error string.
+pub async fn submit_descriptor(
+    url: &str,
+    descriptor: &RelayDescriptor,
+    token: Option<&str>,
+) -> Result<u16, String> {
+    let full = normalize_submit_url(url)?;
+    let body = serde_json::to_vec(descriptor).map_err(|e| format!("serialize descriptor: {e}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let mut req = client
+        .post(&full)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(t) = token {
+        let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {t}"))
+            .map_err(|_| "access code contains characters that cannot be sent".to_string())?;
+        v.set_sensitive(true);
+        req = req.header(reqwest::header::AUTHORIZATION, v);
+    }
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "could not reach the Admin DA at {full}: {}",
+            e.without_url()
+        )
+    })?;
+    Ok(resp.status().as_u16())
 }
 
 #[cfg(test)]
@@ -321,6 +391,53 @@ mod tests {
                 Some(h) => std::env::set_var("HOME", h),
                 None => std::env::remove_var("HOME"),
             }
+        }
+    }
+
+    #[test]
+    fn submit_url_policy_never_allows_cleartext_to_a_remote_host() {
+        for ok in [
+            (
+                "https://admin.example.net/submit",
+                "https://admin.example.net/submit",
+            ),
+            (
+                "https://admin.example.net",
+                "https://admin.example.net/submit",
+            ),
+            (
+                "https://admin.example.net:8443/",
+                "https://admin.example.net:8443/submit",
+            ),
+            (
+                "http://127.0.0.1:8091/submit",
+                "http://127.0.0.1:8091/submit",
+            ),
+            ("http://localhost:8091", "http://localhost:8091/submit"),
+            (
+                "  https://admin.example.net/submit ",
+                "https://admin.example.net/submit",
+            ),
+        ] {
+            assert_eq!(normalize_submit_url(ok.0).unwrap(), ok.1, "{}", ok.0);
+        }
+        for bad in [
+            "http://203.0.113.9:8091/submit",
+            "http://admin.example.net/submit",
+            "http://[2001:db8::1]:8091/submit",
+            "ftp://admin.example.net/submit",
+            "admin.example.net/submit",
+            "https://user:secret@admin.example.net/submit",
+            "https://admin.example.net/other",
+            "https://admin.example.net/submit?token=x",
+            "https://admin.example.net/submit#frag",
+            "https:///submit",
+            "",
+        ] {
+            assert!(
+                normalize_submit_url(bad).is_err(),
+                "{bad:?} must be refused"
+            );
         }
     }
 }

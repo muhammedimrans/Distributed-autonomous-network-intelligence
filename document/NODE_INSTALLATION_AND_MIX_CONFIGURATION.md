@@ -190,8 +190,40 @@ reports `WAITING_FOR_CONSENSUS` until then.
 | `zero node enroll init / activate / status / fingerprint` | implemented (operator binary, default features) |
 | `zero relay-admission request ... / issue` | implemented (authority build only) |
 | Published, signed release; `install.ps1` enrollment; npm wrapper | not started |
-| Access code transport to the Admin DA | plain HTTP (mitigated by one-time use and binding); put TLS in front |
+| Access code transport to the Admin DA | the client accepts only `https://` (or `http://` to loopback); the Admin DA itself stays plain HTTP on loopback behind a TLS reverse proxy (see below) |
 | Platforms | Linux (systemd) and Windows only. macOS is **not** supported (no binary, no launchd unit) |
+
+**Admin DA transport boundary (for the network operator).** The Admin DA serves plain HTTP by
+design (ADR 0034). Never bind `submission_bind` to a public address on its own. Bind it to
+loopback and publish it only through a TLS-terminating reverse proxy, for example (nginx):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name admin-da.example.net;          # the host in network-profile.toml
+    ssl_certificate     /etc/letsencrypt/live/admin-da.example.net/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/admin-da.example.net/privkey.pem;
+    location = /submit {
+        proxy_pass http://127.0.0.1:8091;      # submission_bind = "127.0.0.1:8091"
+        client_max_body_size 256k;
+    }
+}
+```
+
+and set `admin_da_submit_url = "https://admin-da.example.net/submit"` in the profile. The
+client refuses any other scheme for a non-loopback host, so an access code is never sent in
+cleartext; `zero node enroll init` rejects such a profile before creating anything.
+
+**Roster and record locking.** All writers of `relay_admission.toml` (the Admin DA and every
+`relay-admission` subcommand) and of the request records take a cross-process lock, so
+concurrent `admit` / `issue` / `approve` / redemptions cannot overwrite each other. Do not edit
+these files by hand while the Admin DA is running.
+
+**`status` outcomes.** `REQUEST_CREATED` (no network needed) - `WAITING_FOR_CONSENSUS` (accepted;
+directory has nothing published yet, or the verified consensus does not list the node yet) -
+`ACTIVE` (listed in the signature-verified consensus) - `UNVERIFIABLE` with the cause
+(unreachable directory, directory error, trust roots missing, or a document that failed
+verification - do not trust that one).
 
 ---
 

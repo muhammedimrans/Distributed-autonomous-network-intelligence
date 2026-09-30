@@ -98,6 +98,93 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()>
     std::fs::rename(&tmp, path)
 }
 
+/// Exclusive advisory lock on `lock_path`, held until dropped. Serialises
+/// read-modify-write cycles on shared files across processes: atomic replacement
+/// (`write_atomic`) prevents torn files but not lost updates, because two
+/// overlapping cycles start from the same snapshot and the last rename wins.
+///
+/// Unix: `flock(2)` on a sibling lock file (released automatically when the file is
+/// closed, including on crash). Other platforms: an exclusive-create lock file with a
+/// bounded wait and stale-lock takeover.
+pub struct FileLock {
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+pub fn lock_exclusive(lock_path: &Path) -> std::io::Result<FileLock> {
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)?;
+        loop {
+            // SAFETY: `file` owns a valid open descriptor for the whole call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(FileLock { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+            {
+                Ok(f) => {
+                    return Ok(FileLock {
+                        _file: f,
+                        path: lock_path.to_path_buf(),
+                    })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|age| age > std::time::Duration::from_secs(60))
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = std::fs::remove_file(lock_path);
+                    } else if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for the lock",
+                        ));
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Network profile + trust-root bootstrap
 // ---------------------------------------------------------------------------
@@ -111,19 +198,11 @@ pub struct NetworkProfile {
     pub name: String,
     /// HTTPS consensus base URL (`{dir_url}/api/v1/consensus`).
     pub dir_url: String,
-    /// Admin DA submission endpoint, e.g. `http://203.0.113.9:8091/submit`.
+    /// Admin DA submission endpoint. Must be `https://host[:port][/submit]` (the Admin DA
+    /// sits behind a TLS-terminating reverse proxy, ADR 0034); plain `http://` is
+    /// accepted for loopback only.
     pub admin_da_submit_url: String,
     pub roots: TrustedAuthoritySet,
-}
-
-/// Parse `http://<ip:port>[/submit]` into a socket address. Same rule the existing
-/// `submit-descriptor` command applies (IP literal, no DNS).
-pub fn parse_admin_da_addr(url: &str) -> Result<SocketAddr, String> {
-    url.trim()
-        .trim_start_matches("http://")
-        .trim_end_matches("/submit")
-        .parse()
-        .map_err(|e| format!("invalid Admin DA submission URL '{url}': {e}"))
 }
 
 impl NetworkProfile {
@@ -139,12 +218,13 @@ impl NetworkProfile {
         }
         node_install::validate_unit_dir_url(&self.dir_url)
             .map_err(|e| format!("profile dir_url: {e}"))?;
-        parse_admin_da_addr(&self.admin_da_submit_url)?;
+        crate::relay_publish::normalize_submit_url(&self.admin_da_submit_url)?;
         validate_roots(&self.roots)
     }
 
-    pub fn admin_da_addr(&self) -> Result<SocketAddr, String> {
-        parse_admin_da_addr(&self.admin_da_submit_url)
+    /// The normalised submission URL (HTTPS, or loopback HTTP only).
+    pub fn submit_url(&self) -> Result<String, String> {
+        crate::relay_publish::normalize_submit_url(&self.admin_da_submit_url)
     }
 
     pub fn from_toml_file(path: &Path) -> Result<Self, String> {
@@ -681,6 +761,54 @@ pub fn read_access_code_text(src: &CodeSource) -> Result<Zeroizing<String>, Stri
 // Consensus membership (ACTIVE) — verified path only
 // ---------------------------------------------------------------------------
 
+/// Why a verified consensus could not be obtained. Each kind means something
+/// different to an operator, so they are never collapsed into one vague failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsensusUnavailable {
+    /// Local configuration: trust roots or the directory URL are missing/invalid.
+    NotConfigured(String),
+    /// No connection to the directory (refused, timeout, DNS, TLS).
+    DirectoryUnreachable(String),
+    /// The directory answered but has no consensus to serve yet (HTTP 404/503).
+    NotPublishedYet(u16),
+    /// The directory answered with some other error status.
+    DirectoryError(u16),
+    /// A document was served but FAILED verification (tampered, signed by other
+    /// authorities, expired, rolled back). It must not be trusted.
+    FailedVerification(String),
+}
+
+impl std::fmt::Display for ConsensusUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured(m) => write!(f, "not configured: {m}"),
+            Self::DirectoryUnreachable(m) => write!(f, "directory unreachable: {m}"),
+            Self::NotPublishedYet(s) => {
+                write!(
+                    f,
+                    "the directory has not published a consensus yet (HTTP {s})"
+                )
+            }
+            Self::DirectoryError(s) => write!(f, "directory error: HTTP {s}"),
+            Self::FailedVerification(m) => write!(f, "consensus FAILED verification: {m}"),
+        }
+    }
+}
+
+impl From<crate::directory::DirectoryFetchError> for ConsensusUnavailable {
+    fn from(e: crate::directory::DirectoryFetchError) -> Self {
+        use crate::directory::DirectoryFetchError as E;
+        match e {
+            E::Unreachable(_) | E::ReadFailure(_) => Self::DirectoryUnreachable(e.to_string()),
+            E::ServerError { status } if status == 404 || status == 503 => {
+                Self::NotPublishedYet(status)
+            }
+            E::ServerError { status } => Self::DirectoryError(status),
+            other => Self::FailedVerification(other.to_string()),
+        }
+    }
+}
+
 /// Construct the existing `DirectoryClient` for `dir_url`, returning an error instead
 /// of panicking when the URL is insecure or the DirAuth trust roots are missing
 /// (`DirectoryClient::new` panics on both). The client loads the trust roots from
@@ -694,11 +822,14 @@ pub fn directory_client_for(dir_url: &str) -> Result<crate::directory::Directory
 /// Fetch and verify the consensus (dual ML-DSA-65 + Ed25519, >= k trusted
 /// authorities, period/prev_hash/validity checks) via the existing
 /// `DirectoryClient`, returning its node list.
-pub async fn fetch_verified_nodes(dir_url: &str) -> Result<crate::directory::NodeList, String> {
-    directory_client_for(dir_url)?
+pub async fn fetch_verified_nodes(
+    dir_url: &str,
+) -> Result<crate::directory::NodeList, ConsensusUnavailable> {
+    directory_client_for(dir_url)
+        .map_err(ConsensusUnavailable::NotConfigured)?
         .fetch_nodes()
         .await
-        .map_err(|e| format!("{e}"))
+        .map_err(ConsensusUnavailable::from)
 }
 
 pub fn all_nodes(
@@ -725,7 +856,7 @@ pub enum StatusView {
     Active,
     RemovedFromConsensus,
     /// Consensus could not be verified; state is unchanged and ACTIVE is not claimed.
-    Unverifiable(String),
+    Unverifiable(ConsensusUnavailable),
 }
 
 impl StatusView {
@@ -746,11 +877,16 @@ impl StatusView {
 pub fn classify_status(
     stage: Stage,
     fingerprint: &str,
-    consensus: &Result<crate::directory::NodeList, String>,
+    consensus: &Result<crate::directory::NodeList, ConsensusUnavailable>,
 ) -> StatusView {
     match stage {
         Stage::RequestCreated => StatusView::RequestCreated,
         Stage::AuthorityAccepted | Stage::Active => match consensus {
+            // Accepted by the Authority and the directory simply has nothing published
+            // yet (cold start): that is "waiting", not a failure.
+            Err(ConsensusUnavailable::NotPublishedYet(_)) if stage == Stage::AuthorityAccepted => {
+                StatusView::WaitingForConsensus
+            }
             Err(e) => StatusView::Unverifiable(e.clone()),
             Ok(nl) if is_listed(nl, fingerprint) => StatusView::Active,
             Ok(_) if stage == Stage::Active => StatusView::RemovedFromConsensus,
@@ -1060,10 +1196,14 @@ async fn cmd_activate(args: &[String]) -> Result<i32, String> {
     // authority on token validity, single use and request/fingerprint/role/endpoint binding.
     let profile = load_installed_profile(&dir)
         .map_err(|e| format!("network profile unavailable ({e}); re-run init"))?;
-    let addr = profile.admin_da_addr()?;
-    let status = crate::relay_publish::submit_descriptor_over_http(addr, &desc, Some(code.token()))
-        .await
-        .map_err(|e| format!("could not reach the Admin DA at {addr}: {e}"))?;
+    // HTTPS (or loopback HTTP) only: the access code is never sent in cleartext to a
+    // remote host. See `relay_publish::normalize_submit_url`.
+    let status = crate::relay_publish::submit_descriptor(
+        &profile.admin_da_submit_url,
+        &desc,
+        Some(code.token()),
+    )
+    .await?;
     match status {
         200 => {
             st.stage = Stage::AuthorityAccepted;
@@ -1100,9 +1240,13 @@ async fn cmd_status() -> Result<i32, String> {
     };
     let profile = load_installed_profile(&dir).ok();
     let consensus = match (&profile, st.stage) {
-        (_, Stage::RequestCreated) => Err("not needed yet".to_string()),
+        (_, Stage::RequestCreated) => Err(ConsensusUnavailable::NotConfigured(
+            "not queried before activation".to_string(),
+        )),
         (Some(p), _) => fetch_verified_nodes(&p.dir_url).await,
-        (None, _) => Err("network profile missing".to_string()),
+        (None, _) => Err(ConsensusUnavailable::NotConfigured(
+            "network profile missing; re-run `zero node enroll init`".to_string(),
+        )),
     };
     let view = classify_status(st.stage, &st.fingerprint, &consensus);
 
@@ -1119,6 +1263,11 @@ async fn cmd_status() -> Result<i32, String> {
         StatusView::WaitingForConsensus => {
             println!("  Accepted by the Authority; waiting for the next consensus publication");
             println!("  (up to about an hour in production). Not active yet.");
+            if let Err(ConsensusUnavailable::NotPublishedYet(_)) = &consensus {
+                println!("  The directory has not published a consensus yet.");
+            } else {
+                println!("  A verified consensus was fetched and does not list this node yet.");
+            }
         }
         StatusView::Active => {
             println!("  Present in the signature-verified consensus.");
@@ -1134,7 +1283,17 @@ async fn cmd_status() -> Result<i32, String> {
             );
         }
         StatusView::Unverifiable(why) => {
-            println!("  Could not verify the consensus ({why}); ACTIVE is not claimed.");
+            println!("  Could not obtain a verified consensus: {why}");
+            println!("  ACTIVE is not claimed.");
+            match why {
+                ConsensusUnavailable::FailedVerification(_) => {
+                    println!("  Do NOT trust what the directory served; check the network profile and roots.");
+                }
+                ConsensusUnavailable::NotConfigured(_) => {
+                    println!("  Re-run `zero node enroll init` with the network profile.");
+                }
+                _ => println!("  Retry later; local enrollment state is unchanged."),
+            }
         }
         StatusView::NotEnrolled => {}
     }
@@ -1166,7 +1325,7 @@ mod tests {
         NetworkProfile {
             name: name.to_string(),
             dir_url: "https://dir.example.net".to_string(),
-            admin_da_submit_url: "http://203.0.113.9:8091/submit".to_string(),
+            admin_da_submit_url: "https://admin.example.net/submit".to_string(),
             roots: TrustedAuthoritySet::dev_fixture(),
         }
     }
@@ -1411,6 +1570,28 @@ mod tests {
         let mut p = fixture_profile("ok");
         p.admin_da_submit_url = "not a url".into();
         assert!(p.validate().is_err());
+        // the access code must never be sent over cleartext HTTP to a remote host
+        for bad in [
+            "http://203.0.113.9:8091/submit",
+            "http://admin.example.net/submit",
+            "https://user:pw@admin.example.net/submit",
+            "https://admin.example.net/other",
+            "https://admin.example.net/submit?x=1",
+        ] {
+            let mut p = fixture_profile("ok");
+            p.admin_da_submit_url = bad.into();
+            assert!(p.validate().is_err(), "{bad} must be refused");
+        }
+        for ok in [
+            "https://admin.example.net/submit",
+            "https://admin.example.net:8443",
+            "http://127.0.0.1:8091/submit",
+            "http://localhost:8091",
+        ] {
+            let mut p = fixture_profile("ok");
+            p.admin_da_submit_url = ok.into();
+            assert!(p.validate().is_ok(), "{ok} must be accepted");
+        }
     }
 
     // ---- access code + secret handling -----------------------------------
@@ -1530,10 +1711,15 @@ mod tests {
     #[test]
     fn active_requires_verified_consensus_membership() {
         let fp = "b2:target";
-        let listed: Result<NodeList, String> = Ok(nodelist(vec![node(fp, false)]));
-        let absent: Result<NodeList, String> = Ok(nodelist(vec![node("b2:other", false)]));
-        let revoked: Result<NodeList, String> = Ok(nodelist(vec![node(fp, true)]));
-        let broken: Result<NodeList, String> = Err("signature check failed".into());
+        let listed: Result<NodeList, ConsensusUnavailable> = Ok(nodelist(vec![node(fp, false)]));
+        let absent: Result<NodeList, ConsensusUnavailable> =
+            Ok(nodelist(vec![node("b2:other", false)]));
+        let revoked: Result<NodeList, ConsensusUnavailable> = Ok(nodelist(vec![node(fp, true)]));
+        let broken: Result<NodeList, ConsensusUnavailable> = Err(
+            ConsensusUnavailable::FailedVerification("signature check failed".into()),
+        );
+        let unpublished: Result<NodeList, ConsensusUnavailable> =
+            Err(ConsensusUnavailable::NotPublishedYet(404));
 
         // descriptor accepted, but not in consensus yet: NEVER active
         assert_eq!(
@@ -1564,6 +1750,16 @@ mod tests {
             classify_status(Stage::Active, fp, &absent),
             StatusView::RemovedFromConsensus
         );
+        // cold start: accepted, directory has published nothing yet -> WAITING, never ACTIVE
+        assert_eq!(
+            classify_status(Stage::AuthorityAccepted, fp, &unpublished),
+            StatusView::WaitingForConsensus
+        );
+        // ...but a node that WAS active cannot be declared gone from an empty directory
+        assert!(matches!(
+            classify_status(Stage::Active, fp, &unpublished),
+            StatusView::Unverifiable(ConsensusUnavailable::NotPublishedYet(404))
+        ));
         // before activation nothing is claimed
         assert_eq!(
             classify_status(Stage::RequestCreated, fp, &listed),

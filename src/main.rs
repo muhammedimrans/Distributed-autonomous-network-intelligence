@@ -333,24 +333,7 @@ async fn main() {
                     );
                     std::process::exit(1);
                 };
-                let addr: std::net::SocketAddr = match admin_da_url
-                    .trim_start_matches("http://")
-                    .trim_end_matches("/submit")
-                    .parse()
-                {
-                    Ok(a) => a,
-                    Err(e) => {
-                        eprintln!(
-                            "[submit-descriptor] invalid --admin-da URL '{admin_da_url}': {e}"
-                        );
-                        std::process::exit(1);
-                    }
-                };
-                match dirauth::dev_pg5_service::submit_descriptor_over_http(
-                    addr,
-                    &desc,
-                    token.as_deref(),
-                )
+                match relay_publish::submit_descriptor(&admin_da_url, &desc, token.as_deref())
                 .await
                 {
                     Ok(200) => println!(
@@ -362,7 +345,7 @@ async fn main() {
                         std::process::exit(1);
                     }
                     Err(e) => {
-                        eprintln!("[submit-descriptor] request failed: {e}");
+                        eprintln!("[submit-descriptor] {e}");
                         std::process::exit(1);
                     }
                 }
@@ -804,30 +787,19 @@ async fn main() {
                             );
                             std::process::exit(1);
                         };
-                        // Fail-closed roster load has one legitimate
-                        // "missing" case here: first-ever admit on a
-                        // brand-new roster file. Distinguish that from a
-                        // present-but-corrupt file rather than silently
-                        // overwriting either.
-                        let mut roster = if roster_path.exists() {
-                            match RelayAdmissionRoster::load(&roster_path) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    eprintln!("[relay-admission] {e}");
-                                    std::process::exit(1);
-                                }
+                        // Load-modify-save under the cross-process lock: a
+                        // concurrent Admin DA redemption or another CLI run must
+                        // not be overwritten. The first-ever admit may create the
+                        // roster; a present-but-corrupt file is still an error.
+                        let token = match RelayAdmissionRoster::update(&roster_path, true, |r| {
+                            Ok((r.admit(fingerprint.clone(), label.clone()), true))
+                        }) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                eprintln!("[relay-admission] {e}");
+                                std::process::exit(1);
                             }
-                        } else {
-                            RelayAdmissionRoster::default()
                         };
-                        let token = roster.admit(fingerprint.clone(), label);
-                        if let Err(e) = roster.save(&roster_path) {
-                            eprintln!(
-                                "[relay-admission] failed to save roster to {}: {e}",
-                                roster_path.display()
-                            );
-                            std::process::exit(1);
-                        }
                         println!("[relay-admission] admitted {fingerprint}");
                         println!(
                             "[relay-admission] token (shown once — give to the relay operator, not recoverable from the roster file): {token}"
@@ -847,22 +819,14 @@ async fn main() {
                             );
                             std::process::exit(1);
                         };
-                        let mut roster = match RelayAdmissionRoster::load(&roster_path) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                eprintln!("[relay-admission] {e}");
-                                std::process::exit(1);
+                        if let Err(e) = RelayAdmissionRoster::update(&roster_path, false, |r| {
+                            if r.revoke(&fingerprint) {
+                                Ok(((), true))
+                            } else {
+                                Err(format!("no roster entry found for {fingerprint}"))
                             }
-                        };
-                        if !roster.revoke(&fingerprint) {
-                            eprintln!("[relay-admission] no roster entry found for {fingerprint}");
-                            std::process::exit(1);
-                        }
-                        if let Err(e) = roster.save(&roster_path) {
-                            eprintln!(
-                                "[relay-admission] failed to save roster to {}: {e}",
-                                roster_path.display()
-                            );
+                        }) {
+                            eprintln!("[relay-admission] {e}");
                             std::process::exit(1);
                         }
                         println!("[relay-admission] revoked {fingerprint}");

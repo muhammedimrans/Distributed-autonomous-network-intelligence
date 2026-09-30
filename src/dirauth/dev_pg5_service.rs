@@ -183,27 +183,22 @@ async fn handle_submit_conn(
         .as_secs();
     let mut claimed: Option<(PathBuf, String)> = None;
     if let Some(roster_path) = &admission {
-        let outcome: Result<bool, (u16, String)> = {
-            let _guard = crate::dirauth::relay_admission::roster_lock();
-            match RelayAdmissionRoster::load(roster_path) {
-                Err(e) => Err((403, e.to_string())),
-                Ok(mut roster) => {
-                    match roster.check_submission(&desc, auth_token.as_deref(), now_unix) {
-                        Err(e) => Err((403, e.to_string())),
-                        Ok(()) => {
-                            if roster.redeem(&desc.fingerprint, now_unix) {
-                                match roster.save(roster_path) {
-                                    Ok(()) => Ok(true),
-                                    Err(e) => Err((503, format!("roster write failed: {e}"))),
-                                }
-                            } else {
-                                Ok(false)
-                            }
-                        }
-                    }
+        // Check + claim as ONE cross-process critical section on the roster.
+        let outcome: Result<bool, (u16, String)> =
+            RelayAdmissionRoster::update(roster_path, false, |roster| {
+                roster
+                    .check_submission(&desc, auth_token.as_deref(), now_unix)
+                    .map_err(|e| e.to_string())?;
+                let claimed = roster.redeem(&desc.fingerprint, now_unix);
+                Ok((claimed, claimed))
+            })
+            .map_err(|e| {
+                use crate::dirauth::relay_admission::UpdateError;
+                match e {
+                    UpdateError::Storage(m) => (503, m),
+                    other => (403, other.to_string()),
                 }
-            }
-        };
+            });
         match outcome {
             Err((status, reason)) => {
                 let body = if status == 403 {
@@ -246,11 +241,10 @@ async fn handle_submit_conn(
             // Release a one-time claim: the descriptor was not accepted, so the same
             // access code may be retried.
             if let Some((roster_path, fingerprint)) = claimed {
-                let _guard = crate::dirauth::relay_admission::roster_lock();
-                if let Ok(mut roster) = RelayAdmissionRoster::load(&roster_path) {
+                let _ = RelayAdmissionRoster::update(&roster_path, false, |roster| {
                     roster.unredeem(&fingerprint, now_unix);
-                    let _ = roster.save(&roster_path);
-                }
+                    Ok(((), true))
+                });
             }
             let _ = respond(&mut conn, 429, format!("{e:?}").as_bytes()).await;
         }
@@ -2175,7 +2169,7 @@ mod tests {
         let client = with_temp_home_containing_trust_roots(&roster, || directory_client_for(&url))
             .expect("client");
         let nodes = client.fetch_nodes().await.expect("verified fetch");
-        let ok: Result<_, String> = Ok(nodes);
+        let ok: Result<_, crate::enrollment::ConsensusUnavailable> = Ok(nodes);
         assert_eq!(
             classify_status(Stage::AuthorityAccepted, &listed.fingerprint, &ok),
             StatusView::Active,
@@ -2223,7 +2217,8 @@ mod tests {
         let roster = trust_anchor_roster(5);
         let client = with_temp_home_containing_trust_roots(&roster, || directory_client_for(&url))
             .expect("client");
-        let res: Result<_, String> = client.fetch_nodes().await.map_err(|e| e.to_string());
+        let res: Result<_, crate::enrollment::ConsensusUnavailable> =
+            client.fetch_nodes().await.map_err(Into::into);
         assert!(res.is_err(), "tampered consensus must fail verification");
         assert!(matches!(
             classify_status(Stage::AuthorityAccepted, &listed.fingerprint, &res),
@@ -2246,7 +2241,8 @@ mod tests {
         let client =
             with_temp_home_containing_trust_roots(&untrusted, || directory_client_for(&url))
                 .expect("client");
-        let res: Result<_, String> = client.fetch_nodes().await.map_err(|e| e.to_string());
+        let res: Result<_, crate::enrollment::ConsensusUnavailable> =
+            client.fetch_nodes().await.map_err(Into::into);
         assert!(
             res.is_err(),
             "a consensus signed by other authorities must not verify"
