@@ -6,29 +6,24 @@
 
 ---
 
-> **Update note (this revision):** a "Quick Install" section was added at
-> the top of this document so an operator can install a node from a
-> **pre-built release binary** — no `git clone`, no Rust toolchain, no
-> repository code access required. Sections §3 (build from source) and
-> §5.2 (`node.toml` reference) were also corrected against the CLI/config
-> the shipped binary actually implements — see the accuracy notes inline.
+> **New to this? Start with [Start Here: The Plain-English Guide](#start-here-the-plain-english-guide).**
+> It explains what a node is, what is installed on your server and how a node joins the
+> network, with no jargon. The numbered sections after it are the detailed reference.
 >
-> **Proposed future direction (not implemented, not started):**
-> `document/decisions/0041-node-installer-package.md` (Status: **Proposed**) records a
-> maintainer-directed **executable enrollment package** (`npx`-style wrapper around
-> `zero node enroll`: init → developer review → admin-issued code → activate) that would replace the manual admission steps in §7.
-> It is *not* a web portal. See §0.5 below for the proposed flow and what is missing.
-> Everything else in this document describes the current, fully manual CLI process and
-> remains accurate; nothing changes unless and until ADR 0041 is accepted and a
-> follow-up implementation lands.
->
-> **Accuracy note (2026-09-29):** no GitHub Release has been published yet, so the
-> Quick Install scripts in §0.2–§0.3 cannot resolve a release today, and the release
-> workflow builds default features only (the `submit-descriptor` / `relay-admission`
-> commands need `authority-live`).
+> **Update note (current revision):** the guide now describes the **enrollment process**
+> (`zero node enroll`: init → review → admin-issued one-time code → activate → verified status,
+> ADR 0041), which replaced the manual admission steps (`zero admission add`). It is merged on
+> `main`. The **npm launcher** (`@zero-protocol/node`, §0.6) and its publish workflow exist but
+> are **not published**, and **no GitHub Release has been cut yet**, so the download-based
+> routes (§0.2-§0.4) cannot fetch a release until the first `v*` tag is released.
+> The release workflow builds default (operator) features only; the authority-side commands
+> (`relay-admission`, `admin-da`, `trust-anchor`) need a build with `authority-live`.
+> Sections §3 and §5.2 were corrected earlier against the CLI and config the binary actually
+> implements; accuracy notes are inline.
 
 ## Table of Contents
 
+- [Start Here: The Plain-English Guide](#start-here-the-plain-english-guide)
 0. [Quick Install — No Repository Access Required](#0-quick-install--no-repository-access-required)
 1. [Architecture & Node Roles Overview](#1-architecture--node-roles-overview)
 2. [Hardware, OS & Network Prerequisites](#2-hardware-os--network-prerequisites)
@@ -47,6 +42,238 @@
 8. [Observability, Prometheus Monitoring & Health Checks](#8-observability-prometheus-monitoring--health-checks)
 9. [Multi-Node Deployment & Upgrades (`deploy_nodes.sh`)](#9-multi-node-deployment--upgrades-deploy_nodessh)
 10. [Troubleshooting, Diagnostics & Recovery](#10-troubleshooting-diagnostics--recovery)
+
+---
+
+## Start Here: The Plain-English Guide
+
+This part explains, without jargon, what a node is, what we put on your server, and how a
+node is allowed to join the network. You do not need to know anything about cryptography.
+Every technical term is explained the first time it appears, and there is a glossary at the
+end of this part. The detailed, command-by-command sections (§0 onward) are for when you are
+ready to actually do it.
+
+### S1. What is this, in one minute?
+
+Imagine you want to send a letter without anyone knowing both who you are and who you are
+writing to. So you put the letter in an envelope addressed to the **last** person on a route,
+put that in another envelope addressed to the person **before** them, and so on, like a set
+of nesting dolls. Each person on the route opens **only their own envelope**. They learn
+"pass this to the next person" and nothing else. No single person sees the whole trip.
+
+Zero Protocol does exactly this for internet traffic. The people on the route are computers
+called **nodes** (also called **relays**). When you run a node, you lend your server to the
+network as one stop on that route.
+
+### S2. The four jobs a node can do
+
+| Job (role) | Think of it as | What it can see | What it cannot see |
+|---|---|---|---|
+| **Guard** | the front door | who is connecting to the network | where their traffic is going |
+| **Mix 1** and **Mix 2** | the sorting rooms | which node sent a packet and which node gets it next | who the user is, or the final destination |
+| **Exit** | the back door | the final website or service being visited | who the user is |
+
+A **Mix** node also deliberately **holds each packet for a tiny random time and shuffles
+packets** before sending them on. This makes it hard for someone watching the wires to match
+"what went in" with "what came out" by timing. That shuffling is the main job of a mix node
+(§5.1 has the details).
+
+You choose **one** job for each server when you install it: `guard`, `mix`, or `exit`.
+
+### S3. What we put on your server
+
+When you install and enrol a node, these things appear. All of them belong to the special
+user account `zero` (the install script creates it). The "home" folder is `/home/zero`.
+
+| What | Where | Plain-English meaning | Secret? |
+|---|---|---|---|
+| The `zero` program | `/usr/local/bin/zero` | The node software itself | No |
+| `node.toml` | `~/.zero_protocol/node.toml` | The node's **ID card and settings**: its role, its addresses, and its four key pairs (see S4). Only its owner can read it (permissions `600`) | **Yes** (holds private keys, locked with your passphrase) |
+| `descriptor.json` | `~/.zero_protocol/descriptor.json` | The node's **public business card**: who it is, its role, its public address, and a signature proving the card is genuine | No, meant to be shared |
+| `enrollment-request.json` | `~/.zero_protocol/enrollment/` | The **application form** you send to be allowed in. It is the business card plus your contact details | No, contains no private keys |
+| `enrollment_state.json` | `~/.zero_protocol/` | A little **progress note** ("request created", "accepted by the Authority"...) | No |
+| `dirauth_roots.toml` | `~/.zero_protocol/` | The **list of authorities you trust** (see S6). Written once, by checking a fingerprint you type in | No, but must be correct |
+| `env` file | `/etc/zero_protocol/env` | Holds your **passphrase**. Readable by root only | **Yes** |
+| Service file | `/etc/systemd/system/zero-<role>.service` | The instruction that makes the server start the node automatically and restart it if it crashes | No |
+
+### S4. The keys (the "ID card" part)
+
+A **key pair** is two linked numbers: a **public key** you can hand to anyone and a **private
+key** you must never share. Something signed with the private key can be checked by anyone
+using the public key, so the public key acts like a signature anyone can verify but nobody
+can forge. A node has **four** key pairs: two for **signing** ("this really came from me")
+and two for **agreeing on secret keys with other nodes**. Two of the four are "post-quantum",
+meaning they are designed to stay safe even against future quantum computers.
+
+| Pair | Used for |
+|---|---|
+| Ed25519 | Signing (classic, fast) |
+| ML-DSA-65 | Signing (post-quantum) |
+| X25519 | Agreeing on secrets with other nodes (classic) |
+| ML-KEM-768 | Agreeing on secrets with other nodes (post-quantum) |
+
+Your node's **fingerprint** is a short code made from its public keys. It is like a
+**serial number for the node**: two different nodes never have the same one, and it is the
+name the network uses for your node everywhere (for example `b2:0c74...`).
+
+Your **passphrase** locks the private keys inside `node.toml`. If someone copies the file
+but does not know the passphrase, the keys are unreadable. **Keep the passphrase backed up:
+if you lose it, you lose the node's identity and have to start again.**
+
+### S5. Two addresses: where it listens vs. where people find it
+
+| Setting | Meaning | Example |
+|---|---|---|
+| `--bind` | The address the node **listens on inside your server** | `0.0.0.0:9001` ("listen on every network port of this machine, port 9001") |
+| `--announce` | The **public address you tell the network**, the one the internet can actually reach | `203.0.113.50:9001` |
+
+This is like a flat inside a big building. The bind address is "the flat is behind this door
+inside the building". The announce address is "the street address on the letterhead". On
+many servers they are different (a server can sit behind a router or use several IPs), so
+the installer makes you state the announce address explicitly. The installer **refuses** a
+wildcard like `0.0.0.0` as the announce address because nobody on the internet can connect
+to "every address".
+
+The port number is also a UDP port, so remember to **open that UDP port in your firewall**
+(the installer does not change your firewall for you).
+
+### S6. Who do we trust? (trust roots and the fingerprint check)
+
+The network has a few **Directory Authorities**: servers that every hour (roughly) **vote**
+on the official list of nodes that are allowed and healthy. That official list is called the
+**consensus**. It is only believed if **enough authorities have signed it**.
+
+To check those signatures, your node must already know the authorities' public keys. That
+list is the **trust roots** (`dirauth_roots.toml`). This creates a chicken-and-egg problem:
+how do you know the list you were given is genuine? The answer is the **roots fingerprint**,
+a short code computed from the list.
+
+1. The network operator gives you a **network profile** file (it includes the roots list).
+2. The network operator **separately** tells you the roots fingerprint (for example by phone,
+   or another channel that is not the same place you got the file).
+3. When you run `enroll init`, you type that fingerprint in. The software computes it from
+   the file itself. **If the two do not match, it refuses to install the roots.**
+
+So even if someone tampered with the profile file on its way to you, the check stops it.
+
+### S7. How a node joins, step by step
+
+Five people or machines are involved:
+
+| Who | Part in the story |
+|---|---|
+| **You, the Operator** | Own the server. Run the node. |
+| **The Developer** | Looks at your application and decides whether to approve it. |
+| **The Admin** | Hands out the one-time **access code** after the Developer approves. |
+| **The Authority (Admin DA)** | The machine that accepts your node's business card, but only if you show a valid access code. |
+| **The Directory** | The network's public noticeboard that shows the official consensus list. |
+
+```
+   YOU (Operator)                 DEVELOPER                  ADMIN                 AUTHORITY / DIRECTORY
+        │                             │                        │                            │
+ 1. install + create identity         │                        │                            │
+        │                             │                        │                            │
+ 2. "enroll init" writes the          │                        │                            │
+    application form ───────────────► │                        │                            │
+        │                      3. checks it: is the role,      │                            │
+        │                         address, reachability OK?    │                            │
+        │                      4. approves (or rejects) ─────► │                            │
+        │                             │                  5. issues a one-time              │
+        │ ◄──────────── access code (short-lived) ──────────── │   access code              │
+        │                             │                        │                            │
+ 6. "enroll activate": you type the code  ───────────────────────────────────────────────► │
+        │                             │                        │            7. checks code, accepts your card
+        │                             │                        │                            │
+        │                             │                        │            8. at the next vote, authorities
+        │                             │                        │               put your node on the official list
+ 9. "enroll status" checks the signed list;                                                 │
+    shows ACTIVE only if your node is really on it ◄─────────────────────────────────────── │
+```
+
+What each step really does:
+
+1. **Install.** You put the `zero` program on the server and generate the node's identity
+   (the four key pairs, locked with your passphrase). Nothing goes out to the network yet.
+2. **`zero node enroll init`.** The software installs the trust roots (after the fingerprint
+   check in S6), writes the service file so the node starts with the right directory address,
+   and creates `enrollment-request.json`, the application form. **It contains no private key.**
+   You send it to the Developer.
+3. **Review (Developer).** The Developer imports your form and the software runs checks: is
+   the role valid, is the public address sensible, is the UDP port **actually reachable**
+   (the software tries to talk to your node), is the node's signature genuine, is the
+   fingerprint or address already used by someone else, and is it in the same network block
+   as nodes already in the list. Note that a reachable port proves *something answers there*;
+   it does **not** prove the answering thing is your node. Identity is proven by the
+   signature on the business card, not by the ping.
+4. **Decision.** The Developer approves or rejects. A rejected request can never get a code.
+5. **Access code (Admin).** The Admin issues a **one-time access code** with an expiry time
+   (for example 30 minutes). The code is tied to *your* node: your fingerprint, your role and
+   your endpoint. It cannot be used by any other node, and it works only once.
+6. **`zero node enroll activate`.** You give the code to the software. It goes in
+   **through stdin, a private file, or a hidden prompt, never typed into the command line**,
+   because command lines can be seen by other users and saved in history. The software then
+   sends your business card and the code to the Authority over a **secure (HTTPS)
+   connection only**. It refuses to send the code over an unencrypted connection to a
+   remote machine.
+7. **Acceptance.** The Authority checks the code (valid, unexpired, unused, matches your
+   node), accepts the card, and marks the code as used.
+8. **Publication.** The authorities include your node the next time they vote, which takes
+   up to about an hour in production.
+9. **`zero node enroll status`.** The software downloads the official list, **checks the
+   signatures itself**, and only then says `ACTIVE` if your fingerprint is in it. It never
+   just believes "the Authority said OK".
+
+### S8. What the status words mean
+
+| Status | Meaning in plain English | What to do |
+|---|---|---|
+| `REQUEST_CREATED` | Your application exists but has not been sent with an access code yet | Wait for the Admin's code, then `enroll activate` |
+| `WAITING_FOR_CONSENSUS` | The Authority accepted you. You are not on the official list **yet** | Wait (up to about an hour), run `status` again |
+| `ACTIVE` | You are on the signed official list. The node is part of the network | Nothing. Keep it running |
+| `REMOVED_FROM_CONSENSUS` | You used to be on the list and now are not | Check the node is running and reachable |
+| `UNVERIFIABLE` | The software could **not safely tell** (directory unreachable, trust roots missing, or the list failed its signature check) | Read the reason it prints. Never treat this as "active" |
+
+### S9. How we keep it safe (why each rule exists)
+
+| Rule | Why |
+|---|---|
+| The passphrase and access code are **never** accepted as command-line arguments | Other users of the machine can see command lines, and shells save history |
+| The access code is **one-time, short-lived and bound to your node** | A stolen or leaked code is useless to anyone else, and useless later |
+| The code is only sent over **HTTPS** (or to the same machine) | Otherwise anyone on the path could read it |
+| Trust roots are accepted only if the **fingerprint matches** | A tampered profile cannot swap in fake authorities |
+| `ACTIVE` needs a **signature-verified** list | A fake directory cannot trick the node into saying it is active |
+| A node's public keys come from the **verified list**, never from what a peer says about itself | Otherwise an attacker could introduce themselves with their own key |
+| Private key files are created with permission `600` (owner only) | Other users on the server cannot read them |
+| The installer never starts the node without trust roots | The node refuses to run without them and would only crash in a loop |
+| Logs never contain IP addresses of users, destinations, packet contents, circuit IDs or keys | Privacy of the network's users |
+
+### S10. Three ways to install (pick one)
+
+| Route | Good for | Status today |
+|---|---|---|
+| **`install.sh`** (§0.2) | Most Linux servers: one command downloads, verifies and installs, creates the `zero` user and, when you give it `--network`, runs `enroll init` and starts the service | Works; needs a published release to download from |
+| **npm launcher** `@zero-protocol/node` (§0.6) | People who already use Node.js and `npx`. It is only a **launcher**: it checks the program's checksum, then runs the very same `zero` program | Built and tested; **not published yet** |
+| **By hand** (§0.4) | People who want to read and run every step themselves | Works; needs a published release |
+
+All three end up running the same program and the same `zero node enroll` commands.
+
+### S11. Glossary
+
+| Term | Meaning |
+|---|---|
+| **Node / relay** | A server that passes encrypted packets along the route |
+| **Role** | The node's job: Guard, Mix or Exit |
+| **Descriptor** | The node's signed public business card |
+| **Fingerprint** | A short serial number computed from the node's public keys |
+| **Consensus** | The official list of nodes, signed by enough authorities |
+| **Directory Authority (DirAuth)** | A server that helps vote on and sign the consensus |
+| **Trust roots** | The list of authority public keys your node trusts |
+| **Admin DA / Authority** | The machine that accepts a descriptor when shown a valid access code |
+| **Access code** | A one-time, short-lived password for one specific node's enrolment |
+| **Bind / announce** | Where the node listens / what address it tells the world |
+| **systemd** | The part of Linux that starts programs at boot and restarts them |
+| **UDP port** | The numbered "door" a program listens on; must be open in the firewall |
+| **Passphrase** | The secret that locks the private keys on disk |
 
 ---
 
@@ -86,18 +313,28 @@ curl -fsSL https://raw.githubusercontent.com/muhammedimrans/Distributed-autonomo
 # --role: guard | mix | exit      --version: a release tag (e.g. v0.1.0) or "latest"
 ```
 
-This script (`install.sh` at the repository root — fixed in this revision,
-see its own header comment) downloads the correct release asset for your
-CPU architecture, **verifies its SHA-256 checksum against the release's
-own `SHA256SUMS.txt` before installing anything**, creates the `zero`
-system user the generated systemd unit requires (the raw `zero node
-install` command does **not** create this user itself — see the accuracy
-note in §4.2), generates a random key-encryption passphrase if you didn't
-supply one via `ZERO_KEY_PASSPHRASE` (so identity keys are never silently
-written in plaintext), runs the real `zero node install --type <role>
---bind <addr>`, and starts the resulting `zero-<role>.service`. It does
-**not** modify your firewall — open the relay's UDP port yourself
-(`ufw allow 9001/udp`, or your distribution's equivalent).
+This script (`install.sh` at the repository root) downloads the correct release asset for
+your CPU, **verifies its SHA-256 checksum against the release's own `SHA256SUMS.txt` before
+installing anything**, creates the `zero` system user the generated systemd unit requires (the
+raw `zero node install` command does **not** create it), and generates a random key-encryption
+passphrase if you did not supply one via `ZERO_KEY_PASSPHRASE` (so keys are never written in
+plaintext; it is saved to `/etc/zero_protocol/env`, mode 600). It does **not** modify your
+firewall: open the relay's UDP port yourself (`ufw allow 9001/udp` or equivalent).
+
+Extra options (all optional):
+
+| Option | Meaning |
+|---|---|
+| `--announce IP:PORT` | The public address written into the signed descriptor. **Required** if `--bind` is a wildcard such as `0.0.0.0` (the default) |
+| `--bind IP:PORT` | The local listen address (default `0.0.0.0:<role port>`) |
+| `--network FILE --roots-fingerprint HEX --contact TEXT` | Run `zero node enroll init` for you: install the trust roots (only if the fingerprint matches), create the enrollment request, then **start the service**. Needs all three, plus `--announce`. Optional `--provider`, `--region` |
+
+Without `--network` the script installs the identity and service file but **does not start the
+service**: there are no trust roots yet, and the node refuses to run without them, so starting
+it would only crash in a loop. Run `zero node enroll init` (§0.5) afterwards.
+
+The passphrase is never accepted on the command line (`--passphrase` is refused). It travels
+only in the environment and is never visible in the process list.
 
 ### 0.3 One-line install (Windows, PowerShell as Administrator)
 
@@ -134,7 +371,7 @@ Then continue from §4 below (`zero node install --type <role> --bind
 <addr>`), creating the `zero` system user yourself first if you intend to
 use the generated systemd unit as-is (§4.2's accuracy note).
 
-### 0.5 Verifying release integrity
+### 0.4.1 Verifying release integrity
 
 Every release carries `SHA256SUMS.txt` — always verify against it before
 running a downloaded binary (`sha256sum -c` on Linux, `Get-FileHash` on
@@ -145,10 +382,11 @@ the checksum doesn't match.
 
 ### 0.5 Node enrollment (`zero node enroll`)
 
-> **Status: implemented in the Rust CLI on branch `feat/node-enrollment`; not yet released.**
-> No release is published, so the one-line installers in §0.2-§0.3 still cannot resolve
-> one. There is no portal or web application, and the npm wrapper (`packaging/npm`, launcher only) is built but unpublished (it only
-> selects, verifies and runs this binary). Design and trace: `document/decisions/0041-node-installer-package.md`.
+> **Status: implemented and merged on `main`; no release is published yet.** Until the first
+> `v*` release exists, the one-line installers in §0.2-§0.3 cannot download a binary (build from
+> source, §3, meanwhile). There is no portal or web application. The npm launcher (§0.6) is built
+> but unpublished. Design and trace: `document/decisions/0041-node-installer-package.md`.
+> (A plain-English walk-through of this flow is in **Start Here**, S7.)
 
 Prerequisites from the network operator, obtained over independent channels:
 a `network-profile.toml` (consensus URL, Admin DA submission URL, DirAuth trust roots) and
@@ -164,8 +402,8 @@ zero node enroll init --role guard --bind 0.0.0.0:9001 --announce 203.0.113.10:9
 #    -> identity + fingerprint generated locally, trust roots installed only if the
 #       fingerprint matches, service unit gets --dir, and enrollment-request.json is
 #       written (public signed descriptor + contact; no private keys).
-#    Start the node (systemctl start zero-guard.service) and send the request file to the
-#    Developer.
+#    Start the node (systemctl start zero-guard.service; install.sh already does this when
+#    given --network) and send the request file to the Developer.
 
 # 2. Developer / Admin on the authority host (built with --features authority-live)
 zero relay-admission request import enrollment-request.json
@@ -190,7 +428,7 @@ reports `WAITING_FOR_CONSENSUS` until then.
 | `zero node enroll init / activate / status / fingerprint` | implemented (operator binary, default features) |
 | `zero relay-admission request ... / issue` | implemented (authority build only) |
 | Published, signed release; `install.ps1` enrollment | not started |
-| npm launcher `@zero-protocol/node` (`packaging/npm`) | built and tested; **not published** (Linux x64/arm64; needs the npm org and a release) |
+| npm launcher `@zero-protocol/node` (`packaging/npm`) | built and tested (19 tests); publish workflow written; **not published** (npm org created; needs a release and a first publish). Linux x64/arm64 only |
 | Access code transport to the Admin DA | the client accepts only `https://` (or `http://` to loopback); the Admin DA itself stays plain HTTP on loopback behind a TLS reverse proxy (see below) |
 | Platforms | Linux (systemd) and Windows only. macOS is **not** supported (no binary, no launchd unit) |
 
@@ -225,6 +463,38 @@ directory has nothing published yet, or the verified consensus does not list the
 `ACTIVE` (listed in the signature-verified consensus) - `UNVERIFIABLE` with the cause
 (unreachable directory, directory error, trust roots missing, or a document that failed
 verification - do not trust that one).
+
+### 0.6 The npm launcher (`@zero-protocol/node`) - not published yet
+
+For people who already use Node.js. It is **only a launcher**: it finds the right `zero`
+program for your CPU, **checks its SHA-256 against a value pinned inside the package**, and
+runs it. All logic stays in the Rust program, so every command in §0.5 works the same way.
+
+```bash
+export ZERO_KEY_PASSPHRASE=...        # environment only, never an argument
+npx @zero-protocol/node node enroll init --role guard --announce <public-ip:port> \
+     --network network-profile.toml --roots-fingerprint <hex> --contact <text>
+npx @zero-protocol/node node enroll activate --access-code-stdin
+npx @zero-protocol/node node enroll status
+```
+
+What it guarantees (each is covered by an automated test):
+
+- **No install-time code.** The package has no `postinstall` or other lifecycle script.
+- **No `sudo`, no network, no service start.** It never elevates, never downloads anything
+  itself, never starts or stops a service and never prints your arguments.
+- **Fail closed.** A missing, changed or unpinned binary is refused with a clear message.
+- **Linux x64 and arm64 only.** On macOS or Windows it says so and stops.
+
+The systemd unit expects the binary at `/usr/local/bin/zero`. Put the verified one there
+explicitly as root, instead of running the launcher under `sudo` (`sudo npx` is discouraged):
+
+```bash
+sudo install -m 0755 "$(npx @zero-protocol/node --zero-node-which)" /usr/local/bin/zero
+```
+
+For maintainers: how it is built and published (manual, reviewed, with provenance) is in
+`packaging/npm/README.md` and `.github/workflows/publish-npm.yml`.
 
 ---
 
@@ -345,15 +615,22 @@ Zero Protocol features an automated, hardened installer: `zero node install`.
 ### 4.1 Running the Automated Installer
 
 ```bash
-# Example 1: Install as a Mix Node on Port 9003
-sudo zero node install --type mix --bind 0.0.0.0:9003
+# Example 1: Install as a Mix Node on Port 9003 (public address 203.0.113.50)
+sudo zero node install --type mix --bind 0.0.0.0:9003 --announce 203.0.113.50:9003
 
 # Example 2: Install as a Guard Node on Port 9001
-sudo zero node install --type guard --bind 0.0.0.0:9001
+sudo zero node install --type guard --bind 0.0.0.0:9001 --announce 203.0.113.50:9001
 
 # Example 3: Install as an Exit Node on Port 9004
-sudo zero node install --type exit --bind 0.0.0.0:9004
+sudo zero node install --type exit --bind 0.0.0.0:9004 --announce 203.0.113.50:9004
 ```
+
+Options: `--bind` is the **local** listen address; `--announce` is the **public** `ip:port`
+written into the signed descriptor (required when `--bind` is a wildcard); `--dir <url>`
+sets the consensus URL used by the service; `--no-service` writes the identity and config
+but no systemd unit. To join a network, prefer **`zero node enroll init`** (§0.5), which does
+all of this *and* installs the trust roots and creates the application form. The old manual
+`zero admission add` step is no longer part of the process.
 
 ### 4.2 What the Installer Executes Automatically:
 
@@ -446,7 +723,11 @@ The configuration file resides at `~/.zero_protocol/node.toml` (or `/home/zero/.
 > dir_url = "https://dir.zero.network"   # written at install time; overridden
 >                                          # at runtime by `zero node <addr> --dir <url>`
 > log_level = "info"
+> announce_addr = "203.0.113.50:9003"   # public ip:port in the signed descriptor (empty = same as bind_addr)
 > ```
+> `node.toml` is created with permissions `600` (owner only) because it holds the private keys.
+> The runtime does not read `dir_url` from it: the service file's `--dir` argument is what the
+> running node uses.
 > There are no `[network]`, `[privacy]`, `[security]`, or `[monitoring]`
 > TOML sections today. The equivalent runtime behavior those sections
 > describe is controlled differently in the current implementation:
@@ -610,42 +891,42 @@ zero    hard    nofile    65536
 
 ### 5.5 Systemd Service & Automated Lifecycle Management
 
-Verify or customize the systemd unit file at `/etc/systemd/system/zero-mix.service`:
+The installer writes `/etc/systemd/system/zero-<role>.service`. This is what it really generates
+(example for a guard; the `--dir` value comes from the network profile):
 
 ```ini
 [Unit]
-Description=Zero Protocol v3.0 Mix Node
-Documentation=https://github.com/muhammedimrans/Zero_VPN
+Description=Zero Protocol guard node
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-User=zero
-Group=zero
-WorkingDirectory=/home/zero
-EnvironmentFile=-/etc/zero_protocol/env
-ExecStart=/usr/local/bin/zero node 0.0.0.0:9003 --type mix --monitor-port 9100
-Restart=always
-RestartSec=3s
+ExecStart=/usr/local/bin/zero node 0.0.0.0:9001 --type guard --dir https://dir.example.net
+Restart=on-failure
+RestartSec=5s
 RestartLimitIntervalSec=60s
-RestartLimitBurst=5
-
-# Hardened Process Sandboxing
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/home/zero/.zero_protocol
-PrivateTmp=true
-ProtectKernelTunables=true
-ProtectControlGroups=true
+StartLimitBurst=5
+TimeoutStopSec=30
+KillMode=mixed
+User=zero
 MemoryMax=512M
 LimitNOFILE=65536
-KillMode=mixed
-TimeoutStopSec=15
+EnvironmentFile=-/etc/zero_protocol/env
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+In plain words: run `zero` as the unprivileged user `zero`, restart it if it crashes (waiting 5
+seconds, giving up after 5 tries in a minute), cap its memory at 512 MB, allow many open
+sockets, and read the passphrase from `/etc/zero_protocol/env`.
+
+**Optional hardened variant (not generated, not validated by this project's tests; try it on
+a spare server first).** Adding sandboxing directives such as `ProtectSystem=strict`,
+`ProtectHome=read-only`, `ReadWritePaths=/home/zero/.zero_protocol`, `PrivateTmp=true`,
+`ProtectKernelTunables=true` and `ProtectControlGroups=true` to the `[Service]` section limits
+what a compromised node could touch. Add `--monitor-port 9100` to `ExecStart` to expose the
+metrics endpoint (§8).
 
 Enable and start the service:
 ```bash
@@ -662,6 +943,12 @@ sudo systemctl status zero-mix.service
 ## 6. Cryptographic Identity & Key Management
 
 ### 6.1 Dual Post-Quantum & Classical Keypairs
+
+> **Where the keys actually are.** A node installed with `zero node install` or
+> `zero node enroll init` keeps its four key pairs **inside `node.toml`** (`[identity]`), and
+> the running node logs `Using installed identity from node.toml`. The per-port `node_<port>*.key`
+> files below are the runtime's own key files for nodes started without an installed identity.
+> Either way the keys are wrapped with your passphrase when `ZERO_KEY_PASSPHRASE` is set.
 
 Every node maintains four independent keypairs stored in `~/.zero_protocol/`:
 
@@ -728,7 +1015,20 @@ When a node starts:
                       └─────────────────────────────────┘
 ```
 
+> **How this maps to enrollment (ADR 0041).** Steps 1-2 happen at `zero node enroll init`.
+> Step 3 (publishing to the authority) happens at `zero node enroll activate`, and only with
+> a valid one-time access code. Step 5 is what `zero node enroll status` reports as `ACTIVE`,
+> and only after it verifies the signed consensus itself. The probation period in step 4 is a
+> protocol design target; enrollment status reports only what the verified consensus says.
+
 ### Checking Node Registration Status:
+
+```bash
+# Enrollment progress and whether you are in the verified consensus
+zero node enroll status
+```
+
+The older checks below still exist:
 
 ```bash
 # Run local registration check
@@ -840,3 +1140,17 @@ zero transport
 | `WARNING: port not listening!` | Systemd service failed during startup | Inspect `journalctl -u zero-mix -e` for syntax or permission errors. |
 | Packets arriving but queue not flushing | System clock skew or corrupted timer loop | Ensure `systemd-timesyncd` or `chrony` is active: `sudo timedatectl status`. |
 | Dropped UDP packets under heavy load | Kernel socket buffers too small | Re-apply `sysctl` settings from Section 5.4. |
+
+### 10.3 Enrollment problems
+
+| Symptom | Probable cause | Action |
+|---|---|---|
+| `enroll init` says the roots fingerprint does not match | The profile file was changed, or the fingerprint you were given is for a different profile | Ask the network operator to re-send the fingerprint over a separate channel. Do **not** override it |
+| `--announce` rejected (for example `0.0.0.0`) | The announce address must be a public, routable `ip:port` | Use the server's public IP and the port you open in the firewall |
+| `init` refuses the profile: cleartext `http://` submit URL | The code must never travel unencrypted to a remote host | The network operator must publish the Admin DA behind HTTPS (see the nginx example in §0.5) |
+| `activate` says the code is expired, already used or does not match | Codes are short-lived, one-time and tied to one node | Ask the Admin to issue a new code for your request |
+| `activate` refuses `--access-code` | Secrets are never accepted as arguments | Use `--access-code-stdin`, or `--access-code-file <path>` (file mode must be 600) |
+| `status` shows `WAITING_FOR_CONSENSUS` for a long time | Publication takes up to about an hour; or the node is offline/unreachable | Check `systemctl status zero-<role>`, the firewall (UDP port), and that `--announce` is the public address |
+| `status` shows `UNVERIFIABLE` | Directory unreachable, trust roots missing, or the list failed its signature check | Read the reason it prints; never treat this as active |
+| Service restarts in a loop | No trust roots installed (no `dirauth_roots.toml`) | Run `zero node enroll init` with the network profile |
+| `Permission denied` reading `node.toml` | You ran the command as a different user than the service | Run it as the service user, for example `sudo -H -u zero zero node enroll status` |
