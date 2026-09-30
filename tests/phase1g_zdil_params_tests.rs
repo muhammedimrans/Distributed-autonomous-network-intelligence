@@ -436,12 +436,35 @@ fn test_runtime_consumption_transport_selector_and_poisson() {
 
     // 1. Test TransportSelector ASN-aware order resolution
     let selector = TransportSelector::new();
+    // A LEARNED ranking is consensus-supplied, so it is stated in the
+    // shared transport vocabulary and may legitimately name `Quic` — ZDIL
+    // validates the vocabulary (ADR 0024 §3.1's approved set), not which
+    // transports this build happens to implement. Unchanged by ADR 0044.
     let order_learned = selector.select_order_for_asn(Some(7018), Some(&params));
     assert_eq!(
         order_learned,
         vec![TransportId::Quic, TransportId::Tls13, TransportId::RawUdp]
     );
 
+    // ...and that is safe precisely because the two layers are separate:
+    // the ranking may name a transport with no implementation, and the
+    // selector refuses to construct it rather than substituting another
+    // carrier (ADR 0044). A client handed this ranking falls through to
+    // the next entry instead of being put on a transport it did not choose.
+    assert!(
+        TransportSelector::create_transport(TransportId::Quic, None).is_err(),
+        "a consensus-supplied ranking must not be able to conjure an \
+         unimplemented transport into existence"
+    );
+    for id in [TransportId::Tls13, TransportId::RawUdp] {
+        assert!(TransportSelector::create_transport(id, Some([0u8; 32])).is_ok());
+    }
+
+    // An UNLEARNED ASN still goes through ZDIL, which answers with its own
+    // DEFAULT_TRANSPORT_RANKING — the vocabulary-level default, which still
+    // names Quic. Same layering as above: ZDIL names, the selector refuses
+    // what it cannot build. Noted in ADR 0044 §6: these are two different
+    // defaults and they no longer agree.
     let order_unlearned = selector.select_order_for_asn(Some(9999), Some(&params));
     assert_eq!(
         order_unlearned,
@@ -451,7 +474,7 @@ fn test_runtime_consumption_transport_selector_and_poisson() {
     let order_no_params = selector.select_order_for_asn(Some(7018), None);
     assert_eq!(
         order_no_params,
-        vec![TransportId::RawUdp, TransportId::Quic, TransportId::Tls13]
+        vec![TransportId::RawUdp, TransportId::Tls13]
     );
 
     // 2. Test PoissonDelay consumption

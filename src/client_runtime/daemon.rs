@@ -785,6 +785,16 @@ fn kill_stale_daemon() {
 // ---------------------------------------------------------------------------
 
 /// How often to send a health-check ping on each circuit (seconds)
+/// Hard ceiling on one packet's ZDIL mixing hold (ADR 0024).
+///
+/// `sample_from_os` draws from an exponential distribution, whose tail is
+/// unbounded: with a 75 ms mean, roughly one packet in 22 000 would
+/// otherwise wait over a second. The clamp is what stops a rare draw from
+/// looking to the user like a hung connection. 250 ms is >3x the largest
+/// permitted mean, so it truncates only the far tail and does not move the
+/// distribution the mixing depends on.
+const ZDIL_MIXING_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 
 /// How many consecutive missed pings before a circuit is declared dead
@@ -2754,6 +2764,17 @@ async fn start_vpn(
     let emission_step = crate::traffic_shaping::RateLadderStep::from_step(zero_cfg.emission_step)
         .unwrap_or(crate::traffic_shaping::RateLadderStep::Step0_50);
     let slot_scheduled_emission = zero_cfg.emission_scheduler;
+    let zdil_poisson_mixing = zero_cfg.zdil_poisson_mixing;
+    if zdil_poisson_mixing {
+        eprintln!(
+            "[zdil] Poisson mixing: on — outbound packets are held for a memoryless delay \
+             (mean {} ms now, bounded [{}, {}] by ADR 0024 §3.1; ZERO_ZDIL_POISSON_MIXING=0 \
+             turns it off)",
+            crate::zdil::active_zdil_params().poisson_mean_delay_ms(),
+            crate::zdil::types::POISSON_LAMBDA_INV_MIN_MS,
+            crate::zdil::types::POISSON_LAMBDA_INV_MAX_MS
+        );
+    }
     if zero_cfg.link_padding || slot_scheduled_emission {
         spawn_emission_scheduler(core.clone(), cancel.clone(), emission_step);
         if slot_scheduled_emission {
@@ -2878,12 +2899,29 @@ async fn start_vpn(
                         bs.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
                         crate::tun::log_ip_packet("[daemon→circuit]", &ip_pkt);
 
-                        // Jitter: random delay 0–5ms
-                        let jitter_ms = rand::random::<u64>() % 6;
-                        if jitter_ms > 0 {
-                            tokio::time::sleep(
-                                std::time::Duration::from_millis(jitter_ms)
-                            ).await;
+                        // Hold this packet briefly before it is onion-wrapped.
+                        //
+                        // Off by default this is the historical fixed 0–5 ms
+                        // uniform jitter. With ZDIL mixing on (ADR 0024,
+                        // P5-6) it is instead a memoryless Poisson hold whose
+                        // mean comes from the verified consensus, clamped to
+                        // [25, 75] ms — uniform jitter blurs the arrival
+                        // process, an exponential hold is what actually
+                        // breaks the correlation, and the cost is the
+                        // difference between a ~2.5 ms and a ~40 ms mean.
+                        // `active_zdil_params()` is the fallback snapshot
+                        // unless a verified knowledge state has been adopted.
+                        let hold = if zdil_poisson_mixing {
+                            let params = crate::zdil::active_zdil_params();
+                            crate::traffic_shaping::PoissonDelay::sample_with_zdil_params(
+                                &params,
+                                ZDIL_MIXING_MAX_HOLD,
+                            )
+                        } else {
+                            std::time::Duration::from_millis(rand::random::<u64>() % 6)
+                        };
+                        if !hold.is_zero() {
+                            tokio::time::sleep(hold).await;
                         }
 
                         let c = core.read().await;
