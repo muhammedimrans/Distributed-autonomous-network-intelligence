@@ -77,4 +77,4 @@ sequenced and gated — do not reorder.**
 | 21 | Implement ADR 0010 §3 population mechanism | Product/ops decision | Requires choosing and standing up a real AS/geoip dataset per DirAuth operator (ADR 0010 §3) — an operational commitment, not just code |
 | 6 | Wire or retire ZDIL | Product decision | Eight ADRs (0019–0026) describe a subsystem the runtime does not use; only a human can say whether it is dormant-by-design or abandoned |
 | 20 | Confirm the acceptance test | Verification pass | Requires reading all 128 `tests/*.rs` files; not completed during derivation |
-| 24 | Node installer package | Product decision + release | ADR 0041's open questions (binary-first vs npm-first, side-channel vs pending queue, target network, platforms) and a first published signed release |
+| 24 | Node installer package | Product decision + release | ADR 0041's open questions (binary-first vs npm-first, side-channel vs pending queue, target network, platforms) and a first published signed release; the npm launcher is built (`packaging/npm`) but the `@zero-protocol` npm org and publishing are open |

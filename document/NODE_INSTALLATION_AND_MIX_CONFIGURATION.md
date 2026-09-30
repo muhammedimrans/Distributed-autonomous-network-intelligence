@@ -147,8 +147,8 @@ the checksum doesn't match.
 
 > **Status: implemented in the Rust CLI on branch `feat/node-enrollment`; not yet released.**
 > No release is published, so the one-line installers in §0.2-§0.3 still cannot resolve
-> one. There is no portal or web application, and no npm wrapper yet (it would only
-> select and run this binary). Design and trace: `document/decisions/0041-node-installer-package.md`.
+> one. There is no portal or web application, and the npm wrapper (`packaging/npm`, launcher only) is built but unpublished (it only
+> selects, verifies and runs this binary). Design and trace: `document/decisions/0041-node-installer-package.md`.
 
 Prerequisites from the network operator, obtained over independent channels:
 a `network-profile.toml` (consensus URL, Admin DA submission URL, DirAuth trust roots) and
@@ -189,7 +189,8 @@ reports `WAITING_FOR_CONSENSUS` until then.
 |---|---|
 | `zero node enroll init / activate / status / fingerprint` | implemented (operator binary, default features) |
 | `zero relay-admission request ... / issue` | implemented (authority build only) |
-| Published, signed release; `install.ps1` enrollment; npm wrapper | not started |
+| Published, signed release; `install.ps1` enrollment | not started |
+| npm launcher `@zero-protocol/node` (`packaging/npm`) | built and tested; **not published** (Linux x64/arm64; needs the npm org and a release) |
 | Access code transport to the Admin DA | the client accepts only `https://` (or `http://` to loopback); the Admin DA itself stays plain HTTP on loopback behind a TLS reverse proxy (see below) |
 | Platforms | Linux (systemd) and Windows only. macOS is **not** supported (no binary, no launchd unit) |
 

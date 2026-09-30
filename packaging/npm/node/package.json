@@ -1,0 +1,36 @@
+{
+  "name": "@zero-protocol/node",
+  "version": "0.0.0-development",
+  "description": "Launcher for the Zero Protocol node enrollment CLI (`zero node enroll`). Runs the native binary; contains no protocol logic.",
+  "license": "MIT",
+  "bin": {
+    "zero-node": "bin/zero-node.js"
+  },
+  "files": [
+    "bin/zero-node.js",
+    "lib/launcher.js",
+    "lib/checksums.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "optionalDependencies": {},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/muhammedimrans/Distributed-autonomous-network-intelligence.git",
+    "directory": "packaging/npm/node"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

@@ -323,7 +323,7 @@ Implemented in Rust, reusing the existing identity, descriptor, admission and co
 compute the value operators must confirm. `install.sh` no longer drops to the `zero` user for
 the install step.
 
-**Not done / remaining:** `install.ps1` enrollment integration; the npm wrapper; a published,
+**Not done / remaining:** `install.ps1` enrollment integration; publishing the npm wrapper (section 14); a published,
 signed release; endpoint-level duplicate detection covers open requests and the consensus only;
 macOS remains unsupported. (The two items previously listed here - cleartext transport to the
 Admin DA and the missing cross-process roster lock - are addressed in section 13.)
@@ -376,6 +376,21 @@ it prints how to enroll instead. The raw cleartext `relay_publish::submit_descri
 is compiled only for tests, `dev-fixtures` and `authority-live`; the operator release binary
 submits through `relay_publish::submit_descriptor` (https, or loopback http). The operator
 release contains `zero node enroll` and none of the roster, review or Admin DA code.
+
+## 14. npm wrapper (implemented, unpublished)
+
+`packaging/npm/` holds the launcher (`@zero-protocol/node`), an esbuild-style set of platform
+packages (`-linux-x64`, `-linux-arm64`) and `scripts/build-packages.mjs`, following D9: no
+lifecycle scripts, no `sudo`, no network access, no argument logging, and the access code only
+via inherited stdin/TTY. Beyond D9, the launcher pins the SHA-256 of each platform binary and
+refuses to run one that is unpinned or different (fail closed), and the builder verifies each
+release tarball against `SHA256SUMS.txt`, allow-lists archive members and checks the ELF CPU.
+**Name deviation:** `zero-node` is already registered on npm by an unrelated 2022 package, so
+scoped names are used; the `@zero-protocol` organisation must be claimed before publishing.
+Linux only (D11). Tests: `node --test packaging/npm/test/*.test.mjs` (19, including the real
+operator binary run through the launcher and a check that `--access-code <value>` is refused
+without echoing the value), run in CI as `npm-launcher`. **Not done:** publishing, provenance
+job, a signed release, Windows.
 
 ## Related ADRs
 Builds on ADR 0034 (extended, not replaced). ADR 0040 (reachability probe reused).
