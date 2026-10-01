@@ -586,50 +586,35 @@ pub async fn publish_descriptor(
     );
 }
 
-/// Publish a name-pointer record at dht_key_for_domain(domain) mapping the human-readable
-/// `.zero` domain to the service's Ed25519 pubkey (hex-encoded).
+/// Resolve a hidden service from its **v3 address**, with no step that has
+/// to be trusted.
 ///
-/// This is the first step of the two-step lookup used by `lookup_descriptor`:
-///   Step 1: dht_key_for_domain(domain) → hex(service_pubkey)  [this record]
-///   Step 2: HiddenServiceDescriptor::dht_key(service_pubkey) → descriptor bytes
-pub async fn publish_hs_name_record(
+/// # Why there is no name-record lookup any more
+///
+/// This replaces a two-step resolver (`publish_hs_name_record` /
+/// `lookup_descriptor`): step 1 read a `ZeroDnsRecord` mapping a
+/// human-readable `.zero` domain to a service public key, step 2 fetched
+/// the descriptor under that key. Both functions are deleted, and neither
+/// had a caller.
+///
+/// Step 1 could not be made safe. A name record is self-signed: its
+/// `owner_pubkey` is whoever signed it, and nothing binds a domain string
+/// to a key. Anyone could publish a record for any `.zero` name pointing
+/// at their own service, and a later record with a higher version wins.
+/// A client following that pointer would then fetch, verify and connect to
+/// a descriptor that is internally perfect — and belongs to the attacker.
+///
+/// A v3 address removes the need for the step entirely: it *carries* the
+/// service's Ed25519 key (ADR 0045), so the descriptor's location is
+/// derivable from the name itself and the descriptor is checked against
+/// the keys the name commits to (ADR 0046). There is nothing left to
+/// trust between the user typing an address and the descriptor being
+/// accepted.
+///
+/// Returns the verified descriptor and its decrypted introduction points.
+pub async fn resolve_hs_address(
     dht: &std::sync::Arc<crate::dht::DhtNode>,
-    domain: &str,
-    service_pubkey: &[u8; 32],
-    signing_key: &ed25519_dalek::SigningKey,
-) {
-    use crate::zero_dns::{ZeroDnsRecord, ZeroDnsType};
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let owner_pubkey = signing_key.verifying_key().to_bytes();
-    // Use the human-readable domain so dht_key_for_domain(record.domain) produces
-    // the same single-hash key that iterative_find_value(dht_key_for_domain(domain)) queries.
-    let mut record = ZeroDnsRecord {
-        version: 1,
-        domain: domain.to_string(),
-        record_type: ZeroDnsType::HiddenService,
-        value: hex::encode(service_pubkey),
-        ttl: 3600,
-        owner_pubkey,
-        timestamp: ts,
-        signature: [0u8; 64],
-    };
-    record.sign(signing_key);
-    dht.replicate_value(&record).await;
-    eprintln!(
-        "[hs] published name record: {}  → {}",
-        domain,
-        hex::encode(&service_pubkey[..4])
-    );
-}
-
-/// Look up a hidden service descriptor from the DHT.
-/// `domain` is a human-readable ".zero" name or a 64-hex-char DHT key.
-pub async fn lookup_descriptor(
-    dht: &std::sync::Arc<crate::dht::DhtNode>,
-    domain: &str,
+    address: &crate::hs_v3::HsAddressV3,
 ) -> Option<(
     crate::zero_dns::HiddenServiceDescriptor,
     Vec<crate::zero_dns::IntroductionPoint>,
@@ -637,75 +622,38 @@ pub async fn lookup_descriptor(
     use crate::zero_dns::{
         dht_key_for_domain, HiddenServiceDescriptor, ZeroDnsType, MIN_INTRO_POINTS,
     };
-    // Step 1: resolve service pubkey from name record (or use direct hex input).
-    // Step 2: look up descriptor at the canonical domain derived from service pubkey.
-    //
-    // publish_descriptor stores the descriptor with domain="hs<spk_hex>.zero" so that
-    // ZeroDnsRecord::verify() passes (domain must end with ".zero"). The storage key is
-    // dht_key_for_domain("hs<spk_hex>.zero"). We must use the same key here.
-    let service_pubkey: [u8; 32] =
-        if domain.len() == 64 && domain.chars().all(|c| c.is_ascii_hexdigit()) {
-            // Caller passed the 64-hex service pubkey directly.
-            let mut k = [0u8; 32];
-            hex::decode_to_slice(domain, &mut k).ok()?;
-            k
-        } else {
-            // Two-step: look up name record to get service pubkey.
-            let name_key = dht_key_for_domain(domain);
-            let records = dht.iterative_find_value(name_key).await;
-            eprintln!(
-                "[lookup_descriptor] step1 domain={} name_key={} records={}",
-                domain,
-                hex::encode(&name_key[..4]),
-                records.len()
-            );
-            let hs = match records
-                .into_iter()
-                .find(|r| r.record_type == ZeroDnsType::HiddenService)
-            {
-                Some(r) => r,
-                None => {
-                    eprintln!("[lookup_descriptor] step1 FAILED: no HiddenService record found");
-                    return None;
-                }
-            };
-            let mut spk = [0u8; 32];
-            if hex::decode_to_slice(&hs.value, &mut spk).is_err() {
-                eprintln!("[lookup_descriptor] step1 FAILED: bad hex in name record value");
-                return None;
-            }
-            eprintln!(
-                "[lookup_descriptor] step1 OK: spk={}",
-                hex::encode(&spk[..4])
-            );
-            spk
-        };
+
+    // The service key comes from the address, never from the network.
+    let service_pubkey = address.ed25519_pk;
+
+    // `publish_descriptor` stores under domain "hs<spk_hex>.zero" so that
+    // `ZeroDnsRecord::verify()` passes (a record's domain must end in
+    // ".zero"); the lookup key must be derived the same way.
     let desc_domain = format!("hs{}.zero", hex::encode(service_pubkey));
-    let desc_lookup_key = dht_key_for_domain(&desc_domain);
-    eprintln!(
-        "[lookup_descriptor] step2 desc_domain={} key={}",
-        &desc_domain[..12],
-        hex::encode(&desc_lookup_key[..4])
-    );
-    let records = dht.iterative_find_value(desc_lookup_key).await;
-    eprintln!("[lookup_descriptor] step2 records={}", records.len());
-    let rec = match records
+    let key = dht_key_for_domain(&desc_domain);
+    let records = dht.iterative_find_value(key).await;
+
+    // Highest version wins, as before — but a losing record cannot hurt
+    // us, because every candidate still has to satisfy the address below.
+    let rec = records
         .into_iter()
         .filter(|r| r.record_type == ZeroDnsType::HiddenService)
-        .max_by_key(|r| r.version)
-    {
-        Some(r) => r,
-        None => {
-            eprintln!("[lookup_descriptor] step2 FAILED: no descriptor record");
-            return None;
-        }
-    };
+        .max_by_key(|r| r.version)?;
+
     let raw = hex::decode(&rec.value).ok()?;
     let desc = HiddenServiceDescriptor::from_bytes(&raw)?;
-    if !desc.verify() {
-        eprintln!("[hs] descriptor signature invalid");
+
+    // `verify_for_address`, not `verify`: it additionally enforces the v4
+    // version floor (so an Ed25519-only descriptor cannot be substituted
+    // for a service whose address commits to a post-quantum key) and that
+    // the address commits to both of the descriptor's keys. `verify`
+    // alone would accept a perfectly valid descriptor belonging to a
+    // different service.
+    if !desc.verify_for_address(address) {
+        eprintln!("[hs] descriptor did not verify against the address — refusing");
         return None;
     }
+
     let ips = desc.open()?;
     if ips.len() < MIN_INTRO_POINTS {
         eprintln!("[hs] too few intro points: {}", ips.len());

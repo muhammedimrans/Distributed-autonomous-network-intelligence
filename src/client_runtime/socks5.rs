@@ -561,25 +561,86 @@ async fn handle_connect_v3(
 }
 /// Handle a SOCKS5 CONNECT to a `.zero` hidden service domain.
 ///
-/// P4-6 (ADR 0039): the classical intro/rendezvous client transport
-/// (`intro_circuit`/`rendezvous_circuit`/`hs_circuit`, `crypto::onion_*`,
-/// `RelayCell`) was removed. The V3-native path is `zero hs-connect`
-/// (`hs_v3_conn`), pending its wiring into SOCKS5 via descriptor-over-V3
-/// resolution (P4-5). Until then a `.zero` CONNECT is refused, never
-/// silently downgraded onto a removed classical path.
+/// # What resolves, and what does not
+///
+/// Only a **v3 self-authenticating address** resolves (ADR 0045). A short
+/// vanity name like `blog.zero` is refused, and that refusal is the
+/// point rather than a missing feature: nothing binds such a name to a
+/// key. Resolving it would mean asking the DHT "who is blog.zero?" and
+/// believing the answer, which is precisely the trust ADRs 0045 and 0046
+/// removed. A v3 address carries the service's Ed25519 key, so the
+/// answer is already in the name the user typed.
+///
+/// # What this does
+///
+/// Parse the address, derive the descriptor's location from it, fetch,
+/// and verify the descriptor against the address — version floor, name
+/// binding and both signatures, via `verify_for_address`. On success the
+/// client holds everything a connection needs: the service's DH public
+/// key and its introduction points.
+///
+/// Carrying the SOCKS stream over the rendezvous splice is the remaining
+/// step (P4-5). `hs_v3_conn::connect` today exchanges a single
+/// request/response pair, and the service side echoes; a SOCKS tunnel
+/// needs a duplex relay at both ends. Until that lands this refuses the
+/// CONNECT rather than half-working — a half-duplex tunnel would carry
+/// plain HTTP and silently break anything that needs both directions
+/// open, TLS included.
 async fn handle_zero_domain(
     client: &mut TcpStream,
     domain: &str,
     _port: u16,
     _exit_addr: std::net::SocketAddr,
-    _dht: Option<&std::sync::Arc<crate::dht::DhtNode>>,
+    dht: Option<&std::sync::Arc<crate::dht::DhtNode>>,
 ) -> Result<(), String> {
-    let _ = client
-        .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await; // SOCKS5 "host unreachable"
-    Err(format!(
-        "[socks5] .zero ({domain}): classical HS client removed (P4-6); use `zero hs-connect`"
-    ))
+    // SOCKS5 "host unreachable" on every failure path below.
+    async fn refuse(c: &mut TcpStream) {
+        let _ = c
+            .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+    }
+
+    let address = match crate::hs_v3::HsAddressV3::parse_address(domain) {
+        Ok(a) => a,
+        Err(e) => {
+            refuse(client).await;
+            return Err(format!(
+                "[socks5] .zero: not a v3 address ({e}). Only self-authenticating v3 \
+                 addresses resolve — a plain name has nothing binding it to a service key, \
+                 so resolving it would mean trusting the directory for identity"
+            ));
+        }
+    };
+
+    let Some(dht) = dht else {
+        refuse(client).await;
+        return Err("[socks5] .zero: no DHT available to look the descriptor up in".into());
+    };
+
+    let Some((desc, intro_points)) = crate::node_ads::resolve_hs_address(dht, &address).await
+    else {
+        refuse(client).await;
+        return Err(
+            "[socks5] .zero: no descriptor that this address vouches for — either the service \
+             is not published, or what was published is not its descriptor"
+                .into(),
+        );
+    };
+
+    // Deliberately logs no address and no key: a resolved hidden service
+    // is exactly the kind of thing the forbidden-fields list exists for.
+    println!(
+        "[socks5] .zero resolved: descriptor v{} verified against the address, {} intro points",
+        desc.version,
+        intro_points.len()
+    );
+
+    refuse(client).await;
+    Err(
+        "[socks5] .zero: resolved and verified, but the rendezvous splice is not yet wired \
+         into SOCKS5 (P4-5). Use `zero hs-connect` for a request/response exchange."
+            .into(),
+    )
 }
 
 pub async fn handle_proxy_connection(mut stream: TcpStream) {
