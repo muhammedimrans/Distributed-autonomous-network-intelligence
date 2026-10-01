@@ -1179,6 +1179,34 @@ impl std::error::Error for V3PathError {}
 /// last hop to the relay at `terminal_addr` (looked up in the verified node
 /// list, re-bound from its consensus record, required V3-capable and distinct
 /// from the guard). Fail-closed: any miss is an error, never a fallback.
+/// Pick a rendezvous point: a V3-capable relay, chosen at random, that is
+/// not in `exclude`.
+///
+/// Random rather than first-in-list on purpose. A deterministic choice
+/// would send every client of a given consensus to the same rendezvous
+/// point, which both concentrates load and hands one relay a view of an
+/// unnecessary share of the network's hidden-service traffic.
+///
+/// The rendezvous point learns nothing it should not: it sees two
+/// circuits and splices ciphertext between them, never the application
+/// data or either party's address.
+pub fn select_rendezvous_point(
+    nodes: &NodeList,
+    exclude: &[std::net::SocketAddr],
+) -> Option<std::net::SocketAddr> {
+    use rand::seq::SliceRandom;
+    let candidates: Vec<std::net::SocketAddr> = nodes
+        .mix_nodes
+        .iter()
+        .chain(nodes.relays.iter())
+        .chain(nodes.exits.iter())
+        .filter(|n| ml_kem_768_hex_is_valid(&n.ml_kem_768))
+        .filter_map(|n| n.address.parse::<std::net::SocketAddr>().ok())
+        .filter(|a| !exclude.contains(a))
+        .collect();
+    candidates.choose(&mut rand::thread_rng()).copied()
+}
+
 pub fn select_hs_path_to(
     nodes: &NodeList,
     terminal_addr: std::net::SocketAddr,

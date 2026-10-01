@@ -131,67 +131,162 @@ pub fn verify_rendezvous2_and_derive_keys(
     })
 }
 
+/// Largest plaintext chunk a stream relay puts in one cell.
+///
+/// A control cell body is at most `onion_fwd::MAX_IP_PACKET_LEN` (1264 B);
+/// a frame costs 8 bytes of message nonce and the AEAD costs a 16-byte
+/// tag, leaving 1240. 1024 is the round number under that, with headroom
+/// so a future framing field cannot silently push a chunk over the edge
+/// and start failing at run time.
+pub const MAX_STREAM_CHUNK: usize = 1024;
+
+/// Seal one application message under `key` at `msg_nonce`.
+///
+/// Direction-agnostic. The four `encrypt_cs`/`decrypt_cs`/`encrypt_sc`/
+/// `decrypt_sc` helpers differ only in which key they are handed — the
+/// nonce derivation and cipher are identical — so they all delegate here
+/// rather than repeating it four times.
+pub fn seal_msg(key: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
+    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
+    let nb = msg_nonce_bytes(key, msg_nonce)?;
+    let cipher = XChaCha20Poly1305::new(&Key::from(*key));
+    cipher.encrypt(&XNonce::from(nb), data).ok()
+}
+
+/// Open one application message sealed by [`seal_msg`].
+pub fn open_msg(key: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
+    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
+    let nb = msg_nonce_bytes(key, msg_nonce)?;
+    let cipher = XChaCha20Poly1305::new(&Key::from(*key));
+    cipher.decrypt(&XNonce::from(nb), data).ok()
+}
+
+fn msg_nonce_bytes(key: &[u8; 32], msg_nonce: u64) -> Option<[u8; 24]> {
+    use blake2::{digest::VariableOutput, Blake2bVar};
+    use std::io::Write;
+    let mut nh = Blake2bVar::new(24).ok()?;
+    nh.write_all(b"zero-hs-v1-msg-nonce").ok()?;
+    nh.write_all(key).ok()?;
+    nh.write_all(&msg_nonce.to_le_bytes()).ok()?;
+    let mut nb = [0u8; 24];
+    nh.finalize_variable(&mut nb).ok()?;
+    Some(nb)
+}
+
+/// Per-direction message counters for a duplex hidden-service stream.
+///
+/// # Why this type exists rather than a bare `u64`
+///
+/// The single request/response exchange this replaces answered the client
+/// by re-using the **client's** message nonce for the service→client
+/// direction. With two messages that is survivable; with a stream it is
+/// not, and it was already unsafe: the nonce came off the wire, so a
+/// client could send two frames carrying the same `n` and make the
+/// service encrypt twice under `(k_sc, n)`. XChaCha20-Poly1305 under a
+/// repeated nonce leaks the XOR of the plaintexts and the Poly1305 key —
+/// a total loss of confidentiality and integrity for that key, and a
+/// direct breach of "never reuse a `(key, nonce)` pair".
+///
+/// So each direction counts for itself, with a counter that is never
+/// derived from anything the peer sent, and the receive side refuses
+/// anything that is not strictly newer than the last message accepted.
+#[derive(Debug, Default)]
+pub struct StreamCounters {
+    next_send: u64,
+    last_recv: Option<u64>,
+    /// Set once the final nonce has been handed out. Tracked separately
+    /// rather than inferred from `next_send`, so the last usable nonce is
+    /// actually usable — deriving exhaustion from `checked_add` alone
+    /// burns it.
+    exhausted: bool,
+}
+
+impl StreamCounters {
+    pub fn new() -> Self {
+        Self {
+            next_send: 1,
+            last_recv: None,
+            exhausted: false,
+        }
+    }
+
+    /// The nonce for the next outbound message, or `None` once the
+    /// counter is exhausted.
+    ///
+    /// Exhaustion returns `None` instead of wrapping. Wrapping would
+    /// restart at a nonce already used under this key, which is the exact
+    /// failure the type exists to prevent — a stream that has run out of
+    /// nonces must stop, not start over.
+    pub fn next_send(&mut self) -> Option<u64> {
+        if self.exhausted {
+            return None;
+        }
+        let n = self.next_send;
+        match self.next_send.checked_add(1) {
+            Some(next) => self.next_send = next,
+            None => self.exhausted = true,
+        }
+        Some(n)
+    }
+
+    /// Accept an inbound message nonce, or reject it.
+    ///
+    /// Strictly increasing: a repeat is a replay and a lower value is a
+    /// reorder, and neither can be distinguished from an attacker
+    /// splicing an old frame back into the stream. Rejecting both is the
+    /// only safe reading, and it also means an accepted nonce can never
+    /// be accepted twice.
+    pub fn accept_recv(&mut self, n: u64) -> bool {
+        if self.last_recv.is_some_and(|last| n <= last) {
+            return false;
+        }
+        self.last_recv = Some(n);
+        true
+    }
+
+    /// The highest inbound nonce accepted so far, for diagnostics.
+    pub fn last_accepted(&self) -> Option<u64> {
+        self.last_recv
+    }
+
+    /// A counter whose send side is one message from exhaustion.
+    ///
+    /// Exists so the exhaustion path can be tested without counting to
+    /// 2^64. Deliberately not a general "start at n" constructor: the
+    /// only safe value to hand a caller is the one that proves the
+    /// counter stops, and anything else would be a way to set a send
+    /// nonce by hand.
+    #[doc(hidden)]
+    pub fn at_nonce_limit() -> Self {
+        Self {
+            next_send: u64::MAX,
+            last_recv: None,
+            exhausted: false,
+        }
+    }
+}
+
 /// Encrypt application data from client to service using k_cs.
 /// Format: xchacha20poly1305(k_cs, per-message-nonce, data).
 pub fn encrypt_cs(k_cs: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
-    use blake2::{digest::VariableOutput, Blake2bVar};
-    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
-    use std::io::Write;
-    let mut nh = Blake2bVar::new(24).ok()?;
-    nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();
-    nh.write_all(k_cs).unwrap();
-    nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
-    let mut nb = [0u8; 24];
-    nh.finalize_variable(&mut nb).ok()?;
-    let cipher = XChaCha20Poly1305::new(&Key::from(*k_cs));
-    cipher.encrypt(&XNonce::from(nb), data).ok()
+    seal_msg(k_cs, msg_nonce, data)
 }
 
 /// Decrypt application data from service to client using k_sc.
 pub fn decrypt_sc(k_sc: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
-    use blake2::{digest::VariableOutput, Blake2bVar};
-    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
-    use std::io::Write;
-    let mut nh = Blake2bVar::new(24).ok()?;
-    nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();
-    nh.write_all(k_sc).unwrap();
-    nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
-    let mut nb = [0u8; 24];
-    nh.finalize_variable(&mut nb).ok()?;
-    let cipher = XChaCha20Poly1305::new(&Key::from(*k_sc));
-    cipher.decrypt(&XNonce::from(nb), data).ok()
+    open_msg(k_sc, msg_nonce, data)
 }
 
 /// Decrypt client→service application data using `k_cs` (the service side
 /// of `encrypt_cs`).
 pub fn decrypt_cs(k_cs: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
-    use blake2::{digest::VariableOutput, Blake2bVar};
-    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
-    use std::io::Write;
-    let mut nh = Blake2bVar::new(24).ok()?;
-    nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();
-    nh.write_all(k_cs).unwrap();
-    nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
-    let mut nb = [0u8; 24];
-    nh.finalize_variable(&mut nb).ok()?;
-    let cipher = XChaCha20Poly1305::new(&Key::from(*k_cs));
-    cipher.decrypt(&XNonce::from(nb), data).ok()
+    open_msg(k_cs, msg_nonce, data)
 }
 
 /// Encrypt service→client application data using `k_sc` (the service side
 /// of `decrypt_sc`).
 pub fn encrypt_sc(k_sc: &[u8; 32], msg_nonce: u64, data: &[u8]) -> Option<Vec<u8>> {
-    use blake2::{digest::VariableOutput, Blake2bVar};
-    use chacha20poly1305::{aead::Aead, Key, KeyInit, XChaCha20Poly1305, XNonce};
-    use std::io::Write;
-    let mut nh = Blake2bVar::new(24).ok()?;
-    nh.write_all(b"zero-hs-v1-msg-nonce").unwrap();
-    nh.write_all(k_sc).unwrap();
-    nh.write_all(&msg_nonce.to_le_bytes()).unwrap();
-    let mut nb = [0u8; 24];
-    nh.finalize_variable(&mut nb).ok()?;
-    let cipher = XChaCha20Poly1305::new(&Key::from(*k_sc));
-    cipher.encrypt(&XNonce::from(nb), data).ok()
+    seal_msg(k_sc, msg_nonce, data)
 }
 
 #[cfg(test)]

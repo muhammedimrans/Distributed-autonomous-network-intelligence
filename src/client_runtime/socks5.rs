@@ -359,7 +359,7 @@ async fn handle_socks5(
     // .zero domain interception: bypass normal DNS and route through DHT.
     // Full circuit integration is pending Release 4C (intro+rendezvous circuits).
     if host.ends_with(".zero") {
-        return handle_zero_domain(&mut client, &host, port, exit_addr, dht.as_ref()).await;
+        return handle_zero_domain(client, &host, port, exit_addr, dht.as_ref()).await;
     }
 
     // P3-5: every SOCKS5 CONNECT goes through the real V3 onion path. The
@@ -587,7 +587,7 @@ async fn handle_connect_v3(
 /// plain HTTP and silently break anything that needs both directions
 /// open, TLS included.
 async fn handle_zero_domain(
-    client: &mut TcpStream,
+    mut client: TcpStream,
     domain: &str,
     _port: u16,
     _exit_addr: std::net::SocketAddr,
@@ -603,7 +603,7 @@ async fn handle_zero_domain(
     let address = match crate::hs_v3::HsAddressV3::parse_address(domain) {
         Ok(a) => a,
         Err(e) => {
-            refuse(client).await;
+            refuse(&mut client).await;
             return Err(format!(
                 "[socks5] .zero: not a v3 address ({e}). Only self-authenticating v3 \
                  addresses resolve — a plain name has nothing binding it to a service key, \
@@ -613,13 +613,13 @@ async fn handle_zero_domain(
     };
 
     let Some(dht) = dht else {
-        refuse(client).await;
+        refuse(&mut client).await;
         return Err("[socks5] .zero: no DHT available to look the descriptor up in".into());
     };
 
     let Some((desc, intro_points)) = crate::node_ads::resolve_hs_address(dht, &address).await
     else {
-        refuse(client).await;
+        refuse(&mut client).await;
         return Err(
             "[socks5] .zero: no descriptor that this address vouches for — either the service \
              is not published, or what was published is not its descriptor"
@@ -635,12 +635,81 @@ async fn handle_zero_domain(
         intro_points.len()
     );
 
-    refuse(client).await;
-    Err(
-        "[socks5] .zero: resolved and verified, but the rendezvous splice is not yet wired \
-         into SOCKS5 (P4-5). Use `zero hs-connect` for a request/response exchange."
-            .into(),
-    )
+    let dir_url = directory_url_from_args();
+    let dir = crate::directory::DirectoryClient::new(&dir_url);
+    let Ok(nodes) = dir.fetch_nodes().await else {
+        refuse(&mut client).await;
+        return Err(
+            "[socks5] .zero: could not fetch a verified consensus to choose a \
+                    rendezvous point from"
+                .into(),
+        );
+    };
+
+    // Try the service's introduction points in turn: a service publishes
+    // several precisely so one being down is not the service being down.
+    //
+    // Only the *rendezvous* is retried, never the relay. Establishing a
+    // rendezvous does not touch the client's socket, so a failed attempt
+    // costs nothing and can be repeated; relaying consumes the stream, so
+    // it happens once, after a meeting point is actually established.
+    let mut last_err = String::from("no usable introduction point");
+    let mut established = None;
+    for ip in &intro_points {
+        let Ok(intro_addr) = ip.address.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        // The rendezvous point must not also be the introduction point —
+        // one relay on both legs would see both halves of the meeting.
+        let Some(rp_addr) = crate::directory::select_rendezvous_point(&nodes, &[intro_addr]) else {
+            last_err = "no V3-capable relay available as a rendezvous point".into();
+            break;
+        };
+        match crate::hs_v3_conn::establish_rendezvous(
+            &dir_url,
+            intro_addr,
+            rp_addr,
+            desc.service_dh_pubkey,
+        )
+        .await
+        {
+            Ok(pair) => {
+                established = Some(pair);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+
+    if let Some((rp, session)) = established {
+        // SOCKS5 success must go out before the tunnel carries anything,
+        // or the client will not start speaking.
+        if client
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .is_err()
+        {
+            return Err("[socks5] .zero: client went away before the tunnel opened".into());
+        }
+        let r = crate::hs_v3_conn::relay_stream(rp, client, session.k_cs, session.k_sc).await;
+        println!("[socks5] .zero tunnel closed");
+        return r.map_err(|e| format!("[socks5] .zero: tunnel failed: {e}"));
+    }
+
+    refuse(&mut client).await;
+    Err(format!("[socks5] .zero: {last_err}"))
+}
+
+/// The directory URL this process was started with, mirroring `main`'s
+/// `--dir` handling so a daemon and its SOCKS5 listener never disagree
+/// about which directory they trust.
+fn directory_url_from_args() -> String {
+    std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|w| w[0] == "--dir")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| crate::directory::DEFAULT_DIRECTORY_URL.to_string())
 }
 
 pub async fn handle_proxy_connection(mut stream: TcpStream) {
