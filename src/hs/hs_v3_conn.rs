@@ -151,11 +151,12 @@ pub async fn serve(
     dir_url: &str,
     intro_addr: SocketAddr,
     identity: HsIdentity,
+    local_port: u16,
 ) -> Result<(), String> {
     let svc = HiddenService::new(
         HiddenServiceConfig {
             domain: "live.zero".into(),
-            local_port: 0,
+            local_port,
             max_sessions: 64,
         },
         identity.clone(),
@@ -238,42 +239,34 @@ pub async fn serve(
             .encode(),
         )
         .await;
-        // Echo application data end-to-end over the splice until idle.
+        // Relay the splice to the service's own TCP port, in both
+        // directions, until either end closes.
         //
-        // The reply used to be sealed under the **client's** message
-        // nonce (`encrypt_sc(&k_sc, n, ...)` with `n` straight off the
-        // wire). That let a client choose the nonce the service encrypts
-        // under, so two frames carrying the same `n` produced two
-        // messages under `(k_sc, n)` — and XChaCha20-Poly1305 under a
-        // repeated nonce leaks the XOR of the plaintexts and the
-        // Poly1305 key. Each direction now counts for itself, and the
-        // receive side refuses anything not strictly newer.
+        // This replaces an in-process echo that answered `echo:<data>`.
+        // The echo was a test fixture living in protocol code, and it
+        // carried a real bug: the reply was sealed under the **client's**
+        // message nonce, taken off the wire, so a client sending two
+        // frames with the same `n` made the service encrypt twice under
+        // `(k_sc, n)`. Echoing now belongs to whatever the operator runs
+        // on `local_port` — the service relays bytes and does not invent
+        // them.
+        let rp = std::sync::Arc::new(rp);
         tokio::spawn(async move {
-            let mut counters = crate::hs_client::StreamCounters::new();
-            loop {
-                let Some((flags, body)) = rp.recv_v3_backward(Duration::from_secs(30)).await else {
-                    break;
-                };
-                if flags != 0 {
-                    continue; // RV_JOINED and control cells
+            let local = match tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await {
+                Ok(t) => t,
+                Err(e) => {
+                    // The hidden service is reachable but whatever it
+                    // fronts is not. Drop the rendezvous rather than
+                    // holding a circuit open to nothing; the client sees
+                    // a closed stream, which is the truth.
+                    eprintln!("[hs-serve] local service on port {local_port} unreachable: {e}");
+                    return;
                 }
-                let Some((n, ct)) = unframe(&body) else {
-                    continue;
-                };
-                if !counters.accept_recv(n) {
-                    continue; // replay or reorder
-                }
-                let Some(req) = crate::hs_client::open_msg(&k_cs, n, ct) else {
-                    continue;
-                };
-                let mut resp = b"echo:".to_vec();
-                resp.extend_from_slice(&req);
-                let Some(seq) = counters.next_send() else {
-                    break;
-                };
-                if let Some(ct) = crate::hs_client::seal_msg(&k_sc, seq, &resp) {
-                    rp.send_v3_control(0, &frame(seq, &ct)).await;
-                }
+            };
+            // Service side of the session: it sends under k_sc and
+            // receives under k_cs — the mirror of the client.
+            if let Err(e) = relay_stream(rp, local, k_sc, k_cs).await {
+                eprintln!("[hs-serve] relay ended: {e}");
             }
         });
     }

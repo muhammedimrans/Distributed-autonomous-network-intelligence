@@ -923,12 +923,23 @@ async fn main() {
 
         // ── V3-native hidden services (ADR 0039, P4-7) ────────────────────
         Some("hs-serve") => {
-            // zero hs-serve <intro_addr> --dir <url> [--pubkey-out <file>]
+            // zero hs-serve <intro_addr> --local-port <p> --dir <url> [--pubkey-out <file>]
             let Some(intro) = args
                 .get(2)
                 .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
             else {
-                eprintln!("usage: zero hs-serve <intro_addr> --dir <url> [--pubkey-out <file>] [--seed N]");
+                eprintln!("usage: zero hs-serve <intro_addr> --local-port <port> --dir <url> [--pubkey-out <file>] [--seed N]");
+                std::process::exit(2);
+            };
+            // The TCP port on localhost this hidden service fronts.
+            // Required: a hidden service that serves nothing is a
+            // configuration mistake, not a default worth guessing at.
+            let Some(local_port) = args
+                .windows(2)
+                .find(|w| w[0] == "--local-port")
+                .and_then(|w| w[1].parse::<u16>().ok())
+            else {
+                eprintln!("usage: zero hs-serve <intro_addr> --local-port <port> --dir <url> [--pubkey-out <file>] [--seed N]");
                 std::process::exit(2);
             };
             let pubkey_out = args
@@ -956,7 +967,7 @@ async fn main() {
             if let Some(path) = &pubkey_out {
                 let _ = std::fs::write(path, hex::encode(identity.dh_pubkey));
             }
-            if let Err(e) = hs_v3_conn::serve(&dir_url, intro, identity).await {
+            if let Err(e) = hs_v3_conn::serve(&dir_url, intro, identity, local_port).await {
                 eprintln!("[hs-serve] {e}");
                 std::process::exit(1);
             }

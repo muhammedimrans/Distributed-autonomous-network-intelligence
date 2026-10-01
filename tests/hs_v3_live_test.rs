@@ -2,7 +2,8 @@
 //!
 //! Brings up the real PG-5 authority set and four real `zero node` relays,
 //! then runs a real `zero hs-serve` process (registers at an introduction
-//! point over a telescoped V3 circuit and serves an echo) and a real
+//! point over a telescoped V3 circuit and relays the rendezvous splice to a
+//! real local TCP service) and a real
 //! `zero hs-connect` process (establishes a rendezvous point, introduces, and
 //! exchanges end-to-end-sealed application data over the rendezvous splice).
 //! Every hop and every actor is a separate OS process talking only over real
@@ -16,10 +17,64 @@
 use std::process::Command;
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 mod hs_harness;
 use hs_harness::{bring_up_testnet, zero_bin, KillOnDrop};
 
 static SINGLETON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A real TCP service for the hidden service to front.
+///
+/// The echo used to live inside `hs_v3_conn::serve`, which meant protocol
+/// code inventing application data — and it carried a nonce-reuse bug
+/// while it was there (ADR 0048). A hidden service relays bytes; what
+/// answers them is the operator's business, so the echo belongs here, in
+/// the test that wants one.
+///
+/// It runs on its **own thread with its own runtime**, deliberately. This
+/// test drives `hs-connect` with a blocking `Command::output()`, and
+/// `#[tokio::test]` is a current-thread runtime — so a server sharing
+/// that runtime would stop accepting the moment the test blocks on the
+/// subprocess, and the hidden service would relay into a socket nobody
+/// was reading. That is exactly how this failed the first time, and it
+/// looked like a protocol bug for a while.
+fn start_local_echo() -> u16 {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("echo runtime");
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local echo service");
+            let _ = tx.send(listener.local_addr().unwrap().port());
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut resp = b"echo:".to_vec();
+                                resp.extend_from_slice(&buf[..n]);
+                                if sock.write_all(&resp).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    });
+    rx.recv().expect("local echo service port")
+}
 
 #[tokio::test]
 async fn test_live_v3_hidden_service_echo_end_to_end() {
@@ -59,12 +114,19 @@ async fn test_live_v3_hidden_service_echo_end_to_end() {
     )
     .unwrap();
 
-    // hs-serve: registers at the intro point and serves echo until killed.
+    // A real local service for the hidden service to front, so the bytes
+    // the client gets back are produced by something the hidden service
+    // relayed to rather than by the hidden service itself.
+    let local_port = start_local_echo().to_string();
+
+    // hs-serve: registers at the intro point and relays until killed.
     let _serve = KillOnDrop(hs_harness::spawn_logged(
         &bin,
         &[
             "hs-serve",
             &intro_addr,
+            "--local-port",
+            &local_port,
             "--dir",
             &net.dir_url,
             "--seed",

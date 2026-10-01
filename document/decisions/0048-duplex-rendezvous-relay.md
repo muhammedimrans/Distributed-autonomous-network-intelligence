@@ -97,13 +97,42 @@ itself is unchanged.
     `seal_msg`/`open_msg` pair; the nonce derivation existed four times
     and is now written once.
 
-## 5. Still open for P4-5
+## 5. Amendment, same day — the service side relays too
 
-  * **The service side still echoes.** `serve` answers `echo:<data>`
-    rather than relaying to a local port; its nonce bug is fixed and it
-    uses the same counters, but a real hidden service needs a
-    `serve`-to-`local_port` relay. `relay_stream` is written to be usable
-    from both ends, so this is wiring, not design.
+§5 listed "the service side still echoes" as remaining. It no longer
+does. `serve` takes a required `--local-port` and relays the splice to
+`127.0.0.1:<port>` with `relay_stream`, send and receive keys swapped
+(`k_sc`/`k_cs`).
+
+The echo is **deleted**, not kept behind a flag. It was a test fixture
+living in protocol code — the service inventing application data rather
+than carrying it — and it was where the nonce-reuse bug in §1 lived. The
+echo now runs in `tests/hs_v3_live_test.rs` as a real local TCP server,
+which is also a stronger test: the bytes the client receives are produced
+by something the hidden service relayed *to*, not by the hidden service
+itself.
+
+`--local-port` is required rather than defaulted. A hidden service that
+fronts nothing is a configuration mistake, and guessing a port would
+turn it into a confusing runtime failure.
+
+A local service that will not accept gets the rendezvous dropped, with a
+log line. Holding a circuit open to nothing would tell a client the
+service is there when it is not.
+
+**One failure worth recording, because it looked like a protocol bug for
+a while.** The first run of the relayed test hung: the downlink received,
+decrypted and wrote to the local socket, and the uplink never fired. The
+cause was in the test, not the protocol — `#[tokio::test]` is a
+current-thread runtime and the test drives `hs-connect` with a blocking
+`Command::output()`, so the echo server sharing that runtime stopped
+accepting the moment the test blocked. The hidden service was relaying
+faithfully into a socket nobody was reading. The fixture now runs on its
+own thread with its own runtime, which also makes it immune to whatever
+else the test does.
+
+## 6. Still open for P4-5
+
   * **Intro-point PoW** still needs an amendment to FROZEN `spec/wire.md`
     §5.11 before it can be wired (ADR 0047 §3).
   * **Vanguards** remain unwired.
