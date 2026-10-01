@@ -1,7 +1,7 @@
 # 0032 — Production-Grade Signed Health/Capacity Prober
 
 **Date:** 2026-09-06
-**Status:** Proposed
+**Status:** Accepted — D-A6 / ADR 0049 (2026-10-01). Lowest priority of the five; `dev_measure.rs` stays dev-only and must not be promoted to fill this gap.
 **Affects:** a new, production-grade prober component, architecturally graduating `dirauth/dev_measure.rs`'s pattern (dual ML-DSA-65+Ed25519 signed, periodic, `MeasurementRecord`-shaped) — a new module, e.g. `dirauth/prober.rs`; does not modify `dev_measure.rs` itself, which remains explicitly dev-only (`#![cfg(feature = "dev-fixtures")]`) and is not repurposed, only used as an architectural precedent
 **Spec sections:** `zero_features/OPERATOR_AND_NODE_ADMISSION_ARCHITECTURE.md` §3.10, §12, §22 item 4; `zero_features/OPERATOR_ADMISSION_GOVERNANCE_POLICY.md` §12; ADR 0030 (consumes this ADR's output for probation-transition health criteria)
 **Does not affect:** `ConsensusVote`/`ConsensusDocument`'s schema — `MeasurementRecord`-shaped artifacts remain, per `dev_measure.rs`'s own explicit and deliberate design, outside the consensus wire format (see §7); the V3 handshake, wire-cell geometry, or any frozen wire constant; CLAUDE.md's forbidden-telemetry list (this ADR is written specifically to avoid violating it — see §8)

@@ -299,7 +299,27 @@ impl DiversityValidator {
                 ));
             }
 
-            // Rule 2: Operator Family mutual exclusion
+            // Rule 2: Operator Family mutual exclusion.
+            //
+            // **This is an honesty check, not Sybil resistance.** `family`
+            // is self-declared: it arrives verbatim from the relay's own
+            // submitted descriptor (`dirauth/intake.rs`), and nothing
+            // binds a relay to an operator. An adversary running N relays
+            // simply declares no family, and this rule is vacuous against
+            // exactly the party it exists to stop — the long-known Tor
+            // `MyFamily` weakness.
+            //
+            // It is kept because it does work against the honest case it
+            // was written for: an operator who declares their own relays
+            // will not have two of them chosen for one circuit. What it
+            // must not be counted as is a defence against a hostile
+            // operator.
+            //
+            // Closing that gap needs a verifiable operator identity, which
+            // is ADRs 0029/0031/0033 (D-A6, accepted 2026-10-01). Until
+            // those land, the real Sybil pressure comes from Rules 3–5
+            // (subnet, AS, provider), and those are only as good as the
+            // `network_attribution` the DirAuths publish.
             if !candidate.fingerprint().is_empty()
                 && prev.family().iter().any(|f| f == candidate.fingerprint())
             {

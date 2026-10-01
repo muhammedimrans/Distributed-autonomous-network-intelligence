@@ -1,7 +1,7 @@
 # 0029 — Operator Identity and Node Delegation Certificate
 
 **Date:** 2026-09-06
-**Status:** Proposed
+**Status:** Accepted — D-A6 / ADR 0049 (2026-10-01). Build first, with ADR 0033: the foundation the rest of the cluster keys on.
 **Affects:** new `OperatorID` type and roster (new module, e.g. `dirauth/operator.rs`, DirAuth-local/config-shaped like `TrustedAuthoritySet` — **not** a new `ConsensusDocument` field); new `DelegationCertificate` artifact; a new Admin DA intake function mirroring `intake::ingest_relay_descriptor` (`intake.rs:53-72`); no change to `RelayDescriptorContent`, `RelayListing` (`dirauth/vote.rs:18-32`), `ConsensusDocument`'s existing field set (`dirauth/consensus.rs:94-121`), `node_install::generate_identity` (`node_install.rs:219-262`), or any frozen wire constant
 **Spec sections:** `zero_features/OPERATOR_AND_NODE_ADMISSION_ARCHITECTURE.md` §4-§10, §22 item 2; `zero_features/OPERATOR_ADMISSION_GOVERNANCE_POLICY.md` §5, §6, §9, §16, §17; `zero_features/OPERATOR_ADMISSION_ADR_PLAN.md` ADR-A
 **Does not affect:** the V3 handshake, `EXTEND`/`EXTENDED` (ADR 0028), onion routing, traffic encryption, any frozen wire constant (Cell payload/Transport header/Routing header/Cell total/Inner MTU/Protocol version byte), `node_install::generate_identity`'s existing four-keypair generation (unchanged, reused as-is), B′'s `GuardId`/`identity.rs`/`guard_binding.rs` (see §9 below — explicitly no touch), or `revocations[]`'s existing write-once carry-forward semantics (extended by cascade in a new, additive way — see §8 — never modified)

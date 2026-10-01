@@ -30,13 +30,13 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 |---|---:|---:|---|
 | [P0 — Fix defects in the current V3 runtime](#p0--fix-defects-in-the-current-v3-runtime) | 6 | 6 | — |
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 partial: wire capture + SOCKS HTTPS automated; TUN HTTPS and the live re-witness still open |
-| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
+| [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9 (unblocked, sequenced by ADR 0049), P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
 | [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 8 | 7 | P4-5 partial (PoW, vanguards, `.zero` resolution) |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 5 | P5-4 and P5-6 partial (ADRs 0044, 0043) |
-| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
-| [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
-| **Total** | **79** | **67** | **12** |
+| [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 8 | — |
+| [D — Decisions needed](#d--decisions-needed) | 13 | 11 | D-P5, D-A7 |
+| **Total** | **79** | **69** | **10** |
 
 Update the **Done** column when you tick items.
 
@@ -298,10 +298,13 @@ Spec-first: vector before implementation, ADR for any `spec/` change.
 - **Spec:** ADR 0010, `spec/wire.md` §5.4. **Vector:** `network_attribution_aggregate.json`.
 - **Completed:** 2026-09-26 — Admin DA fills `network_attribution` from its local dataset (`dirauth/attribution.rs`, `network_attribution_dataset` config, fail-closed load; converter `scripts/build_attribution_dataset.py`). Rules 4/5 + country rule now enforced when DAs configure a dataset. 7 unit tests + multi-process attributed-consensus and same-AS-refusal tests. Commit 8b5d866.
 
-### [ ] P2-9 — Probation, stake and measured-weight admission
-- **Evidence:** no `probation`/`first_seen` in `src`; ADRs 0029–0033 are "Proposed"; DirAuth measurement exists only in dev (`dirauth/dev_measure.rs`).
+### [ ] P2-9 — Operator admission: identity, N-node cap and measured weight
+- **Evidence:** no `probation`/`first_seen` in `src` (`first_seen_period` has zero occurrences); DirAuth measurement exists only in dev (`dirauth/dev_measure.rs`).
 - **Spec:** architecture §3.3, §4.2.
-- **Depends on:** D-A6.
+- **~~Depends on: D-A6.~~ Unblocked 2026-10-01 by D-A6 / ADR 0049.** Build order: **0029 + 0033** (operator identity, consensus-visible `operator_id`) → **0031** (N=5 cap in the already-wired policy closure) → **0032** (production prober). **0030 (probation) is deferred** pending a relay-count threshold — a governance call.
+- **Why it matters, concretely:** Rule 2 (operator-family exclusion) is keyed on a **self-declared** `family` from the relay's own descriptor, so it constrains honest operators only; an adversary declares nothing. Operator identity is what makes it real. See ADR 0049 §2.
+- **"Stake" removed from this item's title** (D-A6): no ADR proposes a stake mechanism, and naming one here implied planned work that does not exist. It needs its own ADR if wanted.
+- **Before coding:** ADRs 0030 and 0033 each add a consensus sibling field, so each needs its **test vector first** (`spec/vectors/consensus_aggregate.json`, `consensus_verify.json`).
 - **Completed:**
 
 ### [x] P2-10 — Universal fragmentation
@@ -568,7 +571,7 @@ These have zero production callers today. Tests and ADRs still reference several
 - [x] **P6-3** Architecture §13 intro says HS "a working implementation exists" as if V3; record that HS runs on the classical plane (the ADR 0036 correction covers only the MAC helpers). **Completed:** 2026-09-26 — architecture §13 gained an ADR 0039 note: HS transport moving to V3 DATA cells + rendezvous splice, §13.1-13.5 frozen.
 - [x] **P6-4** Regenerate `document/migration/INVENTORY.md` with `scripts/v3_inventory.py` (it still lists `node.rs`, `pq_sphinx.rs`, `mixnet.rs`, `router.rs`). **Completed:** 2026-09-26 — regenerated with scripts/v3_inventory.py: 149 files, stale node.rs/pq_sphinx.rs/mixnet.rs/router.rs gone.
 - [x] **P6-5** Fix the stale comment at `src/directory.rs:908-915` (says `GuardSetMember` lacks `ml_kem_768`). **Completed:** commit 8390f11 (select_path_require_v3 doc comment rewritten).
-- [~] **P6-6** ADR 0035 status → Accepted (implemented). **Completed:** 2026-09-26 for ADR 0035; ADRs 0029–0033 (probation/stake) stay Proposed pending D-A6 / P2-9.
+- [x] **P6-6** ADR 0035 status → Accepted (implemented). **Completed:** 2026-09-26 for ADR 0035; ADRs 0029–0033 moved Proposed → Accepted on 2026-10-01 by D-A6 / ADR 0049, each carrying its sequence position and, for 0030, its deferral. ADR 0011 was corrected at the same time: Accepted since 2026-08-14 but never implemented (`first_seen_period` has zero occurrences in `src/`), now marked superseded by ADR 0030 so a status scan no longer implies a shipped property.
 - [x] **P6-7** Decide on one documentation root. **Completed:** 2026-09-26 — `document/` is canonical (architecture, `decisions/`, `migration/INVENTORY.md`, spec vectors referenced from there); CLAUDE.md now points there (P6-1). The `docs/migration/` tree is historical completion reports, left in place as an archive — not a second live root.
 - [x] **P6-8** `privacy.rs` still has `L1Direct` with `hop_roles` = `[Exit]` and `vpn::localhost_fallback` L1 = 1 hop, while V3 L1 is 2 hops. Align or remove with P3-8. **Completed:** 2026-09-27 (audit) — both halves resolved. `vpn::localhost_fallback` no longer exists (deleted with the legacy CLI in P3-8). `PrivacyLevel::L1Direct` now reports `[Entry, Exit]` and `"Client → Guard → Exit"`, matching `PathProfile::L1LowLatency`'s 2 hops. Scope check first: `hop_roles()`/`describe()` feed only human-readable output and have no runtime path-selection caller, so this was descriptive drift rather than a routing bug — recorded as such rather than overstated. Three tests updated to the corrected shape: `privacy::tests::{level_summary_hop_counts,hop_roles_ordering}` and `level_tests::tests::l1_has_two_hops` (renamed from `l1_has_one_hop`).
   **Verification miss worth recording:** the first attempt at this fix verified with `cargo test --lib privacy::` and pushed. `privacy.rs` is a lib module, but `src/level_tests.rs` is compiled into the **bin** target, so `--lib` never ran the third assertion and CI's Test (Linux) job caught it. Same class of error as the TLS regression earlier in the day — verifying with a narrower scope than the change reaches. For a change to a `PrivacyLevel`-style type consumed across targets, the minimum scope is `cargo test --lib --bins`, both feature sets.
@@ -592,7 +595,12 @@ Record the decision, who made it and the date, then tick.
 - [x] **D-A3** Guard persistence under `require_v3`. **Decision:** Reuse the persisted guard set, restricted to V3-capable guards in the current consensus with keys refreshed from it. Implemented in P0-5.
 - [x] **D-A4** V3 padding / cover / LOOP design that is actually wired. **Decision:** ADR 0038 §4–5 (2026-09-26, under owner delegation): PADDING and LOOP are DATA-identical (0x03) cells recognised by keyed checks; client top-up link padding at step 0 with guard mirrored return padding; L3 loops echoed by the exit; switches ZERO_LINK_PADDING / ZERO_LOOP_CELLS. Implemented in P2-4, P2-5.
 - [x] **D-A5** KEY_UPDATE ratchet and V3 circuit rotation details. **Decision:** ADR 0038 §2–3 (2026-09-26, under owner delegation): rekey signalled by the routing-header epoch (no KEY_UPDATE/ACK), 10 s previous-epoch grace, rekey at rekey_interval_s / 2^20 cells / before 2^32; rotation at circuit_max_lifetime_s with fresh handshake then DESTROY. Implemented in P2-2, P2-3.
-- [ ] **D-A6** ADR 0035 (diversity override) and ADRs 0029–0033 (admission/probation). **Decision:**
+- [x] **D-A6** ADR 0035 (diversity override) and ADRs 0029–0033 (admission/probation). **Decision:** 2026-10-01, under owner delegation — **ADR 0049**. Two unrelated halves. ADR 0035 was already Accepted/implemented; closing it only needed saying so. ADRs 0029–0033 are all **Accepted**, sequenced: **0029 + 0033 first** (operator identity and its consensus-visible form — the foundation), **0031 next** (N=5 cap, the first real use of the already-wired `validate_candidate` policy closure), **0032 last** (production prober). **0030 (probation) accepted in principle but implementation deferred** until a stated relay-count threshold exists — quarantining every new node on a four-relay testnet has no bite and real cost, and picking that number is a governance call, not an engineering one.
+  - **What decided it:** Rule 2 ("operator family mutual exclusion") reads like Sybil resistance and is not. `family` is **self-declared** — it arrives verbatim from the relay's own descriptor (`dirauth/intake.rs:66`) — so an adversary running N relays declares nothing and the rule is vacuous against exactly the party it exists to stop. That is the Tor `MyFamily` weakness, reproduced here. The only working Sybil pressure is Rules 3–5 (subnet/AS/provider), themselves only as strong as a `network_attribution` the testnet does not publish. Without a verifiable operator identity there is no operator-level defence at all, only the appearance of one.
+  - **Written into the code, not just the record:** Rule 2 now states what it does and does not guarantee, pinned by two tests — `rule_2_does_not_catch_an_operator_who_declares_no_family` and `rule_2_does_catch_an_operator_who_declares_their_family`. A limitation written only in prose can quietly stop being true.
+  - **ADR 0011 corrected:** Accepted since 2026-08-14 with **zero occurrences of `first_seen_period` in `src/`**. Now marked never-implemented and superseded by ADR 0030, so a status scan stops implying a property the protocol does not have.
+  - **"Stake" dropped from P2-9:** no ADR in the cluster proposes a stake mechanism — the word appears in none of them. A roadmap item naming an undesigned mechanism reads as planned work. If stake is wanted it needs its own ADR, with care: a stake visible enough to enforce is visible enough to deanonymise an operator.
+  - **Implementation note carried forward:** ADRs 0030 and 0033 each add a consensus sibling field, so each needs a **test vector before implementation** (`spec/vectors/consensus_aggregate.json`, `consensus_verify.json`).
 - [ ] **D-A7** Reconcile architecture §6/§16 with retired ADRs 0015/0017 and B′. **Decision:**
 - [x] **D-A8** Inner MTU: 1220 (spec) vs 1420 (code). **Decision:** 1220 B, per spec.
 
@@ -734,6 +742,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-10-01 — D-A6 — Operator-admission cluster accepted and sequenced (ADRs 0029–0033); ADR 0011 corrected as never-implemented; Rule 2's self-declared-family limitation written into the code and pinned by tests; "stake" dropped from P2-9 as undesigned — ADR 0049 — (this commit)
 - 2026-10-01 — P4-5 — Service side relays the splice to a real local TCP port; the in-process echo is deleted and moved to the test, where it belongs — ADR 0048 §5 — (this commit)
 - 2026-10-01 — P4-5 — Duplex rendezvous relay wired, so `.zero` CONNECT opens a real bidirectional tunnel; fixes an attacker-chosen `(k_sc, nonce)` reuse in the service reply path and adds replay rejection — ADR 0048 — (this commit)
 - 2026-10-01 — P4-5 — `.zero` resolution made self-authenticating: the service key comes from the address, the descriptor is verified against it, and the unauthenticatable self-signed name-record lookup is deleted — ADR 0047 — (this commit)

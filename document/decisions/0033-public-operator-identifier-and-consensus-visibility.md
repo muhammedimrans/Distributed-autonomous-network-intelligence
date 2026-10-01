@@ -1,7 +1,7 @@
 # 0033 — Public Operator Identifier / Consensus Visibility
 
 **Date:** 2026-09-06
-**Status:** Proposed
+**Status:** Accepted — D-A6 / ADR 0049 (2026-10-01). Build first, with ADR 0029. Adds a consensus sibling field: needs a test vector before implementation.
 **Affects:** new `operator_reference` sibling field on `ConsensusVoteContent`/`ConsensusDocument`, `families`/`network_attribution`/`first_seen_period`/`membership_state`-shaped (fingerprint → opaque operator reference); does not modify `RelayListing`; does not modify `OperatorID`'s definition (ADR 0029 owns that), only defines its consensus-visible projection
 **Spec sections:** `zero_features/OPERATOR_AND_NODE_ADMISSION_ARCHITECTURE.md` §5, §7, §17-§19; `zero_features/OPERATOR_ADMISSION_GOVERNANCE_POLICY.md` §19, §20; ADR 0029 (source of the `OperatorID` this field references); ADR 0031 (the cap-auditability property this field exists to serve)
 **Does not affect:** `RelayListing`'s existing field set; any frozen wire constant; raw KYC data, legal name, address, or ID numbers (none of these have any path to this field — see §5); B′/`GuardId` (explicitly no interaction, see §6)

@@ -1,7 +1,7 @@
 # 0031 — Operator N-Node Cap and Admission Policy Enforcement
 
 **Date:** 2026-09-06
-**Status:** Proposed
+**Status:** Accepted — D-A6 / ADR 0049 (2026-10-01). Build immediately after ADRs 0029/0033; first real implementation of the already-wired trust-anchor policy closure.
 **Affects:** the concrete implementation of the trust-anchor `policy: impl Fn(&ConsensusDocument) -> Result<(), String>` closure (`dev_trust_anchor.rs:245`, invoked at `:353`, step 19 of `validate_candidate`'s 21-step sequence) — a new policy implementation, not a change to `validate_candidate`'s signature, its place in the sequence, or any step before/after it; consumes ADR 0029's `OperatorID` roster/`DelegationCertificate` types and ADR 0030's `membership_state` field; does not add any new consensus-schema field itself
 **Spec sections:** `zero_features/OPERATOR_AND_NODE_ADMISSION_ARCHITECTURE.md` §3.5, §8, §16; `zero_features/OPERATOR_ADMISSION_GOVERNANCE_POLICY.md` §6, §17, §18; ADR 0029 (identity/certificate — this ADR's data source); ADR 0030 (membership schema — this ADR's decision surface)
 **Does not affect:** `validate_candidate`'s function signature or its byte-compare re-derivation/validity-window steps (unchanged, this ADR only supplies a concrete `policy` argument where today only a no-op `accept_policy` exists in tests); `RelayListing`; any frozen wire constant; IP address, MAC address, or hardware/machine fingerprinting (explicitly not used, per governance policy §6/§8 and the task's own instruction)

@@ -1047,3 +1047,88 @@ fn pinned_guard_is_used_normally_when_no_reputation_store_is_supplied() {
     .expect("no reputation data must not refuse a pinned guard");
     assert_eq!(path[0].address.to_string(), guard.address);
 }
+
+// ── D-A6: what Rule 2 actually guarantees ───────────────────────────────
+
+/// Rule 2 (operator-family exclusion) is an honesty check, not Sybil
+/// resistance, and this test pins that so nobody counts it as the latter.
+///
+/// `family` is self-declared — it arrives verbatim from the relay's own
+/// submitted descriptor (`dirauth/intake.rs`). Two relays run by the same
+/// hostile operator who simply declares nothing are, to this rule,
+/// unrelated. That is the long-known Tor `MyFamily` weakness, and it is
+/// why D-A6 accepted ADRs 0029/0031/0033: a verifiable operator identity
+/// is the only thing that closes it.
+///
+/// Written as a test rather than only a comment because an executable
+/// statement of a limitation cannot quietly stop being true.
+#[test]
+fn rule_2_does_not_catch_an_operator_who_declares_no_family() {
+    use zero_protocol::path_selection::DiversityValidator;
+
+    // Same operator, two relays, no family declared by either — and
+    // deliberately diverse on every other axis so Rules 3–5 cannot be
+    // what rejects or accepts them.
+    let a = mock_node(
+        "192.0.2.10:9001",
+        "guard",
+        "fp-operator-a-node-1",
+        vec![],
+        64500,
+        "HosterOne",
+        "DE",
+    );
+    let b = mock_node(
+        "198.51.100.10:9001",
+        "mix",
+        "fp-operator-a-node-2",
+        vec![],
+        64501,
+        "HosterTwo",
+        "FR",
+    );
+
+    assert!(
+        DiversityValidator::check_diversity(&b, &[&a]).is_ok(),
+        "two relays of one undeclared operator pass every diversity rule — \
+         this is the gap ADRs 0029/0031/0033 exist to close, not a bug in \
+         this function"
+    );
+}
+
+/// The other half of the same statement: when an operator *is* honest and
+/// declares the relationship, Rule 2 does its job. Both directions are
+/// checked, because the rule is written as a mutual test and a one-sided
+/// implementation would pass a naive test.
+#[test]
+fn rule_2_does_catch_an_operator_who_declares_their_family() {
+    use zero_protocol::path_selection::DiversityValidator;
+
+    let a = mock_node(
+        "192.0.2.10:9001",
+        "guard",
+        "fp-honest-node-1",
+        vec!["fp-honest-node-2".to_string()],
+        64500,
+        "HosterOne",
+        "DE",
+    );
+    let b = mock_node(
+        "198.51.100.10:9001",
+        "mix",
+        "fp-honest-node-2",
+        vec![],
+        64501,
+        "HosterTwo",
+        "FR",
+    );
+
+    assert!(
+        DiversityValidator::check_diversity(&b, &[&a]).is_err(),
+        "a declared family member must be refused"
+    );
+    assert!(
+        DiversityValidator::check_diversity(&a, &[&b]).is_err(),
+        "and the exclusion must be mutual — declared on either side is enough"
+    );
+}
