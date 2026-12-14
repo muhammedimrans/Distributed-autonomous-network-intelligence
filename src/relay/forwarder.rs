@@ -596,6 +596,16 @@ struct V3TcpFlow {
     /// cannot silently reuse obsolete flow state"). Checked on every lookup
     /// in `forward_packet_v3` below.
     cid: [u8; 8],
+    /// The exit's own initial sequence number — the one its SYN-ACK carried.
+    /// Kept so a retransmitted SYN can be answered with the same SYN-ACK
+    /// (ADR 0047 / issue 1): the SYN-ACK is a single backward cell, and a
+    /// real TCP stack in SYN_RECV answers a duplicate SYN by sending it again.
+    our_isn: u32,
+    /// The client's initial sequence number from the SYN that opened the flow.
+    /// A duplicate SYN is answered only if it carries this same number; a SYN
+    /// with a different one is a new connection on a reused 5-tuple and is not
+    /// ours to answer from this flow's state.
+    client_isn: u32,
 }
 
 // Keyed by (5-tuple, owning circuit CID), not the 5-tuple alone: a bare
@@ -901,6 +911,8 @@ impl ExitForwarder {
                                             client_seq: client_seq.clone(),
                                             server_seq: server_seq.clone(),
                                             cid: flow_cid,
+                                            our_isn,
+                                            client_isn,
                                         },
                                     );
                                 }
@@ -1048,6 +1060,34 @@ impl ExitForwarder {
                         }
                     });
                 } else if let Some(flow_state) = flow_opt {
+                    // A SYN for a flow this exit has already completed the
+                    // handshake for is the client retransmitting because it
+                    // never saw our SYN-ACK. That SYN-ACK is one backward
+                    // cell; if it is lost, nothing else will ever send
+                    // another, and every retransmit used to be ignored here,
+                    // so the connection hung until the client gave up
+                    // (observed on the testnet: `connect` never completing
+                    // on roughly one TCP connection in ten, with no exit-side
+                    // error). Answer it the way a real stack in SYN_RECV
+                    // does: send the same SYN-ACK again. Only for the SYN
+                    // that opened this flow (same client ISN); anything else
+                    // is not this flow's to answer.
+                    if is_syn {
+                        if payload.is_empty() && client_seq_in_pkt == flow_state.client_isn {
+                            if let Some(synack) = build_v3_tcp_reply_ip(
+                                &[],
+                                dst_sock,
+                                orig_ip,
+                                orig_port,
+                                flow_state.our_isn,
+                                flow_state.client_isn.wrapping_add(1),
+                                0x12,
+                            ) {
+                                send_v3_backward_ip(&v3_ctx, &synack).await;
+                            }
+                        }
+                        return Some(());
+                    }
                     if !payload.is_empty() {
                         let ack = flow_state
                             .client_seq
@@ -1648,6 +1688,90 @@ mod v3_tcp_bridge_tests {
         );
     }
 
+    // ── Issue 1 (ADR 0047): the SYN-ACK is a single backward cell. If it ──
+    // is lost, the client's retransmitted SYN must be answered with the SAME
+    // SYN-ACK instead of being ignored (which left the connection hanging).
+    #[tokio::test]
+    async fn a_retransmitted_syn_after_the_handshake_gets_the_same_syn_ack_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Accept and hold the connection open.
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let sess = single_hop_session_pair(0xC7).await;
+        let cid = [0xC7u8; 8];
+        let (ctx, upstream_sock) = test_ctx(&sess, cid).await;
+        let policy = permissive_policy();
+
+        let src_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2));
+        let src_port = 55777u16;
+        let client_isn = 4242u32;
+        let mk_syn = |isn: u32| {
+            crate::ip_pkt::build_tcp_segment(
+                src_ip,
+                src_port,
+                dst.ip(),
+                dst.port(),
+                isn,
+                0,
+                0x02,
+                &[],
+            )
+            .unwrap()
+        };
+        let fields = |ip: &[u8]| {
+            let off = 20usize;
+            (
+                u32::from_be_bytes([ip[off + 4], ip[off + 5], ip[off + 6], ip[off + 7]]),
+                u32::from_be_bytes([ip[off + 8], ip[off + 9], ip[off + 10], ip[off + 11]]),
+                ip[off + 13],
+            )
+        };
+
+        forwarder
+            .forward_packet_v3(&mk_syn(client_isn), &policy, ctx.clone())
+            .await;
+        let (_h, first) = recv_and_open(&upstream_sock, &sess).await;
+        let (seq1, ack1, flags1) = fields(&first);
+        assert_eq!(flags1 & 0x12, 0x12, "first reply must be a SYN-ACK");
+        assert_eq!(ack1, client_isn.wrapping_add(1));
+
+        // The client never saw that cell and retransmits its SYN.
+        forwarder
+            .forward_packet_v3(&mk_syn(client_isn), &policy, ctx.clone())
+            .await;
+        let (_h, again) = recv_and_open(&upstream_sock, &sess).await;
+        let (seq2, ack2, flags2) = fields(&again);
+        assert_eq!(
+            flags2 & 0x12,
+            0x12,
+            "the retransmitted SYN must get a SYN-ACK"
+        );
+        assert_eq!(seq2, seq1, "same exit ISN as the first SYN-ACK");
+        assert_eq!(ack2, ack1, "same acknowledgement as the first SYN-ACK");
+
+        // A SYN with a DIFFERENT initial sequence number is a new connection
+        // on a reused 5-tuple: this flow's state does not answer it.
+        forwarder
+            .forward_packet_v3(&mk_syn(client_isn.wrapping_add(1000)), &policy, ctx.clone())
+            .await;
+        let silent = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            recv_and_open(&upstream_sock, &sess),
+        )
+        .await;
+        assert!(
+            silent.is_err(),
+            "a SYN with another ISN must not be answered from the old flow"
+        );
+    }
+
     // ── Item 15 (TCP-specific): V3TcpFlow lookups are scoped to the ────────
     // owning circuit's CID — a different circuit reusing the identical
     // 5-tuple after rotation must open its own independent real connection,
@@ -1790,6 +1914,8 @@ mod v3_tcp_bridge_tests {
             client_seq: std::sync::Arc::new(AtomicU32::new(0)),
             server_seq: std::sync::Arc::new(AtomicU32::new(0)),
             cid: [0u8; 8],
+            our_isn: 0,
+            client_isn: 0,
         };
         {
             let mut tc = forwarder.v3_tcp_conns.lock().unwrap();
