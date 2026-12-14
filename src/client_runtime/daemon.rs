@@ -3867,16 +3867,19 @@ pub(crate) async fn build_one_circuit_v3_over(
             &crate::handshake_codec::HandshakeMessage::Extend(create_payload),
         );
 
-        // Layer under every ALREADY-established hop's fwd key except the one
-        // being extended to (it has no session yet — that's what this EXTEND
-        // establishes). For i==1 (extending to Mix1) that's zero layers —
-        // Guard receives the EXTEND as plaintext and processes it directly,
-        // exactly as it processes CREATE today.
+        // Layer under EVERY already-established hop's fwd key, including the
+        // extending relay's own (the last entry). The hop being extended TO
+        // has no session yet — that is what this EXTEND establishes — so it
+        // gets no layer. For i==1 (extending to hop 2) that is exactly one
+        // layer, under the Guard's key: the Guard peels it and then reads the
+        // EXTEND, so the EXTEND (next-hop fingerprint, ephemeral keys) never
+        // crosses the client<->Guard link in the clear and the bytes the
+        // Guard forwards to the next hop share no payload positions with the
+        // bytes it received (spec/handshake.md §2, ADR 0047). Before ADR 0047
+        // the extending relay's layer was left off and this cell was plaintext
+        // on that link.
         let seq = v3_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Exclude v3_sessions_vec's LAST entry — that's the hop currently
-        // being extended to (the terminal/extending relay for THIS EXTEND),
-        // which must see plaintext, not a layer under its own key.
-        let layering_sessions = &v3_sessions_vec[..v3_sessions_vec.len() - 1];
+        let layering_sessions = &v3_sessions_vec[..];
         let layered = crate::onion_fwd::build_client_extend_payload(
             layering_sessions,
             epoch,
@@ -3941,9 +3944,10 @@ pub(crate) async fn build_one_circuit_v3_over(
             }
         };
 
-        // Same exclusion as the forward EXTEND build above: the terminal
-        // hop's own bwd layer is never applied to EXTENDED in the first
-        // place (build_extended_return_cell), so it must not be peeled here.
+        // Same slice as the forward EXTEND build above: the extending relay
+        // applies its own bwd layer to the EXTENDED it originates (ADR 0047),
+        // so every established hop's layer, the extending relay's included,
+        // is peeled here. The new hop's keys come out of the payload itself.
         let peeled = crate::onion_bwd::client_peel_extended_cell(layering_sessions, &extended_cell)
             .map_err(|e| format!("V3 EXTENDED peel failed for hop {}: {:?}", i + 1, e))?;
         let created_payload = match crate::handshake_codec::parse(&peeled) {

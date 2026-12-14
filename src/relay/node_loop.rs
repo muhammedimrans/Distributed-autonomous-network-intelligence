@@ -2038,10 +2038,12 @@ pub async fn run_node_typed_with_monitor(
                 // circuit named by `cell.routing.cid`:
                 //   - TRANSIT (sess.downstream is Some): peel this hop's own
                 //     fwd layer — the exact same call Data cells use — and
-                //     forward the cell downstream. The client never encrypts
-                //     a layer for the terminal/extending hop, so nothing is
-                //     peeled once the cell reaches it.
-                //   - TERMINAL (sess.downstream is None): this relay IS the
+                //     forward the cell downstream.
+                //   - TERMINAL (sess.downstream is None): the client also
+                //     layers the EXTEND under THIS relay's own fwd key
+                //     (spec/handshake.md §2, ADR 0047), so the cell is peeled
+                //     here first and the EXTEND is never in the clear on the
+                //     link that carried it in. This relay IS the
                 //     one being asked to extend. Resolve next_hop_fingerprint
                 //     against this relay's own verified consensus (never a
                 //     wire-supplied address), dumb-proxy the client's own
@@ -2114,6 +2116,22 @@ pub async fn run_node_typed_with_monitor(
                         }
 
                         // TERMINAL — this relay is being asked to extend.
+                        // ADR 0047: remove this relay's own forward layer
+                        // first. A peel cannot fail authentication (the wide
+                        // block cipher has no tag); a cell that was not
+                        // layered for this circuit decrypts to noise and is
+                        // discarded by the parse below, exactly like any
+                        // other malformed EXTEND.
+                        if crate::onion_fwd::peel_forward_layer(
+                            &sess.keys,
+                            sess.hop_index,
+                            &mut cell,
+                        )
+                        .is_err()
+                        {
+                            crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                            continue;
+                        }
                         let extend_msg = match crate::handshake_codec::parse(&cell.payload) {
                             Ok(crate::handshake_codec::HandshakeMessage::Extend(p)) => p,
                             _ => {
@@ -2316,13 +2334,31 @@ pub async fn run_node_typed_with_monitor(
                     else {
                         continue;
                     };
-                    let extended_cell = crate::onion_bwd::build_extended_return_cell(
+                    let mut extended_cell = crate::onion_bwd::build_extended_return_cell(
                         &upstream_link_key,
                         pending.upstream_cid,
                         pending.epoch,
                         pending.bwd_seq,
                         &extended_payload,
                     );
+                    // ADR 0047: the EXTENDED leaves under THIS relay's own
+                    // backward layer, whose key the client already holds
+                    // (it is the new hop's keys the client derives from the
+                    // EXTENDED, not this relay's). Without it the CREATED
+                    // bytes would cross this relay unchanged.
+                    let layered = match v3_relay_sessions.get(&pending.upstream_cid) {
+                        Some(s) => crate::onion_bwd::apply_relay_backward_layer(
+                            &s.keys,
+                            s.hop_index,
+                            &mut extended_cell,
+                        )
+                        .is_ok(),
+                        None => false,
+                    };
+                    if !layered {
+                        crate::obs::event_discard(crate::obs::DiscardReason::Auth);
+                        continue;
+                    }
                     let _ = socket
                         .send_to(&extended_cell.serialize(), sess_upstream)
                         .await;
