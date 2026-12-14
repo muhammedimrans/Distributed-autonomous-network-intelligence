@@ -56,19 +56,27 @@ const CONSENSUS_FAST_WINDOW_SECS: u64 = 300;
 /// A client that fetches the new hourly document straight after the boundary
 /// binds its handshake transcript to a hash a relay still holding the
 /// previous period does not have, so the handshake fails closed (by design)
-/// until that relay catches up. Polling every 60 s leaves that window up to a
-/// minute wide; while the held period is behind the wall-clock period, and
-/// only for the first `CONSENSUS_FAST_WINDOW_SECS` of the new period, poll
-/// every `CONSENSUS_POLL_FAST_SECS` instead.
+/// until that relay catches up.
+///
+/// The window is closed in two parts. While the held period is behind the
+/// wall-clock period, and only for the first `CONSENSUS_FAST_WINDOW_SECS` of
+/// the new period, poll every `CONSENSUS_POLL_FAST_SECS`. Otherwise poll every
+/// `CONSENSUS_POLL_SECS`, but never sleep through a boundary: a relay that is
+/// caught up wakes exactly at the next one, so the fast cadence starts at the
+/// boundary and not up to a full poll interval after it (2026-12-14 testnet:
+/// with the interval chosen before the boundary, three of four relays took
+/// 45 to 59 s to fetch the new document and the client's EXTEND to them failed
+/// with `AuthTagMismatch` in the meantime).
 fn consensus_refresh_delay(now_unix: u64, held_period: Option<u64>) -> Duration {
     let wall_period = now_unix / CONSENSUS_PERIOD_SECS;
     let into_period = now_unix % CONSENSUS_PERIOD_SECS;
     let behind = matches!(held_period, Some(p) if p < wall_period);
     if behind && into_period < CONSENSUS_FAST_WINDOW_SECS {
-        Duration::from_secs(CONSENSUS_POLL_FAST_SECS)
-    } else {
-        Duration::from_secs(CONSENSUS_POLL_SECS)
+        return Duration::from_secs(CONSENSUS_POLL_FAST_SECS);
     }
+    // 1..=CONSENSUS_PERIOD_SECS: never zero, so the loop cannot spin.
+    let to_boundary = CONSENSUS_PERIOD_SECS - into_period;
+    Duration::from_secs(CONSENSUS_POLL_SECS.min(to_boundary))
 }
 
 #[cfg(test)]
@@ -100,6 +108,70 @@ mod consensus_refresh_delay_tests {
             consensus_refresh_delay(BOUNDARY + 10, None),
             Duration::from_secs(CONSENSUS_POLL_SECS)
         );
+    }
+
+    #[test]
+    fn a_caught_up_relay_wakes_at_the_boundary_not_after_it() {
+        let held = Some(499_179);
+        // Caught up, 30 s before the boundary: sleep exactly 30 s.
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY - 30, held),
+            Duration::from_secs(30)
+        );
+        // 1 s before: 1 s, never 0 (no spin) and never 60 (no overshoot).
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY - 1, held),
+            Duration::from_secs(1)
+        );
+        // 60 s or more before: the ordinary poll interval.
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY - 60, held),
+            Duration::from_secs(CONSENSUS_POLL_SECS)
+        );
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY - 61, held),
+            Duration::from_secs(CONSENSUS_POLL_SECS)
+        );
+        // Nothing held yet is treated the same way.
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY - 5, None),
+            Duration::from_secs(5)
+        );
+        // The delay is always in 1..=60 s.
+        for off in 0..CONSENSUS_PERIOD_SECS {
+            for held in [None, Some(499_179), Some(499_180)] {
+                let d = consensus_refresh_delay(BOUNDARY + off, held).as_secs();
+                assert!((1..=CONSENSUS_POLL_SECS).contains(&d), "off={off} d={d}");
+            }
+        }
+    }
+
+    /// Replays the poll loop against an authority that publishes the new
+    /// document `PUBLISH_LAG` s after the boundary, from every phase of the
+    /// 60 s poll cycle, and checks the relay holds it within one fast
+    /// interval of publication.
+    #[test]
+    fn catches_up_within_one_fast_interval_of_publication() {
+        const PUBLISH_LAG: u64 = 6;
+        for start in 0..=(2 * CONSENSUS_POLL_SECS) {
+            let mut now = BOUNDARY - 2 * CONSENSUS_POLL_SECS + start;
+            let mut held: u64 = 499_179;
+            let mut caught_up_at = None;
+            while now < BOUNDARY + CONSENSUS_FAST_WINDOW_SECS {
+                now += consensus_refresh_delay(now, Some(held)).as_secs();
+                // A fetch succeeds in the new period only once published.
+                if now >= BOUNDARY + PUBLISH_LAG && held == 499_179 {
+                    held = 499_180;
+                    caught_up_at = Some(now);
+                }
+            }
+            let at = caught_up_at.expect("relay never caught up");
+            assert!(
+                at <= BOUNDARY + PUBLISH_LAG + CONSENSUS_POLL_FAST_SECS,
+                "start={start}: caught up {} s after the boundary",
+                at - BOUNDARY
+            );
+        }
     }
 
     #[test]
@@ -1023,6 +1095,7 @@ pub async fn run_node_typed_with_monitor(
         let idx = consensus_index.clone();
         tokio::spawn(async move {
             let dir = DirectoryClient::new(&dir_url);
+            let mut last_refresh_error: Option<(String, std::time::Instant)> = None;
             loop {
                 // Open issue 3 (2026-12-12 testnet): consensus periods are
                 // hourly. A client that fetches the new document in the
@@ -1039,9 +1112,34 @@ pub async fn run_node_typed_with_monitor(
                     .ok()
                     .and_then(|g| (*g).map(|(p, _, _)| p));
                 tokio::time::sleep(consensus_refresh_delay(now_unix, held_period)).await;
-                if let Ok(list) = dir.fetch_nodes().await {
-                    let built = crate::consensus_index::ConsensusNodeIndex::build(&list);
-                    *idx.write().await = built;
+                match dir.fetch_nodes().await {
+                    Ok(list) => {
+                        let built = crate::consensus_index::ConsensusNodeIndex::build(&list);
+                        *idx.write().await = built;
+                        last_refresh_error = None;
+                    }
+                    Err(e) => {
+                        // A rejected document used to vanish here without a
+                        // trace (2026-12-14: no relay logged why it stayed
+                        // on period 499232 for two hours). The error is a
+                        // verification or transport failure of the directory
+                        // document: no client, circuit or key material.
+                        // Logged when the text changes, and at most every
+                        // 10 minutes otherwise.
+                        let msg = e.to_string();
+                        let due = match &last_refresh_error {
+                            Some((m, at)) => {
+                                *m != msg || at.elapsed() >= std::time::Duration::from_secs(600)
+                            }
+                            None => true,
+                        };
+                        if due {
+                            eprintln!(
+                                "[directory] consensus refresh failed, keeping the last verified index: {msg}"
+                            );
+                            last_refresh_error = Some((msg, std::time::Instant::now()));
+                        }
+                    }
                 }
                 // On fetch failure: keep the last-known-good index rather than
                 // clearing it — matches this relay's own established
