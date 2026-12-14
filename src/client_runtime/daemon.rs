@@ -2064,7 +2064,11 @@ async fn start_vpn(
         t_vpn.elapsed().as_millis(),
         level_u8
     );
-    if level_u8 >= 3 {
+    // The bootstrap pings the DHT seed addresses from the client's own
+    // address, before containment: those hosts are not the Guard and are not
+    // in the verified consensus, so by default the client does not contact
+    // them (`dht_direct_bootstrap`, ZERO_DHT_DIRECT_BOOTSTRAP=1 to opt in).
+    if level_u8 >= 3 && zero_cfg.dht_direct_bootstrap {
         eprintln!(
             "[TIMING][vpn] +{}ms DHT pre-sleep 200ms",
             t_vpn.elapsed().as_millis()
@@ -2081,9 +2085,10 @@ async fn start_vpn(
         );
     } else {
         eprintln!(
-            "[TIMING][vpn] +{}ms DHT: skipping bootstrap for L{} (seed nodes used directly)",
+            "[TIMING][vpn] +{}ms DHT: no direct bootstrap (L{}, dht_direct_bootstrap={})",
             t_vpn.elapsed().as_millis(),
-            level_u8
+            level_u8,
+            zero_cfg.dht_direct_bootstrap
         );
     }
     // Store DHT reference in state for DNS IPC commands
@@ -3655,6 +3660,17 @@ async fn start_vpn(
 // Session-key rotation — re-handshake on existing socket, swap keys atomically
 // ---------------------------------------------------------------------------
 
+/// The exit relay's IP, taken from the circuit string the daemon reports
+/// (`"Client → ip:port → … → ip:port"`): the last hop, without its port.
+/// `None` for a string with no parseable hop.
+pub(crate) fn exit_ip_from_circuit(circuit: &str) -> Option<String> {
+    // The status string is "<path> [r<rotations>]": drop the rotation tag, then take the last hop.
+    let last = circuit.split('→').last()?.split_whitespace().next()?;
+    last.parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|a| a.ip().to_string())
+}
+
 /// Re-derive session keys for one circuit by replaying the PQ hybrid handshake
 /// on the EXISTING socket and path. The socket, path, cid and circuit slot are
 /// all unchanged; only the SessionKeys are replaced. Using the same socket
@@ -3751,8 +3767,13 @@ pub(crate) async fn build_one_circuit_v3_over(
         // P3-10: the discovered external address is no longer stored. The
         // classical exit that replied to it directly is gone; what the
         // punch is still for is the NAT mapping it opens toward the Guard.
+        //
+        // ADR 0047: no STUN. `punch_circuit` would also ask
+        // stun.l.google.com for the external address from the client's real
+        // address — a contact with a host that is neither the Guard nor in
+        // the consensus — and this builder throws the answer away.
         let hop_addrs = nat_punch_targets_v3(&path);
-        let _ = crate::nat::punch_circuit(&socket, &hop_addrs).await;
+        crate::nat::punch_hops(&socket, &hop_addrs).await;
     }
 
     if path.hops.is_empty() {
@@ -4279,11 +4300,15 @@ pub async fn print_status() {
                     println!("  Uptime  : {}", uptime);
                 }
 
-                // Current exit IP
+                // Current exit IP: the last hop of the circuit this daemon is
+                // actually using. (It used to print `cfg.nodes.exit`, the config
+                // default, which has nothing to do with the live circuit.)
                 if status.state == "connected" {
-                    // Get exit IP from config
-                    let cfg = crate::config::ZeroConfig::load();
-                    let exit_ip = cfg.nodes.exit.split(':').next().unwrap_or("?").to_string();
+                    let exit_ip = status
+                        .circuit
+                        .as_deref()
+                        .and_then(exit_ip_from_circuit)
+                        .unwrap_or_else(|| "unknown".to_string());
                     println!("  Exit IP : {}", exit_ip);
                 }
 
@@ -4447,6 +4472,35 @@ mod nat_punch_scope_tests {
     // separately rejects it) must not panic and must yield no targets,
     // matching the pre-fix code's behavior for this same edge case.
     #[test]
+    fn exit_ip_comes_from_the_last_hop_of_the_live_circuit() {
+        assert_eq!(
+            exit_ip_from_circuit(
+                "Client → 34.47.161.96:9001 → 34.62.63.31:9002 → 34.74.48.189:9003 → 34.45.159.70:9004"
+            )
+            .as_deref(),
+            Some("34.45.159.70")
+        );
+        assert_eq!(
+            exit_ip_from_circuit("Client → [2001:db8::1]:9004").as_deref(),
+            Some("2001:db8::1")
+        );
+        // the real status string carries a rotation tag after the last hop (found live: it printed "unknown")
+        assert_eq!(
+            exit_ip_from_circuit(
+                "Client → 34.47.161.96:9001 → 34.62.63.31:9002 → 34.74.48.189:9003 → 34.45.159.70:9004 [r0]"
+            )
+            .as_deref(),
+            Some("34.45.159.70")
+        );
+        assert_eq!(
+            exit_ip_from_circuit("Client → [2001:db8::1]:9004 [r12]").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(exit_ip_from_circuit("Client"), None);
+        assert_eq!(exit_ip_from_circuit(""), None);
+    }
+
+    #[test]
     fn empty_path_yields_no_punch_targets_without_panic() {
         let path = crate::directory::CircuitPath { hops: vec![] };
         assert_eq!(
@@ -4481,10 +4535,10 @@ mod nat_punch_scope_tests {
         let targets = nat_punch_targets_v3(&path);
 
         // The exact function build_one_circuit_v3 calls — real UDP sends.
-        let _ext = crate::nat::punch_circuit(&client_sock, &targets).await;
+        crate::nat::punch_hops(&client_sock, &targets).await;
 
         // Item 7: Guard must receive the real MSG_PUNCH traffic.
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 2048];
         let (n, from) = tokio::time::timeout(
             std::time::Duration::from_millis(1000),
             guard_sock.recv_from(&mut buf),
@@ -4492,11 +4546,14 @@ mod nat_punch_scope_tests {
         .await
         .expect("Guard must receive the NAT punch")
         .expect("recv_from must succeed");
+        // ADR 0047: a full-size datagram, tagged MSG_PUNCH in byte 0 (the relay
+        // fast path keys on that byte), never the bare 4-byte form.
         assert_eq!(
-            &buf[..n],
-            &[crate::nat::MSG_PUNCH, 0x00, 0x00, 0x00][..],
-            "unexpected punch payload"
+            n,
+            crate::wire_cell::CELL_TOTAL_LEN,
+            "punch must be cell-sized"
         );
+        assert_eq!(buf[0], crate::nat::MSG_PUNCH, "unexpected punch tag");
         assert_eq!(from.ip(), client_addr.ip());
 
         // Items 4-6: Mix1/Mix2/Exit must receive NOTHING from the client.
