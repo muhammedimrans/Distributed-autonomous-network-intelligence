@@ -15,7 +15,7 @@ If SOCKS5 traffic used a different, direct-connect path to the exit instead of t
 ## Advantages
 
 - One shared IP/TCP segment builder (`ip_pkt::build_tcp_segment`) used by both SOCKS5 synthesis and the Exit's real reply synthesis — a single code path for "build a real TCP segment," reducing the chance the two ingress paths diverge in correctness or security behavior.
-- A reserved synthetic port range (`55000-58999`, `V3_SOCKS5_PORT_BASE`/`V3_SOCKS5_PORT_COUNT`) deliberately disjoint from real OS-assigned TUN ephemeral ports, so a synthetic SOCKS5-V3 flow can never collide with, or be confused for, genuine TUN traffic.
+- A reserved synthetic port range (`61000-64999`, `V3_SOCKS5_PORT_BASE`/`V3_SOCKS5_PORT_COUNT`), placed above the Linux default ephemeral ceiling (60999) so a synthetic SOCKS5-V3 flow does not share a port with genuine TUN traffic (ADR 0048; the earlier `55000-58999` lay inside the default ephemeral range and swallowed the replies of about 14% of TUN connections). A backward packet is claimed only when a live SOCKS5 flow owns its port.
 - Exit policy (SSRF/BitTorrent/SMTP/low-port blocking) is enforced identically for both ingress paths — no separate, weaker policy check for SOCKS5-originated traffic.
 
 ## Where It Is Used
@@ -36,7 +36,7 @@ handle_connect_v3(): resolve hostname CLIENT-SIDE (a disclosed DNS-leak tradeoff
                       vs. the classical path's exit-side resolution)
         |
         v
-V3SocksFlowTable::register() -> allocate synthetic port in [55000,58999)
+V3SocksFlowTable::register() -> allocate synthetic port in [61000,64999]
         |
         v
 ip_pkt::build_tcp_segment(): real synthetic SYN, src=CLIENT_TUN_IP:synthetic_port

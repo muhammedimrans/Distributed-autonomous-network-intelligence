@@ -351,21 +351,21 @@ pub fn apply_relay_backward_layer(
 /// ADR 0028: build the backward cell an extending relay sends toward the
 /// client carrying its own `HandshakeMessage::Extended` response.
 ///
-/// Deliberately does **not** call `exit_seal`, and deliberately does **not**
-/// apply a `bwd` XOR layer under the originating hop's own session key —
-/// unlike `DATA`'s exit, whose bwd key the client already possesses (the
-/// circuit is already fully built before any Data cell flows), the
-/// ORIGINATING hop's own `V3SessionKeys` here is exactly what this EXTENDED
-/// message lets the client derive for the FIRST time via `client_complete`.
-/// Encrypting under a key the client doesn't have yet would make the
-/// message undecryptable, not more secure. `extended_payload`'s
-/// authenticity instead comes entirely from the handshake's own `auth_tag`
-/// (verified by the client's `client_complete`, spec/handshake.md §6-§7),
-/// exactly as `CREATED` needs no extra AEAD or XOR layer today. Every hop
-/// strictly BETWEEN the origin and the client still applies its own layer
-/// as the cell physically transits, via the unchanged, existing
-/// `apply_relay_backward_layer` — unmodified, reused exactly as for any
-/// other backward cell.
+/// Deliberately does **not** call `exit_seal`: the key an EXTENDED lets the
+/// client derive is the NEW hop's, which the client does not have yet, and
+/// `extended_payload`'s authenticity comes from the handshake's own
+/// `auth_tag` (verified by the client's `client_complete`,
+/// spec/handshake.md §6-§7), exactly as `CREATED` needs no extra AEAD.
+///
+/// This function returns the cell **without** any `bwd` layer. The caller —
+/// the EXTENDING relay — then applies its own backward layer with
+/// `apply_relay_backward_layer`, as does every relay the cell transits on
+/// the way to the client (ADR 0047). The extending relay's keys are an
+/// established session the client already holds, so there is no reason to
+/// leave its layer off; before ADR 0047 the comment here claimed the
+/// opposite, conflating the extending relay's keys with the new hop's, and
+/// the EXTENDED crossed the extending relay's upstream link as the same
+/// bytes the new hop had sent it.
 pub fn build_extended_return_cell(
     header_mac_key: &[u8; 32],
     cid: [u8; 8],
@@ -398,10 +398,10 @@ pub fn build_extended_return_cell(
     }
 }
 
-/// ADR 0028: client-side counterpart to `build_extended_return_cell` — peels
-/// the bwd layer of every hop STRICTLY BEFORE the one that originated this
-/// EXTENDED (i.e. the same `established_sessions` slice
-/// `build_client_extend_payload` used for the matching EXTEND), then
+/// ADR 0028 / ADR 0047: client-side counterpart to
+/// `build_extended_return_cell` — peels the bwd layer of every ESTABLISHED
+/// hop, the extending relay's included (i.e. the same `established_sessions`
+/// slice `build_client_extend_payload` used for the matching EXTEND), then
 /// returns the raw plaintext bytes for `handshake_codec::parse` to decode
 /// as `HandshakeMessage::Extended`. Unlike
 /// `client_peel_and_open_return_cell`, this never calls `exit_open` — see
@@ -812,14 +812,15 @@ mod tests {
     #[test]
     fn test_extend_extended_layering_roundtrip() {
         // 3 already-established hops (Guard, Mix1, Mix2) extending to a 4th
-        // (Exit). The client layers the EXTEND under Guard+Mix1+Mix2's fwd
-        // keys (NOT Exit's — Exit has no session yet, that's what this
-        // EXTEND establishes); Mix2 (sess.downstream == None, terminal)
-        // must see plaintext after Guard and Mix1 each peel their own layer.
+        // (Exit). ADR 0047: the client layers the EXTEND under ALL THREE
+        // established hops' fwd keys, the extending relay's (Mix2's) own
+        // included, and NOT the Exit's (it has no session yet — that is what
+        // this EXTEND establishes). Each of Guard, Mix1 and Mix2 peels its
+        // own layer; only then is the EXTEND readable.
         let guard_keys = make_test_session(0x10);
         let mix1_keys = make_test_session(0x20);
-        let mix2_keys = make_test_session(0x30); // terminal hop for this EXTEND — no layer of its own
-        let established = vec![guard_keys.clone(), mix1_keys.clone()];
+        let mix2_keys = make_test_session(0x30); // the extending (terminal) relay
+        let established = vec![guard_keys.clone(), mix1_keys.clone(), mix2_keys.clone()];
 
         let epoch = 3u16;
         let seq = 77u64;
@@ -838,7 +839,6 @@ mod tests {
             "layering must change the ciphertext"
         );
 
-        // Guard (hop 0) peels its layer, forwards downstream (unchanged from Data path).
         let mut cell = crate::wire_cell::WireCell {
             transport: crate::wire_cell::TransportHeader {
                 version: crate::wire_cell::PROTOCOL_VERSION,
@@ -856,16 +856,23 @@ mod tests {
             payload: layered,
         };
         crate::onion_fwd::peel_forward_layer(&guard_keys, 0, &mut cell).expect("guard peel");
-        // Mix1 (hop 1) peels its layer.
+        assert_ne!(
+            cell.payload, extend_payload,
+            "after the Guard's peel the EXTEND must still be wrapped for Mix1 and Mix2"
+        );
         crate::onion_fwd::peel_forward_layer(&mix1_keys, 1, &mut cell).expect("mix1 peel");
-        // Mix2 (hop 2, terminal — sess.downstream is None) sees plaintext directly, no peel.
+        assert_ne!(
+            cell.payload, extend_payload,
+            "the link INTO the extending relay must not carry the EXTEND in the clear"
+        );
+        // Mix2 is the extending relay: it peels its own layer, then reads the EXTEND.
+        crate::onion_fwd::peel_forward_layer(&mix2_keys, 2, &mut cell).expect("mix2 peel");
         assert_eq!(
             cell.payload, extend_payload,
-            "terminal hop must recover the original EXTEND bytes"
+            "the extending relay must recover the original EXTEND bytes"
         );
 
-        // Mix2 originates EXTENDED — plaintext at the origin (mix2_keys is not
-        // yet known to the client, so no self-layer can or should be applied).
+        // Mix2 originates EXTENDED and applies its own bwd layer (ADR 0047).
         let mut extended_payload = [0u8; CELL_PAYLOAD_LEN];
         extended_payload[0] = 0x82; // MSG_EXTENDED
         extended_payload[200] = 0xCD;
@@ -876,19 +883,118 @@ mod tests {
             ret_cell.transport.packet_type,
             crate::wire_cell::WirePacketType::Extended
         );
-        let _ = &mix2_keys; // documents which hop conceptually originated this cell
-
+        apply_relay_backward_layer(&mix2_keys, 2, &mut ret_cell).expect("mix2 bwd layer");
+        assert_ne!(
+            ret_cell.payload, extended_payload,
+            "the EXTENDED must leave the extending relay wrapped"
+        );
         // Mix1 and Guard each apply their own bwd layer as it transits back.
         apply_relay_backward_layer(&mix1_keys, 1, &mut ret_cell).expect("mix1 bwd layer");
         apply_relay_backward_layer(&guard_keys, 0, &mut ret_cell).expect("guard bwd layer");
 
-        // Client peels Guard+Mix1's layers (NOT Mix2's — Mix2 originated it).
+        // The client peels all three established hops' layers.
         let recovered =
             client_peel_extended_cell(&established, &ret_cell).expect("client peel extended");
         assert_eq!(
             recovered, extended_payload,
             "client must recover the exact EXTENDED bytes"
         );
+    }
+
+    /// The first EXTEND (to hop 2) is the cell that used to cross the Guard
+    /// unchanged. Measured the way CLAUDE.md's proof test measures data
+    /// cells: the payload the client puts on the client<->Guard link and the
+    /// payload the Guard then forwards to the next hop must differ in over
+    /// 99 % of positions in aggregate. Keys and plaintexts are fixed, so the
+    /// outcome is deterministic. The per-cell floor is 97 %, not 99 %, for the
+    /// reason progress.md P1-8 records: independent bytes coincide at 1/256,
+    /// which puts a single-cell 99 % gate only about 3 sigma from the mean.
+    #[test]
+    fn first_extend_is_not_visible_across_the_guard() {
+        let guard_keys = make_test_session(0x10);
+        let established = vec![guard_keys.clone()];
+        let epoch = 3u16;
+
+        let mut total = 0usize;
+        let mut same = 0usize;
+        let mut worst_pair_diff = 1.0f64;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for seq in 1..=64u64 {
+            // Fixed pseudo-random plaintext EXTEND-shaped payload: 1241 bytes
+            // of content, then the 39-byte tail (32-byte fingerprint + 7
+            // reserved), like the real EXTEND.
+            let mut plain = [0u8; CELL_PAYLOAD_LEN];
+            for b in plain.iter_mut().take(1241) {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (state >> 56) as u8;
+            }
+            plain[0] = 0x02;
+            for b in plain.iter_mut().skip(1241).take(32) {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (state >> 56) as u8 | 1;
+            }
+
+            let on_client_guard_link =
+                crate::onion_fwd::build_client_extend_payload(&established, epoch, seq, &plain);
+
+            // The Guard peels and forwards `plain` to the next hop as a CREATE.
+            let mut cell = crate::wire_cell::WireCell {
+                transport: crate::wire_cell::TransportHeader {
+                    version: crate::wire_cell::PROTOCOL_VERSION,
+                    packet_type: crate::wire_cell::WirePacketType::Extend,
+                    flags: 0,
+                    reserved: 0,
+                    header_mac: [0u8; 8],
+                },
+                routing: crate::wire_cell::RoutingHeader {
+                    cid: [0u8; 8],
+                    sequence: seq,
+                    epoch,
+                    reserved: [0u8; 6],
+                },
+                payload: on_client_guard_link,
+            };
+            crate::onion_fwd::peel_forward_layer(&guard_keys, 0, &mut cell).expect("guard peel");
+            assert_eq!(cell.payload, plain, "the Guard must recover the EXTEND");
+
+            let coincide = on_client_guard_link
+                .iter()
+                .zip(plain.iter())
+                .filter(|(a, b)| a == b)
+                .count();
+            same += coincide;
+            total += CELL_PAYLOAD_LEN;
+            let pair_diff = 1.0 - coincide as f64 / CELL_PAYLOAD_LEN as f64;
+            if pair_diff < worst_pair_diff {
+                worst_pair_diff = pair_diff;
+            }
+        }
+        let aggregate_diff = 1.0 - same as f64 / total as f64;
+        assert!(
+            aggregate_diff > 0.99,
+            "client->Guard EXTEND vs Guard->next-hop CREATE payloads differ in only {:.4} of positions",
+            aggregate_diff
+        );
+        assert!(
+            worst_pair_diff > 0.97,
+            "one pair differs in only {:.4} of positions",
+            worst_pair_diff
+        );
+    }
+
+    /// Documents what the unlayered build did: with no layers the payload
+    /// the client sends IS the payload the relay reads.
+    #[test]
+    fn unlayered_extend_is_the_plaintext() {
+        let mut plain = [0u8; CELL_PAYLOAD_LEN];
+        plain[0] = 0x02;
+        plain[1] = 0x77;
+        let sent = crate::onion_fwd::build_client_extend_payload(&[], 3, 5, &plain);
+        assert_eq!(sent, plain);
     }
 
     #[test]

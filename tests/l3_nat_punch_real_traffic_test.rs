@@ -2,7 +2,7 @@
 //! Client -> Guard -> Mix1 -> Mix2 -> Exit -> target, against a real PG-5
 //! authority-published consensus, with `needs_stun = true` so the client
 //! actually exercises `daemon.rs::build_one_circuit_v3`'s NAT hole-punch
-//! path (`nat::punch_circuit`).
+//! path (`nat::punch_hops`).
 //!
 //! This is the real-multi-process validation for the NAT-punch-scope
 //! remediation: prior to the fix, `build_one_circuit_v3` punched every hop
@@ -503,7 +503,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
 
     // 5. Real client daemon at PRIVACY LEVEL 3 — this is the level that
     // sets `needs_stun = true` (daemon.rs: `level_u8 >= 3`), so the client
-    // actually calls `nat::punch_circuit` via the fixed
+    // actually calls `nat::punch_hops` via the fixed
     // `nat_punch_targets_v3`. require_v3=1 forces build_one_circuit_v3
     // (never the legacy direct-dial builders) regardless of `use_tls`.
     let client_home = homes.join("client");

@@ -31,7 +31,7 @@ This document freezes the circuit handshake completely, because Phase 1 implemen
 
 ## 2. Telescoping construction
 
-Circuits are built hop by hop. Each `EXTEND` is carried inside the already-established onion layers of the partial circuit, so no relay learns the path beyond its immediate neighbours.
+Circuits are built hop by hop. Each `EXTEND` is carried inside the already-established onion layers of the partial circuit, **including the layer of the relay that performs the extension**, so no relay learns the path beyond its immediate neighbours and no link carries an `EXTEND` or `EXTENDED` payload in the clear. The extending relay removes its own forward layer before it parses the `EXTEND`, and puts its own backward layer on the `EXTENDED` it originates (ADR 0047).
 
 ```
 Client ──► Guard                      (1 RTT)  CREATE  / CREATED

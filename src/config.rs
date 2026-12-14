@@ -168,6 +168,20 @@ pub struct ZeroConfig {
     /// Env override `ZERO_ZDIL_KNOWLEDGE_SYNC=0|1` (session-only).
     #[serde(default)]
     pub zdil_knowledge_sync: bool,
+    /// Ping the DHT seed addresses straight from the client's own address
+    /// when it connects (the `bootstrap_network` tier list).
+    ///
+    /// Off by default. Those datagrams go to hosts that are neither the
+    /// Guard nor in the verified consensus, from the client's real address
+    /// and before containment is installed, which contradicts the rule that
+    /// the Guard is the client's only network peer (ADR 0028 §5). Nothing a
+    /// circuit is built from depends on the DHT any more (P3-10: relay keys
+    /// come only from the verified consensus), so turning this off costs
+    /// only `.zero` name resolution and DHT peer discovery, neither of which
+    /// has a working V3 consumer today (P4-5).
+    /// Env override `ZERO_DHT_DIRECT_BOOTSTRAP=0|1` (session-only).
+    #[serde(default)]
+    pub dht_direct_bootstrap: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +220,7 @@ impl Default for ZeroConfig {
             emission_step: 0,
             zdil_poisson_mixing: false,
             zdil_knowledge_sync: false,
+            dht_direct_bootstrap: false,
         }
     }
 }
@@ -306,6 +321,11 @@ impl ZeroConfig {
         // P5-6 knowledge-state fetch: off unless explicitly asked for.
         if let Some(on) = env_switch("ZERO_ZDIL_KNOWLEDGE_SYNC") {
             cfg.zdil_knowledge_sync = on;
+        }
+        // Direct DHT seed pings from the client's own address: off unless
+        // explicitly asked for (the Guard is the client's only peer).
+        if let Some(on) = env_switch("ZERO_DHT_DIRECT_BOOTSTRAP") {
+            cfg.dht_direct_bootstrap = on;
         }
         if let Some(step) = std::env::var("ZERO_EMISSION_STEP")
             .ok()
@@ -485,6 +505,17 @@ mod cover_switch_tests {
     /// back on — the plane it would downgrade to does not exist any more,
     /// so honouring `false` would mean failing silently rather than
     /// falling back.
+    #[test]
+    fn dht_direct_bootstrap_is_off_by_default_and_old_config_files_still_load() {
+        assert!(!ZeroConfig::default().dht_direct_bootstrap);
+        // A config file written before the field existed must keep loading,
+        // and must land on the safe default.
+        let mut v = toml::Value::try_from(ZeroConfig::default()).unwrap();
+        v.as_table_mut().unwrap().remove("dht_direct_bootstrap");
+        let parsed: ZeroConfig = toml::from_str(&toml::to_string(&v).unwrap()).unwrap();
+        assert!(!parsed.dht_direct_bootstrap);
+    }
+
     #[test]
     fn require_v3_survives_being_set_false_in_a_config_file() {
         let cfg = ZeroConfig {

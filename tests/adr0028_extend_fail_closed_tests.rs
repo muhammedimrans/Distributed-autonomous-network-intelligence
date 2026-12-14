@@ -268,6 +268,19 @@ fn make_cell(
     }
 }
 
+/// ADR 0047: the client layers an EXTEND under the extending relay's own
+/// forward key as well (here the Guard is the extending relay, session hop 0),
+/// so a test that sends an EXTEND straight to a Guard must wrap it the same
+/// way. The relay peels that layer before it parses the message.
+fn layer_extend(
+    keys: &zero_protocol::handshake_engine::V3SessionKeys,
+    seq: u64,
+    epoch: u16,
+    payload: [u8; CELL_PAYLOAD_LEN],
+) -> [u8; CELL_PAYLOAD_LEN] {
+    build_client_extend_payload(std::slice::from_ref(keys), epoch, seq, &payload)
+}
+
 /// Wait up to `timeout` for a cell of `want_type`/`want_cid` from `from_addr`.
 /// Returns `None` on timeout — the expected outcome for every "must fail
 /// closed" case (no observable response, per CLAUDE.md invariant 7).
@@ -917,7 +930,14 @@ async fn run_suite() {
         let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
         let bogus_fp: [u8; 32] = rand::random();
         let payload = make_extend_payload(bogus_fp, 1, 0);
-        let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+        let cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload),
+            &keys.hdr,
+        );
         socket.send_to(&cell.serialize(), guard_addr).await.unwrap();
         let resp = recv_matching(
             &socket,
@@ -955,7 +975,14 @@ async fn run_suite() {
 
         let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
         let payload = make_extend_payload(forged_fp, 1, 0);
-        let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+        let cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload),
+            &keys.hdr,
+        );
         socket.send_to(&cell.serialize(), guard_addr).await.unwrap();
         let resp = recv_matching(
             &socket,
@@ -978,7 +1005,14 @@ async fn run_suite() {
     {
         let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
         let payload = make_extend_payload(mix1_fp, 1, 0);
-        let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+        let cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload),
+            &keys.hdr,
+        );
         let raw = cell.serialize();
         socket.send_to(&raw, guard_addr).await.unwrap();
         let first = recv_matching(
@@ -1053,7 +1087,14 @@ async fn run_suite() {
     {
         let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
         let payload = make_extend_payload(mix1_fp, 1, 0);
-        let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+        let cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload),
+            &keys.hdr,
+        );
         socket.send_to(&cell.serialize(), mix1_addr).await.unwrap();
         let resp = recv_matching(
             &socket,
@@ -1093,7 +1134,14 @@ async fn run_suite() {
         let (_x, _k, mix2_fp) = hop_keys_from_node(&mix2_node);
         let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
         let payload = make_extend_payload(mix2_fp, 1, 0);
-        let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+        let cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload),
+            &keys.hdr,
+        );
         let t0 = std::time::Instant::now();
         socket.send_to(&cell.serialize(), guard_addr).await.unwrap();
         let resp = recv_matching(
@@ -1112,7 +1160,14 @@ async fn run_suite() {
         // processed as a fresh TERMINAL extend (not misrouted as TRANSIT
         // toward the dead ghost address) and succeed normally.
         let payload2 = make_extend_payload(mix1_fp, 1, 0);
-        let cell2 = make_cell(WirePacketType::Extend, cid, 2, 0, payload2, &keys.hdr);
+        let cell2 = make_cell(
+            WirePacketType::Extend,
+            cid,
+            2,
+            0,
+            layer_extend(&keys, 2, 0, payload2),
+            &keys.hdr,
+        );
         socket
             .send_to(&cell2.serialize(), guard_addr)
             .await
@@ -1257,7 +1312,14 @@ async fn run_suite() {
         )
         .await;
         let payload = make_extend_payload(ghost_fp, 1, 0);
-        let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+        let cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload),
+            &keys.hdr,
+        );
         socket
             .send_to(&cell.serialize(), guard2_addr)
             .await
@@ -1287,9 +1349,23 @@ async fn run_suite() {
     {
         let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
         let payload_a = make_extend_payload(mix1_fp, 1, 0);
-        let cell_a = make_cell(WirePacketType::Extend, cid, 1, 0, payload_a, &keys.hdr);
+        let cell_a = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload_a),
+            &keys.hdr,
+        );
         let payload_b = make_extend_payload(mix1_fp, 1, 0);
-        let cell_b = make_cell(WirePacketType::Extend, cid, 2, 0, payload_b, &keys.hdr);
+        let cell_b = make_cell(
+            WirePacketType::Extend,
+            cid,
+            2,
+            0,
+            layer_extend(&keys, 2, 0, payload_b),
+            &keys.hdr,
+        );
         socket
             .send_to(&cell_a.serialize(), guard_addr)
             .await
@@ -1348,7 +1424,14 @@ async fn run_suite() {
         {
             let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
             let payload = make_extend_payload([0u8; 32], 1, 0);
-            let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+            let cell = make_cell(
+                WirePacketType::Extend,
+                cid,
+                1,
+                0,
+                layer_extend(&keys, 1, 0, payload),
+                &keys.hdr,
+            );
             socket.send_to(&cell.serialize(), guard_addr).await.unwrap();
             let resp = recv_matching(
                 &socket,
@@ -1381,7 +1464,7 @@ async fn run_suite() {
                 cid,
                 1,
                 0,
-                create_shaped_payload,
+                layer_extend(&keys, 1, 0, create_shaped_payload),
                 &keys.hdr,
             );
             socket.send_to(&cell.serialize(), guard_addr).await.unwrap();
@@ -1401,7 +1484,14 @@ async fn run_suite() {
         {
             let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
             let payload = make_extend_payload(mix1_fp, 1, 0);
-            let mut cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+            let mut cell = make_cell(
+                WirePacketType::Extend,
+                cid,
+                1,
+                0,
+                layer_extend(&keys, 1, 0, payload),
+                &keys.hdr,
+            );
             cell.transport.header_mac[0] ^= 0x01;
             socket.send_to(&cell.serialize(), guard_addr).await.unwrap();
             let resp = recv_matching(
@@ -1419,7 +1509,14 @@ async fn run_suite() {
         // after all of the above malformed input.
         let (keys, cid) = real_create(&socket, guard_addr, &guard_node, &consensus_hash).await;
         let payload = make_extend_payload(mix1_fp, 1, 0);
-        let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+        let cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, payload),
+            &keys.hdr,
+        );
         socket.send_to(&cell.serialize(), guard_addr).await.unwrap();
         let recovers = recv_matching(
             &socket,
@@ -1466,7 +1563,14 @@ async fn run_suite() {
 
         // Now really extend to Mix1.
         let ext_payload = make_extend_payload(mix1_fp, 1, 0);
-        let ext_cell = make_cell(WirePacketType::Extend, cid, 1, 0, ext_payload, &keys.hdr);
+        let ext_cell = make_cell(
+            WirePacketType::Extend,
+            cid,
+            1,
+            0,
+            layer_extend(&keys, 1, 0, ext_payload),
+            &keys.hdr,
+        );
         socket
             .send_to(&ext_cell.serialize(), guard_addr)
             .await
@@ -1611,7 +1715,14 @@ async fn run_suite() {
             let (keys, cid) =
                 real_create_from_desc(&socket, guard3_addr, &guard3_desc_path, &revoked_hash).await;
             let payload = make_extend_payload(mix1_fp, 1, 0);
-            let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+            let cell = make_cell(
+                WirePacketType::Extend,
+                cid,
+                1,
+                0,
+                layer_extend(&keys, 1, 0, payload),
+                &keys.hdr,
+            );
             socket
                 .send_to(&cell.serialize(), guard3_addr)
                 .await
@@ -1701,7 +1812,14 @@ async fn run_suite() {
             let (keys, cid) =
                 real_create_from_desc(&socket, guard4_addr, &guard4_desc_path, &stale_hash).await;
             let payload = make_extend_payload(mix1_fp, 1, 0);
-            let cell = make_cell(WirePacketType::Extend, cid, 1, 0, payload, &keys.hdr);
+            let cell = make_cell(
+                WirePacketType::Extend,
+                cid,
+                1,
+                0,
+                layer_extend(&keys, 1, 0, payload),
+                &keys.hdr,
+            );
             socket
                 .send_to(&cell.serialize(), guard4_addr)
                 .await
