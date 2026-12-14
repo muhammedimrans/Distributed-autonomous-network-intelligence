@@ -3665,7 +3665,7 @@ async fn start_vpn(
 /// `None` for a string with no parseable hop.
 pub(crate) fn exit_ip_from_circuit(circuit: &str) -> Option<String> {
     // The status string is "<path> [r<rotations>]": drop the rotation tag, then take the last hop.
-    let last = circuit.split('→').last()?.split_whitespace().next()?;
+    let last = circuit.split('→').next_back()?.split_whitespace().next()?;
     last.parse::<std::net::SocketAddr>()
         .ok()
         .map(|a| a.ip().to_string())
@@ -3768,7 +3768,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         // classical exit that replied to it directly is gone; what the
         // punch is still for is the NAT mapping it opens toward the Guard.
         //
-        // ADR 0047: no STUN. `punch_circuit` would also ask
+        // ADR 0047: no STUN. The old `punch_circuit` also asked
         // stun.l.google.com for the external address from the client's real
         // address — a contact with a host that is neither the Guard nor in
         // the consensus — and this builder throws the answer away.
@@ -4514,7 +4514,7 @@ mod nat_punch_scope_tests {
     }
 
     // Items 4-7: real UDP sockets standing in for Guard/Mix1/Mix2/Exit —
-    // exercises the actual `nat::punch_circuit` function used by
+    // exercises the actual `nat::punch_hops` function used by
     // `build_one_circuit_v3`, not a mock. Proves the client's real send
     // behavior, independent of what any relay does with what it receives.
     #[tokio::test]

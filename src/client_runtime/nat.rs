@@ -1,8 +1,8 @@
-//! NAT Traversal — STUN (RFC 5389) + UDP hole-punching + keepalive.
+//! NAT Traversal — UDP hole-punching + keepalive.
 //!
-//! External address discovery uses a proper STUN Binding Request/Response
-//! exchange (stun.l.google.com:19302 by default).  Falls back to direct
-//! connect (raw hole-punching) if STUN is unreachable.
+//! No STUN (ADR 0047): the client never asks a third-party host for its
+//! external address, because that is a contact from its real address with a
+//! host that is neither the Guard nor in the consensus.
 //!
 //! ADR 0006 Part A: when a consensus tip is held, each keepalive tick also
 //! sends a 1320 B wire `0x04` KEEPALIVE cell advertising `(period, hash)`
@@ -20,12 +20,6 @@ const PUNCH_PACKETS: usize = 5;
 const PUNCH_INTERVAL_MS: u64 = 50;
 pub const MSG_PUNCH: u8 = 0x10;
 pub const MSG_KEEPALIVE: u8 = 0x11;
-
-/// Discover this socket's external IP:port via STUN (RFC 5389).
-/// Falls back to the socket's local address if STUN is unreachable.
-pub async fn stun_external_addr(socket: &UdpSocket) -> SocketAddr {
-    crate::stun::external_addr_or_local(socket, crate::stun::DEFAULT_STUN_SERVER).await
-}
 
 /// A NAT control datagram padded to a full cell, so that on the wire it is
 /// the same size as every other client -> Guard datagram.
@@ -54,18 +48,6 @@ pub async fn punch_hops(socket: &UdpSocket, hops: &[SocketAddr]) {
             tokio::time::sleep(std::time::Duration::from_millis(PUNCH_INTERVAL_MS)).await;
         }
     }
-}
-
-/// Punch holes to all circuit hops; returns this socket's external address.
-///
-/// This asks a public STUN server (`stun.l.google.com`) for the external
-/// address, which is a contact from the client's real address with a host that
-/// is neither the Guard nor in the consensus. The V3 circuit builder does not
-/// use the address (P3-10) and therefore calls [`punch_hops`] instead.
-pub async fn punch_circuit(socket: &UdpSocket, hops: &[SocketAddr]) -> SocketAddr {
-    let ext = stun_external_addr(socket).await;
-    punch_hops(socket, hops).await;
-    ext
 }
 
 /// Legacy NAT keepalive only (no consensus advertise).
