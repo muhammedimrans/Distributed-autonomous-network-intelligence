@@ -381,30 +381,24 @@ async fn handle_connect_v3(
     port: u16,
     v3: &Socks5V3Context,
 ) -> Result<(), String> {
-    // Client-side hostname resolution — a deliberate, disclosed behavior
-    // difference from the classical path (which resolves at the exit via
-    // the `ZERO_PROXY <host> <port>` line, avoiding a client-side DNS
-    // leak). The V3 forward path carries only a raw IP packet through the
-    // onion layers — there is no side channel to hand the exit a hostname
-    // — so a concrete destination IP must be resolved here before a
-    // synthetic SYN can be built. Disclosed in the remediation report's
-    // security review (§13) rather than introduced silently.
+    // Hostname resolution — the V3 forward path carries only a raw IP packet through the onion layers, so a concrete
+    // destination IP must be known before a synthetic SYN can be built. The name is resolved through the daemon's own
+    // DoH proxy (127.0.0.1:5354), whose upstream queries leave through the tunnel — never through the host's system
+    // resolver, which is blocked by containment and would otherwise be a DNS leak (found live on the GCP testnet,
+    // 2026-12-12: every `--socks5-hostname` CONNECT failed with reply 4). Only A records are requested (IPv4-only path).
     let dst_ip: IpAddr = if let Ok(v4) = host.parse::<Ipv4Addr>() {
         IpAddr::V4(v4)
     } else if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
         IpAddr::V6(v6)
     } else {
-        match tokio::net::lookup_host(format!("{}:0", host)).await {
-            Ok(mut it) => match it.next() {
-                Some(a) => a.ip(),
-                None => {
-                    let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                    return Err(format!("[socks5-v3] DNS resolution failed for {}", host));
-                }
-            },
-            Err(_) => {
+        match crate::socks5_resolve::resolve_a(host).await {
+            Ok(v4) => IpAddr::V4(v4),
+            Err(e) => {
                 let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                return Err(format!("[socks5-v3] DNS resolution failed for {}", host));
+                return Err(format!(
+                    "[socks5-v3] DNS resolution failed for {}: {:?}",
+                    host, e
+                ));
             }
         }
     };

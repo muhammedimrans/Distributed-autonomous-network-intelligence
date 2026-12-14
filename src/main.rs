@@ -119,6 +119,8 @@ mod reputation;
 mod retry;
 #[path = "client_runtime/socks5.rs"]
 mod socks5;
+#[path = "client_runtime/socks5_resolve.rs"]
+mod socks5_resolve;
 #[path = "client_runtime/stun.rs"]
 mod stun;
 #[path = "transports/tls_transport.rs"]
