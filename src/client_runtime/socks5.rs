@@ -44,11 +44,51 @@ pub const SOCKS5_PORT: u16 = 1080;
 // data plane.
 // ---------------------------------------------------------------------------
 
-/// Reserved synthetic local port range for SOCKS5-originated V3 flows —
-/// disjoint from real OS-assigned TUN ephemeral ports, so a synthetic flow
-/// can never collide with (or be confused for) genuine TUN traffic.
-const V3_SOCKS5_PORT_BASE: u16 = 55000;
+/// Reserved synthetic local port range for SOCKS5-originated V3 flows.
+///
+/// The range must stay clear of the ports the kernel hands out to real TUN
+/// flows, because a SOCKS5 flow and a TUN flow share the same local address
+/// (`CLIENT_TUN_IP`) and are told apart only by this port. Linux picks
+/// ephemeral source ports from `net.ipv4.ip_local_port_range`, which
+/// defaults to 32768-60999, so the range sits just above that ceiling
+/// (ADR 0048). The earlier 55000-58999 lay inside the default range and
+/// swallowed the SYN-ACK of every TUN flow whose source port fell into it —
+/// about 14% of connections timed out with no log line.
+const V3_SOCKS5_PORT_BASE: u16 = 61000;
 const V3_SOCKS5_PORT_COUNT: u16 = 4000;
+
+/// Parse the text of `/proc/sys/net/ipv4/ip_local_port_range` ("lo<ws>hi")
+/// and return the kernel's ephemeral range when it overlaps the reserved
+/// SOCKS5-V3 range. Pure, so the parsing and the overlap test are unit-tested.
+pub fn ephemeral_range_overlapping_reserved(range_text: &str) -> Option<(u16, u16)> {
+    let mut it = range_text.split_whitespace();
+    let lo: u16 = it.next()?.parse().ok()?;
+    let hi: u16 = it.next()?.parse().ok()?;
+    let rsv_lo = u32::from(V3_SOCKS5_PORT_BASE);
+    let rsv_hi = rsv_lo + u32::from(V3_SOCKS5_PORT_COUNT) - 1;
+    (u32::from(lo) <= rsv_hi && u32::from(hi) >= rsv_lo).then_some((lo, hi))
+}
+
+/// Log a loud warning once at start-up when this host's ephemeral range
+/// overlaps the reserved SOCKS5-V3 range (a non-default sysctl). Overlap
+/// is no longer fatal — a backward packet is only claimed for a *live*
+/// SOCKS5 flow — but a TUN flow that happens to share a port with a live
+/// SOCKS5 flow would be mis-delivered, so the operator should know.
+pub fn warn_if_reserved_range_overlaps_ephemeral() {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") {
+        if let Some((lo, hi)) = ephemeral_range_overlapping_reserved(&text) {
+            eprintln!(
+                "[socks5] WARNING: the kernel ephemeral port range {lo}-{hi} overlaps the reserved \
+                 SOCKS5-V3 range {}-{}; a TUN flow sharing a port with a live SOCKS5 flow would be \
+                 mis-delivered. Lower net.ipv4.ip_local_port_range below {}.",
+                V3_SOCKS5_PORT_BASE,
+                V3_SOCKS5_PORT_BASE + V3_SOCKS5_PORT_COUNT - 1,
+                V3_SOCKS5_PORT_BASE
+            );
+        }
+    }
+}
 
 /// Signals delivered to a SOCKS5 connection's local flow handler from the
 /// V3 backward-cell consumer (`daemon.rs`).
@@ -113,10 +153,13 @@ impl V3SocksFlowTable {
     }
 
     /// Try to route a recovered V3 backward IP packet to a registered
-    /// SOCKS5 flow. Returns `true` if the packet was addressed to a
-    /// synthetic SOCKS5-V3 port (whether or not a live flow still exists
-    /// for it) — the caller must not also inject a matched packet into the
-    /// real TUN device, since no real kernel socket owns that port.
+    /// SOCKS5 flow. Returns `true` only if a *live* SOCKS5 flow owns the
+    /// destination port; the caller then must not also inject the packet
+    /// into the real TUN device. A packet whose port has no live SOCKS5
+    /// flow returns `false` and goes to the TUN device: the kernel either
+    /// has a real socket on that port (a genuine TUN flow — claiming it
+    /// here is what used to swallow its SYN-ACK) or answers with a RST,
+    /// which the exit drops for a flow it no longer has (ADR 0048).
     pub fn try_deliver_backward_packet(&self, ip_pkt: &[u8]) -> bool {
         let Some(dst_ip) = crate::ip_pkt::dst_ip(ip_pkt) else {
             return false;
@@ -143,10 +186,10 @@ impl V3SocksFlowTable {
             flows.get(&dst_port).cloned()
         };
         let Some(tx) = tx else {
-            // Addressed to our reserved range but no live flow (already
-            // closed/never existed) — still "handled": never fall through
-            // to real-TUN injection for a synthetic port.
-            return true;
+            // No live SOCKS5 flow owns this port: it is genuine TUN
+            // traffic (or a late packet of a closed SOCKS5 flow, which the
+            // kernel answers with a RST). Never claim it.
+            return false;
         };
         if ip_pkt.len() < off + 14 {
             return true;
@@ -902,8 +945,8 @@ mod v3_socks5_bridge_tests {
         // deliberately, so a port isn't handed to a brand-new flow right
         // after its previous owner closes, which would make a
         // still-in-flight late packet for the OLD flow ambiguous with the
-        // NEW one (see packet_for_a_deregistered_port_is_still_claimed_
-        // not_leaked_to_tun). So the observable invariant is "a freed port
+        // NEW one (a late packet now falls through to the TUN, where the
+        // kernel answers it with a RST — see ADR 0048). So the observable invariant is "a freed port
         // becomes available again" — not "the very next register() call
         // returns that exact port" — proven by exhausting the range, then
         // showing exactly one more registration succeeds after freeing
@@ -961,7 +1004,7 @@ mod v3_socks5_bridge_tests {
         let table = V3SocksFlowTable::new();
         let (tx, _rx) = mpsc::channel(1);
         let _ = table.register(tx).unwrap();
-        // A real TUN-assigned ephemeral port, well outside 55000-58999.
+        // A real TUN-assigned ephemeral port, well below the reserved range.
         let pkt = syn_ack_pkt(40000, 1);
         assert!(
             !table.try_deliver_backward_packet(&pkt),
@@ -970,13 +1013,58 @@ mod v3_socks5_bridge_tests {
     }
 
     #[test]
-    fn packet_for_a_deregistered_port_is_still_claimed_not_leaked_to_tun() {
+    fn packet_for_a_port_with_no_live_flow_is_not_claimed() {
         let table = V3SocksFlowTable::new();
         let (tx, _rx) = mpsc::channel(1);
         let port = table.register(tx).unwrap();
         table.deregister(port);
         let pkt = syn_ack_pkt(port, 1);
-        assert!(table.try_deliver_backward_packet(&pkt), "a reserved-range port must never fall through to TUN injection, even after its flow closed");
+        assert!(
+            !table.try_deliver_backward_packet(&pkt),
+            "a port with no live SOCKS5 flow must fall through to TUN injection"
+        );
+    }
+
+    // Regression for the intermittent TUN connect timeouts (ADR 0048): the
+    // reserved range used to be 55000-58999, inside Linux's default
+    // ephemeral range 32768-60999, and every backward packet addressed to
+    // it was swallowed. 13 of 13 failed fetches in two testnet runs had a
+    // source port in that range. A real TUN flow on any of those ports
+    // must now reach the TUN device.
+    #[test]
+    fn tun_flows_on_the_old_reserved_ports_are_not_swallowed() {
+        let table = V3SocksFlowTable::new();
+        for port in 55000u16..59000 {
+            assert!(
+                !table.try_deliver_backward_packet(&syn_ack_pkt(port, 1)),
+                "SYN-ACK for TUN port {port} was claimed by the SOCKS5 bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_range_is_above_the_linux_default_ephemeral_range() {
+        assert!(u32::from(V3_SOCKS5_PORT_BASE) > 60999);
+        assert!(
+            u32::from(V3_SOCKS5_PORT_BASE) + u32::from(V3_SOCKS5_PORT_COUNT) - 1 <= 65535,
+            "reserved range must fit in the u16 port space"
+        );
+    }
+
+    #[test]
+    fn ephemeral_range_overlap_is_detected_from_the_sysctl_text() {
+        // Linux default: no overlap.
+        assert_eq!(ephemeral_range_overlapping_reserved("32768\t60999\n"), None);
+        // Typical BSD/macOS/Windows range: overlap.
+        assert_eq!(
+            ephemeral_range_overlapping_reserved("49152 65535"),
+            Some((49152, 65535))
+        );
+        // Lowered ceiling just under the reserved base: no overlap.
+        assert_eq!(ephemeral_range_overlapping_reserved("1024 60999"), None);
+        // Garbage never panics and never warns.
+        assert_eq!(ephemeral_range_overlapping_reserved(""), None);
+        assert_eq!(ephemeral_range_overlapping_reserved("x y"), None);
     }
 
     #[test]

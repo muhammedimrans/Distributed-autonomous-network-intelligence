@@ -2827,6 +2827,7 @@ async fn start_vpn(
     // (delivery) and the SOCKS5 proxy (registration/forward).
     let socks5_v3_flows: Arc<crate::socks5::V3SocksFlowTable> =
         Arc::new(crate::socks5::V3SocksFlowTable::new());
+    crate::socks5::warn_if_reserved_range_overlaps_ephemeral();
     let capture_rx_orig = tun.capture_rx;
     {
         let sp_tx = sphinx_pkt_tx.clone();
