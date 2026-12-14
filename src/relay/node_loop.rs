@@ -41,6 +41,85 @@ const PENDING_EXTEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// EXTENDs awaiting CREATED at once (bounded; oldest dropped first).
 const MAX_PENDING_EXTENDS: usize = 1024;
 
+/// Consensus periods are one hour (`period = unix_seconds / 3600`).
+const CONSENSUS_PERIOD_SECS: u64 = 3600;
+/// Steady-state consensus refetch interval.
+const CONSENSUS_POLL_SECS: u64 = 60;
+/// Refetch interval while this relay is behind the wall-clock period.
+const CONSENSUS_POLL_FAST_SECS: u64 = 5;
+/// The fast interval is only used this long after a period boundary, so a
+/// directory outage cannot turn every relay into a 5 s poller.
+const CONSENSUS_FAST_WINDOW_SECS: u64 = 300;
+
+/// How long a relay waits before its next consensus refetch.
+///
+/// A client that fetches the new hourly document straight after the boundary
+/// binds its handshake transcript to a hash a relay still holding the
+/// previous period does not have, so the handshake fails closed (by design)
+/// until that relay catches up. Polling every 60 s leaves that window up to a
+/// minute wide; while the held period is behind the wall-clock period, and
+/// only for the first `CONSENSUS_FAST_WINDOW_SECS` of the new period, poll
+/// every `CONSENSUS_POLL_FAST_SECS` instead.
+fn consensus_refresh_delay(now_unix: u64, held_period: Option<u64>) -> Duration {
+    let wall_period = now_unix / CONSENSUS_PERIOD_SECS;
+    let into_period = now_unix % CONSENSUS_PERIOD_SECS;
+    let behind = matches!(held_period, Some(p) if p < wall_period);
+    if behind && into_period < CONSENSUS_FAST_WINDOW_SECS {
+        Duration::from_secs(CONSENSUS_POLL_FAST_SECS)
+    } else {
+        Duration::from_secs(CONSENSUS_POLL_SECS)
+    }
+}
+
+#[cfg(test)]
+mod consensus_refresh_delay_tests {
+    use super::*;
+
+    const BOUNDARY: u64 = 499_180 * 3600; // 2026-12-12 04:00:00 UTC
+
+    #[test]
+    fn polls_fast_only_while_behind_and_just_after_the_boundary() {
+        // Holding the previous period 10 s after the boundary: fast.
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY + 10, Some(499_179)),
+            Duration::from_secs(CONSENSUS_POLL_FAST_SECS)
+        );
+        // Already caught up: steady state.
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY + 10, Some(499_180)),
+            Duration::from_secs(CONSENSUS_POLL_SECS)
+        );
+        // Mid-period and holding the previous period (authority outage):
+        // bounded, no 5 s polling.
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY + 1800, Some(499_179)),
+            Duration::from_secs(CONSENSUS_POLL_SECS)
+        );
+        // Nothing held yet: steady state.
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY + 10, None),
+            Duration::from_secs(CONSENSUS_POLL_SECS)
+        );
+    }
+
+    #[test]
+    fn fast_window_edges() {
+        let held = Some(499_179);
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY, held),
+            Duration::from_secs(CONSENSUS_POLL_FAST_SECS)
+        );
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY + CONSENSUS_FAST_WINDOW_SECS - 1, held),
+            Duration::from_secs(CONSENSUS_POLL_FAST_SECS)
+        );
+        assert_eq!(
+            consensus_refresh_delay(BOUNDARY + CONSENSUS_FAST_WINDOW_SECS, held),
+            Duration::from_secs(CONSENSUS_POLL_SECS)
+        );
+    }
+}
+
 /// One EXTEND this relay forwarded as a CREATE and is waiting on.
 #[derive(Clone, Debug)]
 struct PendingExtend {
@@ -944,10 +1023,22 @@ pub async fn run_node_typed_with_monitor(
         let idx = consensus_index.clone();
         tokio::spawn(async move {
             let dir = DirectoryClient::new(&dir_url);
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            interval.tick().await; // skip first immediate tick (already fetched above)
             loop {
-                interval.tick().await;
+                // Open issue 3 (2026-12-12 testnet): consensus periods are
+                // hourly. A client that fetches the new document in the
+                // first seconds of a period binds its transcript to a hash
+                // this relay does not hold yet, and every handshake through
+                // it fails closed until the next poll. Poll fast for a short
+                // window after each boundary, and every 60 s otherwise.
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let held_period = crate::dirauth::live_consensus_freshness()
+                    .read()
+                    .ok()
+                    .and_then(|g| (*g).map(|(p, _, _)| p));
+                tokio::time::sleep(consensus_refresh_delay(now_unix, held_period)).await;
                 if let Ok(list) = dir.fetch_nodes().await {
                     let built = crate::consensus_index::ConsensusNodeIndex::build(&list);
                     *idx.write().await = built;
