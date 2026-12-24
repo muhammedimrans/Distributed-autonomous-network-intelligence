@@ -1,6 +1,5 @@
 //! Release 14 — Production node operations: doctor, upgrade, backup, restore, metrics.
 //! Release 15 — Encrypted backup, recovery workflow, extended doctor.
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

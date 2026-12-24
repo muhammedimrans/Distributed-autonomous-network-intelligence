@@ -3,7 +3,6 @@
 //! A `NodeAd` is a self-certified node announcement stored under one of the
 //! reserved infrastructure domains (guards.zero, mixes.zero, exits.zero,
 //! relays.zero, bridges.zero).  Multiple nodes (owners) can each store their
-#![allow(dead_code)]
 //! own NodeAd under the same domain key — the DhtValueStore `by_node` map
 //! keyed by `owner_pubkey` makes this possible.
 //!

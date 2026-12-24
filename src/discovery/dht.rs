@@ -3,7 +3,6 @@
 //! No central directory server. Nodes find each other via XOR-distance
 //! routing and self-certified NodeDescriptors signed with Ed25519.
 //!
-#![allow(dead_code)]
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::len_without_is_empty)]
 #![allow(clippy::collapsible_match)]

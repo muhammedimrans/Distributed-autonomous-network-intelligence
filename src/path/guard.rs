@@ -206,7 +206,6 @@ impl GuardSet {
     /// (it accounts for a just-promoted member's settle window); `active()`
     /// predates that and is kept only because existing tests assert against
     /// it as an is-there-a-primary-at-all check.
-    #[allow(dead_code)]
     pub fn active(&self) -> Option<&GuardSetMember> {
         self.members
             .iter()

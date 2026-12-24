@@ -36,7 +36,6 @@ pub struct BackwardSend {
 
 struct ServiceReg {
     cid: [u8; 8],
-    #[allow(dead_code)] // held for the optional per-service credential check (§13.5)
     intro_auth_pubkey: [u8; 32],
     /// Rolling INTRODUCE timestamps for the per-circuit rate limit.
     recent_introduce: std::collections::VecDeque<Instant>,

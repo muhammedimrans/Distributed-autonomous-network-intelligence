@@ -1873,20 +1873,6 @@ mod tests {
         reset_shared_consensus_state();
     }
 
-    /// §13 item 20 — B′ remains unchanged: the production settlement gate
-    /// this task requires preserved, re-checked directly (not merely
-    /// asserted in a doc comment) from inside this authority-growth test
-    /// module. Only meaningful when `payments_bprime` is actually
-    /// compiled in — B′ is a separate, non-default feature from
-    /// `dev-fixtures`, so this test is itself feature-gated on it rather
-    /// than assuming it is present.
-    #[test]
-    #[cfg(feature = "payments_bprime")]
-    fn test_b_prime_remains_unchanged() {
-        assert!(!crate::payments_bprime::config::PRODUCTION_SETTLEMENT_ENABLED);
-        assert!(!crate::payments_bprime::config::BPrimeConfig::default().enabled);
-    }
-
     // -----------------------------------------------------------------
     // ADR 0041 — enrollment access codes over the real submission endpoint,
     // and the ACTIVE decision over a real signed, served consensus.

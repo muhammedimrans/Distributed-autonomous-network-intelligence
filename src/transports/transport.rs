@@ -3,7 +3,6 @@
 //! Enforces the Hop-1 transport abstraction invariant (Architecture §11).
 //! Operates exclusively on uniform 1320-byte wire cells (`src/wire_cell.rs`),
 //! while isolating physical link framing, obfuscation, and carrier protocols.
-#![allow(dead_code)]
 
 use std::fmt;
 use std::net::SocketAddr;

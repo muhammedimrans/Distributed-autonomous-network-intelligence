@@ -137,37 +137,13 @@ pub struct ZeroConfig {
     /// Env override `ZERO_EMISSION_STEP=0..3` (session-only).
     #[serde(default)]
     pub emission_step: u8,
-    /// ZDIL Poisson mixing delay on the outbound data path (ADR 0024,
-    /// P5-6): hold each packet for a memoryless delay whose mean comes
-    /// from the verified consensus, instead of the fixed 0–5 ms uniform
-    /// jitter.
-    ///
-    /// Default **off**, and the reason is latency, not safety. The
-    /// parameter is bounded to [25, 75] ms (ADR 0024 §3.1) with a 40 ms
-    /// default, so turning this on replaces a ~2.5 ms mean hold with a
-    /// ~40 ms one — a real anonymity gain (memoryless spacing defeats the
-    /// timing correlation that uniform jitter only blurs) bought with a
-    /// per-packet latency cost that has to be measured before it can be
-    /// anyone's default.
-    /// Env override `ZERO_ZDIL_POISSON_MIXING=0|1` (session-only).
+    /// Hold each outbound packet for a memoryless (exponential) delay, mean
+    /// `traffic_shaping::POISSON_HOLD_MEAN_MS`, instead of 0–5 ms uniform
+    /// jitter. A real anonymity gain bought with ~40 ms of latency per
+    /// packet, so it stays off until that cost has been measured.
+    /// Env override `ZERO_POISSON_MIXING=0|1` (session-only).
     #[serde(default)]
-    pub zdil_poisson_mixing: bool,
-    /// P5-6 / ADR 0023: after verifying a consensus that advertises a
-    /// `merkle_knowledge_root`, fetch the knowledge state that root
-    /// commits to, verify it against the root, and adopt its bounded
-    /// parameters.
-    ///
-    /// Off by default, and the default is the conservative one in both
-    /// directions. It is one extra request per consensus refresh to the
-    /// directory the client is already talking to, so it adds no new
-    /// party — but until the DirAuths actually publish a root it would
-    /// be a request that can only fail, and ADR 0026 treats the
-    /// knowledge path as attacker-influenceable, so nothing should start
-    /// consuming it by accident. With this off the client runs on the
-    /// compiled-in fallback, which is what it did before ZDIL existed.
-    /// Env override `ZERO_ZDIL_KNOWLEDGE_SYNC=0|1` (session-only).
-    #[serde(default)]
-    pub zdil_knowledge_sync: bool,
+    pub poisson_mixing: bool,
     /// Ping the DHT seed addresses straight from the client's own address
     /// when it connects (the `bootstrap_network` tier list).
     ///
@@ -218,8 +194,7 @@ impl Default for ZeroConfig {
             containment: true,
             emission_scheduler: false,
             emission_step: 0,
-            zdil_poisson_mixing: false,
-            zdil_knowledge_sync: false,
+            poisson_mixing: false,
             dht_direct_bootstrap: false,
         }
     }
@@ -315,12 +290,8 @@ impl ZeroConfig {
         if let Some(on) = env_switch("ZERO_EMISSION_SCHEDULER") {
             cfg.emission_scheduler = on;
         }
-        if let Some(on) = env_switch("ZERO_ZDIL_POISSON_MIXING") {
-            cfg.zdil_poisson_mixing = on;
-        }
-        // P5-6 knowledge-state fetch: off unless explicitly asked for.
-        if let Some(on) = env_switch("ZERO_ZDIL_KNOWLEDGE_SYNC") {
-            cfg.zdil_knowledge_sync = on;
+        if let Some(on) = env_switch("ZERO_POISSON_MIXING") {
+            cfg.poisson_mixing = on;
         }
         // Direct DHT seed pings from the client's own address: off unless
         // explicitly asked for (the Guard is the client's only peer).

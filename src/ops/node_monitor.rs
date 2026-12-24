@@ -6,7 +6,6 @@
 //! Endpoints (newline-terminated request line):
 //!   GET /metrics   → Prometheus text exposition format
 //!   GET /health    → JSON {"status":"ok","version":"<ver>"}
-#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

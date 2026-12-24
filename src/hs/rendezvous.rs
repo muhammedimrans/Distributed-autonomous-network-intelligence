@@ -1,5 +1,4 @@
 //! Rendezvous Point logic for Release 4 hidden services.
-#![allow(dead_code)]
 
 use crate::replay::ReplayWindow;
 use crate::zero_dns::RendezvousCookie;

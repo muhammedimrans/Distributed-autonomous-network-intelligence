@@ -109,7 +109,6 @@ fn default_capabilities(role: &node_install::NodeRole) -> Vec<String> {
 /// Build and dual-sign this relay's real self-descriptor from its persisted
 /// identity. `onion_keys.ml_kem_768` is `identity.ml_kem_768_pk` verbatim —
 /// the relay's actual, real ML-KEM-768 encapsulation key, not a stand-in.
-#[allow(dead_code)]
 pub fn build_self_descriptor(
     identity: &NodeIdentity,
 ) -> Result<RelayDescriptor, DescriptorPublishError> {

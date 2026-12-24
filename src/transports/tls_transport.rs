@@ -3,7 +3,6 @@
 //! Provides genuine TLS 1.3 framing over TCP port 443 with ALPN `h2`/`http/1.1`,
 //! constant 1320-byte application data record encapsulation (`0x0528`),
 //! pinned / TOFU certificate validation, and active web prober defense.
-#![allow(dead_code)]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -3,7 +3,6 @@
 //! Provides:
 //!   - Release channel management (stable/beta/dev)
 //!   - Signed channel manifests (Ed25519 over canonical bytes)
-#![allow(dead_code)]
 #![allow(clippy::should_implement_trait)]
 //!   - Binary SHA-256 verification
 //!   - Integrated upgrade flow: check → download → verify → rollback point → install

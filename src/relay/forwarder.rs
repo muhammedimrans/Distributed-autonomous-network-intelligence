@@ -1,6 +1,5 @@
 // src/forwarder.rs
 //! Exit node IP forwarder — TCP/UDP connection tracking.
-#![allow(dead_code)]
 //!
 //! When the exit node receives a real IP packet (TCP or UDP) from the
 //! onion circuit, it must:

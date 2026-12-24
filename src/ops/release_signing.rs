@@ -1,5 +1,4 @@
 //! Release 9 — Release signing and verification.
-#![allow(dead_code)]
 //!
 //! Generates a release manifest (JSON) listing files with SHA-256 hashes,
 //! then signs it with an Ed25519 key. Verification checks the signature.

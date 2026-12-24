@@ -2,7 +2,6 @@
 //!
 //! On Linux/macOS: uses tun2 crate with raw fd splitting.
 //! On Windows:     uses wintun via tun_windows.rs.
-#![allow(dead_code)]
 
 // ---------------------------------------------------------------------------
 // Platform routing — re-export the right implementation

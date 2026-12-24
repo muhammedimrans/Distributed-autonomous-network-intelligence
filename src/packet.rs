@@ -3,7 +3,6 @@
 //! Two packet types on the wire:
 //!
 //!  MSG_HANDSHAKE (0x01): client→node key exchange
-#![allow(dead_code)]
 //!    [0x01][32 bytes public key]
 //!
 //!  MSG_CELL (0x02): fixed-size encrypted transport cell (client ↔ first hop only)

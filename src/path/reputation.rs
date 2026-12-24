@@ -1,5 +1,4 @@
 //! Reputation system — tracks per-node trust scores.
-#![allow(dead_code)]
 #![allow(clippy::unwrap_or_default)]
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

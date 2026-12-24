@@ -10,11 +10,12 @@ path = "src/main.rs"
 [[bin]]
 name = "sign_descriptor_vector"
 path = "tools/sign_descriptor_vector.rs"
+required-features = ["internals"]
 
 [[bin]]
 name = "gen_consensus_verify_vectors"
 path = "tools/gen_consensus_verify_vectors.rs"
-required-features = ["dev-fixtures"]
+required-features = ["dev-fixtures", "internals"]
 
 [lib]
 name = "zero_protocol"
@@ -25,13 +26,6 @@ default = []
 # Enables TrustedAuthoritySet::dev_fixture and ZERO_DEV_DIRAUTH=1 opt-in.
 # Must NEVER be a default feature — F-019.
 dev-fixtures = []
-# Enables the B′ Payments (PAY-001 Rev 2) prototype module tree
-# (src/payments_bprime/). Non-revenue-bearing prototype only — see
-# docs/migration/PAYMENTS_FINAL_ADR.md §17. Must NEVER be a default
-# feature: production payment/settlement implementation is NOT
-# AUTHORIZED, and this feature's absence from `default` is part of how
-# that is enforced at build time, not just at runtime.
-payments_bprime = []
 # Enables the production-capable PG-5 authority stack (Admin DA + Trust
 # Anchor processes, relay `submit-descriptor` client, relay-admission
 # roster CLI) WITHOUT dev-fixtures' fixture-seed key derivation,
@@ -51,6 +45,10 @@ authority-live = []
 # code path does not exist in that binary. Must NEVER be a default
 # feature, and must never be enabled in a production build.
 testnet-unsafe-diversity = []
+
+# Makes the crate's modules public for the integration tests in tests/ (see src/lib.rs). Enabled only
+# through the dev-dependency below. Must NEVER be a default feature or used in a release build.
+internals = []
 
 [dependencies]
 argon2 = "0.5"
@@ -129,6 +127,7 @@ default-features = false
 features = ["rustls-tls", "json"]
 
 [dev-dependencies]
+zero_protocol = { path = ".", features = ["internals"] }
 hex      = "0.4"
 rand     = "0.8"
 tempfile = "3"

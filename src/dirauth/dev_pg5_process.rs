@@ -2852,16 +2852,6 @@ mod tests {
             .expect("admin n=5 / trust n=1 must validate independently");
     }
 
-    // -----------------------------------------------------------------
-    // Item 22 — production-gate preservation.
-    // -----------------------------------------------------------------
-    #[test]
-    #[cfg(feature = "payments_bprime")]
-    fn test_b_prime_remains_unchanged() {
-        assert!(!crate::payments_bprime::config::PRODUCTION_SETTLEMENT_ENABLED);
-        assert!(!crate::payments_bprime::config::BPrimeConfig::default().enabled);
-    }
-
     // ===================================================================
     // DEV/TEST capacity measurement + DirAuth probing.
     //

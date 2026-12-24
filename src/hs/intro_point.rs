@@ -1,5 +1,4 @@
 //! Introduction Point logic for Release 4 hidden services.
-#![allow(dead_code)]
 #![allow(clippy::needless_borrows_for_generic_args)]
 
 use std::collections::HashMap;

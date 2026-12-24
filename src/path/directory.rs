@@ -354,17 +354,6 @@ pub struct DirectoryClient {
     tip: crate::dirauth::ConsensusTip,
     /// Multi-source hash observations (ADR 0006 Part A).
     observations: std::sync::Arc<std::sync::Mutex<crate::dirauth::ObservedConsensusHashes>>,
-    /// P5-6 / ADR 0023: `(period, merkle_knowledge_root)` from the most
-    /// recently *verified* consensus, so the async knowledge fetch in
-    /// `fetch_nodes` can act on it.
-    ///
-    /// Written only where `apply_consensus_knowledge_root` is called —
-    /// i.e. only on the one path where a document has passed the dual
-    /// signature, quorum and period checks. A rejected document never
-    /// reaches it, so this can never hand the fetch a root that some
-    /// unverified party chose. Cleared when a verified consensus carries
-    /// no root, so a withdrawal is a withdrawal.
-    last_knowledge_root: std::sync::RwLock<Option<(u64, String)>>,
 }
 
 impl DirectoryClient {
@@ -383,7 +372,6 @@ impl DirectoryClient {
             observations: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::dirauth::ObservedConsensusHashes::new(),
             )),
-            last_knowledge_root: std::sync::RwLock::new(None),
         }
     }
 
@@ -548,17 +536,6 @@ impl DirectoryClient {
                 let body = r.bytes().await.map_err(DirectoryFetchError::ReadFailure)?;
                 let nodes = self
                     .load_verified_raw(&body, crate::dirauth::ObservationSource::DirectoryHttp)?;
-                // P5-6 / ADR 0023. Only after the document above verified,
-                // and only when the operator turned the fetch on. The
-                // knowledge state is not part of the consensus document —
-                // the document carries a commitment to it — so opening
-                // that commitment is a second, separately verified
-                // request. Its outcome cannot fail this call: a
-                // directory that will not serve a knowledge state is
-                // still a directory that served a valid consensus, and
-                // the client simply keeps the parameters
-                // `apply_consensus_knowledge_root` already put in force.
-                self.sync_knowledge_state().await;
                 Ok(nodes)
             }
             Ok(r) => Err(DirectoryFetchError::ServerError {
@@ -566,35 +543,6 @@ impl DirectoryClient {
             }),
             Err(e) => Err(DirectoryFetchError::Unreachable(e)),
         }
-    }
-
-    /// P5-6 / ADR 0023: open the knowledge commitment carried by the most
-    /// recently verified consensus.
-    ///
-    /// Separate from consensus verification on purpose. A
-    /// `merkle_knowledge_root` is a commitment; the state it commits to
-    /// lives outside the signed document and has to be fetched and
-    /// checked against that root before anything is adopted (ADR 0026:
-    /// the knowledge path is attacker-influenceable, so "the consensus
-    /// mentioned a root" is not evidence about the state). Every failure
-    /// path here is a no-op on the parameters in force.
-    pub async fn sync_knowledge_state(&self) -> crate::zdil::KnowledgeFetchOutcome {
-        if !crate::config::ZeroConfig::load().zdil_knowledge_sync {
-            return crate::zdil::KnowledgeFetchOutcome::Disabled;
-        }
-        let held = self.last_knowledge_root.read().ok().and_then(|g| g.clone());
-        let Some((period, root)) = held else {
-            return crate::zdil::KnowledgeFetchOutcome::NoRoot;
-        };
-        let active_epoch = crate::zdil::active_zdil_params().epoch;
-        crate::zdil::fetch_and_adopt_knowledge(
-            &self.client,
-            &self.base_url,
-            Some(root.as_str()),
-            period,
-            active_epoch,
-        )
-        .await
     }
 
     /// Verify raw consensus bytes (from any source) and, only on success,
@@ -654,20 +602,6 @@ impl DirectoryClient {
             "[directory] ✓ consensus verified & accepted: period={} valid_until={} trust_k={} (ML-DSA-65 + Ed25519 dual-verified against >= k distinct trust anchors)",
             doc.period, doc.valid_until, self.trusted.k
         );
-
-        // P5-6 / ADR 0023: the one place a consensus becomes trusted is the
-        // one place ZDIL parameters may change. Reaching here means the
-        // dual-signature and period checks above have all passed; this call
-        // then decides whether the document's knowledge root is enough to
-        // put new parameters in force (it is not, on its own — see
-        // `zdil::runtime`).
-        crate::zdil::apply_consensus_knowledge_root(doc.merkle_knowledge_root.as_deref());
-        if let Ok(mut slot) = self.last_knowledge_root.write() {
-            *slot = doc
-                .merkle_knowledge_root
-                .as_ref()
-                .map(|r| (doc.period, r.clone()));
-        }
 
         // Update chain state after successful verify (step 8 "load").
         // Hash computation delegates to `ConsensusDocument::chain_hash_bytes()`

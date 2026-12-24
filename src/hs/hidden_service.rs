@@ -1,5 +1,4 @@
 //! Hidden service lifecycle for Release 4.
-#![allow(dead_code)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::len_zero)]
 #![allow(clippy::needless_borrows_for_generic_args)]

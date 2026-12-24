@@ -15,7 +15,6 @@
 //! Secrets: nothing in this module reads a private key. The request artifact holds
 //! the public, signed descriptor only. Access codes are accepted from stdin, a
 //! 0600 file or a no-echo terminal prompt — never from a command-line argument.
-#![allow(dead_code)]
 
 use std::io::Read;
 use std::net::SocketAddr;

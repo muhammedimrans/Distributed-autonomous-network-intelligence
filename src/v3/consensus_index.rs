@@ -15,7 +15,6 @@
 //! separate `zero_protocol` library crate, where nothing calls into it —
 //! hence the file-level allow, matching the same lib/bin split already
 //! documented on `bridge.rs`/`transport_selector.rs`.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

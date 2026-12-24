@@ -2553,6 +2553,7 @@ dependencies = [
  "windows-sys 0.52.0",
  "wintun",
  "x25519-dalek",
+ "zero_protocol",
  "zeroize",
 ]
 

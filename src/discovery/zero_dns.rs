@@ -3,7 +3,6 @@
 //! Records are self-certified: each ZeroDnsRecord carries an Ed25519 signature
 //! from the domain owner. DHT storage nodes cannot forge records. Ownership is
 //! locked to the first Ed25519 pubkey that successfully stores a record for a
-#![allow(dead_code)]
 #![allow(clippy::should_implement_trait)]
 //! domain — a different pubkey is always rejected for the same domain.
 //!

@@ -644,25 +644,9 @@ struct DaemonState {
     started_at: std::time::Instant,
     /// DHT client for DNS operations. Some when VPN is connected, None otherwise.
     pub(crate) dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
-    /// Shared rendezvous point state — swept by background task every 30s.
-    pub(crate) rendezvous_table: std::sync::Arc<crate::rendezvous::RendezvousTable>,
-    /// Shared introduction point registry — swept by background task every 60s.
-    pub(crate) intro_registry: std::sync::Arc<crate::intro_point::IntroRegistry>,
+
     /// Live accounting counters — shared between VPN session and HS listener.
     pub(crate) acct_metrics: std::sync::Arc<crate::accounting::AccountingMetrics>,
-    /// R12: Shared vanguard manager — pre-selected L2/L3 relay sets for HS circuit anonymity.
-    pub(crate) vanguard_manager: std::sync::Arc<crate::hs_vanguard::HsVanguardManager>,
-    /// B′ Payments prototype client-side bridge — see `bprime_bridge.rs`'s
-    /// module doc. `None` whenever B′ is disabled (the default), whenever
-    /// no VPN session is active, or whenever B′-enabled but the session
-    /// was established without it (durable state lock contention, no
-    /// `$HOME`, etc. — never a reason to fail VPN connect). `Mutex`-guarded
-    /// rather than living inside `VpnState::Connected` so
-    /// `spawn_health_monitor`'s rebuild callback can reach it without
-    /// threading a new parameter through every `VpnState` match arm.
-    #[cfg(feature = "payments_bprime")]
-    pub(crate) bprime:
-        std::sync::Arc<tokio::sync::Mutex<Option<crate::bprime_bridge::ClientBridge>>>,
 }
 
 impl DaemonState {
@@ -671,14 +655,7 @@ impl DaemonState {
             vpn: VpnState::Disconnected,
             started_at: std::time::Instant::now(),
             dht: None,
-            rendezvous_table: std::sync::Arc::new(crate::rendezvous::RendezvousTable::new()),
-            intro_registry: std::sync::Arc::new(crate::intro_point::IntroRegistry::new()),
             acct_metrics: std::sync::Arc::new(crate::accounting::AccountingMetrics::new()),
-            vanguard_manager: std::sync::Arc::new(
-                crate::hs_vanguard::HsVanguardManager::load_or_new(),
-            ),
-            #[cfg(feature = "payments_bprime")]
-            bprime: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -784,8 +761,7 @@ fn kill_stale_daemon() {
 // Circuit health monitor — detects dead circuits and triggers self-repair
 // ---------------------------------------------------------------------------
 
-/// How often to send a health-check ping on each circuit (seconds)
-/// Hard ceiling on one packet's ZDIL mixing hold (ADR 0024).
+/// Hard ceiling on one packet's Poisson hold.
 ///
 /// `sample_from_os` draws from an exponential distribution, whose tail is
 /// unbounded: with a 75 ms mean, roughly one packet in 22 000 would
@@ -793,8 +769,9 @@ fn kill_stale_daemon() {
 /// looking to the user like a hung connection. 250 ms is >3x the largest
 /// permitted mean, so it truncates only the far tail and does not move the
 /// distribution the mixing depends on.
-const ZDIL_MIXING_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+const POISSON_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How often to send a health-check ping on each circuit (seconds)
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 
 /// How many consecutive missed pings before a circuit is declared dead
@@ -1321,24 +1298,6 @@ fn spawn_health_monitor(
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
                             }
-                            // B′ Section 6 — P10 rebuild notification. Only
-                            // this success arm ever reaches here; the `Err`
-                            // arm below never does, so a failed/retried
-                            // rebuild never double-counts `R`.
-                            #[cfg(feature = "payments_bprime")]
-                            if let Some(guard_hop) = new_core.path.hops.first() {
-                                if let Some(guard_id) =
-                                    crate::bprime_bridge::guard_id_from_hop(guard_hop)
-                                {
-                                    let s = state.lock().await;
-                                    let bprime = s.bprime.clone();
-                                    drop(s);
-                                    let mut guard = bprime.lock().await;
-                                    if let Some(bridge) = guard.as_mut() {
-                                        bridge.on_circuit_rebuilt(guard_id, new_core.v3_cid);
-                                    }
-                                }
-                            }
                             let mut mc = core.write().await;
                             let old = std::mem::replace(&mut mc.circuits[idx], new_core);
                             drop(mc);
@@ -1353,65 +1312,6 @@ fn spawn_health_monitor(
                                 "[health] Circuit[{}] rebuild failed: {} — will retry",
                                 idx, e
                             );
-                        }
-                    }
-                }
-            }
-
-            // ── ADR 0027 §9 — B′ CLOSE retry sweep ──────────────────────────
-            // Once per health-check tick (not per-circuit): resend any
-            // still-unacknowledged CLOSE past its retry window, verbatim
-            // (same nonce, same signature — `ClientBridge::retry_due_closes`
-            // never re-signs, matching Phase 8's explicit "never generate a
-            // new signature merely because ACK was lost"). A no-op whenever
-            // B′ is disabled or not compiled in.
-            #[cfg(feature = "payments_bprime")]
-            {
-                let bprime = state.lock().await.bprime.clone();
-                let due = {
-                    let mut g = bprime.lock().await;
-                    g.as_mut()
-                        .map(|b| {
-                            b.retry_due_closes(std::time::Duration::from_secs(
-                                HEALTH_CHECK_INTERVAL_SECS,
-                            ))
-                        })
-                        .unwrap_or_default()
-                };
-                if !due.is_empty() {
-                    let c = core.read().await;
-                    for (retry_cid, cells) in due {
-                        if let Some(circ) = c
-                            .circuits
-                            .iter()
-                            .find(|circ| circ.is_v3_ready() && circ.v3_cid == retry_cid)
-                        {
-                            {
-                                let first_addr = circ.path.hops[0].address;
-                                for raw in cells {
-                                    let Some(slot) = circ.v3_next_send() else {
-                                        break;
-                                    };
-                                    if let Ok(mut cc) = crate::wire_cell::WireCell::parse(&raw) {
-                                        cc.routing.cid = retry_cid;
-                                        cc.routing.epoch = slot.epoch;
-                                        cc.routing.sequence = slot.sequence;
-                                        cc.transport.header_mac =
-                                            crate::wire_cell::compute_header_mac(
-                                                &slot.keys[0].hdr,
-                                                &cc.transport,
-                                                &cc.routing,
-                                            );
-                                        // Via the circuit's own transport:
-                                        // on a TLS circuit these must not
-                                        // fall out onto raw UDP, which
-                                        // would both defeat the
-                                        // obfuscation and single these
-                                        // cells out as different.
-                                        circ.send_to_guard(&cc.serialize()).await;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1519,63 +1419,6 @@ pub async fn run_daemon(dir_url: &str) {
 
     let state = Arc::new(Mutex::new(DaemonState::new()));
     let dir_url = dir_url.to_string();
-
-    // Background task A2: sweep expired rendezvous entries every 30 seconds.
-    {
-        let state2 = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                let s = state2.lock().await;
-                s.rendezvous_table.sweep_expired();
-            }
-        });
-    }
-
-    // Background task A2: sweep stale intro-point registrations every 60 seconds.
-    {
-        let state2 = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                let s = state2.lock().await;
-                s.intro_registry.sweep_stale();
-            }
-        });
-    }
-
-    // R12: Background task — rotate expired vanguard nodes every 600 seconds.
-    {
-        let state2 = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(
-                    crate::hs_vanguard::VANGUARD_ROTATION_CHECK_SECS,
-                ))
-                .await;
-                let vanguard_mgr = {
-                    let s = state2.lock().await;
-                    s.vanguard_manager.clone()
-                };
-                if vanguard_mgr.has_expired() {
-                    // Re-discover relay candidates for replacement.
-                    let dht = {
-                        let s = state2.lock().await;
-                        s.dht.clone()
-                    };
-                    if let Some(dht) = dht {
-                        let guards = crate::node_ads::discover_guards(&dht).await;
-                        let mixes = crate::node_ads::discover_mixes(&dht).await;
-                        let mut all_nodes = guards;
-                        all_nodes.extend(mixes);
-                        let candidates =
-                            crate::hs_vanguard::NodeCandidate::from_node_ads(&all_nodes, None);
-                        vanguard_mgr.rotate_expired(&candidates);
-                    }
-                }
-            }
-        });
-    }
 
     // Write initial status
     write_status(&state).await;
@@ -1855,7 +1698,6 @@ async fn handle_command(
                 error: None,
                 status: None,
                 records: None,
-                services: None,
             }
         }
 
@@ -1884,7 +1726,6 @@ async fn handle_command(
                 error: None,
                 status: None,
                 records: None,
-                services: None,
             }
         }
 
@@ -1938,54 +1779,6 @@ async fn handle_command(
                 error: None,
                 status: None,
                 records: Some(filtered),
-                services: None,
-            }
-        }
-
-        // P4-6 (ADR 0039): classical hidden-service hosting — the
-        // intro/rendezvous/listener transport built on `crypto::onion_*`,
-        // `RelayCell` and the classical circuit builder — was removed. The
-        // V3-native service is `zero hs-serve` (`hs_v3_conn`). These IPC
-        // commands are refused rather than silently running a removed path.
-        DaemonCommand::ServiceStart { domain, local_port } => {
-            let _ = (domain, local_port);
-            DaemonResponse::err(
-                "classical `zero service start` was removed (P4-6); host with `zero hs-serve` (ADR 0039)",
-            )
-        }
-
-        DaemonCommand::ServiceStop { domain } => {
-            let _ = domain;
-            DaemonResponse::err(
-                "classical hidden-service hosting was removed (P4-6); use `zero hs-serve`",
-            )
-        }
-
-        DaemonCommand::ServiceList => DaemonResponse {
-            ok: true,
-            error: None,
-            status: None,
-            records: None,
-            services: Some(Vec::new()),
-        },
-
-        DaemonCommand::DirectoryPublish => {
-            // Re-trigger NodeAd publication if DHT is available.
-            // The daemon is a VPN client, so there may not be a relay identity to publish.
-            // We still honour the command and return ok=true so the CLI doesn't error.
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            match dht {
-                None => DaemonResponse::err("DHT not available — connect VPN first"),
-                Some(_) => DaemonResponse {
-                    ok: true,
-                    error: None,
-                    status: None,
-                    records: None,
-                    services: None,
-                },
             }
         }
     }
@@ -2637,77 +2430,6 @@ async fn start_vpn(
         });
     }
 
-    // ── B′ Payments prototype: client-side session establishment ───────────
-    // Section 3/6 of the B′↔V3 integration — one `ConcurrencyState` for
-    // this daemon connection's B′ credential, opened with one stream per
-    // already-built circuit's actual entry Guard (`circ.path.hops[0]`,
-    // sourced from verified consensus — never a handshake message). A
-    // no-op unless `payments_bprime` is compiled in AND
-    // `BPrimeConfig::enabled` (defaults `false`) — see `bprime_bridge.rs`'s
-    // module doc for the full production-safety posture.
-    #[cfg(feature = "payments_bprime")]
-    {
-        // DEV/TEST ONLY — see `BPrimeConfig::dev_test_from_env`'s own doc:
-        // stays disabled (byte-for-byte the prior `dev_test_only()`
-        // behavior) unless `ZERO_BPRIME_DEV_TEST` is explicitly set.
-        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_from_env();
-        if bprime_config.enabled && zero_cfg.emission_scheduler {
-            // Known gap, recorded in ADR 0042 §4: B′'s forward-cell
-            // observation hangs off the TUN arrival path, which the slot
-            // scheduler bypasses (arrival enqueues, the scheduler
-            // transmits). With both on, B′ would silently stop counting
-            // forward cells. Said out loud rather than left to be
-            // discovered — "never downgrade silently" — and it must be
-            // resolved before the scheduler's default can flip.
-            eprintln!(
-                "[security] ERROR: B\u{2032} accounting and the slot emission scheduler are both \
-                 enabled. B\u{2032} forward-cell observation runs on the arrival path, which the \
-                 scheduler bypasses, so forward cells will not be counted (ADR 0042 \u{a7}4). Turn \
-                 one of them off."
-            );
-        }
-        if bprime_config.enabled {
-            // Paired with the circuit's real `v3_cid` (not just the bare
-            // `GuardId` list) so `set_stream_cid` below can give every
-            // ADR-0027 CLOSE stream a real cid before any wire traffic
-            // — `establish`/`establish_in` run before that pairing would
-            // otherwise be available.
-            let guard_cids: Vec<(crate::payments_bprime::guard_binding::GuardId, [u8; 8])> =
-                circuit_cores
-                    .iter()
-                    .filter_map(|c| {
-                        let hop = c.path.hops.first()?;
-                        let guard_id = crate::bprime_bridge::guard_id_from_hop(hop)?;
-                        Some((guard_id, c.v3_cid))
-                    })
-                    .collect();
-            let guards: Vec<crate::payments_bprime::guard_binding::GuardId> =
-                guard_cids.iter().map(|(g, _)| g.clone()).collect();
-            // Prototype-only client credential — see `bprime_bridge.rs`'s
-            // module doc "named gap: real bilateral increment signing" for
-            // why this is not a real issued credential: no credential-
-            // issuance system exists to integrate with yet, and fabricating
-            // one here would misrepresent this prototype as production-
-            // ready. Generated fresh per connect; never persisted as an
-            // identity a Guard could recognize across daemon restarts.
-            let credential = crate::payments_bprime::guard_binding::ClientCredentialId(
-                crate::payments_bprime::identity::DualKeyPair::generate_dev_test_only().public,
-            );
-            let mut bridge = crate::bprime_bridge::ClientBridge::establish(
-                &bprime_config,
-                credential,
-                level,
-                &guards,
-            );
-            if let Some(b) = bridge.as_mut() {
-                for (guard_id, cid) in &guard_cids {
-                    b.set_stream_cid(guard_id, *cid);
-                }
-            }
-            *state.lock().await.bprime.lock().await = bridge;
-        }
-    }
-
     let circuit_rotations = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let core = Arc::new(RwLock::new(MultiCircuit::new(circuit_cores)));
     let n_circuits_built = core.read().await.circuits.len();
@@ -2769,15 +2491,12 @@ async fn start_vpn(
     let emission_step = crate::traffic_shaping::RateLadderStep::from_step(zero_cfg.emission_step)
         .unwrap_or(crate::traffic_shaping::RateLadderStep::Step0_50);
     let slot_scheduled_emission = zero_cfg.emission_scheduler;
-    let zdil_poisson_mixing = zero_cfg.zdil_poisson_mixing;
-    if zdil_poisson_mixing {
+    let poisson_mixing = zero_cfg.poisson_mixing;
+    if poisson_mixing {
         eprintln!(
-            "[zdil] Poisson mixing: on — outbound packets are held for a memoryless delay \
-             (mean {} ms now, bounded [{}, {}] by ADR 0024 §3.1; ZERO_ZDIL_POISSON_MIXING=0 \
-             turns it off)",
-            crate::zdil::active_zdil_params().poisson_mean_delay_ms(),
-            crate::zdil::types::POISSON_LAMBDA_INV_MIN_MS,
-            crate::zdil::types::POISSON_LAMBDA_INV_MAX_MS
+            "[mixing] Poisson hold: on — outbound packets wait a memoryless delay (mean {} ms; \
+             ZERO_POISSON_MIXING=0 turns it off)",
+            crate::traffic_shaping::POISSON_HOLD_MEAN_MS
         );
     }
     if zero_cfg.link_padding || slot_scheduled_emission {
@@ -2888,12 +2607,6 @@ async fn start_vpn(
         let bs = bytes_sent.clone();
         let ct = cancel.clone();
         let mut capture_rx = sphinx_pkt_rx;
-        // B′ forward-cell observation (below) needs `state` inside this
-        // `'static` task; `state` itself is only `&Arc<...>` in this
-        // function, so an owned clone of the Arc is captured here, same as
-        // `core`/`bs`/`ct` just above.
-        #[cfg(feature = "payments_bprime")]
-        let state = state.clone();
 
         tokio::spawn(async move {
             let mut tcp_flow_affinity = TcpFlowAffinity::new();
@@ -2907,21 +2620,13 @@ async fn start_vpn(
 
                         // Hold this packet briefly before it is onion-wrapped.
                         //
-                        // Off by default this is the historical fixed 0–5 ms
-                        // uniform jitter. With ZDIL mixing on (ADR 0024,
-                        // P5-6) it is instead a memoryless Poisson hold whose
-                        // mean comes from the verified consensus, clamped to
-                        // [25, 75] ms — uniform jitter blurs the arrival
-                        // process, an exponential hold is what actually
-                        // breaks the correlation, and the cost is the
-                        // difference between a ~2.5 ms and a ~40 ms mean.
-                        // `active_zdil_params()` is the fallback snapshot
-                        // unless a verified knowledge state has been adopted.
-                        let hold = if zdil_poisson_mixing {
-                            let params = crate::zdil::active_zdil_params();
-                            crate::traffic_shaping::PoissonDelay::sample_with_zdil_params(
-                                &params,
-                                ZDIL_MIXING_MAX_HOLD,
+                        // Default: 0–5 ms uniform jitter. With `poisson_mixing` on, a
+                        // memoryless exponential hold: it breaks the arrival-time
+                        // correlation that uniform jitter only blurs, for a ~40 ms mean cost.
+                        let hold = if poisson_mixing {
+                            crate::traffic_shaping::PoissonDelay::sample_from_os(
+                                crate::traffic_shaping::POISSON_HOLD_MEAN_MS as f64,
+                                POISSON_MAX_HOLD,
                             )
                         } else {
                             std::time::Duration::from_millis(rand::random::<u64>() % 6)
@@ -3014,39 +2719,6 @@ async fn start_vpn(
                                             let _ = circ.socket.send_to(&cell_bytes, first_addr).await;
                                         }
 
-                                        // ADR 0027 §5/§9 — B′ forward-cell
-                                        // observation. Strictly after the
-                                        // real packet is already sent above,
-                                        // so this can never gate or delay
-                                        // packet forwarding itself (Phase 8's
-                                        // explicit requirement) — a no-op
-                                        // unless `bprime_config.enabled`
-                                        // (checked once, at session
-                                        // establishment, by whether
-                                        // `state.bprime` holds `Some`).
-                                        #[cfg(feature = "payments_bprime")]
-                                        if let Some(guard_hop) = circ.path.hops.first() {
-                                            if let Some(guard_id) = crate::bprime_bridge::guard_id_from_hop(guard_hop) {
-                                                let bprime = state.lock().await.bprime.clone();
-                                                let mut g = bprime.lock().await;
-                                                if let Some(bridge) = g.as_mut() {
-                                                    if let Some(close_cells) = bridge.observe_forward_cell(&guard_id) {
-                                                        drop(g);
-                                                        for raw in close_cells {
-                                                            let Some(close_slot) = circ.v3_next_send() else { break };
-                                                            if let Ok(mut c) = crate::wire_cell::WireCell::parse(&raw) {
-                                                                c.routing.cid = cid;
-                                                                c.routing.epoch = close_slot.epoch;
-                                                                c.routing.sequence = close_slot.sequence;
-                                                                c.transport.header_mac = crate::wire_cell::compute_header_mac(&close_slot.keys[0].hdr, &c.transport, &c.routing);
-                                                                // Same transport as the rest of the circuit — see the retry path above.
-                                                                circ.send_to_guard(&c.serialize()).await;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
 
                                         continue;
                                     }
@@ -3132,10 +2804,6 @@ async fn start_vpn(
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
         let socks5_v3_flows = socks5_v3_flows.clone();
-        // ADR 0027 §5.6 ACK delivery (below) needs `state` inside this
-        // `'static` task — see the outbound task's identical clone above.
-        #[cfg(feature = "payments_bprime")]
-        let state = state.clone();
 
         tokio::spawn(async move {
             // Runtime-4: one reassembly state machine for the general V3
@@ -3201,37 +2869,7 @@ async fn start_vpn(
                     continue;
                 }
 
-                // ── Transport unwrap ─────────────────────────────────────────
-                // Nodes running L3 may wrap replies in TLS-Cover
-                // (first byte = 0x17, version = 0x03 0x03).  L1/L2 nodes send
-                // raw bytes with no transport wrapper — MSG_SPHINX_REPLY = 0x08 or
-                // MSG_CELL/MSG_RELAY = 0x02/0x03 as the first byte.
-                // (Unauthenticated inbound MSG_SPHINX = 0x05 deleted — F-012; falls through and drops.)
-                // Detect and strip TLS-Cover before checking message type;
-                // other transport types (obfs4, raw) are left unchanged.
-                let tls_first = raw_owned.first().copied().unwrap_or(0);
-                // Accept TLS Application Data records with either 0x0301 (morphing::record_wrap,
-                // RFC 8446 §5.1 legacy version) or 0x0303 (transport::tls_wrap).
-                let is_tls = tls_first == 0x17
-                    && raw_owned.len() >= 3
-                    && raw_owned[1] == 0x03
-                    && (raw_owned[2] == 0x01 || raw_owned[2] == 0x03);
-                let unwrapped_buf: Vec<u8> = if is_tls {
-                    // Try strict 0x0303 unwrap first, then fall back to morphing unwrap (0x0301).
-                    let inner = crate::transport::tls_unwrap(&raw_owned)
-                        .or_else(|| crate::morphing::record_unwrap(&raw_owned));
-                    match inner {
-                        Some(inner) => inner,
-                        None => {
-                            // Don't drop — treat as raw (belt-and-suspenders for future formats)
-                            eprintln!("[DIAG][inbound] TLS unwrap FAILED — using raw bytes");
-                            raw_owned.clone()
-                        }
-                    }
-                } else {
-                    raw_owned.clone()
-                };
-                let raw: &[u8] = &unwrapped_buf;
+                let raw: &[u8] = &raw_owned;
 
                 // ADR 0006 Part A — §2.5 KEEPALIVE (period, consensus_hash) from a hop.
                 if let Some((period, hash)) = crate::wire_cell::try_parse_consensus_keepalive(raw) {
@@ -3456,62 +3094,6 @@ async fn start_vpn(
                                     continue;
                                 }
                             }
-                        }
-
-                        // ── ADR 0027 §5.6 — BPRIME_INCREMENT_ACK ────────────
-                        // Same authentication tier as the Data return path
-                        // above (header_mac + client-side backward replay
-                        // window), then delivered to `ClientBridge` — never
-                        // treated as authorization on its own, matching
-                        // Phase 8's explicit "must not create accounting
-                        // from ACK alone" (that only ever happens
-                        // Guard-side, in `node_loop.rs`).
-                        #[cfg(feature = "payments_bprime")]
-                        if cell.transport.packet_type
-                            == crate::wire_cell::WirePacketType::BPrimeIncrementAck
-                        {
-                            let ack_info: Option<(
-                                crate::payments_bprime::guard_binding::GuardId,
-                                [u8; 16],
-                            )> = {
-                                let c = core.read().await;
-                                let matching_circ = c.circuits.iter().find(|circ| {
-                                    circ.is_v3_ready() && circ.v3_cid == cell.routing.cid
-                                });
-                                matching_circ.and_then(|circ| {
-                                    let v3_sess = circ.v3_keys_for_epoch(cell.routing.epoch)?;
-                                    let guard_hdr_key = &v3_sess[0].hdr;
-                                    if !crate::wire_cell::verify_header_mac(
-                                        guard_hdr_key,
-                                        &cell.transport,
-                                        &cell.routing,
-                                    ) {
-                                        return None;
-                                    }
-                                    if !circ.check_v3_bwd_replay(cell.routing.sequence) {
-                                        return None;
-                                    }
-                                    let (nonce, _epoch_id, _status) =
-                                        crate::wire_cell::decode_bprime_increment_ack_payload(
-                                            &cell.payload,
-                                        )
-                                        .ok()?;
-                                    let guard_hop = circ.path.hops.first()?;
-                                    let guard_id =
-                                        crate::bprime_bridge::guard_id_from_hop(guard_hop)?;
-                                    Some((guard_id, nonce))
-                                })
-                            };
-                            if let Some((guard_id, nonce)) = ack_info {
-                                let bprime = state.lock().await.bprime.clone();
-                                let mut g = bprime.lock().await;
-                                if let Some(bridge) = g.as_mut() {
-                                    bridge.on_ack_received(&guard_id, nonce);
-                                }
-                            } else {
-                                crate::obs::event_discard(crate::obs::DiscardReason::Auth);
-                            }
-                            continue;
                         }
                     }
                 }
@@ -4071,20 +3653,6 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
     {
         let mut s = state.lock().await;
         s.dht = None;
-    }
-    // B′ Section 3 — session-end window boundary. `session_ended = true`
-    // unconditionally clears the credential's active-stream/rebuild-count
-    // state (the earlier of session end or epoch boundary, per
-    // `ConcurrencyState::maybe_reset`'s doc) and persists it, then drops
-    // the bridge — the next connect calls `ClientBridge::establish` fresh.
-    #[cfg(feature = "payments_bprime")]
-    {
-        let bprime = state.lock().await.bprime.clone();
-        let mut guard = bprime.lock().await;
-        if let Some(bridge) = guard.as_mut() {
-            bridge.on_window_boundary(true, 0, 0);
-        }
-        *guard = None;
     }
     if let Some(t) = token {
         // Disconnect ordering per spec:

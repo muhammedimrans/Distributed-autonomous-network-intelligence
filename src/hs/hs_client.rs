@@ -1,5 +1,4 @@
 //! Client-side hidden service connection for Release 4.
-#![allow(dead_code)]
 #![allow(clippy::needless_borrows_for_generic_args)]
 
 use crate::zero_dns::RendezvousCookie;

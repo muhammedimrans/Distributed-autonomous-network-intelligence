@@ -3,7 +3,6 @@
 //! Config: ~/.zero_protocol/bootstrap.toml
 //!
 //! Primary nodes are tried first; fallback nodes are used when primaries fail.
-#![allow(dead_code)]
 //! Health state tracks consecutive failures; after MAX_CONSECUTIVE_FAILURES a node
 //! is marked unhealthy and skipped until it recovers.
 

@@ -36,15 +36,7 @@ pub(crate) async fn flush_mix_queue(queue: &mut VecDeque<QueueEntry>, socket: &U
 
     use rand::seq::SliceRandom;
     ready.shuffle(&mut rand::thread_rng());
-    println!("[mix] ⇒ Flushing {} packet(s)", ready.len());
-    // Runtime-5: this queue now also carries V3 relay-hop WireCells (see
-    // node_loop.rs's V3 Data-cell intermediate-hop forward arm) — the
-    // per-packet diagnostic eprintln! that used to run here logged the
-    // destination SocketAddr and the payload's first byte, both forbidden
-    // fields (CLAUDE.md: "destination addresses or ports", "payload
-    // bytes"). Removed rather than carried forward onto V3 traffic; the
-    // aggregate flush-count log above is unaffected and remains
-    // non-identifying.
+    // Never log per-packet timing, destinations or bytes here (CLAUDE.md).
     for (data, dest) in ready {
         if socket.send_to(&data, dest).await.is_err() {
             crate::obs::event_transport_send_failed();

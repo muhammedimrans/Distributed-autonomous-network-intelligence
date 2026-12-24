@@ -3,7 +3,6 @@
 //! Priority order:
 //!   1. ~/.zero_protocol/bootstrap.cache  (if < 24 hours old)
 //!   2. directory.zero DHT lookup         (if DHT got peers from step 1)
-#![allow(dead_code)]
 //!   3. Hardcoded seeds from config       (last resort)
 
 use std::sync::{

@@ -1,5 +1,4 @@
 //! Shared IPv4/IPv6 packet helpers and circuit return-address encoding.
-#![allow(dead_code)]
 //!
 //! Return prefix (prepended before IP payload on the circuit):
 //!   `[0xF4][ipv4 4B][port 2B]`  — 7 bytes (tagged IPv4)

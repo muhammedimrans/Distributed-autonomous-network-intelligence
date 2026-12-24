@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 

@@ -2,7 +2,6 @@
 //!
 //! Tracks node contribution (bytes relayed, circuits served, uptime, HS connections)
 //! and calculates deterministic accounting units. No blockchain, no token, no staking.
-#![allow(dead_code)]
 #![allow(clippy::field_reassign_with_default)]
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
