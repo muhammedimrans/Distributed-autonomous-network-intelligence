@@ -119,7 +119,6 @@ impl HiddenService {
             .ok()?
             .to_string();
         let pos = 1 + rp_addr_len;
-        let rp_node_id: [u8; 32] = plain[pos..pos + 32].try_into().ok()?;
         let cookie = RendezvousCookie(plain[pos + 32..pos + 64].try_into().ok()?);
         let timestamp = u64::from_le_bytes(plain[pos + 96..pos + 104].try_into().ok()?);
         let nonce_val: [u8; 32] = plain[pos + 104..pos + 136].try_into().ok()?;

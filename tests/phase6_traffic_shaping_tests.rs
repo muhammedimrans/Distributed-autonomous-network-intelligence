@@ -39,7 +39,7 @@ fn test_rate_ladder_specification() {
 #[test]
 fn test_min_hold_time_rate_ladder_transitions() {
     let t0 = Instant::now();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step1_200, t0);
+    let mut shaper = LinkShaper::new();
 
     // Transition after 10s -> FAIL
     assert!(shaper
@@ -123,7 +123,7 @@ fn test_chaff_generator_wire_geometry() {
 #[test]
 fn test_link_shaper_slot_pacing_and_metrics() {
     let t0 = Instant::now();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step1_200, t0);
+    let mut shaper = LinkShaper::new();
 
     // Slot 1: Real user packet queued
     let data = vec![0xAA; 100];

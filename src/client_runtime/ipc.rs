@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum age (seconds) a persisted token will be accepted.
 /// Mirrors a normal workday and bounds the replay window for leaked tokens.
+#[cfg(target_os = "windows")]
 pub const TOKEN_EXPIRY_SECS: u64 = 8 * 3600;
 
 /// AUTH-03: socket mode applied to the Unix domain socket in `src/daemon.rs`.

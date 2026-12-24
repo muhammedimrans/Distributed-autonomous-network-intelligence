@@ -45,7 +45,7 @@ fn packet(n: u8) -> Vec<u8> {
 #[test]
 fn every_owed_slot_carries_a_real_cell_if_one_is_queued_and_padding_otherwise() {
     let q = EmissionQueue::new();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, Instant::now());
+    let mut shaper = LinkShaper::new();
     for i in 0..3 {
         assert!(q.try_enqueue(packet(i)));
     }
@@ -80,8 +80,8 @@ fn the_cell_rate_is_the_same_whether_the_link_is_busy_or_idle() {
     }
 
     let t0 = Instant::now();
-    let mut idle_shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
-    let mut busy_shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
+    let mut idle_shaper = LinkShaper::new();
+    let mut busy_shaper = LinkShaper::new();
 
     let idle_slots = wake(&idle, &mut idle_shaper, 9, 0);
     let busy_slots = wake(&busy, &mut busy_shaper, 9, 0);
@@ -107,7 +107,7 @@ fn padding_substitutes_for_real_traffic_and_is_never_added_on_top_of_it() {
     // a loop cell, a control cell — pays for that slot, and the scheduler
     // owes one fewer.
     let q = EmissionQueue::new();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, Instant::now());
+    let mut shaper = LinkShaper::new();
 
     let slots = wake(&q, &mut shaper, 6, 4);
     assert_eq!(slots.len(), 2, "4 of the 6 slots were already paid for");
@@ -123,7 +123,7 @@ fn a_backlog_longer_than_the_catch_up_window_is_forgiven_not_burst_out() {
     // A stalled runtime must not repay a minute of missed slots in one
     // burst — that burst would itself be a traffic feature.
     let q = EmissionQueue::new();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, Instant::now());
+    let mut shaper = LinkShaper::new();
     let slots = wake(&q, &mut shaper, 10_000, 0);
     assert_eq!(slots.len() as u64, MAX_PADDING_BACKLOG_SLOTS);
 }
@@ -165,7 +165,7 @@ fn the_ladder_step_cannot_be_changed_more_than_once_a_minute() {
     // §12.3 rule 4. Nothing in the daemon changes the step at runtime, but
     // the shaper refuses a fast change rather than trusting that.
     let t0 = Instant::now();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
+    let mut shaper = LinkShaper::new();
 
     assert!(shaper
         .try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(59))

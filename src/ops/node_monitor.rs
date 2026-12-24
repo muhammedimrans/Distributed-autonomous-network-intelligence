@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -108,12 +108,6 @@ fn read_proc_uptime() -> Option<u64> {
 /// Collect protocol metrics from on-disk stores.
 pub fn collect_protocol_metrics() -> MetricsSnapshot {
     let (memory_rss_kb, uptime_secs) = collect_system_metrics();
-
-    let process_start_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(uptime_secs);
 
     let config_dir = crate::node_install::config_dir();
 

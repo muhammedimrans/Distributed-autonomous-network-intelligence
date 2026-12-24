@@ -253,9 +253,6 @@ impl std::fmt::Display for MeasurementError {
             }
             Self::Malformed { detail } => write!(f, "malformed measurement: {detail}"),
             Self::InvalidSignature => write!(f, "measurement signature invalid"),
-            Self::UnauthorizedMeasurer { measurer } => {
-                write!(f, "measurer '{measurer}' is not an authorized admin DA")
-            }
             Self::ImplausibleValue { measured_mbps } => {
                 write!(
                     f,

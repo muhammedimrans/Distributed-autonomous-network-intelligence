@@ -135,7 +135,11 @@ mod tests {
             ("exit_forwards_other", || event_exit_forward(E::Other)),
             ("transport_send_failures", event_transport_send_failed),
         ];
-        assert_eq!(events.len(), META.len(), "every counter must be covered here");
+        assert_eq!(
+            events.len(),
+            META.len(),
+            "every counter must be covered here"
+        );
         for (name, event) in events {
             let before = value(name);
             event();

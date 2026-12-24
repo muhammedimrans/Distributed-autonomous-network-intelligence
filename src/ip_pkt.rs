@@ -370,4 +370,3 @@ fn tcp_checksum_v6(pkt: &[u8], off: usize) -> u16 {
     pseudo.extend_from_slice(&pkt[off..]);
     internet_checksum(&pseudo)
 }
-

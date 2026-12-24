@@ -16,6 +16,7 @@ pub enum ObservationSource {
     /// ADR 0008 in-network CONSENSUS_REQ/RESP from a circuit hop.
     InNetwork,
     /// Test / vector harness.
+    #[cfg(any(test, feature = "internals"))]
     Test,
 }
 

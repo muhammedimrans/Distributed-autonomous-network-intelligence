@@ -210,7 +210,7 @@ pub struct LinkShaper {
 
 impl LinkShaper {
     /// Initialize shaper at specified rate step.
-    pub fn new(initial_step: RateLadderStep, now: Instant) -> Self {
+    pub fn new() -> Self {
         Self {
             real_cells_count: 0,
             padding_cells_count: 0,
@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn next_slot_prefers_real_data_and_never_leaves_a_slot_empty() {
         let t0 = Instant::now();
-        let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
+        let mut shaper = LinkShaper::new();
 
         // §12.3 rule 2: a real cell when one is queued ...
         assert_eq!(shaper.next_slot(true, false), SlotKind::Real);
@@ -315,8 +315,8 @@ mod tests {
     #[test]
     fn a_slot_is_accounted_the_same_whether_the_caller_wants_bytes_or_a_decision() {
         let t0 = Instant::now();
-        let mut decisions = LinkShaper::new(RateLadderStep::Step0_50, t0);
-        let mut bytes = LinkShaper::new(RateLadderStep::Step0_50, t0);
+        let mut decisions = LinkShaper::new();
+        let mut bytes = LinkShaper::new();
 
         for (has_real, loop_due) in [(true, false), (false, true), (false, false)] {
             decisions.next_slot(has_real, loop_due);
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn test_rate_step_hold_time_enforcement() {
         let t0 = Instant::now();
-        let mut shaper = LinkShaper::new(RateLadderStep::Step1_200, t0);
+        let mut shaper = LinkShaper::new();
 
         // Transition at t0 + 10s must fail
         let res =
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn test_link_shaper_slot_priorities() {
         let t0 = Instant::now();
-        let mut shaper = LinkShaper::new(RateLadderStep::Step1_200, t0);
+        let mut shaper = LinkShaper::new();
 
         // 1. Real data queued
         let real_payload = vec![1, 2, 3, 4];

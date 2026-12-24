@@ -1096,11 +1096,6 @@ fn reputation_reset() {
     }
 }
 
-
-
-
-
-
 async fn node_upgrade(args: &[String]) {
     let version = env!("CARGO_PKG_VERSION");
     println!("Zero Protocol Node Upgrade");

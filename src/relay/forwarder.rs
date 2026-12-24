@@ -41,11 +41,10 @@
 
 use crate::ip_pkt::internet_checksum;
 use dirs_next::home_dir as dirs_home_dir;
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -94,7 +93,6 @@ impl FlowKey {
 // ---------------------------------------------------------------------------
 // Flow entry — maps ephemeral port back to original circuit
 // ---------------------------------------------------------------------------
-
 
 // ---------------------------------------------------------------------------
 // ForwardTable
@@ -281,8 +279,6 @@ block_private_ip = true\n\
     }
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Packet rewriting helpers
 // ---------------------------------------------------------------------------
@@ -325,7 +321,6 @@ fn udp_checksum_v6(pkt: &[u8], off: usize) -> u16 {
 const TUN_GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 const UPSTREAM_DNS_V4: &str = "8.8.8.8:53";
 const UPSTREAM_DNS_V6: &str = "[2001:4860:4860::8888]:53";
-
 
 /// V3-only TCP flow state — carries real sequence/ack tracking so the
 /// exit's synthesized reply packets form a genuine TCP stream the client's
@@ -402,8 +397,7 @@ pub struct ExitForwarder {
 }
 
 impl ExitForwarder {
-    /// Create a new forwarder. `exit_ip` should be the node's own IP.
-    pub fn new(exit_ip: Ipv4Addr) -> Self {
+    pub fn new() -> Self {
         Self {
             socket: None,
             v3_tcp_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -417,7 +411,6 @@ impl ExitForwarder {
         self.socket = Some(socket);
         self
     }
-
 
     /// Runtime-4 — V3-native sibling of `forward_packet`. Reuses the same
     /// TCP-connect/UDP-bind mechanics and the same `build_tcp_reply_ip`/
@@ -465,7 +458,6 @@ impl ExitForwarder {
             crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
             return None;
         }
-
 
         match protocol {
             17 => {
@@ -1065,40 +1057,6 @@ fn build_v3_tcp_reply_ip(
 // Detect exit node's own IP
 // ---------------------------------------------------------------------------
 
-/// Detect the local IP address to use as the exit node's source IP.
-/// Prefers the first non-loopback IPv4 address found.
-/// Falls back to 127.0.0.1 for localhost testing.
-pub fn detect_local_ip() -> Ipv4Addr {
-    // Try connecting to a public address to find our outbound IP
-    if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                if let IpAddr::V4(ip) = addr.ip() {
-                    if !ip.is_loopback() {
-                        return ip;
-                    }
-                }
-            }
-        }
-    }
-    Ipv4Addr::new(127, 0, 0, 1)
-}
-
-pub fn detect_local_ipv6() -> Option<Ipv6Addr> {
-    if let Ok(sock) = StdUdpSocket::bind("[::]:0") {
-        if sock.connect("[2001:4860:4860::8888]:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                if let IpAddr::V6(ip) = addr.ip() {
-                    if !ip.is_loopback() {
-                        return Some(ip);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // TCP V3 bypass remediation — focused tests (CRITICAL_TCP_V3_BYPASS_
 // REMEDIATION_REPORT.md §11). These exercise the real
@@ -1251,7 +1209,7 @@ mod v3_tcp_bridge_tests {
             }
         });
 
-        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let forwarder = ExitForwarder::new();
         let sess = single_hop_session_pair(0xC1).await;
         let cid = [0xC1u8; 8];
         let (ctx, upstream_sock) = test_ctx(&sess, cid).await;
@@ -1337,7 +1295,7 @@ mod v3_tcp_bridge_tests {
             }
         });
 
-        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let forwarder = ExitForwarder::new();
         let sess = single_hop_session_pair(0xC7).await;
         let cid = [0xC7u8; 8];
         let (ctx, upstream_sock) = test_ctx(&sess, cid).await;
@@ -1439,7 +1397,7 @@ mod v3_tcp_bridge_tests {
             });
         }
 
-        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let forwarder = ExitForwarder::new();
         let sess_a = single_hop_session_pair(0xD1).await;
         let sess_b = single_hop_session_pair(0xD2).await;
         let cid_a = [0xD1u8; 8];
@@ -1531,7 +1489,7 @@ mod v3_tcp_bridge_tests {
     // MAX_V3_TCP_FLOWS rather than growing without bound.
     #[tokio::test]
     async fn v3_tcp_flow_table_refuses_new_flows_at_capacity() {
-        let forwarder = ExitForwarder::new(Ipv4Addr::new(127, 0, 0, 1));
+        let forwarder = ExitForwarder::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1717,7 +1675,7 @@ mod v3_pending_connect_tests {
     /// Reserving the key first makes the retransmit a no-op.
     #[test]
     fn a_retransmitted_syn_does_not_start_a_second_connect_for_the_same_flow() {
-        let fwd = ExitForwarder::new(Ipv4Addr::new(192, 0, 2, 2));
+        let fwd = ExitForwarder::new();
         let cid = [7u8; 8];
         let key = (flow(55000), cid);
 
@@ -1737,7 +1695,7 @@ mod v3_pending_connect_tests {
     /// each still be able to connect.
     #[test]
     fn the_reservation_is_scoped_to_one_flow_on_one_circuit() {
-        let fwd = ExitForwarder::new(Ipv4Addr::new(192, 0, 2, 2));
+        let fwd = ExitForwarder::new();
         let mut pending = fwd.v3_pending_connects.lock().unwrap();
 
         assert!(pending.insert((flow(55000), [7u8; 8])));
@@ -1754,7 +1712,7 @@ mod v3_pending_connect_tests {
     /// lifetime — turning a transient error into a permanent blackhole.
     #[test]
     fn releasing_a_reservation_lets_the_same_flow_connect_again() {
-        let fwd = ExitForwarder::new(Ipv4Addr::new(192, 0, 2, 2));
+        let fwd = ExitForwarder::new();
         let cid = [7u8; 8];
         let key = (flow(55000), cid);
 

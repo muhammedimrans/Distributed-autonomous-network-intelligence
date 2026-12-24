@@ -124,8 +124,6 @@ impl PrivacyLevel {
         }
     }
 
-
-
     /// Minimum batch size before a mix node flushes.
     pub fn mix_batch_min(self) -> usize {
         match self {

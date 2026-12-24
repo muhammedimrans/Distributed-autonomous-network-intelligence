@@ -1101,12 +1101,9 @@ pub async fn run_node_typed_with_monitor(
     let mut mix_queue: VecDeque<QueueEntry> = VecDeque::new();
 
     // Exit node forwarder — TCP/UDP connection tracking + IP NAT
-    let exit_ip = crate::forwarder::detect_local_ip();
     // Wrap socket in Arc so the forwarder can send replies directly
     let socket = std::sync::Arc::new(socket);
-    let forwarder = crate::forwarder::ExitForwarder::new(exit_ip)
-        .with_socket(socket.clone());
-    println!("[{}] Exit forwarder ready (local IP: {})", bind, exit_ip);
+    let forwarder = crate::forwarder::ExitForwarder::new().with_socket(socket.clone());
     // P3-3/P3-6: this relay is V3-only. The classical (pre-V3) plane and the
     // classical exit's direct ZERO_PROXY TCP listener have been removed.
     println!("[{}] V3-only relay (classical plane removed)", bind);

@@ -272,16 +272,15 @@ impl GuardTlsListener {
     pub async fn accept(
         &mut self,
     ) -> Result<GuardTlsSession, Box<dyn std::error::Error + Send + Sync>> {
-        let (tcp, peer) = self.inner.accept().await?;
+        let (tcp, _) = self.inner.accept().await?;
         let stream = self.acceptor.accept(tcp).await?;
-        Ok(GuardTlsSession { stream, peer })
+        Ok(GuardTlsSession { stream })
     }
 }
 
 #[doc(hidden)]
 pub struct GuardTlsSession {
     pub stream: tokio_rustls::server::TlsStream<TcpStream>,
-    pub peer: SocketAddr,
 }
 
 #[doc(hidden)]

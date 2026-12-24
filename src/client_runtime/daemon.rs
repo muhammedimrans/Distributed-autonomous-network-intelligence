@@ -642,7 +642,6 @@ struct DaemonState {
     vpn: VpnState,
     /// Timestamp of daemon start — used to reject stale queued IPC commands
     started_at: std::time::Instant,
-
 }
 
 impl DaemonState {
@@ -900,7 +899,7 @@ fn spawn_emission_scheduler(
 ) {
     let slot = step.slot_interval();
     tokio::spawn(async move {
-        let mut shaper = crate::traffic_shaping::LinkShaper::new(step, std::time::Instant::now());
+        let mut shaper = crate::traffic_shaping::LinkShaper::new();
         let mut tick = tokio::time::interval(slot);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Per circuit: forward-cell total at the last accounted slot, and
@@ -3389,10 +3388,6 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
             }
         }
     };
-    // Clear DHT reference on disconnect
-    {
-        let mut s = state.lock().await;
-    }
     if let Some(t) = token {
         // Disconnect ordering per spec:
         //   1. Stop watchdog (via cancel below)
