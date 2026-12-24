@@ -867,7 +867,7 @@ async fn run_suite() {
         assert!(
             wait_for_log_line(
                 &logs.join(format!("{name}.log")),
-                "Registered with directory",
+                "Relay ready",
                 60
             )
             .await,
@@ -1298,7 +1298,7 @@ async fn run_suite() {
             Some(&ghost_guard_home),
         ));
         assert!(
-            wait_for_log_line(&logs.join("guard2.log"), "Registered with directory", 60).await,
+            wait_for_log_line(&logs.join("guard2.log"), "Relay ready", 60).await,
             "guard2 did not register"
         );
 
@@ -1709,7 +1709,7 @@ async fn run_suite() {
             &logs.join("guard3.log"),
             Some(&revoked_home),
         ));
-        let up = wait_for_log_line(&logs.join("guard3.log"), "Registered with directory", 40).await;
+        let up = wait_for_log_line(&logs.join("guard3.log"), "Relay ready", 40).await;
 
         if up {
             let (keys, cid) =
@@ -1806,7 +1806,7 @@ async fn run_suite() {
             &logs.join("guard4.log"),
             Some(&stale_home),
         ));
-        let up = wait_for_log_line(&logs.join("guard4.log"), "Registered with directory", 40).await;
+        let up = wait_for_log_line(&logs.join("guard4.log"), "Relay ready", 40).await;
 
         if up {
             let (keys, cid) =

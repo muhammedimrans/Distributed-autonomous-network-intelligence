@@ -358,110 +358,7 @@ impl DirectoryClient {
         self.observations.clone()
     }
 
-    /// Register this node with the directory.
-    /// Called once on node startup.
-    /// `signing_secret` is the node's Ed25519 secret key hex (32-byte key, hex-encoded).
-    pub async fn register(
-        &self,
-        public_key: &str,
-        address: &str,
-        node_type: &str,
-        bandwidth: u32,
-        signing_secret: &str,
-        signing_public: &str,
-    ) -> Result<(), String> {
-        let timestamp = chrono::Utc::now().timestamp();
 
-        // Build canonical registration message
-        let msg = registration_message(public_key, address, node_type, timestamp);
-
-        // Sign with Ed25519 private key — directory verifies with signing_public
-        let signature = sign_ed25519(signing_secret, &msg)
-            .map_err(|e| format!("registration signing failed: {}", e))?;
-
-        // Cross-key binding: prove Ed25519 key owns X25519 key
-        let x25519_pk_bytes = hex::decode(public_key).unwrap_or_default();
-        let binding_msg = {
-            let mut m = b"ZERO_REG_BINDING".to_vec();
-            m.extend_from_slice(&x25519_pk_bytes);
-            m.extend_from_slice(address.as_bytes());
-            m.extend_from_slice(node_type.as_bytes());
-            m.extend_from_slice(&timestamp.to_le_bytes());
-            m
-        };
-        let binding_sig = sign_ed25519(signing_secret, &binding_msg)
-            .map_err(|e| format!("binding signing failed: {}", e))?;
-
-        let body = serde_json::json!({
-            "public_key":          public_key,
-            "address":             address,
-            "node_type":           node_type,
-            "bandwidth":           bandwidth,
-            "version":             1,
-            "timestamp":           timestamp,
-            "signing_key":         signing_public,
-            "signature":           signature,
-            "x25519_binding_sig":  binding_sig,
-        });
-
-        let resp = self
-            .client
-            .post(format!("{}/api/v1/nodes/register", self.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP error: {}", e))?;
-
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            let text = resp.text().await.unwrap_or_default();
-            Err(format!("Registration failed: {}", text))
-        }
-    }
-
-    /// Send a heartbeat to keep this node marked online.
-    /// Call every 60 seconds.
-    /// `signing_secret` is the node's Ed25519 secret key hex.
-    /// `signing_public` is the node's Ed25519 public key hex.
-    pub async fn heartbeat(
-        &self,
-        public_key: &str,
-        circuits: u32,
-        bytes_fwd: u64,
-        signing_secret: &str,
-        signing_public: &str,
-    ) -> Result<(), String> {
-        let timestamp = chrono::Utc::now().timestamp();
-
-        let msg = heartbeat_message(public_key, timestamp, circuits, bytes_fwd);
-        let signature = sign_ed25519(signing_secret, &msg)
-            .map_err(|e| format!("heartbeat signing failed: {}", e))?;
-
-        let body = serde_json::json!({
-            "public_key":  public_key,
-            "timestamp":   timestamp,
-            "circuits":    circuits,
-            "bytes_fwd":   bytes_fwd,
-            "signing_key": signing_public,
-            "signature":   signature,
-        });
-
-        let resp = self
-            .client
-            .post(format!("{}/api/v1/nodes/heartbeat", self.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP error: {}", e))?;
-
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            let text = resp.text().await.unwrap_or_default();
-            Err(format!("Heartbeat failed: {}", text))
-        }
-    }
 
     /// Fetch consensus, verify §2.3 steps 1–6, map relays → NodeList.
     pub async fn fetch_nodes(&self) -> Result<NodeList, DirectoryFetchError> {
@@ -1316,30 +1213,7 @@ pub(crate) fn pick_weighted<'a>(nodes: &[&'a RemoteNode]) -> Option<&'a RemoteNo
 // Signing helpers (simplified for v1 — production uses proper Ed25519)
 // ---------------------------------------------------------------------------
 
-fn registration_message(
-    public_key: &str,
-    address: &str,
-    node_type: &str,
-    timestamp: i64,
-) -> Vec<u8> {
-    // CRYPTO-12: versioned domain separator — "\x00\x01" = NUL + version 1, unambiguous prefix.
-    let mut msg = b"ZERO_REG\x00\x01".to_vec();
-    msg.extend_from_slice(public_key.as_bytes());
-    msg.extend_from_slice(address.as_bytes());
-    msg.extend_from_slice(node_type.as_bytes());
-    msg.extend_from_slice(&timestamp.to_le_bytes());
-    msg
-}
 
-fn heartbeat_message(public_key: &str, timestamp: i64, circuits: u32, bytes_fwd: u64) -> Vec<u8> {
-    // CRYPTO-12: versioned domain separator — "\x00\x01" = NUL + version 1, unambiguous prefix.
-    let mut msg = b"ZERO_HB\x00\x01".to_vec();
-    msg.extend_from_slice(public_key.as_bytes());
-    msg.extend_from_slice(&timestamp.to_le_bytes());
-    msg.extend_from_slice(&circuits.to_le_bytes());
-    msg.extend_from_slice(&bytes_fwd.to_le_bytes());
-    msg
-}
 
 /// Sign a message with an Ed25519 private key.
 /// Returns the signature as a hex string (128 chars), or an error if the key is malformed.

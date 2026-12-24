@@ -437,7 +437,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
     for (_, _, name) in ROLES {
         let ok = wait_for_log_line(
             &logs.join(format!("{name}.log")),
-            "Registered with directory",
+            "Relay ready",
             60,
         )
         .await;

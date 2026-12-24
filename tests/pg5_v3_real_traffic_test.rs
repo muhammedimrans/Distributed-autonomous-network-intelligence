@@ -776,7 +776,7 @@ async fn run_traffic_pass_with(
     for (_, _, name) in ROLES {
         let ok = wait_for_log_line(
             &logs.join(format!("{name}.log")),
-            "Registered with directory",
+            "Relay ready",
             60,
         )
         .await;

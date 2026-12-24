@@ -360,7 +360,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
         assert!(
             wait_for_log_line(
                 &logs.join(format!("{name}.log")),
-                "Registered with directory",
+                "Relay ready",
                 60
             )
             .await,

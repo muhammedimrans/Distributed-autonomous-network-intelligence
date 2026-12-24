@@ -400,7 +400,7 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
         assert!(
             wait_for_log_line(
                 &logs.join(format!("{name}.log")),
-                "Registered with directory",
+                "Relay ready",
                 60
             )
             .await,

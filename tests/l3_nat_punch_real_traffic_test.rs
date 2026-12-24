@@ -487,7 +487,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
     for (_, _, name) in ROLES {
         let ok = wait_for_log_line(
             &logs.join(format!("{name}.log")),
-            "Registered with directory",
+            "Relay ready",
             60,
         )
         .await;
