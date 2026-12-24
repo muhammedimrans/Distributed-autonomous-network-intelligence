@@ -550,162 +550,59 @@ pub async fn discover_nodes_with_fallback(
 
 // ── Hidden Service DHT helpers ────────────────────────────────────────────────
 
-/// Publish a hidden service descriptor to the DHT.
+/// Publish a v4 hidden-service descriptor to the DHT (ADR 0049).
+///
+/// The record's domain is the service's v3 address, so the storage key is
+/// `dht_key_for_domain(<address>)` and every DHT node can check that the
+/// descriptor's keys commit to the address. `signing_key` signs only the
+/// envelope; the descriptor carries its own dual signature. The record is run
+/// through the same validation a DHT node applies before it is sent, so a
+/// descriptor the network would refuse is not published.
 pub async fn publish_descriptor(
     dht: &std::sync::Arc<crate::dht::DhtNode>,
     descriptor: &crate::zero_dns::HiddenServiceDescriptor,
-    version: u64,
     signing_key: &ed25519_dalek::SigningKey,
-) {
-    use crate::zero_dns::{ZeroDnsRecord, ZeroDnsType, DESCRIPTOR_LIFETIME_SECS};
-    // Domain must end with ".zero" to pass ZeroDnsRecord::verify() in try_store.
-    // Use a deterministic ".zero" domain derived from the service pubkey so both
-    // publish and lookup agree on the same dht_key_for_domain() storage key.
-    let domain = format!("hs{}.zero", hex::encode(descriptor.service_pubkey));
-    let value = hex::encode(descriptor.to_bytes());
+) -> bool {
+    use crate::zero_dns::validate_hs_descriptor_record;
+    let address = descriptor.address();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut record = ZeroDnsRecord {
-        version,
-        domain,
-        record_type: ZeroDnsType::HiddenService,
-        value,
-        ttl: descriptor.lifetime.min(DESCRIPTOR_LIFETIME_SECS),
-        owner_pubkey: descriptor.service_pubkey,
-        timestamp: ts,
-        signature: [0u8; 64],
-    };
-    record.sign(signing_key);
+    let record = descriptor.to_dht_record(signing_key, ts);
+    if let Err(why) = validate_hs_descriptor_record(&record, &address) {
+        eprintln!("[hs] descriptor not published: {why}");
+        return false;
+    }
     dht.replicate_value(&record).await;
-    eprintln!(
-        "[hs] published descriptor service={} version={}",
-        hex::encode(&descriptor.service_pubkey[..4]),
-        version
-    );
+    eprintln!("[hs] published descriptor sequence={}", descriptor.sequence);
+    true
 }
 
-/// Publish a name-pointer record at dht_key_for_domain(domain) mapping the human-readable
-/// `.zero` domain to the service's Ed25519 pubkey (hex-encoded).
+/// Look up and verify the descriptor of a v3 hidden-service address.
 ///
-/// This is the first step of the two-step lookup used by `lookup_descriptor`:
-///   Step 1: dht_key_for_domain(domain) → hex(service_pubkey)  [this record]
-///   Step 2: HiddenServiceDescriptor::dht_key(service_pubkey) → descriptor bytes
-pub async fn publish_hs_name_record(
-    dht: &std::sync::Arc<crate::dht::DhtNode>,
-    domain: &str,
-    service_pubkey: &[u8; 32],
-    signing_key: &ed25519_dalek::SigningKey,
-) {
-    use crate::zero_dns::{ZeroDnsRecord, ZeroDnsType};
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let owner_pubkey = signing_key.verifying_key().to_bytes();
-    // Use the human-readable domain so dht_key_for_domain(record.domain) produces
-    // the same single-hash key that iterative_find_value(dht_key_for_domain(domain)) queries.
-    let mut record = ZeroDnsRecord {
-        version: 1,
-        domain: domain.to_string(),
-        record_type: ZeroDnsType::HiddenService,
-        value: hex::encode(service_pubkey),
-        ttl: 3600,
-        owner_pubkey,
-        timestamp: ts,
-        signature: [0u8; 64],
-    };
-    record.sign(signing_key);
-    dht.replicate_value(&record).await;
-    eprintln!(
-        "[hs] published name record: {}  → {}",
-        domain,
-        hex::encode(&service_pubkey[..4])
-    );
-}
-
-/// Look up a hidden service descriptor from the DHT.
-/// `domain` is a human-readable ".zero" name or a 64-hex-char DHT key.
+/// One DHT step: the address is the name. Every candidate record is fully
+/// validated against `address` (key commitment, dual signature, record
+/// binding) and the one with the highest sequence among those that PASS is
+/// used, so a bad record with a large version cannot hide a good one.
 pub async fn lookup_descriptor(
     dht: &std::sync::Arc<crate::dht::DhtNode>,
-    domain: &str,
+    address: &crate::hs_v3::HsAddressV3,
 ) -> Option<(
     crate::zero_dns::HiddenServiceDescriptor,
     Vec<crate::zero_dns::IntroductionPoint>,
 )> {
-    use crate::zero_dns::{
-        dht_key_for_domain, HiddenServiceDescriptor, ZeroDnsType, MIN_INTRO_POINTS,
-    };
-    // Step 1: resolve service pubkey from name record (or use direct hex input).
-    // Step 2: look up descriptor at the canonical domain derived from service pubkey.
-    //
-    // publish_descriptor stores the descriptor with domain="hs<spk_hex>.zero" so that
-    // ZeroDnsRecord::verify() passes (domain must end with ".zero"). The storage key is
-    // dht_key_for_domain("hs<spk_hex>.zero"). We must use the same key here.
-    let service_pubkey: [u8; 32] =
-        if domain.len() == 64 && domain.chars().all(|c| c.is_ascii_hexdigit()) {
-            // Caller passed the 64-hex service pubkey directly.
-            let mut k = [0u8; 32];
-            hex::decode_to_slice(domain, &mut k).ok()?;
-            k
-        } else {
-            // Two-step: look up name record to get service pubkey.
-            let name_key = dht_key_for_domain(domain);
-            let records = dht.iterative_find_value(name_key).await;
-            eprintln!(
-                "[lookup_descriptor] step1 domain={} name_key={} records={}",
-                domain,
-                hex::encode(&name_key[..4]),
-                records.len()
-            );
-            let hs = match records
-                .into_iter()
-                .find(|r| r.record_type == ZeroDnsType::HiddenService)
-            {
-                Some(r) => r,
-                None => {
-                    eprintln!("[lookup_descriptor] step1 FAILED: no HiddenService record found");
-                    return None;
-                }
-            };
-            let mut spk = [0u8; 32];
-            if hex::decode_to_slice(&hs.value, &mut spk).is_err() {
-                eprintln!("[lookup_descriptor] step1 FAILED: bad hex in name record value");
-                return None;
-            }
-            eprintln!(
-                "[lookup_descriptor] step1 OK: spk={}",
-                hex::encode(&spk[..4])
-            );
-            spk
-        };
-    let desc_domain = format!("hs{}.zero", hex::encode(service_pubkey));
-    let desc_lookup_key = dht_key_for_domain(&desc_domain);
-    eprintln!(
-        "[lookup_descriptor] step2 desc_domain={} key={}",
-        &desc_domain[..12],
-        hex::encode(&desc_lookup_key[..4])
-    );
-    let records = dht.iterative_find_value(desc_lookup_key).await;
-    eprintln!("[lookup_descriptor] step2 records={}", records.len());
-    let rec = match records
-        .into_iter()
-        .filter(|r| r.record_type == ZeroDnsType::HiddenService)
-        .max_by_key(|r| r.version)
-    {
-        Some(r) => r,
+    use crate::zero_dns::{dht_key_for_domain, select_valid_descriptor, MIN_INTRO_POINTS};
+    let key = dht_key_for_domain(&address.to_onion_address());
+    let records = dht.iterative_find_value(key).await;
+    let desc = select_valid_descriptor(&records, address);
+    let desc = match desc {
+        Some(d) => d,
         None => {
-            eprintln!("[lookup_descriptor] step2 FAILED: no descriptor record");
+            eprintln!("[hs] no descriptor passed verification for the address");
             return None;
         }
     };
-    let raw = hex::decode(&rec.value).ok()?;
-    let desc = HiddenServiceDescriptor::from_bytes(&raw)?;
-    if !desc.verify() {
-        eprintln!("[hs] descriptor signature invalid");
-        return None;
-    }
     let ips = desc.open()?;
     if ips.len() < MIN_INTRO_POINTS {
         eprintln!("[hs] too few intro points: {}", ips.len());

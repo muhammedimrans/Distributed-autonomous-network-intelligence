@@ -83,6 +83,15 @@ impl HsIdentity {
         }
     }
 
+    /// The keys this identity signs a v4 descriptor with (ADR 0049).
+    pub fn signing_keys(&self) -> crate::zero_dns::HsSigningKeys<'_> {
+        crate::zero_dns::HsSigningKeys {
+            ed25519: &self.signing_key,
+            ml_dsa_65_seed: &self.ml_dsa_65_seed,
+            ml_dsa_65_pk: &self.ml_dsa_65_pk,
+        }
+    }
+
     /// This identity's v3 self-authenticating address (architecture §13.1,
     /// ADR 0016, wired by ADR 0045). Pinned by
     /// `spec/vectors/hs_address_v3.json`.
@@ -404,12 +413,18 @@ impl HiddenService {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let desc = match HiddenServiceDescriptor::seal(
+        // One counter is both the descriptor's sequence and the DHT record's
+        // version; the store refuses a record where they differ (ADR 0049 §2.6).
+        let ver = self
+            .version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let desc = match HiddenServiceDescriptor::seal_with_sequence(
             intro_points,
             &self.identity.verifying_key,
             &self.identity.dh_pubkey,
             now,
-            &self.identity.signing_key,
+            &self.identity.signing_keys(),
+            ver,
         ) {
             Some(d) => d,
             None => {
@@ -417,11 +432,10 @@ impl HiddenService {
                 return false;
             }
         };
-        let ver = self
-            .version
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.descriptor.lock().await = Some(desc.clone());
-        crate::node_ads::publish_descriptor(dht, &desc, ver, &self.identity.signing_key).await;
+        if !crate::node_ads::publish_descriptor(dht, &desc, &self.identity.signing_key).await {
+            return false;
+        }
         eprintln!(
             "[hs] published: domain={} version={}",
             self.config.domain, ver

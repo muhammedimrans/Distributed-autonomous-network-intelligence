@@ -1,0 +1,121 @@
+{
+  "_meta": {
+    "name": "hs_descriptor_v4",
+    "spec": "architecture 13.1; ADR 0049 (amends ADR 0045 section 6)",
+    "status": "PROPOSED",
+    "description": "Byte layout of the dual-signed (ML-DSA-65 + Ed25519) hidden-service descriptor, version 4, and the rules that bind the DHT record carrying it to the descriptor and to the v3 address.",
+    "layout": "version(1)=0x04 || service_pubkey(32) || service_dh_pubkey(32) || ml_kem_flag(1) [|| ml_kem_pubkey(1184) if flag==1] || nonce(16) || sequence(8 LE) || created_at(8 LE) || lifetime(4 LE) || enc_len(4 LE) || encrypted_intro_points(enc_len) || ml_dsa_65_pk(1952). That is the UNSIGNED body. The wire form appends ed25519_sig(64) || ml_dsa_65_sig(3309).",
+    "signed_message": "Both signatures cover the SAME bytes: the 25-byte label \"zero-hs-v4-descriptor-sig\" followed by the unsigned body. The label gives the signature its own domain; the body already contains the ML-DSA-65 key, so the Ed25519 signature binds the post-quantum key and neither signature can be re-used on another body.",
+    "hand_verified": "The no_ml_kem case was assembled independently of the Rust code, field by field in Python struct packing, and its offsets were checked by hand: 1 + 32 + 32 + 1 + 16 + 8 + 8 + 4 + 4 + 3 + 1952 = 2061 bytes unsigned; 2061 + 64 + 3309 = 5434 on the wire; 25 + 2061 = 2086 signed bytes. Sequence 7 is 07 00 00 00 00 00 00 00, created_at 256 is 00 01 00 00 00 00 00 00, lifetime 14400 is 0x3840 so 40 38 00 00, enc_len 3 is 03 00 00 00. The digests below are BLAKE2b-256 over those independently assembled bytes.",
+    "not_pinned_here": "Signature VALUES are not in this file. ML-DSA-65 signing is covered by the ACVP vector ml_dsa65_keygen_acvp_tc26.json and by the library; a signature over a body is checked at run time by signing and verifying with freshly generated keys, and by tampering tests.",
+    "notes": [
+      "Versions 1 to 3 are still PARSED so old bytes decode, but verify() refuses them: an Ed25519-only descriptor is not acceptable for a v3 address (CLAUDE.md: never downgrade silently).",
+      "The DHT key of a v3 descriptor record is dht_key_for_domain(<the v3 address string>). The domain IS the address, so any DHT node can check the key commitment without being told anything."
+    ]
+  },
+  "constants": {
+    "descriptor_version": 4,
+    "sig_label": "zero-hs-v4-descriptor-sig",
+    "sig_label_len": 25,
+    "ml_dsa_65_pk_len": 1952,
+    "ml_dsa_65_sig_len": 3309,
+    "ed25519_sig_len": 64
+  },
+  "layout_cases": [
+    {
+      "name": "no_ml_kem",
+      "why": "The hand-verified entry. The common case: no ML-KEM key in the descriptor.",
+      "fields": {
+        "service_pubkey": { "byte": "01", "repeat": 32 },
+        "service_dh_pubkey": { "byte": "02", "repeat": 32 },
+        "ml_kem_pubkey": null,
+        "nonce": { "byte": "03", "repeat": 16 },
+        "sequence": 7,
+        "created_at": 256,
+        "lifetime": 14400,
+        "encrypted_intro_points_hex": "aabbcc",
+        "ml_dsa_65_pk": { "byte": "04", "repeat": 1952 }
+      },
+      "offsets": {
+        "version": 0,
+        "service_pubkey": 1,
+        "service_dh_pubkey": 33,
+        "ml_kem_flag": 65,
+        "nonce": 66,
+        "sequence": 82,
+        "created_at": 90,
+        "lifetime": 98,
+        "enc_len": 102,
+        "encrypted_intro_points": 106,
+        "ml_dsa_65_pk": 109
+      },
+      "unsigned_len": 2061,
+      "wire_len": 5434,
+      "signed_message_len": 2086,
+      "unsigned_blake2b256_hex": "762bfb022d24b51d6665f81374946afe509b63cac1b88e1144deb64eaca46eb4",
+      "signed_message_blake2b256_hex": "0d84fc9eacf3c9f923ff96400fa85c49d7c5cadbc8a3c169e9b81f92e6cfea28"
+    },
+    {
+      "name": "with_ml_kem",
+      "why": "The optional 1184-byte ML-KEM key shifts every later offset by 1184.",
+      "fields": {
+        "service_pubkey": { "byte": "01", "repeat": 32 },
+        "service_dh_pubkey": { "byte": "02", "repeat": 32 },
+        "ml_kem_pubkey": { "byte": "05", "repeat": 1184 },
+        "nonce": { "byte": "03", "repeat": 16 },
+        "sequence": 7,
+        "created_at": 256,
+        "lifetime": 14400,
+        "encrypted_intro_points_hex": "aabbcc",
+        "ml_dsa_65_pk": { "byte": "04", "repeat": 1952 }
+      },
+      "offsets": {
+        "version": 0,
+        "service_pubkey": 1,
+        "service_dh_pubkey": 33,
+        "ml_kem_flag": 65,
+        "ml_kem_pubkey": 66,
+        "nonce": 1250,
+        "sequence": 1266,
+        "created_at": 1274,
+        "lifetime": 1282,
+        "enc_len": 1286,
+        "encrypted_intro_points": 1290,
+        "ml_dsa_65_pk": 1293
+      },
+      "unsigned_len": 3245,
+      "wire_len": 6618,
+      "signed_message_len": 3270,
+      "unsigned_blake2b256_hex": "561ec7a074e38c4bc156dd5687262ea910a1a58dd044ec650388ed563a3ecf2d",
+      "signed_message_blake2b256_hex": "74340ce70f4f14315c14719bbc85c62c370b9745655294b31458c862d1a100d4"
+    }
+  ],
+  "record_rules": {
+    "applies_when": "record_type == HiddenService AND the record's domain parses as a v3 hidden-service address (HsAddressV3). Other HiddenService records (petname records) are untouched by this vector.",
+    "must_accept": "A record whose every rule below holds.",
+    "rules": [
+      { "name": "domain_is_canonical_address", "rule": "record.domain == address.to_onion_address() exactly (lowercase base32 + .zero), so one address has exactly one DHT key." },
+      { "name": "value_is_v4_descriptor", "rule": "record.value is lowercase-or-uppercase hex of a descriptor whose version byte is 4. Versions 1-3 are refused." },
+      { "name": "key_commits_to_address", "rule": "address.commits_to(descriptor.service_pubkey, descriptor.ml_dsa_65_pk): the Ed25519 key matches the address exactly and the ML-DSA-65 key hashes to the address's hash." },
+      { "name": "owner_is_service_key", "rule": "record.owner_pubkey == descriptor.service_pubkey." },
+      { "name": "version_equals_sequence", "rule": "record.version == descriptor.sequence (and >= 1), so a replayed old descriptor cannot be re-wrapped under a larger record version." },
+      { "name": "ttl_within_lifetime", "rule": "0 < record.ttl <= descriptor.lifetime." },
+      { "name": "descriptor_dual_signed", "rule": "descriptor.verify(): fresh (created_at within 7200 s), Ed25519 signature valid AND ML-DSA-65 signature valid, both over the signed message." },
+      { "name": "no_tombstone", "rule": "A tombstone (empty value, ttl 0) is refused for a v3 address: its only authentication would be the classical envelope signature. Descriptors expire instead." }
+    ],
+    "must_reject": [
+      "domain_not_canonical",
+      "value_not_hex",
+      "descriptor_version_3",
+      "ml_dsa_key_swapped",
+      "ed25519_key_swapped",
+      "owner_not_service_key",
+      "version_not_sequence",
+      "ttl_exceeds_lifetime",
+      "ml_dsa_signature_tampered",
+      "ed25519_signature_tampered",
+      "body_tampered",
+      "tombstone"
+    ]
+  }
+}

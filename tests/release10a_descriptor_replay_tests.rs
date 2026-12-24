@@ -1,7 +1,7 @@
 //! Release 10A — Phase R10A-2 — Descriptor replay protection tests (AUTH-06).
 //!
 //! Verifies that:
-//! 1. `seal()` produces DESCRIPTOR_VERSION_V3 descriptors with nonce+sequence.
+//! 1. `seal()` produces DESCRIPTOR_VERSION_V4 descriptors with nonce+sequence.
 //! 2. `DescriptorReplayCache::check_and_update()` accepts fresh descriptors.
 //! 3. Replaying the same descriptor (same nonce, same sequence) is rejected.
 //! 4. A higher sequence number is accepted even for a previously-seen nonce.
@@ -14,11 +14,26 @@
 
 use zero_protocol::zero_dns::{
     DescriptorReplayCache, HiddenServiceDescriptor, IntroductionPoint, DESCRIPTOR_FRESHNESS_SECS,
-    DESCRIPTOR_VERSION_V3, MIN_INTRO_POINTS,
+    DESCRIPTOR_VERSION_V4, MIN_INTRO_POINTS,
 };
 
-fn make_sk() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::generate(&mut rand::thread_rng())
+/// A hidden-service identity that derefs to its Ed25519 key, so the older
+/// tests keep reading `sk.verifying_key()` while sealing needs both keys.
+struct TestId(zero_protocol::hidden_service::HsIdentity);
+impl std::ops::Deref for TestId {
+    type Target = ed25519_dalek::SigningKey;
+    fn deref(&self) -> &Self::Target {
+        &self.0.signing_key
+    }
+}
+impl TestId {
+    fn keys(&self) -> zero_protocol::zero_dns::HsSigningKeys<'_> {
+        self.0.signing_keys()
+    }
+}
+
+fn make_sk() -> TestId {
+    TestId(zero_protocol::hidden_service::HsIdentity::generate())
 }
 
 fn make_ip(i: u8) -> IntroductionPoint {
@@ -38,22 +53,22 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn make_desc(sk: &ed25519_dalek::SigningKey, seq: u64) -> HiddenServiceDescriptor {
+fn make_desc(sk: &TestId, seq: u64) -> HiddenServiceDescriptor {
     let pk = sk.verifying_key().to_bytes();
     let dh_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
     let dh_pk = x25519_dalek::PublicKey::from(&dh_sk).to_bytes();
     let ips: Vec<_> = (1..=MIN_INTRO_POINTS).map(|i| make_ip(i as u8)).collect();
-    HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, now_secs(), sk, seq)
+    HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, now_secs(), &sk.keys(), seq)
         .expect("seal must succeed")
 }
 
-// ── 1. seal() produces V3 ─────────────────────────────────────────────────────
+// ── 1. seal() produces V4 ─────────────────────────────────────────────────────
 
 #[test]
-fn seal_produces_descriptor_version_v3() {
+fn seal_produces_descriptor_version_v4() {
     let sk = make_sk();
     let desc = make_desc(&sk, 0);
-    assert_eq!(desc.version, DESCRIPTOR_VERSION_V3);
+    assert_eq!(desc.version, DESCRIPTOR_VERSION_V4);
 }
 
 // ── 2. V3 descriptor has non-zero nonce (random) ──────────────────────────────
@@ -80,7 +95,7 @@ fn nonce_and_sequence_survive_wire_roundtrip() {
     let decoded = HiddenServiceDescriptor::from_bytes(&bytes).expect("round-trip must succeed");
     assert_eq!(decoded.nonce, desc.nonce);
     assert_eq!(decoded.sequence, 42);
-    assert_eq!(decoded.version, DESCRIPTOR_VERSION_V3);
+    assert_eq!(decoded.version, DESCRIPTOR_VERSION_V4);
 }
 
 // ── 4. Fresh descriptor accepted by replay cache ──────────────────────────────
@@ -126,9 +141,9 @@ fn cache_accepts_higher_sequence_for_same_nonce() {
     let ips: Vec<_> = (1..=MIN_INTRO_POINTS).map(|i| make_ip(i as u8)).collect();
     let ts = now_secs();
 
-    let d1 = HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk, 10)
+    let d1 = HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk.keys(), 10)
         .expect("seal d1");
-    let mut d2 = HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk, 11)
+    let mut d2 = HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk.keys(), 11)
         .expect("seal d2");
 
     // Force d2 to share d1's nonce — simulates "same publication slot, new sequence".
@@ -161,10 +176,11 @@ fn cache_rejects_lower_sequence_for_same_nonce() {
     let ips: Vec<_> = (1..=MIN_INTRO_POINTS).map(|i| make_ip(i as u8)).collect();
     let ts = now_secs();
 
-    let d_high = HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk, 20)
+    let d_high = HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk.keys(), 20)
         .expect("seal high");
-    let mut d_low = HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk, 5)
-        .expect("seal low");
+    let mut d_low =
+        HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, ts, &sk.keys(), 5)
+            .expect("seal low");
 
     // Same nonce.
     d_low.nonce = d_high.nonce;
@@ -210,7 +226,7 @@ fn verify_rejects_v3_with_stale_created_at() {
 
     // Use a current timestamp so seal() works, then backdate created_at.
     let mut desc =
-        HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, now_secs(), &sk, 0)
+        HiddenServiceDescriptor::seal_with_sequence(&ips, &pk, &dh_pk, now_secs(), &sk.keys(), 0)
             .expect("seal");
 
     // Backdate past the freshness window — must fail verify().
@@ -232,7 +248,7 @@ fn verify_accepts_fresh_v3_descriptor() {
     let desc = make_desc(&sk, 0);
     assert!(
         desc.verify(),
-        "freshly-sealed v3 descriptor must pass verify()"
+        "freshly-sealed v4 descriptor must pass verify()"
     );
 }
 

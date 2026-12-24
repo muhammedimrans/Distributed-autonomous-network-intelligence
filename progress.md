@@ -32,7 +32,7 @@ Full audit report (shareable page): https://claude.ai/artifact/AsUsT4fik4TnwjQYc
 | [P1 — Tests and CI](#p1--tests-and-ci) | 10 | 9 | P1-8 partial: wire capture + SOCKS HTTPS automated; TUN HTTPS and the live re-witness still open |
 | [P2 — Missing V3 protocol features](#p2--missing-v3-protocol-features) | 14 | 11 | P2-9, P2-11, P2-12 (decision) |
 | [P3 — require_v3 flip and legacy retirement](#p3--require_v3-flip-and-legacy-retirement) | 13 | 13 | — (P3-11 closed by audit; TLS-LEG and GUARD-REP added) |
-| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 8 | 6 | P4-5 partial (PoW, vanguards, `.zero` resolution); P4-8 HS descriptors still Ed25519-only |
+| [P4 — Hidden services onto V3](#p4--hidden-services-onto-v3) | 8 | 7 | P4-5 partial (PoW, vanguards, `.zero` resolution) |
 | [P5 — Unwired modules: wire or remove](#p5--unwired-modules-wire-or-remove) | 7 | 5 | P5-4 and P5-6 partial (ADRs 0044, 0043) |
 | [P6 — Documentation corrections](#p6--documentation-corrections) | 8 | 7 | P6-6 (ADRs 0029–0033 await D-A6) |
 | [D — Decisions needed](#d--decisions-needed) | 13 | 10 | see section |
@@ -469,12 +469,19 @@ Today HS is a third mechanism on the classical plane: `hs_circuit::build_hs_circ
 - **Still open:** intro-point proof of work (`IntroPointPow` needs a home in the intro point's §13.5 rate limiter), `VanguardManager`, and `.zero` resolution in SOCKS5 (needs descriptor fetch over V3).
 - **Completed:** partial — v3 addressing done; PoW, vanguards and `.zero` resolution remain.
 
-### [ ] P4-8 — Hidden-service descriptors and DHT records are Ed25519-only
+### [x] P4-8 — Hidden-service descriptors and DHT records are Ed25519-only
 - **Evidence:** found while doing P5-3 (2026-09-30). `ZeroDnsRecord::sign`/`verify` and `HiddenServiceDescriptor` use Ed25519 alone. Every other signed object in V3 — DirAuth votes, consensus documents, relay descriptors, bridge descriptors — is dual ML-DSA-65 + Ed25519.
 - **Why it matters now:** ADR 0045 made the hidden-service address commit to an ML-DSA-65 key. Until descriptors are dual-signed, that commitment has no consumer — it is real and checkable, but nothing yet signs with the key it names, so a post-quantum adversary can still forge a descriptor for a service whose address it cannot forge.
 - **Done when:** HS descriptors and the DHT records that carry them are dual-signed and dual-verified, and a client checks the ML-DSA-65 key it is given against the address's hash (`HsAddressV3::commits_to`, which already exists and is tested) before trusting it.
 - **Note:** this changes the DHT record format, so it needs its own vector and ADR before implementation.
-- **Completed:**
+- **Completed:** 2026-12-14 — ADR 0049 (Proposed), vector `spec/vectors/hs_descriptor_v4.json`, 16 tests in `tests/phase4_hs_descriptor_v4_tests.rs`.
+  - **Descriptor v4** carries the ML-DSA-65 key inside the signed body and both signatures (Ed25519 + ML-DSA-65) over `label || body`. `verify()` needs both and refuses v1-v3; `seal` produces v4 only (no Ed25519-only sealing path left). `verify_for_address` runs `HsAddressV3::commits_to` first.
+  - **The DHT record's domain is now the v3 address**, so every DHT node can check the key commitment itself (`validate_hs_descriptor_record`, run inside `try_store`). A post-quantum adversary that holds the service's Ed25519 key can no longer put a record at the service's slot. The record envelope keeps its classical signature; the binding rules (owner = service key, record version = descriptor sequence, ttl <= lifetime, no tombstones) tie every envelope field to the dual-signed descriptor.
+  - **Bug found on the way:** the one production publisher sealed every descriptor with sequence 0 while counting the record version separately, so `DescriptorReplayCache` had nothing to compare. One counter now serves as both.
+  - **Lookup fix:** the old lookup took the highest-version record and verified only that one; it now verifies every candidate and takes the highest sequence among those that pass.
+  - **Deleted:** the `hs<pubkey>.zero` descriptor storage form, the two-step petname lookup and `publish_hs_name_record` (no callers; a petname cannot be verified against a commitment). `HiddenServiceDescriptor::dht_key` (the old `zero-hs-v1-desc` key) is now unused by production code and only kept for the existing tests.
+  - **Cost:** a v4 descriptor is ~5.4 KB raw, ~11 KB hex in the record; the DHT carries it in one UDP datagram, which IP fragments on a real network.
+  - **Not done:** architecture §14.1 also asks for **dual-signed name records** and keeps the two-step name lookup; name records are still Ed25519-only and nothing resolves them now (ADR 0049 §2.9). That needs a `ZeroDnsRecord` format change for every record type, so it is a new item (P4-9 proposed) with its own ADR and vector. `.zero` resolution in SOCKS5 (P4-5) is the next consumer of `lookup_descriptor`, which still has no caller.
 
 ### [x] P4-6 — Remove HS dependence on `crypto.rs` classical family and `packet::RelayCell`
 - **Depends on:** P4-4.
@@ -712,6 +719,7 @@ A = implemented, runtime, tested · B = implemented, partially tested · C = par
 
 Add one line per completed item, newest first: `YYYY-MM-DD — ID — short description — commit / PR`.
 
+- 2026-12-14 — P4-8 — Hidden-service descriptors are dual-signed (ML-DSA-65 + Ed25519) and stored under the v3 address, so DHT nodes and clients both check the key commitment; Ed25519-only descriptors are refused — ADR 0049
 - 2026-09-30 — P5-3 — `hs_v3.rs` wired: hidden services get a post-quantum identity and the self-authenticating v3 address that commits to it; the 80-bit Ed25519-only address is deleted — ADR 0045, vector `hs_address_v3.json` — (this commit)
 - 2026-09-30 — P5-6 — ZDIL's knowledge-state fetch and verification wired (`zdil::fetch`), so a consensus commitment can finally be opened and adopted; default off, every failure a no-op — ADR 0043 §6 — (this commit)
 - 2026-09-30 — P1-8 — CLAUDE.md's proof test now runs against captured wire bytes (AF_PACKET on `lo`), and SOCKS HTTPS is proven by a real TLS 1.3 session through the circuit; TUN HTTPS and the live Hetzner re-witness stay open — (this commit)

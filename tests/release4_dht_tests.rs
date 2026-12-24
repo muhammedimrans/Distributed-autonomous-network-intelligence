@@ -4,8 +4,23 @@ use zero_protocol::zero_dns::{
     StoreResult, ZeroDnsRecord, ZeroDnsType, DESCRIPTOR_LIFETIME_SECS,
 };
 
-fn rand_sk() -> SigningKey {
-    SigningKey::generate(&mut rand::thread_rng())
+/// A hidden-service identity that derefs to its Ed25519 key, so the older
+/// tests keep reading `sk.verifying_key()` while sealing needs both keys.
+struct TestId(zero_protocol::hidden_service::HsIdentity);
+impl std::ops::Deref for TestId {
+    type Target = ed25519_dalek::SigningKey;
+    fn deref(&self) -> &Self::Target {
+        &self.0.signing_key
+    }
+}
+impl TestId {
+    fn keys(&self) -> zero_protocol::zero_dns::HsSigningKeys<'_> {
+        self.0.signing_keys()
+    }
+}
+
+fn rand_sk() -> TestId {
+    TestId(zero_protocol::hidden_service::HsIdentity::generate())
 }
 
 fn make_ip(i: u8) -> IntroductionPoint {
@@ -30,7 +45,7 @@ fn descriptor_as_dns_record_has_type_8() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let desc = HiddenServiceDescriptor::seal(&ips, &vk, &dh_pk, now, &sk).unwrap();
+    let desc = HiddenServiceDescriptor::seal(&ips, &vk, &dh_pk, now, &sk.keys()).unwrap();
     let rec = ZeroDnsRecord {
         version: 1,
         domain: hex::encode(HiddenServiceDescriptor::dht_key(&vk)),

@@ -32,8 +32,23 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn make_signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::generate(&mut rand::thread_rng())
+/// A hidden-service identity that derefs to its Ed25519 key, so the older
+/// tests keep reading `sk.verifying_key()` while sealing needs both keys.
+struct TestId(zero_protocol::hidden_service::HsIdentity);
+impl std::ops::Deref for TestId {
+    type Target = ed25519_dalek::SigningKey;
+    fn deref(&self) -> &Self::Target {
+        &self.0.signing_key
+    }
+}
+impl TestId {
+    fn keys(&self) -> zero_protocol::zero_dns::HsSigningKeys<'_> {
+        self.0.signing_keys()
+    }
+}
+
+fn make_signing_key() -> TestId {
+    TestId(zero_protocol::hidden_service::HsIdentity::generate())
 }
 
 fn make_intro_points(n: usize) -> Vec<IntroductionPoint> {
@@ -108,7 +123,7 @@ fn descriptor_seal_open_roundtrip() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     )
     .expect("seal must succeed with 3 intro points");
 
@@ -137,7 +152,7 @@ fn descriptor_seal_requires_min_intro_points() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     );
     assert!(
         result.is_none(),
@@ -158,7 +173,7 @@ fn descriptor_seal_rejects_max_exceeded() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     );
     assert!(
         result.is_none(),
@@ -179,7 +194,7 @@ fn descriptor_verify_valid_signature() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     )
     .unwrap();
 
@@ -202,7 +217,7 @@ fn descriptor_verify_rejects_tampered_signature() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     )
     .unwrap();
 
@@ -227,7 +242,7 @@ fn descriptor_verify_rejects_tampered_pubkey() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     )
     .unwrap();
 
@@ -252,7 +267,7 @@ fn descriptor_to_bytes_from_bytes_roundtrip() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     )
     .unwrap();
 
@@ -284,7 +299,7 @@ fn descriptor_open_fails_wrong_period() {
         &service_pubkey,
         &service_dh_pk,
         created_at,
-        &sk,
+        &sk.keys(),
     )
     .unwrap();
 

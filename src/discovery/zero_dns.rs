@@ -427,6 +427,17 @@ impl DhtValueStore {
             return StoreResult::Rejected("invalid signature or stale record");
         }
 
+        // A HiddenService record whose domain is a v3 address must carry a
+        // dual-signed descriptor bound to that address (ADR 0049). Other
+        // HiddenService records (petname records) are not covered.
+        if record.record_type == ZeroDnsType::HiddenService {
+            if let Ok(address) = crate::hs_v3::HsAddressV3::parse_address(&record.domain) {
+                if let Err(why) = validate_hs_descriptor_record(&record, &address) {
+                    return StoreResult::Rejected(why);
+                }
+            }
+        }
+
         // TTL enforcement (tombstones bypass — they signal deletion with ttl=0).
         if !record.is_tombstone() {
             if record.record_type == ZeroDnsType::NodeAd {
@@ -1064,6 +1075,16 @@ pub const DESCRIPTOR_VERSION_V2: u8 = 2;
 /// Descriptor version 3 — adds nonce(16) + sequence(8LE) for replay protection (R10A-2 / AUTH-06).
 /// Wire layout after the ml_kem block: nonce(16) || sequence(8LE) || created_at(8LE) || …
 pub const DESCRIPTOR_VERSION_V3: u8 = 3;
+/// Descriptor version 4 — dual-signed (ML-DSA-65 + Ed25519), ADR 0049.
+/// Layout: the v3 layout, then `ml_dsa_65_pk(1952)` after `encrypted_intro_points`;
+/// the wire form appends `ed25519_sig(64) || ml_dsa_65_sig(3309)`.
+/// Pinned by `spec/vectors/hs_descriptor_v4.json`.
+pub const DESCRIPTOR_VERSION_V4: u8 = 4;
+/// Domain label in front of the bytes both v4 signatures cover.
+pub const HS_DESC_V4_SIG_LABEL: &[u8] = b"zero-hs-v4-descriptor-sig";
+/// Upper bound on a v4 descriptor's wire length, checked before any hex
+/// decode of a DHT record value (no unbounded allocation from the network).
+pub const HS_DESCRIPTOR_MAX_WIRE_LEN: usize = 24_576;
 
 /// Maximum age of a descriptor before verify() rejects it as stale.
 pub const DESCRIPTOR_FRESHNESS_SECS: u64 = 7200; // 2 hours
@@ -1088,7 +1109,20 @@ pub struct HiddenServiceDescriptor {
     pub created_at: u64,
     pub lifetime: u32,
     pub encrypted_intro_points: Vec<u8>,
+    /// ML-DSA-65 verifying key (1952 B) the address commits to (v4+); empty before.
+    pub ml_dsa_65_pk: Vec<u8>,
+    /// Ed25519 signature over [`Self::signed_message`].
     pub signature: [u8; 64],
+    /// ML-DSA-65 signature (3309 B) over the same bytes (v4+); empty before.
+    pub ml_dsa_65_sig: Vec<u8>,
+}
+
+/// The keys a hidden service signs a descriptor with. Borrowed from the
+/// service's identity (`HsIdentity::signing_keys`).
+pub struct HsSigningKeys<'a> {
+    pub ed25519: &'a ed25519_dalek::SigningKey,
+    pub ml_dsa_65_seed: &'a [u8; crate::crypto::MLDSA65_SEED_LEN],
+    pub ml_dsa_65_pk: &'a [u8],
 }
 
 impl HiddenServiceDescriptor {
@@ -1144,13 +1178,29 @@ impl HiddenServiceDescriptor {
         let enc_len = self.encrypted_intro_points.len() as u32;
         v.extend_from_slice(&enc_len.to_le_bytes());
         v.extend_from_slice(&self.encrypted_intro_points);
+        if self.version >= DESCRIPTOR_VERSION_V4 {
+            // v4+: the ML-DSA-65 key is part of the signed body, so the
+            // Ed25519 signature binds it.
+            v.extend_from_slice(&self.ml_dsa_65_pk);
+        }
         v
     }
 
-    /// Serialize to bytes including signature (for DHT value field).
+    /// The bytes both v4 signatures cover: the domain label, then the
+    /// unsigned body.
+    pub fn signed_message(&self) -> Vec<u8> {
+        let mut m = HS_DESC_V4_SIG_LABEL.to_vec();
+        m.extend_from_slice(&self.to_bytes_unsigned());
+        m
+    }
+
+    /// Serialize to bytes including signature(s) (for DHT value field).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = self.to_bytes_unsigned();
         v.extend_from_slice(&self.signature);
+        if self.version >= DESCRIPTOR_VERSION_V4 {
+            v.extend_from_slice(&self.ml_dsa_65_sig);
+        }
         v
     }
 
@@ -1209,12 +1259,36 @@ impl HiddenServiceDescriptor {
         let created_at = u64::from_le_bytes(b[off..off + 8].try_into().ok()?);
         let lifetime = u32::from_le_bytes(b[off + 8..off + 12].try_into().ok()?);
         let enc_len = u32::from_le_bytes(b[off + 12..off + 16].try_into().ok()?) as usize;
-        let body_end = off + 16 + enc_len;
-        if b.len() < body_end + 64 {
+        let enc_end = (off + 16).checked_add(enc_len)?;
+        if b.len() < enc_end {
             return None;
         }
-        let encrypted_intro_points = b[off + 16..body_end].to_vec();
-        let signature = b[body_end..body_end + 64].try_into().ok()?;
+        let encrypted_intro_points = b[off + 16..enc_end].to_vec();
+
+        // v4+: the ML-DSA-65 key sits inside the signed body, after the intro points.
+        let (ml_dsa_65_pk, body_end) = if version >= DESCRIPTOR_VERSION_V4 {
+            let end = enc_end.checked_add(crate::crypto::MLDSA65_PK_LEN)?;
+            if b.len() < end {
+                return None;
+            }
+            (b[enc_end..end].to_vec(), end)
+        } else {
+            (Vec::new(), enc_end)
+        };
+        if b.len() < body_end.checked_add(64)? {
+            return None;
+        }
+        let signature: [u8; 64] = b[body_end..body_end + 64].try_into().ok()?;
+        let ml_dsa_65_sig = if version >= DESCRIPTOR_VERSION_V4 {
+            // Exactly one ML-DSA-65 signature and nothing after it: no
+            // trailing bytes that would give one descriptor two encodings.
+            if b.len() != body_end + 64 + crate::crypto::MLDSA65_SIG_LEN {
+                return None;
+            }
+            b[body_end + 64..].to_vec()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             version,
             service_pubkey,
@@ -1225,56 +1299,104 @@ impl HiddenServiceDescriptor {
             created_at,
             lifetime,
             encrypted_intro_points,
+            ml_dsa_65_pk,
             signature,
+            ml_dsa_65_sig,
         })
     }
 
-    /// Verify the Ed25519 signature and (for v3+) descriptor freshness.
+    /// Verify a descriptor: version 4, fresh, and BOTH signatures valid.
     ///
     /// Returns false if:
-    /// - Ed25519 signature is invalid
-    /// - The descriptor is older than DESCRIPTOR_FRESHNESS_SECS (v3+ only, avoids
-    ///   replaying stale cached descriptors without a new nonce+sequence)
+    /// - the version is not 4. Versions 1 to 3 are Ed25519-only and are
+    ///   refused rather than accepted as a weaker format (ADR 0049 §2.2);
+    /// - the descriptor is older than DESCRIPTOR_FRESHNESS_SECS;
+    /// - the ML-DSA-65 key or signature has the wrong length;
+    /// - either the Ed25519 or the ML-DSA-65 signature fails.
+    ///
+    /// This does NOT say the key belongs to any address. A caller resolving a
+    /// v3 address must use [`Self::verify_for_address`].
     pub fn verify(&self) -> bool {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        use crate::crypto::{ed25519_verify, ml_dsa65_verify, MLDSA65_PK_LEN, MLDSA65_SIG_LEN};
 
-        // Freshness check for v3+ (v1/v2 rely on DHT TTL alone).
-        if self.version >= DESCRIPTOR_VERSION_V3 {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if now.saturating_sub(self.created_at) > DESCRIPTOR_FRESHNESS_SECS {
-                return false;
-            }
+        if self.version != DESCRIPTOR_VERSION_V4 {
+            return false;
         }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.saturating_sub(self.created_at) > DESCRIPTOR_FRESHNESS_SECS {
+            return false;
+        }
+        if self.ml_dsa_65_pk.len() != MLDSA65_PK_LEN || self.ml_dsa_65_sig.len() != MLDSA65_SIG_LEN
+        {
+            return false;
+        }
+        let msg = self.signed_message();
+        // Both must pass; neither result short-circuits the other's meaning.
+        ed25519_verify(&self.service_pubkey, &msg, &self.signature)
+            && ml_dsa65_verify(&self.ml_dsa_65_pk, &msg, &self.ml_dsa_65_sig)
+    }
 
-        let vk = match VerifyingKey::from_bytes(&self.service_pubkey) {
-            Ok(k) => k,
-            Err(_) => return false,
+    /// The v3 address of the service that sealed this descriptor, derived from
+    /// the keys it carries. Only meaningful once the descriptor verifies.
+    pub fn address(&self) -> crate::hs_v3::HsAddressV3 {
+        crate::hs_v3::HsAddressV3::new(
+            crate::hs_v3::HsAddressV3::hash_ml_dsa65_pk(&self.ml_dsa_65_pk),
+            self.service_pubkey,
+        )
+    }
+
+    /// The DHT record that carries this descriptor (ADR 0049): domain is the
+    /// v3 address, version is the descriptor sequence, owner is the service
+    /// key. `signing_key` signs only the envelope.
+    pub fn to_dht_record(
+        &self,
+        signing_key: &ed25519_dalek::SigningKey,
+        timestamp: u64,
+    ) -> ZeroDnsRecord {
+        let mut record = ZeroDnsRecord {
+            version: self.sequence,
+            domain: self.address().to_onion_address(),
+            record_type: ZeroDnsType::HiddenService,
+            value: hex::encode(self.to_bytes()),
+            ttl: self.lifetime.min(DESCRIPTOR_LIFETIME_SECS),
+            owner_pubkey: self.service_pubkey,
+            timestamp,
+            signature: [0u8; 64],
         };
-        let sig = Signature::from_bytes(&self.signature);
-        let msg = self.to_bytes_unsigned();
-        vk.verify(&msg, &sig).is_ok()
+        record.sign(signing_key);
+        record
+    }
+
+    /// Verify this descriptor for `address`: the address must commit to the
+    /// key pair the descriptor carries (`HsAddressV3::commits_to`, constant
+    /// time, both halves), and only then are the signatures checked. A
+    /// descriptor that verifies under keys the address does not name proves
+    /// nothing, which is the reason the address binds the ML-DSA-65 key.
+    pub fn verify_for_address(&self, address: &crate::hs_v3::HsAddressV3) -> bool {
+        address.commits_to(&self.service_pubkey, &self.ml_dsa_65_pk) && self.verify()
     }
 
     /// Encrypt intro points and return a signed descriptor.
     /// Uses XChaCha20-Poly1305 with key derived from service_pubkey + period.
-    /// Since R10A-2 (AUTH-06 fix): always produces DESCRIPTOR_VERSION_V3 with
-    /// a random 16-byte nonce and the caller-supplied sequence counter.
+    /// Always produces DESCRIPTOR_VERSION_V4 (ADR 0049): a random 16-byte
+    /// nonce, the caller-supplied sequence counter, and both an Ed25519 and
+    /// an ML-DSA-65 signature. There is no Ed25519-only sealing path.
     pub fn seal(
         intro_points: &[IntroductionPoint],
         service_pubkey: &[u8; 32],
         service_dh_pubkey: &[u8; 32],
         created_at: u64,
-        signing_key: &ed25519_dalek::SigningKey,
+        keys: &HsSigningKeys<'_>,
     ) -> Option<Self> {
         Self::seal_with_sequence(
             intro_points,
             service_pubkey,
             service_dh_pubkey,
             created_at,
-            signing_key,
+            keys,
             0,
         )
     }
@@ -1287,7 +1409,7 @@ impl HiddenServiceDescriptor {
         service_pubkey: &[u8; 32],
         service_dh_pubkey: &[u8; 32],
         created_at: u64,
-        signing_key: &ed25519_dalek::SigningKey,
+        keys: &HsSigningKeys<'_>,
         sequence: u64,
     ) -> Option<Self> {
         use blake2::{digest::VariableOutput, Blake2bVar};
@@ -1299,6 +1421,15 @@ impl HiddenServiceDescriptor {
         use std::io::Write;
 
         if intro_points.len() < MIN_INTRO_POINTS || intro_points.len() > MAX_INTRO_POINTS {
+            return None;
+        }
+        // The keys must be the service's own, and the ML-DSA-65 seed must be
+        // the one the public key came from: a mismatch would seal a
+        // descriptor no verifier accepts.
+        if *service_pubkey != keys.ed25519.verifying_key().to_bytes()
+            || keys.ml_dsa_65_pk.len() != crate::crypto::MLDSA65_PK_LEN
+            || crate::descriptor::ml_dsa65_pk_from_seed(keys.ml_dsa_65_seed) != keys.ml_dsa_65_pk
+        {
             return None;
         }
 
@@ -1339,7 +1470,7 @@ impl HiddenServiceDescriptor {
         rand::thread_rng().fill_bytes(&mut replay_nonce);
 
         let mut desc = Self {
-            version: DESCRIPTOR_VERSION_V3,
+            version: DESCRIPTOR_VERSION_V4,
             service_pubkey: *service_pubkey,
             service_dh_pubkey: *service_dh_pubkey,
             ml_kem_pubkey: None,
@@ -1348,13 +1479,17 @@ impl HiddenServiceDescriptor {
             created_at,
             lifetime: DESCRIPTOR_LIFETIME_SECS,
             encrypted_intro_points,
+            ml_dsa_65_pk: keys.ml_dsa_65_pk.to_vec(),
             signature: [0u8; 64],
+            ml_dsa_65_sig: Vec::new(),
         };
 
-        // Sign
+        // Sign: both signatures cover the same label + unsigned body, which
+        // already contains the ML-DSA-65 key.
         use ed25519_dalek::Signer;
-        let msg = desc.to_bytes_unsigned();
-        desc.signature = signing_key.sign(&msg).to_bytes();
+        let msg = desc.signed_message();
+        desc.signature = keys.ed25519.sign(&msg).to_bytes();
+        desc.ml_dsa_65_sig = crate::crypto::ml_dsa65_sign(keys.ml_dsa_65_seed, &msg)?;
         Some(desc)
     }
 
@@ -1412,6 +1547,73 @@ impl HiddenServiceDescriptor {
         }
         Some(ips)
     }
+}
+
+// ── The DHT record that carries a v3 descriptor (ADR 0049) ───────────────────
+
+/// Check that `record` is a well-formed carrier for a v4 descriptor of
+/// `address`, and return the descriptor. Every DHT node runs this on STORE and
+/// every client on lookup, so it uses only the record and the address.
+///
+/// The envelope's own Ed25519 signature is NOT what protects anyone here: a
+/// post-quantum adversary can forge it. What protects them is that every
+/// envelope field is tied to the dual-signed descriptor, and the descriptor's
+/// keys to the address. Checks are ordered cheapest first, so the one
+/// ML-DSA-65 verification runs last.
+pub fn validate_hs_descriptor_record(
+    record: &ZeroDnsRecord,
+    address: &crate::hs_v3::HsAddressV3,
+) -> Result<HiddenServiceDescriptor, &'static str> {
+    use subtle::ConstantTimeEq;
+
+    if record.record_type != ZeroDnsType::HiddenService {
+        return Err("not a HiddenService record");
+    }
+    if record.is_tombstone() {
+        return Err("tombstones are refused for a v3 address");
+    }
+    if record.domain != address.to_onion_address() {
+        return Err("domain is not the canonical v3 address");
+    }
+    // Bound the allocation before decoding: two hex characters per byte.
+    if record.value.len() > HS_DESCRIPTOR_MAX_WIRE_LEN * 2 {
+        return Err("descriptor value too large");
+    }
+    let raw = hex::decode(&record.value).map_err(|_| "descriptor value is not hex")?;
+    let desc = HiddenServiceDescriptor::from_bytes(&raw).ok_or("descriptor does not parse")?;
+    if desc.version != DESCRIPTOR_VERSION_V4 {
+        return Err("descriptor is not version 4");
+    }
+    if !address.commits_to(&desc.service_pubkey, &desc.ml_dsa_65_pk) {
+        return Err("descriptor keys do not match the address");
+    }
+    if !bool::from(record.owner_pubkey.ct_eq(&desc.service_pubkey)) {
+        return Err("record owner is not the service key");
+    }
+    if record.version < 1 || record.version != desc.sequence {
+        return Err("record version is not the descriptor sequence");
+    }
+    if record.ttl == 0 || record.ttl > desc.lifetime {
+        return Err("record ttl exceeds the descriptor lifetime");
+    }
+    if !desc.verify() {
+        return Err("descriptor is stale or its signatures do not verify");
+    }
+    Ok(desc)
+}
+
+/// From the records a DHT lookup returned, pick the descriptor to use for
+/// `address`: validate EVERY candidate and take the highest sequence among
+/// those that pass. Taking the highest-version record and verifying only that
+/// one lets a single bad record with a large version hide a good one.
+pub fn select_valid_descriptor(
+    records: &[ZeroDnsRecord],
+    address: &crate::hs_v3::HsAddressV3,
+) -> Option<HiddenServiceDescriptor> {
+    records
+        .iter()
+        .filter_map(|r| validate_hs_descriptor_record(r, address).ok())
+        .max_by_key(|d| (d.sequence, d.created_at))
 }
 
 // ── DescriptorReplayCache (AUTH-06 / R10A-2) ─────────────────────────────────

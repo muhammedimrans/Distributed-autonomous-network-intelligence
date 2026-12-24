@@ -1,15 +1,30 @@
 /// Release 4B-A3: HiddenServiceDescriptor PQC forward compatibility tests.
 ///
-/// Updated in R10A-2: `seal()` now produces DESCRIPTOR_VERSION_V3 (with nonce +
-/// sequence for replay protection). Tests updated accordingly. Legacy v1/v2
-/// backward-compat wire parsing is still verified by the v1/v2-specific tests.
+/// R10A-2 added nonce + sequence (v3); ADR 0049 made `seal()` produce
+/// DESCRIPTOR_VERSION_V4 (dual-signed). Legacy v1/v2 wire parsing is still
+/// verified by the v1/v2-specific tests; verify() refuses them.
 use zero_protocol::zero_dns::{
     HiddenServiceDescriptor, IntroductionPoint, DESCRIPTOR_VERSION_V1, DESCRIPTOR_VERSION_V2,
-    DESCRIPTOR_VERSION_V3, MIN_INTRO_POINTS,
+    DESCRIPTOR_VERSION_V4, MIN_INTRO_POINTS,
 };
 
-fn make_signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::generate(&mut rand::thread_rng())
+/// A hidden-service identity that derefs to its Ed25519 key, so the older
+/// tests keep reading `sk.verifying_key()` while sealing needs both keys.
+struct TestId(zero_protocol::hidden_service::HsIdentity);
+impl std::ops::Deref for TestId {
+    type Target = ed25519_dalek::SigningKey;
+    fn deref(&self) -> &Self::Target {
+        &self.0.signing_key
+    }
+}
+impl TestId {
+    fn keys(&self) -> zero_protocol::zero_dns::HsSigningKeys<'_> {
+        self.0.signing_keys()
+    }
+}
+
+fn make_signing_key() -> TestId {
+    TestId(zero_protocol::hidden_service::HsIdentity::generate())
 }
 
 fn make_intro_points(n: usize) -> Vec<IntroductionPoint> {
@@ -34,16 +49,16 @@ fn now_secs() -> u64 {
 // ── A3-01: seal() produces version 3 (R10A-2 updated from v2) ─────────────────
 
 #[test]
-fn a3_seal_produces_version_v3() {
+fn a3_seal_produces_version_v4() {
     let sk = make_signing_key();
     let pk = sk.verifying_key().to_bytes();
     let dh_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
     let dh_pk = x25519_dalek::PublicKey::from(&dh_sk).to_bytes();
     let intro_points = make_intro_points(MIN_INTRO_POINTS);
 
-    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk)
+    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk.keys())
         .expect("seal must succeed");
-    assert_eq!(desc.version, DESCRIPTOR_VERSION_V3);
+    assert_eq!(desc.version, DESCRIPTOR_VERSION_V4);
 }
 
 // ── A3-02: seal() sets ml_kem_pubkey to None ──────────────────────────────────
@@ -56,7 +71,7 @@ fn a3_seal_ml_kem_pubkey_is_none() {
     let dh_pk = x25519_dalek::PublicKey::from(&dh_sk).to_bytes();
     let intro_points = make_intro_points(MIN_INTRO_POINTS);
 
-    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk)
+    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk.keys())
         .expect("seal must succeed");
     assert!(
         desc.ml_kem_pubkey.is_none(),
@@ -74,13 +89,13 @@ fn a3_v3_round_trip() {
     let dh_pk = x25519_dalek::PublicKey::from(&dh_sk).to_bytes();
     let intro_points = make_intro_points(MIN_INTRO_POINTS);
 
-    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk)
+    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk.keys())
         .expect("seal must succeed");
 
     let bytes = desc.to_bytes();
     let parsed = HiddenServiceDescriptor::from_bytes(&bytes).expect("from_bytes must succeed");
 
-    assert_eq!(parsed.version, DESCRIPTOR_VERSION_V3);
+    assert_eq!(parsed.version, DESCRIPTOR_VERSION_V4);
     assert!(parsed.ml_kem_pubkey.is_none());
     assert_eq!(parsed.service_pubkey, desc.service_pubkey);
     assert_eq!(parsed.created_at, desc.created_at);
@@ -99,8 +114,9 @@ fn a3_v3_some_round_trip() {
     let dh_pk = x25519_dalek::PublicKey::from(&dh_sk).to_bytes();
     let intro_points = make_intro_points(MIN_INTRO_POINTS);
 
-    let mut desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk)
-        .expect("seal must succeed");
+    let mut desc =
+        HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk.keys())
+            .expect("seal must succeed");
 
     // Inject a fake 1184-byte ML-KEM key (Release 5 simulation).
     let fake_mlkem: [u8; 1184] = {
@@ -112,14 +128,12 @@ fn a3_v3_some_round_trip() {
     };
     desc.ml_kem_pubkey = Some(fake_mlkem);
 
-    let bytes = desc.to_bytes_unsigned();
-    // Manually append the original signature (invalid for changed body, but we
-    // only test the serialization/deserialization path here, not the sig check).
-    let mut full = bytes.clone();
-    full.extend_from_slice(&desc.signature);
+    // The signatures are now invalid for the changed body, but this test only
+    // covers the serialization/deserialization path, not the signature check.
+    let full = desc.to_bytes();
 
     let parsed = HiddenServiceDescriptor::from_bytes(&full).expect("from_bytes must parse v3 Some");
-    assert_eq!(parsed.version, DESCRIPTOR_VERSION_V3);
+    assert_eq!(parsed.version, DESCRIPTOR_VERSION_V4);
     let got_key = parsed
         .ml_kem_pubkey
         .expect("ml_kem_pubkey must be Some after round-trip");
@@ -187,7 +201,7 @@ fn a3_signature_valid_after_v3_round_trip() {
     let dh_pk = x25519_dalek::PublicKey::from(&dh_sk).to_bytes();
     let intro_points = make_intro_points(MIN_INTRO_POINTS);
 
-    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk)
+    let desc = HiddenServiceDescriptor::seal(&intro_points, &pk, &dh_pk, now_secs(), &sk.keys())
         .expect("seal must succeed");
 
     let bytes = desc.to_bytes();

@@ -411,14 +411,16 @@ pub fn assess_hidden_service_runtime() -> OpsReport {
         &identity.verifying_key,
         &identity.dh_pubkey,
         now,
-        &identity.signing_key,
+        &identity.signing_keys(),
     );
 
     match sealed {
         Some(desc) => {
             let verified = desc.verify();
-            evidence
-                .push("Descriptor seal: OK (version=v3, nonce=16B CSPRNG, sequence=0)".to_string());
+            evidence.push(
+                "Descriptor seal: OK (version=v4 dual-signed, nonce=16B CSPRNG, sequence=0)"
+                    .to_string(),
+            );
             evidence.push(format!(
                 "Descriptor verify: {} (freshness_secs={})",
                 if verified { "PASS" } else { "FAIL" },
