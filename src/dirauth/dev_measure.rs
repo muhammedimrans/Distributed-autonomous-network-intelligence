@@ -433,42 +433,6 @@ pub async fn probe_capacity_dev_test_only(
     }
 }
 
-/// A trivial TCP echo server standing in for "a relay's network path"
-/// during a DEV_TEST_ONLY probe — deliberately NOT the real V3 relay
-/// wire protocol (see `probe_capacity_dev_test_only`'s doc comment).
-/// Never wired into `node_loop.rs`; a real relay process does not run
-/// this.
-pub async fn start_dev_probe_echo_server(
-    bind: &str,
-) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    let addr = listener.local_addr()?;
-    let handle = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((mut conn, _)) => {
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 65536];
-                        loop {
-                            match conn.read(&mut buf).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if conn.write_all(&buf[..n]).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    Ok((addr, handle))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

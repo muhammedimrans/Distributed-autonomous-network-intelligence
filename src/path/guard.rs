@@ -3,64 +3,8 @@
 //! The guard is saved to ~/.zero/guard.json and reused for 24 hours.
 //! If unreachable or expired, a new guard is chosen and saved.
 
-use crate::directory::HopInfo;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-
-pub const GUARD_PATH_SUFFIX: &str = ".zero/guard.json";
-const GUARD_TTL_SECS: i64 = 86_400; // 24 hours
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardRecord {
-    pub address: String,
-    pub public_key: String,
-    pub node_type: String,
-    pub chosen_at: i64,
-    pub last_seen: i64,
-}
-
-impl GuardRecord {
-    pub fn to_hop(&self) -> Option<HopInfo> {
-        let addr: SocketAddr = self.address.parse().ok()?;
-        Some(HopInfo {
-            address: addr,
-            public_key: self.public_key.clone(),
-            node_type: self.node_type.clone(),
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
-            x25519_pk: String::new(),
-            ml_kem_768: String::new(),
-            fingerprint: String::new(),
-        })
-    }
-
-    pub fn is_expired(&self) -> bool {
-        let now = chrono::Utc::now().timestamp();
-        (now - self.last_seen) > GUARD_TTL_SECS
-    }
-}
-
-fn guard_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(std::path::PathBuf::from(home).join(GUARD_PATH_SUFFIX))
-}
-
-pub fn load() -> Option<GuardRecord> {
-    let path = guard_path()?;
-    let data = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&data).ok()
-}
-
-pub fn save(record: &GuardRecord) {
-    let Some(path) = guard_path() else { return };
-    // Ensure ~/.zero/ exists
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(record) {
-        let _ = std::fs::write(&path, json);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Guard SET — §4.3 (F-031's real fix).
@@ -159,20 +103,6 @@ pub struct GuardSetMember {
 }
 
 impl GuardSetMember {
-    pub fn to_hop(&self) -> Option<HopInfo> {
-        let addr: SocketAddr = self.address.parse().ok()?;
-        Some(HopInfo {
-            address: addr,
-            public_key: self.public_key.clone(),
-            node_type: self.node_type.clone(),
-            ed25519_pk: self.ed25519_pk.clone(),
-            ml_dsa65_pk: self.ml_dsa65_pk.clone(),
-            x25519_pk: String::new(),
-            ml_kem_768: self.ml_kem_768.clone(),
-            fingerprint: self.fingerprint.clone(),
-        })
-    }
-
     /// Still inside its post-promotion settle window at `now`. Always
     /// `false` for a member that was never promoted.
     fn is_settling(&self, now: i64) -> bool {
@@ -201,17 +131,6 @@ pub struct GuardSet {
 }
 
 impl GuardSet {
-    /// First Primary member found — existence-check convenience only.
-    /// `connection_order()` below is the real "which one to try" decision
-    /// (it accounts for a just-promoted member's settle window); `active()`
-    /// predates that and is kept only because existing tests assert against
-    /// it as an is-there-a-primary-at-all check.
-    pub fn active(&self) -> Option<&GuardSetMember> {
-        self.members
-            .iter()
-            .find(|m| m.role == GuardSetRole::Primary)
-    }
-
     /// Primary members in the order a connection attempt should try them
     /// at `now`. Not a health check — every returned member is a fully
     /// valid, currently-in-the-set primary guard. The ordering exists
@@ -454,94 +373,6 @@ pub fn construct_set(
 // provides via a live UDP handshake has to come from the caller, applied
 // BEFORE candidates ever reach construct_set().
 // ---------------------------------------------------------------------------
-
-/// Probe cap for guard-set (re)construction — 3x `GUARD_SET_SIZE`. A
-/// starting heuristic, not a tuned constant, same "deliberate but
-/// adjustable" documentation this project already gives
-/// `WARM_PROMOTION_SETTLE_MAX_SECS` and the RETRY-cookie rotation window.
-/// If real-world pool growth later shows this insufficient, that's a
-/// tuning finding for whoever's running the network then — not something
-/// to over-engineer against a network that doesn't exist yet at scale.
-const GUARD_PROBE_POOL_CAP: usize = GUARD_SET_SIZE * 3;
-
-/// Probe up to `GUARD_PROBE_POOL_CAP` candidates in parallel, returning
-/// whichever respond within `is_reachable`'s own ~3s internal timeout.
-/// Concurrent execution means total wall-clock is bounded by the SLOWEST
-/// single probe (~3s), not the sum across the batch. `futures` is not a
-/// dependency of this project (checked `Cargo.toml`/`Cargo.lock` before
-/// assuming — only `futures-core`/`-task`/etc. show up as transitive deps
-/// of something else, not the `futures` crate itself), so this uses
-/// `tokio::task::JoinSet` (tokio 1.50 here, already a direct dependency,
-/// well past `JoinSet`'s 1.21 introduction) instead of
-/// `futures::future::join_all`.
-async fn probe_reachable(
-    candidates: &[crate::directory::RemoteNode],
-) -> Vec<crate::directory::RemoteNode> {
-    let mut set = tokio::task::JoinSet::new();
-    for c in candidates.iter().take(GUARD_PROBE_POOL_CAP).cloned() {
-        set.spawn(async move {
-            let ok = is_reachable(&c.address).await;
-            (c, ok)
-        });
-    }
-    let mut reachable = Vec::new();
-    while let Some(res) = set.join_next().await {
-        if let Ok((c, true)) = res {
-            reachable.push(c);
-        }
-    }
-    reachable
-}
-
-/// Load the persisted guard set if its current primary is reachable,
-/// otherwise (re)construct one from `candidates` and persist it. Returns
-/// the chosen primary's `HopInfo`, or `None` on total failure — same
-/// `Option<HopInfo>` contract as `load_or_pick` (this is its guard-SET
-/// equivalent), so callers can swap between the two without changing
-/// their own `Some`/`None` handling.
-///
-/// Does NOT evaluate §4.3 rotation triggers (`Revoked`/
-/// `RemovedFromConsensus`/`LowReputation`/`UserRequested`/`Unreachable`
-/// via `check_and_rotate`) — that's `probe_and_rotate` below, run on its
-/// own dedicated 10-minute schedule (Step C), deliberately independent of
-/// this function's own per-connect cadence. This only asks the same basic
-/// question `load_or_pick` always asked: is the pinned guard reachable
-/// right now.
-///
-/// If `construct_set()` returns `None` because the reachability-probed
-/// subset didn't have enough mutual diversity, this does NOT retry with a
-/// larger probe batch — that's scope creep into Step C's territory. Falls
-/// through to `None`, same as every other "couldn't build a good set"
-/// case already does.
-pub async fn load_or_construct_set(
-    candidates: &[crate::directory::RemoteNode],
-    excluded: &std::collections::HashSet<String>,
-    rep: Option<&crate::reputation::ReputationStore>,
-) -> Option<HopInfo> {
-    let now = chrono::Utc::now().timestamp();
-
-    if let Some(set) = load_set() {
-        for member in set.connection_order(now) {
-            if is_reachable(&member.address).await {
-                if let Some(hop) = member.to_hop() {
-                    return Some(hop);
-                }
-            }
-        }
-        // Persisted set exists but nothing in it is currently reachable —
-        // fall through to reconstruction below, same as load_or_pick()
-        // falling through to a fresh pick when the saved guard fails its
-        // own reachability probe.
-    }
-
-    let reachable = probe_reachable(candidates).await;
-    let new_set = construct_set(&reachable, excluded, rep)?;
-    save_set(&new_set);
-    new_set
-        .connection_order(now)
-        .into_iter()
-        .find_map(|m| m.to_hop())
-}
 
 // ---------------------------------------------------------------------------
 // Guard SET rotation — §4.3 trigger evaluation + warm→primary promotion.
@@ -1149,132 +980,6 @@ pub async fn probe_and_rotate(
 // ---------------------------------------------------------------------------
 // Vanguard — pinned second hop (1–3 days)
 // ---------------------------------------------------------------------------
-
-const VANGUARD_TTL_MIN_SECS: i64 = 86_400; // 1 day
-const VANGUARD_TTL_MAX_SECS: i64 = 3 * 86_400; // 3 days
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VanguardRecord {
-    pub address: String,
-    pub public_key: String,
-    pub node_type: String,
-    pub chosen_at: i64,
-    pub expires_at: i64,
-}
-
-impl VanguardRecord {
-    pub fn to_hop(&self) -> Option<HopInfo> {
-        let addr: SocketAddr = self.address.parse().ok()?;
-        Some(HopInfo {
-            address: addr,
-            public_key: self.public_key.clone(),
-            node_type: self.node_type.clone(),
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
-            x25519_pk: String::new(),
-            ml_kem_768: String::new(),
-            fingerprint: String::new(),
-        })
-    }
-
-    pub fn is_expired(&self) -> bool {
-        chrono::Utc::now().timestamp() >= self.expires_at
-    }
-
-    pub fn days_remaining(&self) -> i64 {
-        let secs = self.expires_at - chrono::Utc::now().timestamp();
-        (secs / 86_400).max(0)
-    }
-}
-
-fn vanguard_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(
-        std::path::PathBuf::from(home)
-            .join(".zero_protocol")
-            .join("vanguards.json"),
-    )
-}
-
-pub fn load_vanguard() -> Option<VanguardRecord> {
-    let path = vanguard_path()?;
-    let data = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&data).ok()
-}
-
-pub fn save_vanguard(record: &VanguardRecord) {
-    let Some(path) = vanguard_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(record) {
-        let _ = std::fs::write(&path, json);
-    }
-}
-
-/// Load the saved vanguard if valid and reachable; otherwise pick a new one
-/// from the candidate list (excluding the guard address) and save it.
-/// Pins the second hop for 1–3 days.
-pub async fn load_or_pick_vanguard(
-    candidates: &[crate::directory::RemoteNode],
-    guard_addr: &str,
-) -> Option<HopInfo> {
-    // Try existing vanguard
-    if let Some(v) = load_vanguard() {
-        if !v.is_expired() && v.address != guard_addr && is_reachable(&v.address).await {
-            eprintln!(
-                "[vanguard] pinned second hop {} for {} days",
-                v.address,
-                v.days_remaining()
-            );
-            return v.to_hop();
-        }
-    }
-
-    // Pick a new vanguard — exclude the guard and exits
-    let online: Vec<&crate::directory::RemoteNode> = candidates
-        .iter()
-        .filter(|n| n.online && n.address != guard_addr && n.node_type != "exit")
-        .collect();
-    if online.is_empty() {
-        return None;
-    }
-
-    let total: u32 = online.iter().map(|n| n.weight.max(1)).sum();
-    let mut rng_val = rand::random::<u32>() % total.max(1);
-    let mut chosen = online.last().copied().unwrap();
-    for node in &online {
-        let w = node.weight.max(1);
-        if rng_val < w {
-            chosen = node;
-            break;
-        }
-        rng_val -= w;
-    }
-
-    if !is_reachable(&chosen.address).await {
-        return None;
-    }
-
-    let now = chrono::Utc::now().timestamp();
-    let ttl = VANGUARD_TTL_MIN_SECS
-        + (rand::random::<u64>() as i64 % (VANGUARD_TTL_MAX_SECS - VANGUARD_TTL_MIN_SECS));
-    let days = (ttl / 86_400).max(1);
-    let record = VanguardRecord {
-        address: chosen.address.clone(),
-        public_key: chosen.public_key.clone(),
-        node_type: chosen.node_type.clone(),
-        chosen_at: now,
-        expires_at: now + ttl,
-    };
-    save_vanguard(&record);
-    eprintln!(
-        "[vanguard] pinned second hop {} for {} days",
-        chosen.address, days
-    );
-
-    record.to_hop()
-}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -3018,77 +2723,6 @@ fn build_liveness_probe_cell() -> Vec<u8> {
     }
     .serialize()
     .to_vec()
-}
-
-/// Load the saved guard if valid and reachable, otherwise pick a new one
-/// from the provided candidate list and save it.
-pub async fn load_or_pick(candidates: &[crate::directory::RemoteNode]) -> Option<HopInfo> {
-    // Try loading saved guard
-    if let Some(mut record) = load() {
-        if !record.is_expired() && is_reachable(&record.address).await {
-            // Refresh empty public_key from the current directory — guard.json may have
-            // been written in an older session before the key was available, which causes
-            // Sphinx build failures (circuit[0] guard key shows as empty while all other
-            // hops have valid keys because they come directly from the live directory).
-            if record.public_key.is_empty() {
-                if let Some(node) = candidates.iter().find(|n| n.address == record.address) {
-                    if !node.public_key.is_empty() {
-                        record.public_key = node.public_key.clone();
-                    }
-                }
-            }
-            // If key is still empty after refresh, treat as invalid and re-pick below.
-            if record.public_key.is_empty() {
-                eprintln!(
-                    "[guard] saved guard {} has no public key and is not in current \
-                    directory — re-picking",
-                    record.address
-                );
-            } else {
-                // Update last_seen and re-save (with potentially refreshed key)
-                record.last_seen = chrono::Utc::now().timestamp();
-                save(&record);
-                return record.to_hop();
-            }
-        }
-    }
-
-    // Pick a new guard from candidates
-    let online: Vec<&crate::directory::RemoteNode> =
-        candidates.iter().filter(|n| n.online).collect();
-    if online.is_empty() {
-        return None;
-    }
-
-    // Weighted pick
-    let total: u32 = online.iter().map(|n| n.weight.max(1)).sum();
-    let mut rng_val = rand::random::<u32>() % total.max(1);
-    let mut chosen = online.last().copied().unwrap();
-    for node in &online {
-        let w = node.weight.max(1);
-        if rng_val < w {
-            chosen = node;
-            break;
-        }
-        rng_val -= w;
-    }
-
-    // Probe reachability
-    if !is_reachable(&chosen.address).await {
-        return None;
-    }
-
-    let now = chrono::Utc::now().timestamp();
-    let record = GuardRecord {
-        address: chosen.address.clone(),
-        public_key: chosen.public_key.clone(),
-        node_type: chosen.node_type.clone(),
-        chosen_at: now,
-        last_seen: now,
-    };
-    save(&record);
-
-    record.to_hop()
 }
 
 #[cfg(test)]

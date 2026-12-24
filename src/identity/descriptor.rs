@@ -19,9 +19,7 @@ use blake2::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{
-    dual_sign, dual_verify, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN,
-};
+use crate::crypto::{dual_sign, dual_verify, DualSignature, MLDSA65_SEED_LEN};
 
 /// Algorithm name for ML-DSA-65 identity / signature entries.
 pub const ALG_ML_DSA65: &str = "ml-dsa-65";
@@ -347,16 +345,6 @@ impl RelayDescriptor {
         };
         dual_verify(&ml_pk, &ed_pk, &canonical, &dual)
     }
-}
-
-/// Convenience: derive verifying key bytes from an ML-DSA-65 seed.
-pub fn ml_dsa65_pk_from_seed(seed: &[u8; MLDSA65_SEED_LEN]) -> Vec<u8> {
-    use ml_dsa::Keypair;
-    ml_dsa65_signing_key_from_seed(seed)
-        .verifying_key()
-        .encode()
-        .as_slice()
-        .to_vec()
 }
 
 // ---------------------------------------------------------------------------

@@ -23,25 +23,12 @@
 /// `AuthorityPoolConfig::new(n)` call refuses `n` above this.
 pub const DEV_TEST_ONLY_MAX_AUTHORITY_COUNT: usize = 5;
 
-/// This dev/test program's starting population — likewise NOT a
-/// production decision. The gradual-growth program begins here and grows
-/// toward [`DEV_TEST_ONLY_MAX_AUTHORITY_COUNT`].
-pub const DEV_TEST_ONLY_INITIAL_AUTHORITY_COUNT: usize = 1;
-
 /// `floor(n/2)+1` — ADR 0005 / architecture §2.2's existing threshold
 /// formula, reused unchanged. The single source both authority pools
 /// derive their threshold from; never reimplemented per-pool.
 pub fn derive_threshold(n: usize) -> usize {
     n / 2 + 1
 }
-
-/// Human-readable warning attached to every `n < 3` configuration — no
-/// authority pool below 3 members has any Byzantine fault tolerance (a
-/// 1-of-1 or 2-of-2 threshold means a single compromised or offline
-/// member either controls or halts the pool). Bootstrap/testing only,
-/// never production-safe.
-pub const DEV_TEST_ONLY_INSUFFICIENT_BFT_WARNING: &str =
-    "DEV_TEST_ONLY / INSUFFICIENT FOR PRODUCTION BYZANTINE FAULT TOLERANCE";
 
 /// Why an [`AuthorityPoolConfig`] could not be constructed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,15 +85,6 @@ impl AuthorityPoolConfig {
             n,
             k: derive_threshold(n),
         })
-    }
-
-    /// `n < 3` — no Byzantine fault tolerance at all (see
-    /// [`DEV_TEST_ONLY_INSUFFICIENT_BFT_WARNING`]). Bootstrap/testing
-    /// configuration only; callers presenting this pool's status to an
-    /// operator MUST surface this, and no production configuration path
-    /// may silently accept such a pool.
-    pub fn is_below_bft_safe_minimum(&self) -> bool {
-        self.n < 3
     }
 }
 

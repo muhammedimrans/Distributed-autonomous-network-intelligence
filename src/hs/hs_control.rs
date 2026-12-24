@@ -10,8 +10,6 @@
 //! payload and the rendezvous ephemeral/auth values are opaque and passed
 //! through byte-for-byte. Pinned to `spec/vectors/hs_control.json`.
 
-pub use crate::onion_fwd::{FLAG_INTRO, FLAG_RENDEZVOUS};
-
 /// Largest inner body we will frame or accept — one cell's worth, minus the
 /// redundancy header. Bounds allocation from network input (CLAUDE.md).
 pub const MAX_CONTROL_BODY: usize = crate::onion_fwd::MAX_IP_PACKET_LEN;

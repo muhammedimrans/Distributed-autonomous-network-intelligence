@@ -23,11 +23,6 @@
 // Sizes
 // ---------------------------------------------------------------------------
 
-pub const NONCE_SIZE: usize = 24;
-pub const EPOCH_SIZE: usize = 2;
-/// circuit_id(4) + epoch(2) + nonce(24) = 30
-pub const HEADER_SIZE: usize = 4 + EPOCH_SIZE + NONCE_SIZE;
-
 /// Fixed onion payload size — all relay payloads are padded to this size
 /// before encryption so a passive observer cannot correlate packets by size.
 ///
@@ -36,38 +31,6 @@ pub const HEADER_SIZE: usize = 4 + EPOCH_SIZE + NONCE_SIZE;
 /// Spec: `spec/wire.md` §1 — cell payload is 1280 B (transport 16 + routing 24
 /// + payload 1280 = 1320 total). Re-exports `handshake_codec::CELL_PAYLOAD_LEN`
 ///   (the definition site) — not a second literal.
-pub use crate::handshake_codec::CELL_PAYLOAD_LEN as FIXED_CELL_PAYLOAD;
-
-/// Pad `payload` to exactly `FIXED_CELL_PAYLOAD` bytes.
-/// Prepends a 2-byte big-endian real length prefix, then fills
-/// the remainder with cryptographically random bytes.
-/// If payload exceeds FIXED_CELL_PAYLOAD - 2, it is truncated.
-pub fn pad_to_cell(payload: &[u8]) -> Vec<u8> {
-    let real_len = payload.len().min(FIXED_CELL_PAYLOAD - 2);
-    let mut out = Vec::with_capacity(FIXED_CELL_PAYLOAD);
-    out.push((real_len >> 8) as u8);
-    out.push((real_len & 0xff) as u8);
-    out.extend_from_slice(&payload[..real_len]);
-    // Fill remainder with random bytes — prevents compression analysis
-    let pad_needed = FIXED_CELL_PAYLOAD - 2 - real_len;
-    let pad: Vec<u8> = (0..pad_needed).map(|_| rand::random::<u8>()).collect();
-    out.extend_from_slice(&pad);
-    out
-}
-
-/// Strip padding from a cell payload.
-/// Reads the 2-byte real length prefix and returns the original payload.
-/// Returns None if the data is too short or length prefix is invalid.
-pub fn unpad_cell(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 2 {
-        return None;
-    }
-    let real_len = ((data[0] as usize) << 8) | (data[1] as usize);
-    if data.len() < 2 + real_len {
-        return None;
-    }
-    Some(data[2..2 + real_len].to_vec())
-}
 
 // ---------------------------------------------------------------------------
 // Wire message type bytes
@@ -87,43 +50,10 @@ pub fn unpad_cell(data: &[u8]) -> Option<Vec<u8>> {
 
 pub const MSG_PUNCH: u8 = 0x10; // NAT hole-punch
 pub const MSG_KEEPALIVE: u8 = 0x11; // NAT keepalive
-pub const MSG_GOSSIP: u8 = 0x20; // P2P gossip
-pub const MSG_DHT: u8 = 0x50; // Kademlia DHT peer discovery
-
-pub const RELAY_COVER: u8 = 0x07; // cover traffic — drop silently at exit
-pub const RELAY_LOOP: u8 = 0x06; // loop traffic — fake flows, drop silently at exit
 
 // ---------------------------------------------------------------------------
 // Cover packet helpers
 // ---------------------------------------------------------------------------
-
-/// Build a RELAY_COVER payload padded to FIXED_CELL_PAYLOAD bytes.
-/// Indistinguishable in size from real traffic.
-pub fn build_cover_payload(_target_size: usize) -> Vec<u8> {
-    let mut payload = vec![RELAY_COVER];
-    let pad_len = FIXED_CELL_PAYLOAD - 1;
-    let random_bytes: Vec<u8> = (0..pad_len).map(|_| rand::random::<u8>()).collect();
-    payload.extend_from_slice(&random_bytes);
-    payload
-}
-
-/// Build a RELAY_LOOP payload padded to FIXED_CELL_PAYLOAD bytes.
-///
-/// Loop packets are cryptographically indistinguishable from real user
-/// traffic at every intermediate hop — same size, same encryption,
-/// same Poisson delays. They are only identified and dropped when
-/// the final hop decrypts the innermost onion layer and sees RELAY_LOOP.
-///
-/// This creates fake flows in the network that a passive observer
-/// cannot distinguish from real user flows, making traffic correlation
-/// attacks substantially harder.
-pub fn build_loop_payload() -> Vec<u8> {
-    let mut payload = vec![RELAY_LOOP];
-    let pad_len = FIXED_CELL_PAYLOAD - 1;
-    let random_bytes: Vec<u8> = (0..pad_len).map(|_| rand::random::<u8>()).collect();
-    payload.extend_from_slice(&random_bytes);
-    payload
-}
 
 // ── Hidden Service payload discriminators ─────────────────────────────────────
 // These ride inside existing MSG_SPHINX exit payloads or MSG_RELAY Data cells.

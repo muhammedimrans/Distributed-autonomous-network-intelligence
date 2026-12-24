@@ -1151,33 +1151,6 @@ fn accounting_export() {
     println!("{}", store.export_json());
 }
 
-async fn reset_directory() {
-    // Kill stale nodes AND directory server, reset DB, restart directory
-    let _ = std::process::Command::new("pkill")
-        .args(["-9", "-f", "zero_directory"])
-        .output();
-    let _ = std::process::Command::new("pkill")
-        .args(["-9", "-f", "zero daemon"])
-        .output();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    for db in &[
-        "../zero_directory/directory.db",
-        "../zero_directory/directory.db-shm",
-        "../zero_directory/directory.db-wal",
-    ] {
-        let _ = std::fs::remove_file(db);
-    }
-    // Restart directory server fresh
-    std::process::Command::new("cargo")
-        .args(["run"])
-        .current_dir("../zero_directory")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok();
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-}
-
 async fn node_upgrade(args: &[String]) {
     let version = env!("CARGO_PKG_VERSION");
     println!("Zero Protocol Node Upgrade");

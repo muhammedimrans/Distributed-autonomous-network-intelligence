@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
-use crate::dirauth::{new_consensus_tip, ConsensusTip};
+use crate::dirauth::ConsensusTip;
 
 const KEEPALIVE_INTERVAL_SECS: u64 = 4;
 const PUNCH_PACKETS: usize = 5;
@@ -48,11 +48,6 @@ pub async fn punch_hops(socket: &UdpSocket, hops: &[SocketAddr]) {
             tokio::time::sleep(std::time::Duration::from_millis(PUNCH_INTERVAL_MS)).await;
         }
     }
-}
-
-/// Legacy NAT keepalive only (no consensus advertise).
-pub fn start_keepalive(socket: Arc<UdpSocket>, peers: Vec<SocketAddr>, cancel: CancellationToken) {
-    start_keepalive_with_tip(socket, peers, cancel, new_consensus_tip());
 }
 
 /// NAT `0x11` keepalive plus optional wire `0x04` consensus advertise when tip is set.

@@ -286,26 +286,6 @@ pub fn run_doctor() -> Vec<DoctorCheck> {
     checks
 }
 
-/// Compute a readiness score from 0..=100.
-///
-/// Each check contributes: PASS=10, WARN=5, FAIL=0 points.
-/// Score = total_points / (checks.len() * 10) * 100.
-pub fn compute_readiness_score(checks: &[DoctorCheck]) -> u8 {
-    if checks.is_empty() {
-        return 0;
-    }
-    let max = checks.len() * 10;
-    let earned: usize = checks
-        .iter()
-        .map(|c| match c.status {
-            CheckStatus::Pass => 10,
-            CheckStatus::Warn => 5,
-            CheckStatus::Fail => 0,
-        })
-        .sum();
-    ((earned * 100) / max) as u8
-}
-
 /// Print the doctor report to stdout.
 pub fn print_doctor_report(checks: &[DoctorCheck]) {
     println!();
@@ -394,12 +374,6 @@ pub fn atomic_binary_replace(new_binary: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, &current)
         .map_err(|e| format!("atomic rename failed (cross-device?): {}", e))?;
     Ok(())
-}
-
-/// Check whether an update is available by comparing version strings.
-/// Returns `Some(available_version)` if `available > current`, else `None`.
-pub fn update_available(current: &str, available: &str) -> bool {
-    available != current && !available.is_empty()
 }
 
 // ── Backup & Restore ──────────────────────────────────────────────────────────

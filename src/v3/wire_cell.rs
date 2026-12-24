@@ -11,7 +11,6 @@ use blake2::{
 use subtle::ConstantTimeEq;
 
 use crate::handshake_codec::CELL_PAYLOAD_LEN;
-use crate::replay::SlidingReplayWindow;
 
 /// Protocol version byte — `spec/wire.md` §2 / CLAUDE.md wire constants.
 pub const PROTOCOL_VERSION: u8 = 0x30;
@@ -24,10 +23,6 @@ pub const FRAG_HEADER_LEN: usize = 12;
 
 /// Flag bit 0 — fragmentation header present in payload (§6).
 pub const FLAG_FRAGMENT: u16 = 1 << 0;
-/// Flag bit 1 — cover cell.
-pub const FLAG_COVER: u16 = 1 << 1;
-/// Flag bit 2 — loop cell.
-pub const FLAG_LOOP: u16 = 1 << 2;
 
 // ---------------------------------------------------------------------------
 // Packet type registry — §5 (17 registered values)
@@ -332,87 +327,6 @@ impl core::fmt::Display for WireError {
 
 impl std::error::Error for WireError {}
 
-/// Validate a received cell per `spec/wire.md` §7.
-///
-/// **Structural ordering (not just comments):** after size + version checks,
-/// the routing `cid` is read and `lookup` is invoked **before** any
-/// `header_mac` verification. That makes step-4-before-step-3 a data
-/// dependency: the MAC check receives `K_hdr` only from a successful lookup.
-///
-/// Steps:
-/// 1. size == 1320
-/// 2. version == 0x30; packet_type registered
-/// 4. circuit lookup by cid → K_hdr
-/// 3. header_mac verify (constant-time)
-/// 5. sliding replay window on `sequence`
-pub fn validate_cell<F>(
-    buf: &[u8],
-    lookup: F,
-    replay: &mut SlidingReplayWindow,
-) -> Result<WireCell, WireError>
-where
-    F: Fn([u8; 8]) -> Option<[u8; 32]>,
-{
-    // 1. Size check
-    if buf.len() != CELL_TOTAL_LEN {
-        return Err(WireError::InvalidLength {
-            got: buf.len(),
-            expected: CELL_TOTAL_LEN,
-        });
-    }
-
-    // 2. Version check (byte 0) — before further parse
-    let version = buf[0];
-    if version != PROTOCOL_VERSION {
-        return Err(WireError::BadVersion(version));
-    }
-
-    // Packet type must be registered (§2 / §5) — reject before circuit work
-    let packet_type_byte = buf[1];
-    if WirePacketType::from_u8(packet_type_byte).is_none() {
-        return Err(WireError::UnregisteredType(packet_type_byte));
-    }
-
-    // Parse routing early enough to obtain cid for lookup.
-    // Transport MAC field is not trusted yet.
-    let routing = RoutingHeader::parse(
-        &buf[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ROUTING_HEADER_LEN],
-    )?;
-
-    // 4. Circuit lookup — MUST precede header_mac (step 3)
-    let k_hdr = match lookup(routing.cid) {
-        Some(k) => k,
-        None => return Err(WireError::UnknownCircuit),
-    };
-
-    // Parse full transport now that type is known registered
-    let transport = TransportHeader::parse(&buf[..TRANSPORT_HEADER_LEN])?;
-
-    // 3. header_mac check — uses K_hdr from step 4 (structural dependency)
-    if !verify_header_mac(&k_hdr, &transport, &routing) {
-        return Err(WireError::BadHeaderMac);
-    }
-
-    // 5. Replay check
-    if !replay.check_and_insert(routing.sequence) {
-        return Err(WireError::ReplayRejected);
-    }
-
-    let mut payload = [0u8; CELL_PAYLOAD_LEN];
-    payload.copy_from_slice(&buf[TRANSPORT_HEADER_LEN + ROUTING_HEADER_LEN..]);
-
-    Ok(WireCell {
-        transport,
-        routing,
-        payload,
-    })
-}
-
-/// Fill `transport.header_mac` in place using `K_hdr`.
-pub fn seal_header_mac(k_hdr: &[u8; 32], cell: &mut WireCell) {
-    cell.transport.header_mac = compute_header_mac(k_hdr, &cell.transport, &cell.routing);
-}
-
 // ---------------------------------------------------------------------------
 // KEEPALIVE (`0x04`) — ADR 0006 / spec/wire.md §5.1
 // ---------------------------------------------------------------------------
@@ -517,48 +431,6 @@ pub fn encode_geometric_cell(
         payload,
     };
     cell.serialize()
-}
-
-/// Split `message` into one or more geometric cells of `packet_type` per §6.
-///
-/// If `message.len() ≤ 1280`, returns a single cell with `FLAG_FRAGMENT`
-/// clear. Otherwise sets bit 0 and prefixes each cell with [`FragHeader`].
-pub fn fragment_message(
-    packet_type: WirePacketType,
-    message: &[u8],
-    frag_id: u32,
-) -> Result<Vec<[u8; CELL_TOTAL_LEN]>, WireError> {
-    if message.is_empty() {
-        return Err(WireError::InvalidFragment);
-    }
-    let total_len = message.len();
-    if total_len <= CELL_PAYLOAD_LEN {
-        let mut payload = [0u8; CELL_PAYLOAD_LEN];
-        payload[..total_len].copy_from_slice(message);
-        return Ok(vec![encode_geometric_cell(packet_type, 0, payload)]);
-    }
-    let frag_count_usize = total_len.div_ceil(FRAG_CONTENT_LEN);
-    if frag_count_usize > u16::MAX as usize {
-        return Err(WireError::InvalidFragment);
-    }
-    let frag_count = frag_count_usize as u16;
-    let mut out = Vec::with_capacity(frag_count_usize);
-    for frag_index in 0..frag_count {
-        let start = frag_index as usize * FRAG_CONTENT_LEN;
-        let end = (start + FRAG_CONTENT_LEN).min(total_len);
-        let chunk = &message[start..end];
-        let hdr = FragHeader {
-            frag_id,
-            frag_index,
-            frag_count,
-            total_len: total_len as u32,
-        };
-        let mut payload = [0u8; CELL_PAYLOAD_LEN];
-        payload[..FRAG_HEADER_LEN].copy_from_slice(&hdr.serialize());
-        payload[FRAG_HEADER_LEN..FRAG_HEADER_LEN + chunk.len()].copy_from_slice(chunk);
-        out.push(encode_geometric_cell(packet_type, FLAG_FRAGMENT, payload));
-    }
-    Ok(out)
 }
 
 /// Reassemble a complete §6 fragment set (or a single non-fragmented cell)
@@ -694,11 +566,6 @@ impl<K: std::hash::Hash + Eq + Clone> FragmentReassembler<K> {
             max_sets: FRAG_MAX_SETS,
             expiry: FRAG_EXPIRY,
         }
-    }
-
-    /// Open (incomplete) sets.
-    pub fn open_sets(&self) -> usize {
-        self.sets.len()
     }
 
     /// Drop every set older than the expiry.
@@ -979,8 +846,6 @@ pub fn reassemble_consensus_resp(cells: &[[u8; CELL_TOTAL_LEN]]) -> Option<Conse
 // `payments_bprime` in scope) converts between these raw fields and real
 // `GuardBoundIncrement`/`DualPublicKey`/`DualSignature` values.
 // ---------------------------------------------------------------------------
-
-use crate::crypto::{MLDSA65_PK_LEN, MLDSA65_SIG_LEN};
 
 // ---------------------------------------------------------------------------
 // Tests

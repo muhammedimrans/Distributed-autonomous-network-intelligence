@@ -102,12 +102,6 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hash))
 }
 
-/// Compute SHA-256 of a byte slice (in-memory, no file I/O).
-pub fn sha256_bytes(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(data))
-}
-
 /// Build a manifest from a list of file paths.
 /// Returns `(manifest, signature)`.
 pub fn build_manifest(
@@ -127,22 +121,6 @@ pub fn build_manifest(
     }
     let sig = manifest.sign(sk);
     Ok((manifest, sig))
-}
-
-/// Build a manifest from in-memory file data (for testing, no disk access).
-pub fn build_manifest_from_bytes(
-    version: &str,
-    named_files: &[(&str, &[u8])],
-    sk: &ed25519_dalek::SigningKey,
-) -> (ReleaseManifest, [u8; 64]) {
-    let signer_pk = sk.verifying_key().to_bytes();
-    let mut manifest = ReleaseManifest::new(version, signer_pk);
-    for (name, data) in named_files {
-        let hash = sha256_bytes(data);
-        manifest.add_file(name, &hash);
-    }
-    let sig = manifest.sign(sk);
-    (manifest, sig)
 }
 
 /// Save manifest and signature to disk.

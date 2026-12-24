@@ -5,7 +5,7 @@
 #![allow(clippy::field_reassign_with_default)]
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 // ---------------------------------------------------------------------------
 // Earnings constants — all public so tests can reference them directly
@@ -17,21 +17,8 @@ pub const UNITS_PER_HOUR: u64 = 100;
 pub const UNITS_PER_HS_CONN: u64 = 50;
 pub const BYTES_PER_MB: u64 = 1_048_576;
 
-/// Bandwidth cap (in GB) for the contribution score bandwidth component.
-pub const BANDWIDTH_SCORE_CAP_GB: f32 = 1.0;
-/// Hidden-service connection cap for the contribution score service component.
-pub const HS_SCORE_CAP_CONNECTIONS: u64 = 10;
 /// Schema version embedded in every persisted snapshot.
 pub const SCHEMA_VERSION: u32 = 1;
-
-/// Uptime denominator for contribution score (full day = full uptime score).
-pub const UPTIME_FULL_HOURS: f32 = 24.0;
-
-// Contribution score component weights (must sum to 1.0)
-pub const WEIGHT_REPUTATION: f32 = 0.35;
-pub const WEIGHT_UPTIME: f32 = 0.30;
-pub const WEIGHT_BANDWIDTH: f32 = 0.25;
-pub const WEIGHT_SERVICE: f32 = 0.10;
 
 const DB_FILE: &str = "accounting.db";
 
@@ -76,30 +63,6 @@ impl BandwidthUsage {
             .saturating_add(self.exit_bytes_out)
             .saturating_add(self.hs_bytes_out)
     }
-
-    /// Total bytes across every role.
-    pub fn total_bytes(&self) -> u64 {
-        self.guard_bytes_in
-            .saturating_add(self.guard_bytes_out)
-            .saturating_add(self.mix_bytes_in)
-            .saturating_add(self.mix_bytes_out)
-            .saturating_add(self.exit_bytes_in)
-            .saturating_add(self.exit_bytes_out)
-            .saturating_add(self.hs_bytes_in)
-            .saturating_add(self.hs_bytes_out)
-    }
-}
-
-/// Per-circuit snapshot (in-memory only; not persisted individually).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CircuitUsage {
-    pub circuit_id: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
-    pub role: String,
-    pub started_at: i64,
-    pub ended_at: i64,
-    pub success: bool,
 }
 
 /// Per-hidden-service accounting.
@@ -197,17 +160,6 @@ impl AccountingMetrics {
     pub fn new() -> Self {
         Self::default()
     }
-
-    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64, u64) {
-        (
-            self.total_bytes_relayed.load(Ordering::Relaxed),
-            self.total_bytes_exited.load(Ordering::Relaxed),
-            self.total_hidden_service_bytes.load(Ordering::Relaxed),
-            self.total_circuits_served.load(Ordering::Relaxed),
-            self.total_contribution_units.load(Ordering::Relaxed),
-            self.total_hs_connections.load(Ordering::Relaxed),
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,42 +192,6 @@ pub fn calculate_earnings(usage: &NodeUsage, bandwidth: &BandwidthUsage) -> Node
 // ---------------------------------------------------------------------------
 // Phase 5: Contribution scoring
 // ---------------------------------------------------------------------------
-
-/// Compute a 0–100 contribution score combining reputation, uptime, bandwidth, service.
-/// `rep_score` comes from `ReputationStore::score()`.
-pub fn contribution_score(
-    usage: &NodeUsage,
-    bandwidth: &BandwidthUsage,
-    rep_score: f32,
-) -> ContributionScore {
-    let reputation_component = rep_score.clamp(0.0, 100.0);
-
-    let uptime_hours = usage.uptime_seconds as f32 / 3600.0;
-    let uptime_component = (uptime_hours / UPTIME_FULL_HOURS).min(1.0) * 100.0;
-
-    let relay_gb = bandwidth.relay_bytes_out() as f32 / (BYTES_PER_MB as f32 * 1024.0);
-    let bandwidth_component = (relay_gb / BANDWIDTH_SCORE_CAP_GB).min(1.0) * 100.0;
-
-    let hs_connections = usage.hidden_service_connections;
-    let service_component = (hs_connections.min(HS_SCORE_CAP_CONNECTIONS) as f32
-        / HS_SCORE_CAP_CONNECTIONS as f32)
-        * 100.0;
-
-    let score = (reputation_component * WEIGHT_REPUTATION
-        + uptime_component * WEIGHT_UPTIME
-        + bandwidth_component * WEIGHT_BANDWIDTH
-        + service_component * WEIGHT_SERVICE)
-        .clamp(0.0, 100.0);
-
-    ContributionScore {
-        score,
-        reputation_component,
-        uptime_component,
-        bandwidth_component,
-        service_component,
-        last_calculated: unix_now(),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Phase 4: AccountingStore — persistence layer
@@ -357,63 +273,6 @@ impl AccountingStore {
         }
     }
 
-    /// Create an in-memory store not backed by the real DB path — for tests and CLI validation.
-    pub fn new_in_memory() -> Self {
-        let mut snap = AccountingSnapshot::default();
-        snap.node_id = "_memory_".to_string();
-        snap.usage.started_at = unix_now();
-        Self {
-            snapshot: snap,
-            services: HashMap::new(),
-            path: std::path::PathBuf::from("/dev/null"),
-        }
-    }
-
-    /// Load from a caller-specified path — allows test isolation without touching the real DB.
-    pub fn load_from_path(path: &std::path::Path) -> Self {
-        let snapshot = if path.exists() {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<AccountingSnapshot>(&s).ok())
-                .filter(|s| s.schema_version == SCHEMA_VERSION)
-                .unwrap_or_else(|| {
-                    let mut snap = AccountingSnapshot::default();
-                    snap.usage.started_at = unix_now();
-                    snap
-                })
-        } else {
-            let mut snap = AccountingSnapshot::default();
-            snap.usage.started_at = unix_now();
-            snap
-        };
-        Self {
-            snapshot,
-            services: HashMap::new(),
-            path: path.to_path_buf(),
-        }
-    }
-
-    /// Save to a caller-specified path — allows test isolation without touching the real DB.
-    pub fn save_to_path(&mut self, path: &std::path::Path) -> Result<(), String> {
-        self.snapshot.timestamp = unix_now();
-        self.snapshot.schema_version = SCHEMA_VERSION;
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        let s = serde_json::to_string_pretty(&self.snapshot).map_err(|e| e.to_string())?;
-        std::fs::write(path, s).map_err(|e| e.to_string())
-    }
-
-    /// Return the total number of hidden service connections recorded.
-    pub fn hs_connection_count(&self) -> u64 {
-        self.snapshot.usage.hidden_service_connections
-    }
-
-    /// Return the total earned units from the current snapshot.
-    pub fn earned_units(&self) -> u64 {
-        self.snapshot.earnings.earned_units
-    }
-
     // -----------------------------------------------------------------------
     // Phase 2: Traffic metering — per-role recording
     // -----------------------------------------------------------------------
@@ -489,13 +348,6 @@ impl AccountingStore {
         svc.bytes_out = svc.bytes_out.saturating_add(bytes_out);
     }
 
-    /// Record a packet pair (both directions count as one packet event).
-    pub fn record_packets(&mut self, packets_in: u64, packets_out: u64) {
-        self.snapshot.usage.packets_in = self.snapshot.usage.packets_in.saturating_add(packets_in);
-        self.snapshot.usage.packets_out =
-            self.snapshot.usage.packets_out.saturating_add(packets_out);
-    }
-
     /// Increment circuits_built counter.
     pub fn record_circuit_built(&mut self) {
         self.snapshot.usage.circuits_built = self.snapshot.usage.circuits_built.saturating_add(1);
@@ -506,25 +358,6 @@ impl AccountingStore {
         self.snapshot.usage.circuits_served = self.snapshot.usage.circuits_served.saturating_add(1);
     }
 
-    /// Record a hidden service connection.
-    pub fn record_hs_connection(&mut self, domain: &str) {
-        self.snapshot.usage.hidden_service_connections = self
-            .snapshot
-            .usage
-            .hidden_service_connections
-            .saturating_add(1);
-        let now = unix_now();
-        let svc = self
-            .services
-            .entry(domain.to_string())
-            .or_insert_with(|| ServiceUsage {
-                domain: domain.to_string(),
-                ..Default::default()
-            });
-        svc.connections = svc.connections.saturating_add(1);
-        svc.last_connection = now;
-    }
-
     // -----------------------------------------------------------------------
     // Phase 3: Earnings & contribution
     // -----------------------------------------------------------------------
@@ -532,12 +365,6 @@ impl AccountingStore {
     /// Recalculate earnings from current usage/bandwidth and store the result.
     pub fn refresh_earnings(&mut self) {
         self.snapshot.earnings = calculate_earnings(&self.snapshot.usage, &self.snapshot.bandwidth);
-    }
-
-    /// Calculate contribution score given an external reputation score.
-    pub fn refresh_contribution(&mut self, rep_score: f32) {
-        self.snapshot.contribution =
-            contribution_score(&self.snapshot.usage, &self.snapshot.bandwidth, rep_score);
     }
 
     // -----------------------------------------------------------------------
@@ -557,21 +384,6 @@ impl AccountingStore {
     // -----------------------------------------------------------------------
     // Phase 8: Abuse resistance helpers
     // -----------------------------------------------------------------------
-
-    /// Spend units. Returns Err if spend would exceed earned (no negative balances).
-    pub fn spend_units(&mut self, units: u64) -> Result<(), String> {
-        let new_spent = self.snapshot.earnings.spent_units.saturating_add(units);
-        if new_spent > self.snapshot.earnings.earned_units {
-            return Err(format!(
-                "spend {} would exceed earned {} (net={})",
-                units,
-                self.snapshot.earnings.earned_units,
-                self.snapshot.earnings.net_units()
-            ));
-        }
-        self.snapshot.earnings.spent_units = new_spent;
-        Ok(())
-    }
 
     /// CLI export: return full snapshot as JSON string.
     pub fn export_json(&self) -> String {

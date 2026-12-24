@@ -14,7 +14,6 @@ use super::sr::{aggregate_shared_random, SrCommit, SrReveal};
 use super::vote::{ConsensusVote, RelayListing, RelayNetworkInfo};
 use crate::descriptor::SignatureEntry;
 
-pub use super::sr::SHARED_RANDOM_PLACEHOLDER;
 /// §2.6 defaults (emitted when &lt; k votes propose a key).
 ///
 /// `min_stake_mix/guard/exit` (§16.3: 1x/3x/5x "base") use a placeholder

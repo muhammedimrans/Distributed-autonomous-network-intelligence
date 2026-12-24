@@ -67,14 +67,6 @@ pub fn loop_rate_l3() -> u64 {
     read_or("loop_rate_l3", 4)
 }
 
-pub fn path_len_l2() -> u64 {
-    read_or("path_len_l2", 3)
-}
-
-pub fn path_len_l3() -> u64 {
-    read_or("path_len_l3", 4)
-}
-
 pub fn guard_lifetime_days() -> u64 {
     read_or("guard_lifetime_days", 60)
 }

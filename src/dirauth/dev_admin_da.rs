@@ -27,8 +27,8 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{dual_sign, ml_dsa65_signing_key_from_seed, MLDSA65_SEED_LEN};
-use crate::descriptor::{RelayDescriptor, SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
+use crate::crypto::{ml_dsa65_signing_key_from_seed, MLDSA65_SEED_LEN};
+use crate::descriptor::RelayDescriptor;
 use crate::dirauth::intake::ingest_relay_descriptor;
 use crate::dirauth::sr::{SrCommit, SrReveal};
 use crate::dirauth::verify::parse_rfc3339_z;
@@ -283,10 +283,6 @@ impl DevAdminDaState {
         Ok(())
     }
 
-    pub fn accepted_count(&self) -> usize {
-        self.accepted.len()
-    }
-
     /// The network address this Admin DA would probe for `fingerprint`,
     /// derived from the relay's own accepted, signature-verified
     /// descriptor (its first advertised endpoint) — `None` if the
@@ -356,13 +352,6 @@ impl DevAdminDaState {
         }
         self.measurements.insert(fingerprint.to_string(), record);
         Ok(measured_mbps)
-    }
-
-    pub fn measurement_for(
-        &self,
-        fingerprint: &str,
-    ) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
-        self.measurements.get(fingerprint)
     }
 
     pub fn measurements_for_period(

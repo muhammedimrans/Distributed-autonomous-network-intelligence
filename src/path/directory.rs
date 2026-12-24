@@ -352,43 +352,10 @@ impl DirectoryClient {
         self.tip.clone()
     }
 
-    /// The verified consensus hash `handshake_engine::client_complete()`
-    /// requires as `consensus_hash`. Reads the shared tip (`live_consensus_tip()`
-    /// singleton, F-029) — `None` until some `DirectoryClient` anywhere in
-    /// the process has completed a verified fetch.
-    pub fn consensus_hash(&self) -> Option<[u8; 32]> {
-        self.tip
-            .read()
-            .ok()
-            .and_then(|g| *g)
-            .map(|(_period, hash)| hash)
-    }
-
     pub fn observations(
         &self,
     ) -> std::sync::Arc<std::sync::Mutex<crate::dirauth::ObservedConsensusHashes>> {
         self.observations.clone()
-    }
-
-    /// Record a peer keepalive hash into the observation store (fail closed on conflict).
-    pub fn observe_keepalive(
-        &self,
-        period: u64,
-        hash: [u8; 32],
-    ) -> Result<(), crate::dirauth::EquivocationDetected> {
-        let mut g = self
-            .observations
-            .lock()
-            .map_err(|_| crate::dirauth::EquivocationDetected {
-                period,
-                hashes: vec![hash],
-                sources: vec!["lock-poisoned".into()],
-            })?;
-        g.observe(
-            period,
-            hash,
-            crate::dirauth::ObservationSource::KeepalivePeer,
-        )
     }
 
     /// Register this node with the directory.
@@ -886,143 +853,9 @@ impl HopInfo {
     }
 }
 
-/// Select a circuit path for the given privacy level.
-/// Uses Phase 5 5-Point Diversity & Path Selection Engine (ADR 0013 / Architecture §4).
-pub fn select_path(
-    nodes: &NodeList,
-    level: u8,        // 1-4
-    _use_local: bool, // true = prefer local test nodes
-    rep: Option<&crate::reputation::ReputationStore>,
-) -> Option<CircuitPath> {
-    let profile = crate::path_selection::PathProfile::from_level(level)?;
-    let now_ts = chrono::Utc::now().timestamp();
-
-    // In L2+, if a persistent guard set exists or can be created, try using it
-    let guard_set = if level >= 2 {
-        crate::guard::load_set().or_else(|| {
-            if !nodes.guards.is_empty() {
-                Some(
-                    crate::path_selection::GuardManager::get_or_create_guard_set(
-                        &nodes.guards,
-                        rep,
-                        now_ts,
-                    ),
-                )
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-
-    match crate::path_selection::PathSelector::select_path(
-        profile,
-        &nodes.guards,
-        &nodes.relays,
-        &nodes.mix_nodes,
-        &nodes.exits,
-        guard_set.as_ref(),
-        rep,
-        None,
-        now_ts,
-    ) {
-        Ok(hops) => Some(CircuitPath { hops }),
-        Err(e) => {
-            eprintln!("[path] Path selection failed for L{} profile: {}", level, e);
-            None
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // C3-5/C3-6/C3-7 — V3 (ML-KEM-768) capability eligibility
 // ---------------------------------------------------------------------------
-
-/// Why one candidate was excluded from a `require_v3` eligibility set —
-/// independently inspectable, not just a boolean (Step 9).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum V3ExclusionReason {
-    /// `onion_keys.ml_kem_768` was never populated (empty string) — the
-    /// ordinary case for a pre-C3-2 relay, or one sourced from DHT/gossip/
-    /// seed data that structurally carries no capability field at all.
-    MissingCapability,
-    /// Non-empty but did not decode to exactly `MLKEM768_EK_SIZE` bytes —
-    /// malformed/corrupted/truncated data. This repository's own signing
-    /// pipeline (`relay_publish`) never produces this; seeing it means the
-    /// value did not survive the authenticated path intact.
-    MalformedCapability,
-    /// P0-4: V3-capable key present, but the node has no consensus identity
-    /// (`b2:` fingerprint + static X25519 key) — it came from DHT, gossip or
-    /// seed data, which are never a key source for V3 circuits.
-    NoConsensusIdentity,
-}
-
-impl std::fmt::Display for V3ExclusionReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingCapability => write!(f, "missing ml_kem_768 capability"),
-            Self::MalformedCapability => {
-                write!(f, "malformed/invalid-length ml_kem_768 capability")
-            }
-            Self::NoConsensusIdentity => write!(f, "no verified consensus identity"),
-        }
-    }
-}
-
-/// Independently inspectable classification of every candidate in a
-/// `NodeList` against the `require_v3` capability predicate — eligible
-/// fingerprints, excluded fingerprints, and *why* each was excluded
-/// (Step 9: "do not merely assert a boolean").
-#[derive(Debug, Clone, Default)]
-pub struct V3EligibilityReport {
-    /// Fingerprint (or, if empty/unknown, the address) of every candidate
-    /// that passed `is_v3_capable()`.
-    pub eligible: Vec<String>,
-    /// (identifier, reason) for every candidate that did not.
-    pub excluded: Vec<(String, V3ExclusionReason)>,
-}
-
-impl V3EligibilityReport {
-    fn record(&mut self, n: &RemoteNode) {
-        let id = if !n.fingerprint.is_empty() {
-            n.fingerprint.clone()
-        } else {
-            n.address.clone()
-        };
-        if n.is_v3_capable() && n.has_consensus_identity() {
-            self.eligible.push(id);
-        } else if n.is_v3_capable() {
-            self.excluded
-                .push((id, V3ExclusionReason::NoConsensusIdentity));
-        } else if n.ml_kem_768.is_empty() {
-            self.excluded
-                .push((id, V3ExclusionReason::MissingCapability));
-        } else {
-            self.excluded
-                .push((id, V3ExclusionReason::MalformedCapability));
-        }
-    }
-}
-
-/// Classify every candidate across all four role pools of `nodes` against
-/// the `require_v3` capability predicate. Pure, synchronous, independent
-/// of path selection itself — usable on its own to inspect exactly which
-/// relays would be eligible before (or instead of) actually building a
-/// path (Step 9 independent verification).
-pub fn v3_eligibility_report(nodes: &NodeList) -> V3EligibilityReport {
-    let mut report = V3EligibilityReport::default();
-    for n in nodes
-        .guards
-        .iter()
-        .chain(nodes.relays.iter())
-        .chain(nodes.mix_nodes.iter())
-        .chain(nodes.exits.iter())
-    {
-        report.record(n);
-    }
-    report
-}
 
 /// Error returned by `select_path_require_v3` — always a hard failure,
 /// never a signal to fall back to a non-V3 path (CLAUDE.md "never

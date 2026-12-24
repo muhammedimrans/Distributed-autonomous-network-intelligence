@@ -6,8 +6,6 @@ use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 
 // ML-KEM-768 sizes
 pub const MLKEM768_EK_SIZE: usize = 1184; // encapsulation key (public key)
-pub const MLKEM768_CT_SIZE: usize = 1088; // ciphertext
-pub const MLKEM768_DK_SIZE: usize = 2400; // decapsulation key (secret key)
 
 /// PQ keypair: (encapsulation_key_bytes, decapsulation_key_bytes)
 pub struct PqKeyPair {
@@ -129,24 +127,6 @@ pub fn ml_dsa65_verify(verifying_key: &[u8], message: &[u8], signature: &[u8]) -
         return false;
     };
     vk.verify(message, &sig).is_ok()
-}
-
-/// Ed25519 keypair: (verifying_key 32 B, seed 32 B). NEW thin wrapper — does not
-/// replace call sites that use `ed25519_dalek` directly.
-pub fn ed25519_generate_keypair() -> ([u8; 32], [u8; 32]) {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
-    (sk.verifying_key().to_bytes(), sk.to_bytes())
-}
-
-/// Derives the Ed25519 verifying (public) key deterministically from a
-/// 32-byte seed — standard Ed25519 key generation, not a new primitive.
-/// Used by B′'s per-Guard credential derivation (ADR 0027 §4), mirroring
-/// `descriptor::ml_dsa65_pk_from_seed`'s existing role for ML-DSA-65.
-pub fn ed25519_pk_from_seed(seed: &[u8; 32]) -> [u8; 32] {
-    use ed25519_dalek::SigningKey;
-    SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
 
 /// Sign with an Ed25519 seed. NEW wrapper alongside existing dalek call sites.

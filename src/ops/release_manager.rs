@@ -7,12 +7,11 @@
 //!   - Binary SHA-256 verification
 //!   - Integrated upgrade flow: check → download → verify → rollback point → install
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const RELEASE_CONFIG_FILE: &str = "release.toml";
-pub const DEFAULT_RELEASE_BASE_URL: &str = "https://releases.zero.network";
 /// Placeholder all-zeros key — `trusted_verifying_key()` returns None for this.
 pub const ZERO_RELEASE_PUBKEY_HEX: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
@@ -120,12 +119,6 @@ impl ChannelManifest {
         };
         let sig = Signature::from_bytes(&sig_arr);
         vk.verify(&self.canonical_bytes(), &sig).is_ok()
-    }
-
-    /// Sign the manifest with the given signing key; returns hex signature.
-    pub fn sign(&self, sk: &SigningKey) -> String {
-        use ed25519_dalek::Signer;
-        hex::encode(sk.sign(&self.canonical_bytes()).to_bytes())
     }
 }
 
@@ -320,15 +313,6 @@ impl ReleaseServerConfig {
             verifying_key,
             channel,
         })
-    }
-
-    /// Manifest URL for this configuration.
-    pub fn manifest_url(&self) -> String {
-        format!(
-            "{}/{}/manifest.json",
-            self.base_url.trim_end_matches('/'),
-            self.channel.as_str()
-        )
     }
 }
 

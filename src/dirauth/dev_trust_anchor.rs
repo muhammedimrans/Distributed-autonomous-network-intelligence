@@ -27,13 +27,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::crypto::{
-    dual_sign, dual_verify, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN,
-};
+use crate::crypto::{dual_sign, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN};
 use crate::descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
 use crate::dirauth::consensus::{aggregate, AggregateContext, ConsensusDocument};
 use crate::dirauth::sr::SrCommit;
-use crate::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet, MAX_CLOCK_SKEW_SECS};
+use crate::dirauth::trust::{TrustedAuthoritySet, MAX_CLOCK_SKEW_SECS};
 use crate::dirauth::verify::parse_rfc3339_z;
 use crate::dirauth::vote::ConsensusVote;
 
@@ -139,18 +137,6 @@ impl DevTrustAnchorIdentity {
             ed25519_pk,
         }
     }
-
-    /// Build the `TrustedAuthority` roster entry a client/relay would use
-    /// to verify this identity's signature — same type client-side
-    /// verification already uses, reused unchanged.
-    pub fn as_trusted_authority(&self) -> TrustedAuthority {
-        TrustedAuthority {
-            key_id: self.key_id.clone(),
-            ml_dsa65_pk_hex: hex::encode(&self.ml_dsa65_pk),
-            ed25519_pk_hex: hex::encode(self.ed25519_pk),
-            revoked: false,
-        }
-    }
 }
 
 /// An unsigned candidate handed to the trust anchor: the proposed
@@ -230,9 +216,6 @@ impl std::fmt::Display for ValidationError {
 pub struct ValidatedConsensusBody(ConsensusDocument);
 
 impl ValidatedConsensusBody {
-    pub fn document(&self) -> &ConsensusDocument {
-        &self.0
-    }
     pub fn into_document(self) -> ConsensusDocument {
         self.0
     }
@@ -393,20 +376,6 @@ pub fn sign(
     }
     doc.signatures = sigs;
     Ok(doc)
-}
-
-/// Standalone verification helper reused by tests to prove an admin
-/// signature cannot be mistaken for a trust-anchor signature (`dual_verify`
-/// against a `TrustedAuthority` built from a trust-anchor identity, never
-/// an admin one — the two rosters are never merged anywhere in this
-/// module).
-pub fn verify_signer(
-    ml_dsa65_pk: &[u8],
-    ed25519_pk: &[u8; 32],
-    message: &[u8],
-    sig: &DualSignature,
-) -> bool {
-    dual_verify(ml_dsa65_pk, ed25519_pk, message, sig)
 }
 
 // ---------------------------------------------------------------------------

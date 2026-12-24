@@ -97,31 +97,6 @@ impl ReplayWindow {
             Err(e) => eprintln!("[replay] save failed: {}", e),
         }
     }
-
-    pub fn check_and_insert(&mut self, nonce: &[u8; 24]) -> bool {
-        if self.seen.contains(nonce) {
-            return false;
-        }
-
-        self.seen.insert(*nonce);
-        self.order.push_back(*nonce);
-
-        if self.order.len() > self.window_size {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
-            }
-        }
-
-        true
-    }
-
-    pub fn len(&self) -> usize {
-        self.order.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
-    }
 }
 
 pub fn replay_path_for_port(port: u16) -> Option<PathBuf> {

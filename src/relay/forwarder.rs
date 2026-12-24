@@ -52,18 +52,11 @@ use std::time::{Duration, Instant};
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Ephemeral port range for NAT rewriting
-const EPHEMERAL_START: u16 = 40_000;
-const EPHEMERAL_END: u16 = 60_000;
-
 /// UDP flow expires after 30s of inactivity
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// TCP flow expires after 5min of inactivity
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Max concurrent tracked flows (prevent table exhaustion)
-const MAX_FLOWS: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Flow key — identifies a unique connection
@@ -321,179 +314,11 @@ impl ForwardTable {
             by_flow: HashMap::new(),
         }
     }
-
-    /// Insert or refresh a flow. Returns the ephemeral port to use.
-    /// Returns None if the table is full.
-    pub fn insert(
-        &mut self,
-        flow: FlowKey,
-        reply_to: SocketAddr,
-        circuit_id: u32,
-        reply_key: [u8; 32],
-    ) -> Option<u16> {
-        // Already tracked?
-        if let Some(&ep) = self.by_flow.get(&flow) {
-            if let Some(entry) = self.by_port.get_mut(&ep) {
-                entry.last_seen = Instant::now();
-                return Some(ep);
-            }
-        }
-
-        // Table full?
-        if self.by_port.len() >= MAX_FLOWS {
-            self.expire();
-            if self.by_port.len() >= MAX_FLOWS {
-                eprintln!("[forwarder] Table full ({} flows) — dropping", MAX_FLOWS);
-                return None;
-            }
-        }
-
-        // Allocate a fresh ephemeral port
-        let ep = self.alloc_port()?;
-        let timeout = if flow.protocol == 6 {
-            TCP_IDLE_TIMEOUT
-        } else {
-            UDP_IDLE_TIMEOUT
-        };
-        let entry = FlowEntry {
-            original: flow.clone(),
-            ephemeral_port: ep,
-            reply_to,
-            circuit_id,
-            reply_key,
-            last_seen: Instant::now(),
-            timeout,
-        };
-        self.by_port.insert(ep, entry);
-        self.by_flow.insert(flow, ep);
-        Some(ep)
-    }
-
-    /// Look up a flow by the ephemeral port (for reply routing).
-    pub fn lookup_by_port(&mut self, port: u16) -> Option<&FlowEntry> {
-        let entry = self.by_port.get_mut(&port)?;
-        entry.last_seen = Instant::now();
-        self.by_port.get(&port)
-    }
-
-    /// Remove expired entries.
-    pub fn expire(&mut self) {
-        let now = Instant::now();
-        let expired: Vec<u16> = self
-            .by_port
-            .iter()
-            .filter(|(_, e)| now.duration_since(e.last_seen) > e.timeout)
-            .map(|(&p, _)| p)
-            .collect();
-        for port in expired {
-            if let Some(entry) = self.by_port.remove(&port) {
-                self.by_flow.remove(&entry.original);
-            }
-        }
-    }
-
-    /// Uniformly random ephemeral port (anchor EDS-009-T06): successive
-    /// flows of one client must not get adjacent, groupable ports. Probes
-    /// forward from a random start only when that port is taken.
-    fn alloc_port(&mut self) -> Option<u16> {
-        let span = u32::from(EPHEMERAL_END - EPHEMERAL_START) + 1;
-        let start = rand::random::<u32>() % span;
-        (0..span)
-            .map(|i| EPHEMERAL_START + ((start + i) % span) as u16)
-            .find(|p| !self.by_port.contains_key(p))
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Packet rewriting helpers
 // ---------------------------------------------------------------------------
-
-pub fn rewrite_src_ip(pkt: &[u8], new_src_ip: IpAddr, new_src_port: u16) -> Option<Vec<u8>> {
-    if crate::ip_pkt::is_ipv4(pkt) {
-        let IpAddr::V4(new_src_ip) = new_src_ip else {
-            return None;
-        };
-        let ihl = crate::ip_pkt::ipv4_header_len(pkt);
-        if pkt.len() < ihl + 8 {
-            return None;
-        }
-        let mut p = pkt.to_vec();
-        p[12..16].copy_from_slice(&new_src_ip.octets());
-        p[ihl] = (new_src_port >> 8) as u8;
-        p[ihl + 1] = (new_src_port & 0xff) as u8;
-        p[10] = 0;
-        p[11] = 0;
-        let ip_ck = internet_checksum(&p[..ihl]);
-        p[10] = (ip_ck >> 8) as u8;
-        p[11] = (ip_ck & 0xff) as u8;
-        fix_transport_checksum_v4(&mut p, ihl);
-        Some(p)
-    } else if crate::ip_pkt::is_ipv6(pkt) {
-        let IpAddr::V6(new_src_ip) = new_src_ip else {
-            return None;
-        };
-        let off = 40;
-        if pkt.len() < off + 8 {
-            return None;
-        }
-        let mut p = pkt.to_vec();
-        p[8..24].copy_from_slice(&new_src_ip.octets());
-        p[off] = (new_src_port >> 8) as u8;
-        p[off + 1] = (new_src_port & 0xff) as u8;
-        fix_transport_checksum_v6(&mut p, off);
-        Some(p)
-    } else {
-        None
-    }
-}
-
-fn fix_transport_checksum_v4(pkt: &mut [u8], ihl: usize) {
-    if pkt.len() < ihl + 8 {
-        return;
-    }
-    let protocol = pkt[9];
-    match protocol {
-        17 => {
-            pkt[ihl + 6] = 0;
-            pkt[ihl + 7] = 0;
-            let ck = udp_checksum_v4(pkt, ihl);
-            pkt[ihl + 6] = (ck >> 8) as u8;
-            pkt[ihl + 7] = (ck & 0xff) as u8;
-        }
-        6 => {
-            pkt[ihl + 16] = 0;
-            pkt[ihl + 17] = 0;
-            let ck = tcp_checksum_v4(pkt, ihl);
-            pkt[ihl + 16] = (ck >> 8) as u8;
-            pkt[ihl + 17] = (ck & 0xff) as u8;
-        }
-        _ => {}
-    }
-}
-
-fn fix_transport_checksum_v6(pkt: &mut [u8], off: usize) {
-    if pkt.len() < off + 8 {
-        return;
-    }
-    let protocol = pkt[6];
-    match protocol {
-        17 => {
-            pkt[off + 6] = 0;
-            pkt[off + 7] = 0;
-            let ck = udp_checksum_v6(pkt, off);
-            pkt[off + 6] = (ck >> 8) as u8;
-            pkt[off + 7] = (ck & 0xff) as u8;
-        }
-        6 => {
-            pkt[off + 16] = 0;
-            pkt[off + 17] = 0;
-            let ck = tcp_checksum_v6(pkt, off);
-            pkt[off + 16] = (ck >> 8) as u8;
-            pkt[off + 17] = (ck & 0xff) as u8;
-        }
-        _ => {}
-    }
-}
 
 // RFC 1071 checksum — see `crate::ip_pkt::internet_checksum` (imported
 // above). Code Health Audit finding D3: this file previously carried its
@@ -522,32 +347,6 @@ fn udp_checksum_v6(pkt: &[u8], off: usize) -> u16 {
     pseudo.extend_from_slice(&udp_len.to_be_bytes());
     pseudo.push(0);
     pseudo.push(17);
-    pseudo.extend_from_slice(&pkt[off..]);
-    internet_checksum(&pseudo)
-}
-
-fn tcp_checksum_v4(pkt: &[u8], ihl: usize) -> u16 {
-    let src_ip = &pkt[12..16];
-    let dst_ip = &pkt[16..20];
-    let tcp_len = (pkt.len() - ihl) as u16;
-    let mut pseudo = Vec::with_capacity(12 + pkt.len() - ihl);
-    pseudo.extend_from_slice(src_ip);
-    pseudo.extend_from_slice(dst_ip);
-    pseudo.push(0);
-    pseudo.push(6); // TCP
-    pseudo.extend_from_slice(&tcp_len.to_be_bytes());
-    pseudo.extend_from_slice(&pkt[ihl..]);
-    internet_checksum(&pseudo)
-}
-
-fn tcp_checksum_v6(pkt: &[u8], off: usize) -> u16 {
-    let tcp_len = (pkt.len() - off) as u16;
-    let mut pseudo = Vec::with_capacity(40 + (pkt.len() - off));
-    pseudo.extend_from_slice(&pkt[8..24]);
-    pseudo.extend_from_slice(&pkt[24..40]);
-    pseudo.extend_from_slice(&tcp_len.to_be_bytes());
-    pseudo.push(0);
-    pseudo.push(6);
     pseudo.extend_from_slice(&pkt[off..]);
     internet_checksum(&pseudo)
 }
@@ -1301,98 +1100,6 @@ fn build_udp_reply_v6(
     let udp_ck = udp_checksum_v6(&pkt, 40);
     pkt[46] = (udp_ck >> 8) as u8;
     pkt[47] = (udp_ck & 0xff) as u8;
-    Some(pkt)
-}
-
-pub(crate) fn build_tcp_reply_ip(
-    tcp_payload: &[u8],
-    from: SocketAddr,
-    dst_ip: IpAddr,
-    dst_port: u16,
-) -> Option<Vec<u8>> {
-    match (from.ip(), dst_ip) {
-        (IpAddr::V4(src_ip), IpAddr::V4(dst_v4)) => {
-            build_tcp_reply(tcp_payload, src_ip, from.port(), dst_v4, dst_port)
-        }
-        (IpAddr::V6(src_ip), IpAddr::V6(dst_v6)) => {
-            build_tcp_reply_v6(tcp_payload, src_ip, from.port(), dst_v6, dst_port)
-        }
-        _ => None,
-    }
-}
-
-/// Build a minimal IPv4/TCP reply packet from raw TCP payload.
-fn build_tcp_reply(
-    tcp_payload: &[u8],
-    src_ip: Ipv4Addr,
-    src_port: u16,
-    dst_ip: Ipv4Addr,
-    dst_port: u16,
-) -> Option<Vec<u8>> {
-    let total = 20 + 20 + tcp_payload.len(); // IP + TCP(min) + payload
-
-    let mut pkt = vec![0u8; total];
-    // IP header
-    pkt[0] = 0x45;
-    pkt[2] = (total >> 8) as u8;
-    pkt[3] = (total & 0xff) as u8;
-    pkt[8] = 64;
-    pkt[9] = 6; // TCP
-    pkt[12..16].copy_from_slice(&src_ip.octets());
-    pkt[16..20].copy_from_slice(&dst_ip.octets());
-    let ip_ck = internet_checksum(&pkt[..20]);
-    pkt[10] = (ip_ck >> 8) as u8;
-    pkt[11] = (ip_ck & 0xff) as u8;
-    // TCP header (minimal — ACK+PSH)
-    pkt[20] = (src_port >> 8) as u8;
-    pkt[21] = (src_port & 0xff) as u8;
-    pkt[22] = (dst_port >> 8) as u8;
-    pkt[23] = (dst_port & 0xff) as u8;
-    pkt[32] = 0x50; // data offset = 5 (20 bytes)
-    pkt[33] = 0x18; // PSH + ACK
-    pkt[34] = 0xff; // window
-    pkt[35] = 0xff;
-    // TCP payload
-    if !tcp_payload.is_empty() {
-        pkt[40..].copy_from_slice(tcp_payload);
-    }
-    let tcp_ck = tcp_checksum_v4(&pkt, 20);
-    pkt[36] = (tcp_ck >> 8) as u8;
-    pkt[37] = (tcp_ck & 0xff) as u8;
-
-    Some(pkt)
-}
-
-fn build_tcp_reply_v6(
-    tcp_payload: &[u8],
-    src_ip: Ipv6Addr,
-    src_port: u16,
-    dst_ip: Ipv6Addr,
-    dst_port: u16,
-) -> Option<Vec<u8>> {
-    let total = 40 + 20 + tcp_payload.len();
-    let mut pkt = vec![0u8; total];
-    pkt[0] = 0x60;
-    pkt[4] = ((total - 40) >> 8) as u8;
-    pkt[5] = ((total - 40) & 0xff) as u8;
-    pkt[6] = 6;
-    pkt[7] = 64;
-    pkt[8..24].copy_from_slice(&src_ip.octets());
-    pkt[24..40].copy_from_slice(&dst_ip.octets());
-    pkt[40] = (src_port >> 8) as u8;
-    pkt[41] = (src_port & 0xff) as u8;
-    pkt[42] = (dst_port >> 8) as u8;
-    pkt[43] = (dst_port & 0xff) as u8;
-    pkt[52] = 0x50;
-    pkt[53] = 0x18;
-    pkt[54] = 0xff;
-    pkt[55] = 0xff;
-    if !tcp_payload.is_empty() {
-        pkt[60..].copy_from_slice(tcp_payload);
-    }
-    let tcp_ck = tcp_checksum_v6(&pkt, 40);
-    pkt[56] = (tcp_ck >> 8) as u8;
-    pkt[57] = (tcp_ck & 0xff) as u8;
     Some(pkt)
 }
 

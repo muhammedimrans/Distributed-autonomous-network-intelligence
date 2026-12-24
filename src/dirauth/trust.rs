@@ -15,7 +15,6 @@
 //! read DirAuth public keys from the consensus document being verified.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[cfg(any(test, feature = "dev-fixtures"))]
@@ -147,14 +146,6 @@ impl TrustedAuthoritySet {
             });
         }
         Self { authorities, k: 3 }
-    }
-
-    pub fn as_map(&self) -> BTreeMap<String, &TrustedAuthority> {
-        self.authorities
-            .iter()
-            .filter(|a| !a.revoked)
-            .map(|a| (a.key_id.clone(), a))
-            .collect()
     }
 }
 

@@ -221,11 +221,6 @@ impl NetworkProfile {
         validate_roots(&self.roots)
     }
 
-    /// The normalised submission URL (HTTPS, or loopback HTTP only).
-    pub fn submit_url(&self) -> Result<String, String> {
-        crate::relay_publish::normalize_submit_url(&self.admin_da_submit_url)
-    }
-
     pub fn from_toml_file(path: &Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path)
             .map_err(|e| format!("cannot read network profile {}: {e}", path.display()))?;

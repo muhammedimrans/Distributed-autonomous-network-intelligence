@@ -6,7 +6,6 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const NODE_TOML_PATH: &str = "~/.zero_protocol/node.toml";
 pub const SYSTEMD_UNIT_DIR: &str = "/etc/systemd/system";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,11 +222,6 @@ pub fn write_node_config(config: &NodeConfig) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Generate a hardened systemd service unit file content for the node.
-pub fn generate_systemd_unit(role: &NodeRole, bind_addr: &str) -> String {
-    generate_systemd_unit_with(role, bind_addr, None)
-}
-
 /// Like [`generate_systemd_unit`], but with an explicit `--dir <url>` so the service
 /// does not fall back to `DEFAULT_DIRECTORY_URL` (`http://127.0.0.1:8080`). The URL
 /// must already have passed `validate_directory_url` and contain no whitespace.
@@ -354,22 +348,6 @@ pub fn write_systemd_unit(role: &NodeRole, content: &str) -> Result<PathBuf, Str
         std::fs::write(&path, content).map_err(|e| format!("failed to write unit file: {}", e))?;
         Ok(path)
     }
-}
-
-/// Print a formatted installation summary.
-pub fn print_install_summary(
-    identity: &NodeIdentity,
-    config_path: &std::path::Path,
-    unit_path: Option<&std::path::Path>,
-    service_enabled: bool,
-) {
-    print_install_summary_with(
-        identity,
-        &identity.bind_addr,
-        config_path,
-        unit_path,
-        service_enabled,
-    )
 }
 
 /// Like [`print_install_summary`], showing the announce address when it differs
@@ -618,19 +596,6 @@ pub fn validate_unit_dir_url(url: &str) -> Result<(), String> {
         return Err("directory URL must not contain whitespace or control characters".to_string());
     }
     Ok(())
-}
-
-/// Top-level install workflow. Returns (identity, config_path).
-pub fn install_node(role: NodeRole, bind_addr: &str) -> Result<(NodeIdentity, PathBuf), String> {
-    install_node_with(
-        role,
-        &InstallOptions {
-            bind_addr: bind_addr.to_string(),
-            announce_addr: None,
-            dir_url: None,
-            write_service: true,
-        },
-    )
 }
 
 /// Install workflow with a separate announce address and directory URL.

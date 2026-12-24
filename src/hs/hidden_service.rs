@@ -233,41 +233,6 @@ impl HiddenService {
         let k_sc: [u8; 32] = sh.finalize().into();
         (k_cs, k_sc)
     }
-
-    /// Derive the shared rendezvous session keys (client perspective).
-    /// Returns (k_cs, k_sc) = (client→service key, service→client key)
-    pub fn derive_session_keys(
-        client_eph_sk: &x25519_dalek::StaticSecret,
-        service_static_dh_pk: &[u8; 32],
-        service_eph_pk: &[u8; 32],
-        cookie: &RendezvousCookie,
-    ) -> ([u8; 32], [u8; 32]) {
-        use blake2::{Blake2b, Digest};
-        type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
-
-        let dh1 =
-            client_eph_sk.diffie_hellman(&x25519_dalek::PublicKey::from(*service_static_dh_pk));
-        let dh2 = client_eph_sk.diffie_hellman(&x25519_dalek::PublicKey::from(*service_eph_pk));
-
-        let mut mh = Blake2b256::new();
-        mh.update(b"zero-hs-v1-handshake");
-        mh.update(dh1.as_bytes());
-        mh.update(dh2.as_bytes());
-        mh.update(&cookie.0);
-        let master: [u8; 32] = mh.finalize().into();
-
-        let mut ch = Blake2b256::new();
-        ch.update(b"zero-hs-v1-cs");
-        ch.update(&master);
-        let k_cs: [u8; 32] = ch.finalize().into();
-
-        let mut sh = Blake2b256::new();
-        sh.update(b"zero-hs-v1-sc");
-        sh.update(&master);
-        let k_sc: [u8; 32] = sh.finalize().into();
-
-        (k_cs, k_sc)
-    }
 }
 
 /// Decrypted contents of an INTRODUCE2 message.

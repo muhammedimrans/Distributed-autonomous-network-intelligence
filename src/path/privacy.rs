@@ -16,9 +16,6 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::path_selection::PathProfile;
-use crate::traffic_shaping::RateLadderStep;
-
 // ---------------------------------------------------------------------------
 // PrivacyLevel
 // ---------------------------------------------------------------------------
@@ -39,11 +36,6 @@ pub enum PrivacyLevel {
 }
 
 impl PrivacyLevel {
-    /// Canonical name aliases for L1 (Fast), L2 (Standard), L3 (Maximum).
-    pub const L1_FAST: Self = Self::L1Direct;
-    pub const L2_STANDARD: Self = Self::L2MultiHop;
-    pub const L3_MAXIMUM: Self = Self::L3SelectiveMix;
-
     /// Parse from a CLI string ("1"/"l1"/"fast"/"direct" etc.)
     pub fn parse_level(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
@@ -54,9 +46,6 @@ impl PrivacyLevel {
         }
     }
 
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::L1Direct),
@@ -66,45 +55,10 @@ impl PrivacyLevel {
         }
     }
 
-    /// Map privacy level to Phase 5 PathProfile for circuit construction (§12 / ADR 0013).
-    pub fn to_path_profile(self) -> PathProfile {
-        match self {
-            Self::L1Direct => PathProfile::L1LowLatency,
-            Self::L2MultiHop => PathProfile::L2Standard,
-            Self::L3SelectiveMix => PathProfile::L3HighPrivacy,
-        }
-    }
-
-    /// Link-level constant-rate shaping ladder step (§12.3).
-    /// All 3 profiles default to Step 1 (200 cells/s) for wire indistinguishability.
-    pub fn rate_ladder_step(self) -> RateLadderStep {
-        RateLadderStep::Step1_200
-    }
-
-    /// Loop traffic emission rate (packets per minute) (§12.4).
-    pub fn loop_rate_per_min(self) -> u32 {
-        match self {
-            Self::L3SelectiveMix => 4,
-            _ => 0,
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Policy accessors — everything that changes per level
     // -----------------------------------------------------------------------
 
-    /// Ordered list of node roles from client outward.
-    /// The last role is always Exit; previous roles are intermediate hops.
-    pub fn hop_roles(self) -> &'static [HopRole] {
-        match self {
-            // V3 L1 is Guard → Exit (`PathProfile::L1LowLatency` = 2 hops
-            // in path_selection.rs). It was one hop on the classical plane,
-            // whose direct-to-exit path is deleted (P3-4/P3-5).
-            Self::L1Direct => &[HopRole::Entry, HopRole::Exit],
-            Self::L2MultiHop => &[HopRole::Entry, HopRole::Relay, HopRole::Exit],
-            Self::L3SelectiveMix => &[HopRole::Entry, HopRole::Relay, HopRole::Mix, HopRole::Exit],
-        }
-    }
     /// Total onion layers (one per hop).
     #[cfg(test)]
     pub fn onion_layers(self) -> usize {
@@ -170,21 +124,6 @@ impl PrivacyLevel {
         }
     }
 
-    /// Transport obfuscation type for this privacy level.
-    ///
-    /// L1: Raw        — no obfuscation, maximum performance
-    /// L2: Obfs4-Lite — random-noise XOR scrambling, hides protocol identity
-    /// L3: TLS-Cover  — full TLS 1.3 mimic (RFC 8446); classified as HTTPS
-    ///                  by all commodity DPI — the default level must have
-    ///                  the strongest transport disguise
-    pub fn transport_type(self) -> crate::transport::TransportType {
-        match self {
-            Self::L1Direct => crate::transport::TransportType::Raw,
-            Self::L2MultiHop => crate::transport::TransportType::Obfs4Lite,
-            Self::L3SelectiveMix => crate::transport::TransportType::TlsCover,
-        }
-    }
-
     /// Whether this level should inject constant-rate cover traffic.
     /// Cover packets fill idle gaps so traffic volume stays constant.
     pub fn constant_cover_enabled(self) -> bool {
@@ -210,49 +149,11 @@ impl PrivacyLevel {
         }
     }
 
-    /// Whether probabilistic per-hop delays are applied at the *client* side
-    /// (in addition to any mixing done by intermediate nodes).
-    pub fn client_side_delay(self) -> bool {
-        matches!(self, Self::L3SelectiveMix)
-    }
-
-    /// Maximum client-side random delay before sending (adds unpredictability
-    /// against a local traffic observer even before the packet hits the network).
-    pub fn max_client_delay(self) -> Duration {
-        match self {
-            Self::L3SelectiveMix => Duration::from_millis(20),
-            _ => Duration::ZERO,
-        }
-    }
-
-    /// Human-readable summary of all policies for this level.
-    pub fn describe(self) -> LevelDescription {
-        LevelDescription {
-            level: self,
-            mode_name: self.mode_name(),
-            route: self.route_str(),
-            hops: self.hop_roles(),
-            mixing: self.mixing_enabled(),
-            max_mix_delay: self.max_mix_delay(),
-            mix_batch_min: self.mix_batch_min(),
-            client_delay: self.client_side_delay(),
-            max_client_delay: self.max_client_delay(),
-        }
-    }
-
     fn mode_name(self) -> &'static str {
         match self {
             Self::L1Direct => "Direct Encrypted Tunnel",
             Self::L2MultiHop => "Onion Routing (3-hop)",
             Self::L3SelectiveMix => "Selective Mixnet",
-        }
-    }
-
-    fn route_str(self) -> &'static str {
-        match self {
-            Self::L1Direct => "Client → Guard → Exit",
-            Self::L2MultiHop => "Client → Guard → Relay → Exit",
-            Self::L3SelectiveMix => "Client → Entry → Relay → Mix → Exit",
         }
     }
 }
@@ -267,105 +168,9 @@ impl fmt::Display for PrivacyLevel {
 // HopRole — what each node in the path does
 // ---------------------------------------------------------------------------
 
-/// The role a node plays at a specific position in the circuit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HopRole {
-    /// Knows the real client IP; strips it before forwarding.
-    Entry,
-    /// Knows only prev and next hop; blind to both client and destination.
-    Relay,
-    /// Batches, delays, and shuffles packets before forwarding.
-    Mix,
-    /// Knows the destination; delivers the decrypted payload.
-    Exit,
-}
-
-impl fmt::Display for HopRole {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HopRole::Entry => write!(f, "Entry"),
-            HopRole::Relay => write!(f, "Relay"),
-            HopRole::Mix => write!(f, "Mix"),
-            HopRole::Exit => write!(f, "Exit"),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // LevelDescription — a snapshot of all policy values for one level
 // ---------------------------------------------------------------------------
-
-pub struct LevelDescription {
-    pub level: PrivacyLevel,
-    pub mode_name: &'static str,
-    pub route: &'static str,
-    pub hops: &'static [HopRole],
-    pub mixing: bool,
-    pub max_mix_delay: Duration,
-    pub mix_batch_min: usize,
-    pub client_delay: bool,
-    pub max_client_delay: Duration,
-}
-
-impl fmt::Display for LevelDescription {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hops_str: Vec<String> = self.hops.iter().map(|h| h.to_string()).collect();
-
-        writeln!(
-            f,
-            "┌─ Privacy Level {} ─────────────────────────────",
-            self.level
-        )?;
-        writeln!(f, "│  Mode          : {}", self.mode_name)?;
-        writeln!(f, "│  Route         : {}", self.route)?;
-        writeln!(f, "│  Hop roles     : Client → {}", hops_str.join(" → "))?;
-        writeln!(f, "│  Onion layers  : {}", self.hops.len())?;
-        writeln!(
-            f,
-            "│  Mixing        : {}",
-            if self.mixing { "ON" } else { "OFF" }
-        )?;
-        if self.mixing {
-            writeln!(f, "│    Max delay   : {:?}", self.max_mix_delay)?;
-            writeln!(f, "│    Batch min   : {} pkts", self.mix_batch_min)?;
-        }
-        writeln!(
-            f,
-            "│  Cover traffic : {}",
-            if self.level.constant_cover_enabled() {
-                "ON"
-            } else {
-                "OFF"
-            }
-        )?;
-        if self.level.constant_cover_enabled() {
-            writeln!(
-                f,
-                "│    Node cover  : {}ms interval (constant rate)",
-                self.level.cover_interval_ms()
-            )?;
-        }
-        writeln!(
-            f,
-            "│  Transport     : {}",
-            self.level.transport_type().name()
-        )?;
-        writeln!(
-            f,
-            "│  Circuits      : {} (multipath)",
-            self.level.circuit_count()
-        )?;
-        writeln!(
-            f,
-            "│  Client delay  : {}",
-            if self.client_delay { "ON" } else { "OFF" }
-        )?;
-        if self.client_delay {
-            writeln!(f, "│    Max delay   : {:?}", self.max_client_delay)?;
-        }
-        write!(f, "└────────────────────────────────────────────────")
-    }
-}
 
 // ---------------------------------------------------------------------------
 // MixPolicy — runtime parameters passed to node loop
@@ -411,25 +216,6 @@ impl MixPolicy {
 // ---------------------------------------------------------------------------
 // ClientPolicy — runtime parameters for the client send loop
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct ClientPolicy {
-    pub client_delay: bool,
-    pub max_client_delay: Duration,
-    pub rate_ladder_step: RateLadderStep,
-    pub loop_rate_per_min: u32,
-}
-
-impl ClientPolicy {
-    pub fn for_level(level: PrivacyLevel) -> Self {
-        Self {
-            client_delay: level.client_side_delay(),
-            max_client_delay: level.max_client_delay(),
-            rate_ladder_step: level.rate_ladder_step(),
-            loop_rate_per_min: level.loop_rate_per_min(),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Tests

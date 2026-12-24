@@ -10,12 +10,6 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-use crate::packet::{RELAY_COVER, RELAY_LOOP};
-use crate::wire_cell::CELL_TOTAL_LEN;
-
-/// Minimum hold time (seconds) required before switching rate ladder steps (§12.3).
-pub const MIN_RATE_STEP_HOLD_SECS: u64 = 60;
-
 // ---------------------------------------------------------------------------
 // Rate Ladder (§12.3)
 // ---------------------------------------------------------------------------
@@ -69,12 +63,6 @@ impl RateLadderStep {
             Self::Step2_800 => Duration::from_micros(1_250), // 1.25 ms
             Self::Step3_3200 => Duration::from_nanos(312_500), // 312.5 µs
         }
-    }
-
-    /// Nominal shaped throughput in Megabits per second (Mbps).
-    pub fn nominal_mbps(&self) -> f64 {
-        // 1320 bytes * 8 bits * cells/s / 1,000,000
-        (CELL_TOTAL_LEN as f64 * 8.0 * self.cells_per_sec() as f64) / 1_000_000.0
     }
 }
 
@@ -166,17 +154,6 @@ impl LoopScheduler {
         self.next_due = now + delay;
     }
 
-    /// Deterministically schedule next event given explicit uniform float $U \in (0, 1)$.
-    pub fn schedule_next_deterministic(&mut self, now: Instant, u: f64) {
-        if self.rate_per_minute == 0 {
-            self.next_due = now + Duration::from_secs(86400 * 365);
-            return;
-        }
-
-        let delay = PoissonDelay::sample_delay(self.mean_interval_ms, Duration::from_secs(300), u);
-        self.next_due = now + delay;
-    }
-
     /// Check if a loop cell is due for emission. If due, reschedules the next event.
     pub fn check_and_trigger(&mut self, now: Instant) -> bool {
         if self.rate_per_minute == 0 {
@@ -189,45 +166,11 @@ impl LoopScheduler {
             false
         }
     }
-
-    /// Time until next loop emission.
-    pub fn time_until_due(&self, now: Instant) -> Duration {
-        if now >= self.next_due {
-            Duration::ZERO
-        } else {
-            self.next_due - now
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Chaff & Synthetic Cell Generator (§12.1, §12.3)
 // ---------------------------------------------------------------------------
-
-/// Generates dummy padding cells (`RELAY_COVER`) and loop verification cells (`RELAY_LOOP`).
-pub struct ChaffGenerator;
-
-impl ChaffGenerator {
-    /// Build a 1320-byte dummy cover cell (`RELAY_COVER = 0x07`).
-    /// Filled with cryptographically secure pseudo-random bytes to be wire-indistinguishable from Sphinx ciphertext.
-    pub fn build_dummy_cell() -> Vec<u8> {
-        let mut cell = vec![0u8; CELL_TOTAL_LEN];
-        OsRng.fill_bytes(&mut cell);
-        // Mark type byte at relay payload offset (offset 40)
-        cell[40] = RELAY_COVER;
-        cell
-    }
-
-    /// Build a 1320-byte authenticated loop cell (`RELAY_LOOP = 0x06`) embedding a 16-byte return tag.
-    pub fn build_loop_cell(return_tag: &[u8; 16]) -> Vec<u8> {
-        let mut cell = vec![0u8; CELL_TOTAL_LEN];
-        OsRng.fill_bytes(&mut cell);
-        cell[40] = RELAY_LOOP;
-        // Embed the 16-byte client return authentication tag at payload body
-        cell[41..57].copy_from_slice(return_tag);
-        cell
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Link Shaper Slot Decision
@@ -248,17 +191,6 @@ pub enum SlotKind {
     Loop,
     /// Nothing real was queued and no loop is due: PADDING.
     Padding,
-}
-
-/// The payload dispatched into a link-level shaping slot.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ShapedSlot {
-    /// Real user payload cell.
-    RealData(Vec<u8>),
-    /// L3 client loop verification cell (occupies padding slot).
-    LoopChaff(Vec<u8>),
-    /// Dummy cover cell (occupies idle slot).
-    DummyPadding(Vec<u8>),
 }
 
 // ---------------------------------------------------------------------------
@@ -292,72 +224,6 @@ impl LinkShaper {
         }
     }
 
-    /// Get active rate ladder step.
-    pub fn current_step(&self) -> RateLadderStep {
-        self.current_step
-    }
-
-    /// Duration required between slots at current rate.
-    pub fn slot_interval(&self) -> Duration {
-        self.current_step.slot_interval()
-    }
-
-    /// Request a transition to a new rate ladder step.
-    /// Fails closed if attempted before `MIN_RATE_STEP_HOLD_SECS` (60s) has elapsed (§12.3).
-    pub fn try_step_transition(
-        &mut self,
-        new_step: RateLadderStep,
-        now: Instant,
-    ) -> Result<(), &'static str> {
-        if new_step == self.current_step {
-            return Ok(());
-        }
-
-        let elapsed = now.duration_since(self.step_set_time);
-        if elapsed < Duration::from_secs(MIN_RATE_STEP_HOLD_SECS) {
-            return Err("Rate ladder step transition rejected: 60s minimum hold time not met");
-        }
-
-        self.current_step = new_step;
-        self.step_set_time = now;
-        Ok(())
-    }
-
-    /// Force a step transition (e.g. at initial connection setup).
-    pub fn force_step_transition(&mut self, new_step: RateLadderStep, now: Instant) {
-        self.current_step = new_step;
-        self.step_set_time = now;
-    }
-
-    /// Process the next transmission slot.
-    ///
-    /// Scheduling Priority:
-    /// 1. Real user data (if present)
-    /// 2. Loop cell (if loop is due)
-    /// 3. Dummy padding cell (idle slot)
-    pub fn schedule_slot(
-        &mut self,
-        queued_data: Option<Vec<u8>>,
-        is_loop_due: bool,
-        loop_return_tag: Option<[u8; 16]>,
-    ) -> ShapedSlot {
-        // Taken apart this way so there is no arm in which a `Real`
-        // decision has no bytes to go with it.
-        if let Some(data) = queued_data {
-            self.next_slot(true, is_loop_due);
-            return ShapedSlot::RealData(data);
-        }
-        match self.next_slot(false, is_loop_due) {
-            SlotKind::Loop => {
-                let tag = loop_return_tag.unwrap_or([0u8; 16]);
-                ShapedSlot::LoopChaff(ChaffGenerator::build_loop_cell(&tag))
-            }
-            SlotKind::Real | SlotKind::Padding => {
-                ShapedSlot::DummyPadding(ChaffGenerator::build_dummy_cell())
-            }
-        }
-    }
-
     /// Decide what this slot carries, and count it.
     ///
     /// This is §12.3 rule 2 on its own: a slot carries a real cell when one
@@ -378,15 +244,6 @@ impl LinkShaper {
             self.padding_cells_count += 1;
             SlotKind::Padding
         }
-    }
-
-    /// Summary metrics of shaped link traffic.
-    pub fn metrics(&self) -> (u64, u64, u64) {
-        (
-            self.real_cells_count,
-            self.loop_cells_count,
-            self.padding_cells_count,
-        )
     }
 }
 

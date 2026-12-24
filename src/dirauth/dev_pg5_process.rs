@@ -77,7 +77,6 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::crypto::MLDSA65_SEED_LEN;
-use crate::descriptor::RelayDescriptor;
 use crate::dirauth::consensus::{aggregate, AggregateContext, ConsensusDocument};
 #[cfg(any(test, feature = "dev-fixtures"))]
 use crate::dirauth::dev_admin_da::dev_admin_da_seeds;
@@ -745,19 +744,6 @@ pub struct AdminDaProcessHandle {
 }
 
 impl AdminDaProcessHandle {
-    /// Block until a listener task ends (which, barring a bind-time
-    /// accept-loop error, means forever — a real shutdown is a process
-    /// kill/SIGINT, matching every other long-running `zero` subcommand's
-    /// lifecycle in this codebase). The background probe loop (if any)
-    /// runs forever by design and is not awaited here.
-    pub async fn wait(self) {
-        let _ = tokio::join!(
-            self.submission_task,
-            self.vote_export_task,
-            self.measurement_export_task
-        );
-    }
-
     pub fn abort(&self) {
         self.submission_task.abort();
         self.vote_export_task.abort();
@@ -2126,10 +2112,6 @@ pub fn keygen(
     let material = DevKeyMaterial::generate(role, key_id, index)?;
     material.save(out)
 }
-
-// Re-export for main.rs's CLI dispatch without needing to also import
-// crate::descriptor there.
-pub type RelayDescriptorAlias = RelayDescriptor;
 
 #[cfg(test)]
 mod tests {
