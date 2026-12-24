@@ -28,8 +28,6 @@ pub enum ConsensusFetchAcceptError {
     UnchangedWithoutHeldDocument,
     /// `UNCHANGED` but held tip does not match the REQ's (period, hash).
     UnchangedHeldMismatch,
-    /// Status byte missing / unknown.
-    BadStatus,
     /// `FULL_DOCUMENT` failed `verify_consensus_raw`.
     Verify(ConsensusVerifyError),
 }
@@ -44,7 +42,6 @@ impl std::fmt::Display for ConsensusFetchAcceptError {
             Self::UnchangedHeldMismatch => {
                 write!(f, "UNCHANGED rejected: held (period,hash) mismatch")
             }
-            Self::BadStatus => write!(f, "consensus RESP: bad status"),
             Self::Verify(e) => write!(f, "FULL_DOCUMENT verify failed: {e}"),
         }
     }

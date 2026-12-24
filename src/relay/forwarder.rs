@@ -39,7 +39,6 @@
 //!   - Each circuit gets its own source port to prevent cross-circuit leaks
 //!   - Entries expire automatically to prevent table exhaustion
 
-use crate::accounting::AccountingMetrics;
 use crate::ip_pkt::internet_checksum;
 use dirs_next::home_dir as dirs_home_dir;
 use std::collections::HashMap;
@@ -96,23 +95,6 @@ impl FlowKey {
 // Flow entry — maps ephemeral port back to original circuit
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct FlowEntry {
-    /// Original client flow (before NAT rewrite)
-    pub original: FlowKey,
-    /// Ephemeral source port assigned to this flow on the exit node
-    pub ephemeral_port: u16,
-    /// Where to send the reply (circuit upstream address)
-    pub reply_to: SocketAddr,
-    /// Circuit ID for reply routing
-    pub circuit_id: u32,
-    /// 32-byte key used to MAC MSG_SPHINX_REPLY packets on this flow
-    pub reply_key: [u8; 32],
-    /// Last activity — used for expiry
-    pub last_seen: Instant,
-    /// Protocol-specific timeout
-    pub timeout: Duration,
-}
 
 // ---------------------------------------------------------------------------
 // ForwardTable
@@ -299,22 +281,7 @@ block_private_ip = true\n\
     }
 }
 
-#[derive(Debug, Default)]
-pub struct ForwardTable {
-    /// ephemeral_port → FlowEntry
-    by_port: HashMap<u16, FlowEntry>,
-    /// FlowKey → ephemeral_port (to avoid creating duplicate entries)
-    by_flow: HashMap<FlowKey, u16>,
-}
 
-impl ForwardTable {
-    pub fn new() -> Self {
-        Self {
-            by_port: HashMap::new(),
-            by_flow: HashMap::new(),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Packet rewriting helpers
@@ -359,11 +326,6 @@ const TUN_GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 const UPSTREAM_DNS_V4: &str = "8.8.8.8:53";
 const UPSTREAM_DNS_V6: &str = "[2001:4860:4860::8888]:53";
 
-/// Shared state for the exit node's IP forwarder.
-/// Clone this and pass it into the node's packet handler.
-/// Persistent TCP connections keyed by 5-tuple
-type TcpConnTable =
-    Arc<Mutex<std::collections::HashMap<FlowKey, Arc<tokio::sync::Mutex<tokio::net::TcpStream>>>>>;
 
 /// V3-only TCP flow state — carries real sequence/ack tracking so the
 /// exit's synthesized reply packets form a genuine TCP stream the client's
@@ -386,14 +348,6 @@ struct V3TcpFlow {
     client_seq: Arc<AtomicU32>,
     /// Next byte we send toward the client — our SEQ number toward the client.
     server_seq: Arc<AtomicU32>,
-    /// The circuit that opened this flow. `FlowKey` is a bare 5-tuple with
-    /// no circuit identity — without this, a stale flow left behind by one
-    /// circuit could be silently reused (data spliced into, or torn down
-    /// by) a different circuit that happens to reuse the same 5-tuple after
-    /// rotation (Step 5: "flows cannot cross circuits... circuit rotation
-    /// cannot silently reuse obsolete flow state"). Checked on every lookup
-    /// in `forward_packet_v3` below.
-    cid: [u8; 8],
     /// The exit's own initial sequence number — the one its SYN-ACK carried.
     /// Kept so a retransmitted SYN can be answered with the same SYN-ACK
     /// (ADR 0047 / issue 1): the SYN-ACK is a single backward cell, and a
@@ -436,18 +390,8 @@ const MAX_V3_TCP_FLOWS: usize = 4096;
 
 #[derive(Clone)]
 pub struct ExitForwarder {
-    // API-07: std::sync::Mutex is intentional here — the lock is never held
-    // across an .await point. All critical sections are short synchronous
-    // operations (insert, remove, lookup). If we ever hold the lock across
-    // an await we must switch to tokio::sync::Mutex.
-    table: Arc<Mutex<ForwardTable>>,
-    exit_ip: Ipv4Addr,
-    exit_ip6: Option<Ipv6Addr>,
     /// Direct socket for sending Sphinx-wrapped replies back to daemon
     socket: Option<Arc<tokio::net::UdpSocket>>,
-    /// Persistent TCP connections: FlowKey → TcpStream
-    /// std::sync::Mutex intentional — lock is never held across .await
-    tcp_conns: TcpConnTable,
     /// V3-only real-TCP-semantics flow table — separate from `tcp_conns`
     /// (the classical path's table) so this task's remediation cannot
     /// change classical `forward_packet` behavior at all. See
@@ -455,21 +399,15 @@ pub struct ExitForwarder {
     v3_tcp_conns: V3TcpConnTable,
     /// In-flight outbound connects — see [`V3PendingConnects`].
     v3_pending_connects: V3PendingConnects,
-    acct_metrics: Option<Arc<AccountingMetrics>>,
 }
 
 impl ExitForwarder {
     /// Create a new forwarder. `exit_ip` should be the node's own IP.
     pub fn new(exit_ip: Ipv4Addr) -> Self {
         Self {
-            table: Arc::new(Mutex::new(ForwardTable::new())),
-            exit_ip,
-            exit_ip6: detect_local_ipv6(),
             socket: None,
-            tcp_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
             v3_tcp_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
             v3_pending_connects: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            acct_metrics: None,
         }
     }
 
@@ -480,10 +418,6 @@ impl ExitForwarder {
         self
     }
 
-    pub fn with_acct_metrics(mut self, metrics: Arc<AccountingMetrics>) -> Self {
-        self.acct_metrics = Some(metrics);
-        self
-    }
 
     /// Runtime-4 — V3-native sibling of `forward_packet`. Reuses the same
     /// TCP-connect/UDP-bind mechanics and the same `build_tcp_reply_ip`/
@@ -532,10 +466,6 @@ impl ExitForwarder {
             return None;
         }
 
-        if let Some(ref m) = self.acct_metrics {
-            m.total_bytes_exited
-                .fetch_add(pkt.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
 
         match protocol {
             17 => {
@@ -708,7 +638,6 @@ impl ExitForwarder {
                                             write_half: write_half.clone(),
                                             client_seq: client_seq.clone(),
                                             server_seq: server_seq.clone(),
-                                            cid: flow_cid,
                                             our_isn,
                                             client_isn,
                                         },
@@ -1271,7 +1200,6 @@ mod v3_tcp_bridge_tests {
             keys: crate::circuit::new_key_cell(std::sync::Arc::new(sess.relay_side.clone())),
             hdr_key: sess.relay_side.hdr,
             hop_index: 0,
-            cid,
             bwd_sequence: std::sync::Arc::new(AtomicU64::new(1)),
             upstream: upstream_addr,
             socket: exit_sock,
@@ -1619,7 +1547,6 @@ mod v3_tcp_bridge_tests {
             write_half: std::sync::Arc::new(tokio::sync::Mutex::new(write_half)),
             client_seq: std::sync::Arc::new(AtomicU32::new(0)),
             server_seq: std::sync::Arc::new(AtomicU32::new(0)),
-            cid: [0u8; 8],
             our_isn: 0,
             client_isn: 0,
         };

@@ -73,8 +73,6 @@ pub mod key_protect;
 pub mod relay_publish;
 
 // ── ops ─────────────────────────────────────────────────────────
-#[path = "ops/accounting.rs"]
-pub mod accounting;
 #[path = "ops/enrollment.rs"]
 pub mod enrollment;
 #[path = "ops/node_install.rs"]

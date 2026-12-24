@@ -200,10 +200,6 @@ pub enum SlotKind {
 /// Constant-rate link shaper pacing outbound packets onto the physical link.
 #[derive(Debug)]
 pub struct LinkShaper {
-    /// Active rate ladder step.
-    current_step: RateLadderStep,
-    /// Timestamp when current rate step was set.
-    step_set_time: Instant,
     /// Total real data cells transmitted.
     real_cells_count: u64,
     /// Total dummy padding cells transmitted.
@@ -216,8 +212,6 @@ impl LinkShaper {
     /// Initialize shaper at specified rate step.
     pub fn new(initial_step: RateLadderStep, now: Instant) -> Self {
         Self {
-            current_step: initial_step,
-            step_set_time: now,
             real_cells_count: 0,
             padding_cells_count: 0,
             loop_cells_count: 0,

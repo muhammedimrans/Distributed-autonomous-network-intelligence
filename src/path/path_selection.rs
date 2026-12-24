@@ -64,9 +64,6 @@ pub enum PathSelectionError {
     EmptyPool {
         role: String,
     },
-    DiversityExhaustion {
-        reason: String,
-    },
     GuardExitCountryCollusion {
         guard_country: String,
         exit_country: String,
@@ -86,9 +83,6 @@ impl std::fmt::Display for PathSelectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptyPool { role } => write!(f, "no candidate nodes available for role '{role}'"),
-            Self::DiversityExhaustion { reason } => {
-                write!(f, "path diversity constraint violation: {reason}")
-            }
             Self::GuardExitCountryCollusion {
                 guard_country,
                 exit_country,

@@ -643,8 +643,6 @@ struct DaemonState {
     /// Timestamp of daemon start — used to reject stale queued IPC commands
     started_at: std::time::Instant,
 
-    /// Live accounting counters — shared between VPN session and HS listener.
-    pub(crate) acct_metrics: std::sync::Arc<crate::accounting::AccountingMetrics>,
 }
 
 impl DaemonState {
@@ -652,7 +650,6 @@ impl DaemonState {
         Self {
             vpn: VpnState::Disconnected,
             started_at: std::time::Instant::now(),
-            acct_metrics: std::sync::Arc::new(crate::accounting::AccountingMetrics::new()),
         }
     }
 
@@ -1690,7 +1687,6 @@ async fn start_vpn(
     let level = crate::privacy::PrivacyLevel::from_u8(level_u8)
         .ok_or_else(|| format!("Invalid level: {}", level_u8))?;
     let mut rep = crate::reputation::ReputationStore::load();
-    let mut acct = crate::accounting::AccountingStore::load("client");
 
     // Create TUN
     eprintln!(
@@ -1918,7 +1914,6 @@ async fn start_vpn(
                             rep.record_circuit_success(&hop.address.to_string());
                         }
                     }
-                    acct.record_circuit_built();
                     circuit_cores.push(c);
                 }
                 Err(e) => {
@@ -1947,9 +1942,6 @@ async fn start_vpn(
         t_vpn.elapsed().as_millis()
     );
     rep.save();
-    acct.update_uptime();
-    acct.refresh_earnings();
-    acct.save();
 
     // ── Fix 2: Snapshot and redirect physical adapter DNS before routing ──────
     // Must happen before routes go in so no plaintext DNS can leak even during
@@ -2174,49 +2166,6 @@ async fn start_vpn(
         });
     }
 
-    // ── Periodic accounting flush (every 300s) ────────────────────────────────
-    {
-        let bytes_sent_bg = bytes_sent.clone();
-        let bytes_recv_bg = bytes_recv.clone();
-        let acct_metrics_bg = {
-            let s = state.lock().await;
-            s.acct_metrics.clone()
-        };
-        let cancel_acct = cancel.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-            interval.tick().await;
-            let mut last_sent: u64 = 0;
-            let mut last_recv: u64 = 0;
-            let mut last_hs: u64 = 0;
-            loop {
-                tokio::select! {
-                    _ = cancel_acct.cancelled() => break,
-                    _ = interval.tick() => {
-                        let cur_sent = bytes_sent_bg.load(std::sync::atomic::Ordering::Relaxed);
-                        let cur_recv = bytes_recv_bg.load(std::sync::atomic::Ordering::Relaxed);
-                        let cur_hs  = acct_metrics_bg.total_hidden_service_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                        let delta_sent = cur_sent.saturating_sub(last_sent);
-                        let delta_recv = cur_recv.saturating_sub(last_recv);
-                        let delta_hs   = cur_hs.saturating_sub(last_hs);
-                        last_sent = cur_sent;
-                        last_recv = cur_recv;
-                        last_hs   = cur_hs;
-                        let mut a = crate::accounting::AccountingStore::load("client");
-                        if delta_recv > 0 || delta_sent > 0 {
-                            a.record_guard_bytes(delta_recv, delta_sent);
-                        }
-                        if delta_hs > 0 {
-                            a.record_hs_bytes("_session", delta_hs, delta_hs);
-                        }
-                        a.update_uptime();
-                        a.refresh_earnings();
-                        a.save();
-                    }
-                }
-            }
-        });
-    }
     // ── Periodic reputation decay (every 3600s) ───────────────────────────────
     {
         let cancel_rep = cancel.clone();
@@ -2422,7 +2371,6 @@ async fn start_vpn(
                     Some(ip_pkt) = capture_rx.recv() => {
                         if ip_pkt.len() > TUN_MTU { continue; }
                         bs.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
-                        crate::tun::log_ip_packet("[daemon→circuit]", &ip_pkt);
 
                         // Hold this packet briefly before it is onion-wrapped.
                         //
@@ -2510,7 +2458,6 @@ async fn start_vpn(
                                 match crate::onion_fwd::build_client_forward_cell(&slot.keys, cid, slot.epoch, slot.sequence, &ip_pkt) {
                                     Ok(cell) => {
                                         let cell_bytes = cell.serialize();
-                                        crate::tun::log_ip_packet("[daemon→v3]", &ip_pkt);
                                         if let Some(ref tw) = circ.tls_write {
                                             let data_clone = cell_bytes.to_vec();
                                             let tw_clone = tw.clone();
@@ -2632,7 +2579,6 @@ async fn start_vpn(
                     let mut tmp = [0u8; 65536];
                     match sock.try_recv_from(&mut tmp) {
                         Ok((n, from_addr)) => {
-                            crate::obs::event_inbound_poll_received();
                             recv_from_addr = Some(from_addr);
                             recv_result = Some((tmp[..n].to_vec(), cidx));
                             break 'poll;
@@ -2851,10 +2797,6 @@ async fn start_vpn(
                                                         br.fetch_add(
                                                             ip_pkt.len() as u64,
                                                             Ordering::Relaxed,
-                                                        );
-                                                        crate::ip_pkt::log_ip_packet(
-                                                            "[v3→tun]",
-                                                            &ip_pkt,
                                                         );
                                                         if inject_tx.send(ip_pkt).await.is_err() {
                                                             eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");

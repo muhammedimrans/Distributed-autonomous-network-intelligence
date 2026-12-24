@@ -156,10 +156,8 @@ impl HiddenService {
 
         Some(IntroduceDecrypted {
             rp_addr,
-            rp_node_id,
             cookie,
             client_eph_pk: client_eph_pk_bytes,
-            timestamp,
         })
     }
 
@@ -239,10 +237,8 @@ impl HiddenService {
 #[derive(Debug)]
 pub struct IntroduceDecrypted {
     pub rp_addr: String,
-    pub rp_node_id: [u8; 32],
     pub cookie: RendezvousCookie,
     pub client_eph_pk: [u8; 32],
-    pub timestamp: u64,
 }
 
 #[cfg(test)]

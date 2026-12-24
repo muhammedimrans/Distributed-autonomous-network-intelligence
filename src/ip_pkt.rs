@@ -371,19 +371,3 @@ fn tcp_checksum_v6(pkt: &[u8], off: usize) -> u16 {
     internet_checksum(&pseudo)
 }
 
-/// Record that an IP packet crossed a TUN/circuit hop, by transport protocol
-/// only. `label` (direction) is accepted for call-site readability but is
-/// deliberately unused: the previous implementation printed source IP,
-/// destination IP and byte count in one record (SEC-DOWNGRADE-02 finding —
-/// this is the internet-facing traffic's real endpoint addresses, the most
-/// sensitive case of "source+destination correlation leakage"). It now only
-/// increments a closed-enum counter; see `crate::obs::event_ip_hop_packet`.
-pub fn log_ip_packet(_label: &str, pkt: &[u8]) {
-    let kind = match ip_protocol(pkt) {
-        1 | 58 => crate::obs::IpHopTrafficKind::Icmp,
-        6 => crate::obs::IpHopTrafficKind::Tcp,
-        17 => crate::obs::IpHopTrafficKind::Udp,
-        _ => return,
-    };
-    crate::obs::event_ip_hop_packet(kind);
-}

@@ -7,7 +7,6 @@
 // Platform routing — re-export the right implementation
 // ---------------------------------------------------------------------------
 
-pub use crate::ip_pkt::log_ip_packet;
 
 #[cfg(not(target_os = "windows"))]
 #[allow(unused_imports)]
@@ -107,7 +106,6 @@ mod unix_tun {
                                 raw.to_vec()
                             };
                             if crate::ip_pkt::is_ip_packet(&pkt) {
-                                crate::ip_pkt::log_ip_packet(&format!("capture#{}", count), &pkt);
                                 if tx.blocking_send(pkt).is_err() {
                                     break;
                                 }
@@ -183,9 +181,6 @@ mod unix_tun {
         }
     }
 
-    pub fn log_ip_packet(label: &str, pkt: &[u8]) {
-        crate::ip_pkt::log_ip_packet(label, pkt);
-    }
 
     pub fn set_adapter_dns(_iface: &str) {
         eprintln!(

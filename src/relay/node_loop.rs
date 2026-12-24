@@ -1104,10 +1104,8 @@ pub async fn run_node_typed_with_monitor(
     let exit_ip = crate::forwarder::detect_local_ip();
     // Wrap socket in Arc so the forwarder can send replies directly
     let socket = std::sync::Arc::new(socket);
-    let acct_metrics = std::sync::Arc::new(crate::accounting::AccountingMetrics::new());
     let forwarder = crate::forwarder::ExitForwarder::new(exit_ip)
-        .with_socket(socket.clone())
-        .with_acct_metrics(acct_metrics.clone());
+        .with_socket(socket.clone());
     println!("[{}] Exit forwarder ready (local IP: {})", bind, exit_ip);
     // P3-3/P3-6: this relay is V3-only. The classical (pre-V3) plane and the
     // classical exit's direct ZERO_PROXY TCP listener have been removed.
@@ -1142,52 +1140,6 @@ pub async fn run_node_typed_with_monitor(
                 bind, exit_policy.blocked_domains
             );
         }
-    }
-
-    // ── Periodic accounting flush (every 300s) ────────────────────────────────
-    {
-        let metrics_bg = acct_metrics.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-            interval.tick().await;
-            let mut last_relayed: u64 = 0;
-            let mut last_circuits: u64 = 0;
-            let mut last_exited: u64 = 0;
-            loop {
-                interval.tick().await;
-                let cur_relayed = metrics_bg
-                    .total_bytes_relayed
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let cur_circuits = metrics_bg
-                    .total_circuits_served
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let cur_exited = metrics_bg
-                    .total_bytes_exited
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let delta_relayed = cur_relayed.saturating_sub(last_relayed);
-                let delta_circuits = cur_circuits.saturating_sub(last_circuits);
-                let delta_exited = cur_exited.saturating_sub(last_exited);
-                last_relayed = cur_relayed;
-                last_circuits = cur_circuits;
-                last_exited = cur_exited;
-                if delta_relayed == 0 && delta_circuits == 0 && delta_exited == 0 {
-                    continue;
-                }
-                let mut store = crate::accounting::AccountingStore::load("relay");
-                if delta_relayed > 0 {
-                    store.record_mix_bytes(delta_relayed, delta_relayed);
-                }
-                if delta_exited > 0 {
-                    store.record_exit_bytes(delta_exited, delta_exited);
-                }
-                for _ in 0..delta_circuits {
-                    store.record_circuit_served();
-                }
-                store.update_uptime();
-                store.refresh_earnings();
-                store.save();
-            }
-        });
     }
 
     // PACKET-DISPATCH-LOOP — the per-datagram dispatch loop every relay
@@ -1300,7 +1252,7 @@ pub async fn run_node_typed_with_monitor(
                         echoed.copy_from_slice(&cell.payload[1225..1241]);
                         if echoed != [0u8; 16] {
                             if !retry_keys.verify(from, &echoed, now_unix) {
-                                crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                                crate::obs::event_handshake_failed();
                                 continue;
                             }
                         } else if consensus_index
@@ -1371,7 +1323,7 @@ pub async fn run_node_typed_with_monitor(
                         .unwrap_or(0);
                     let Some(consensus_hash) = crate::dirauth::fresh_consensus_hash(now_unix)
                     else {
-                        crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                        crate::obs::event_handshake_failed();
                         continue;
                     };
                     let network_id = 1u32;
@@ -1466,12 +1418,12 @@ pub async fn run_node_typed_with_monitor(
                                 .circuits_active
                                 .store(v3_relay_sessions.len() as u64, Ordering::Relaxed);
 
-                            crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
+                            crate::obs::event_handshake_ok();
                             continue;
                         }
                         Err(_e) => {
                             // Spec §9.7: fail-closed, emit no response, do not downgrade
-                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            crate::obs::event_handshake_failed();
                             continue;
                         }
                     }
@@ -1601,7 +1553,7 @@ pub async fn run_node_typed_with_monitor(
                         // the resulting hash value is unused, unlike CREATE's
                         // own gate which feeds it into relay_process_create.
                         if crate::dirauth::fresh_consensus_hash(now_unix).is_none() {
-                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            crate::obs::event_handshake_failed();
                             continue;
                         }
 
@@ -1687,7 +1639,7 @@ pub async fn run_node_typed_with_monitor(
                             .await
                             .is_err()
                         {
-                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            crate::obs::event_handshake_failed();
                             continue;
                         }
 
@@ -1728,7 +1680,7 @@ pub async fn run_node_typed_with_monitor(
                     let created_payload = match crate::handshake_codec::parse(&cell.payload) {
                         Ok(crate::handshake_codec::HandshakeMessage::Created(p)) => p,
                         _ => {
-                            crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                            crate::obs::event_handshake_failed();
                             continue;
                         }
                     };
@@ -1746,7 +1698,7 @@ pub async fn run_node_typed_with_monitor(
                         &relay_fingerprint,
                         &pending.next_hop_fingerprint,
                     ) else {
-                        crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);
+                        crate::obs::event_handshake_failed();
                         continue;
                     };
 
@@ -1807,7 +1759,7 @@ pub async fn run_node_typed_with_monitor(
                     let _ = socket
                         .send_to(&extended_cell.serialize(), sess_upstream)
                         .await;
-                    crate::obs::event_handshake_ok(crate::obs::HandshakeKind::V3);
+                    crate::obs::event_handshake_ok();
                     continue;
                 }
 

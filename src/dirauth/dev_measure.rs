@@ -227,7 +227,6 @@ pub enum MeasurementError {
     Stale { age_secs: u64, max_age_secs: u64 },
     Malformed { detail: String },
     InvalidSignature,
-    UnauthorizedMeasurer { measurer: String },
     ImplausibleValue { measured_mbps: u64 },
 }
 

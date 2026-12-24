@@ -204,21 +204,6 @@ pub fn run_doctor() -> Vec<DoctorCheck> {
         ));
     }
 
-    // 9. Accounting
-    let acct_file = dir.join("accounting.db");
-    if acct_file.exists() {
-        let size = std::fs::metadata(&acct_file).map(|m| m.len()).unwrap_or(0);
-        checks.push(DoctorCheck::pass(
-            "Accounting",
-            format!("accounting.db present ({} bytes)", size),
-        ));
-    } else {
-        checks.push(DoctorCheck::warn(
-            "Accounting",
-            "accounting.db absent — will initialize on first circuit",
-        ));
-    }
-
     // 10. Release channel
     let release_toml = dir.join(crate::release_manager::RELEASE_CONFIG_FILE);
     if release_toml.exists() {
@@ -413,7 +398,6 @@ pub fn backup_to(output_path: &Path) -> Result<usize, String> {
         "node.toml",
         "dns_signing.key",
         "reputation.db",
-        "accounting.db",
         "hs_vanguards.json",
         "admission.toml",
     ];
@@ -486,7 +470,6 @@ fn collect_backup_bytes() -> Result<(usize, Vec<u8>), String> {
         "node.toml",
         "dns_signing.key",
         "reputation.db",
-        "accounting.db",
         "hs_vanguards.json",
         "admission.toml",
     ];

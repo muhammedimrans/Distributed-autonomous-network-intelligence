@@ -299,11 +299,7 @@ pub fn verify_header_mac(
 #[derive(Debug, PartialEq, Eq)]
 pub enum WireError {
     InvalidLength { got: usize, expected: usize },
-    BadVersion(u8),
     UnregisteredType(u8),
-    UnknownCircuit,
-    BadHeaderMac,
-    ReplayRejected,
     InvalidFragment,
     Parse,
 }
@@ -314,11 +310,7 @@ impl core::fmt::Display for WireError {
             WireError::InvalidLength { got, expected } => {
                 write!(f, "cell length {got} != {expected}")
             }
-            WireError::BadVersion(v) => write!(f, "bad version {v:#04x}"),
             WireError::UnregisteredType(t) => write!(f, "unregistered packet type {t:#04x}"),
-            WireError::UnknownCircuit => f.write_str("unknown circuit"),
-            WireError::BadHeaderMac => f.write_str("header_mac check failed"),
-            WireError::ReplayRejected => f.write_str("replay rejected"),
             WireError::InvalidFragment => f.write_str("invalid fragment header"),
             WireError::Parse => f.write_str("parse error"),
         }

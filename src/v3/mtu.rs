@@ -33,8 +33,6 @@ pub const TCP_MSS_CLAMP_IPV6: u16 = 1160;
 pub enum TrafficDirection {
     /// Client -> Exit / Internet (Outbound)
     Outbound,
-    /// Internet / Exit -> Client (Inbound)
-    Inbound,
 }
 
 /// Clamp TCP MSS option in-place within an IP packet buffer if it exceeds target MSS.

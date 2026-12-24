@@ -787,23 +787,6 @@ pub async fn run() {
             }
         },
 
-        // ── Accounting commands ───────────────────────────────────────────────
-        Some("accounting") => match args.get(2).map(String::as_str) {
-            Some("status") => accounting_status(),
-            Some("usage") => accounting_usage(),
-            Some("earnings") => accounting_earnings(),
-            Some("top") => accounting_top(),
-            Some("export") => accounting_export(),
-            _ => {
-                eprintln!("Usage:");
-                eprintln!("  zero accounting status");
-                eprintln!("  zero accounting usage");
-                eprintln!("  zero accounting earnings");
-                eprintln!("  zero accounting top");
-                eprintln!("  zero accounting export");
-            }
-        },
-
         // ── zero doctor — production health check ─────────────────────────────
         Some("doctor") => {
             let checks = node_ops::run_doctor();
@@ -1113,43 +1096,10 @@ fn reputation_reset() {
     }
 }
 
-fn accounting_status() {
-    let mut store = accounting::AccountingStore::load("local");
-    store.update_uptime();
-    store.refresh_earnings();
-    store.print_status();
-}
 
-fn accounting_usage() {
-    let store = accounting::AccountingStore::load("local");
-    store.print_usage();
-}
 
-fn accounting_earnings() {
-    let mut store = accounting::AccountingStore::load("local");
-    store.refresh_earnings();
-    store.print_earnings();
-}
 
-fn accounting_top() {
-    // Phase 6: top is a future directory integration feature.
-    // For now, shows local node's contribution score and earnings.
-    let mut store = accounting::AccountingStore::load("local");
-    store.update_uptime();
-    store.refresh_earnings();
-    let e = &store.snapshot.earnings;
-    let c = &store.snapshot.contribution;
-    println!("Local node contribution:");
-    println!("  contribution_score: {:.1}/100", c.score);
-    println!("  earned_units:       {}", e.earned_units);
-    println!("  net_units:          {}", e.net_units());
-    println!("  (zero accounting top shows local node only — directory integration in Release 9)");
-}
 
-fn accounting_export() {
-    let store = accounting::AccountingStore::load("local");
-    println!("{}", store.export_json());
-}
 
 async fn node_upgrade(args: &[String]) {
     let version = env!("CARGO_PKG_VERSION");

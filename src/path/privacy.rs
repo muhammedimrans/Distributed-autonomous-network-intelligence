@@ -124,21 +124,7 @@ impl PrivacyLevel {
         }
     }
 
-    /// Whether this level should inject constant-rate cover traffic.
-    /// Cover packets fill idle gaps so traffic volume stays constant.
-    pub fn constant_cover_enabled(self) -> bool {
-        matches!(self, Self::L3SelectiveMix)
-    }
 
-    /// Interval between cover packet injections in milliseconds.
-    /// Set to mean mix delay so cover rate matches expected real rate.
-    ///   L3: 40ms  (25 packets/sec)
-    pub fn cover_interval_ms(self) -> u64 {
-        match self {
-            Self::L3SelectiveMix => 40,
-            _ => 0,
-        }
-    }
 
     /// Minimum batch size before a mix node flushes.
     pub fn mix_batch_min(self) -> usize {
@@ -185,10 +171,6 @@ pub struct MixPolicy {
     pub batch_min: usize,
     /// Lambda for exponential delay distribution (0.0 = no mixing)
     pub lambda_ms: f64,
-    /// Whether to inject constant-rate cover packets
-    pub constant_cover: bool,
-    /// Interval between cover injections (ms)
-    pub cover_interval_ms: u64,
 }
 
 impl MixPolicy {
@@ -198,8 +180,6 @@ impl MixPolicy {
             max_delay: level.max_mix_delay(),
             batch_min: level.mix_batch_min(),
             lambda_ms: level.lambda_ms(),
-            constant_cover: level.constant_cover_enabled(),
-            cover_interval_ms: level.cover_interval_ms(),
         }
     }
 
