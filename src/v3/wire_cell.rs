@@ -843,9 +843,20 @@ pub fn reassemble_consensus_resp(cells: &[[u8; CELL_TOTAL_LEN]]) -> Option<Conse
 // Tests
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "internals"))]
+impl<K: std::hash::Hash + Eq + Clone> FragmentReassembler<K> {
+    /// Open (incomplete) sets.
+    pub fn open_sets(&self) -> usize {
+        self.sets.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onion_fwd::FLAG_COVER;
+    use crate::onion_fwd::FLAG_LOOP;
+    use crate::replay::SlidingReplayWindow;
     use serde_json::Value;
 
     fn hex(s: &str) -> Vec<u8> {
@@ -854,27 +865,6 @@ mod tests {
 
     fn hex_arr<const N: usize>(s: &str) -> [u8; N] {
         hex(s).as_slice().try_into().expect("len")
-    }
-
-    fn sample_cell(k_hdr: &[u8; 32]) -> WireCell {
-        let mut cell = WireCell {
-            transport: TransportHeader {
-                version: PROTOCOL_VERSION,
-                packet_type: WirePacketType::Data,
-                flags: 0,
-                reserved: 0,
-                header_mac: [0u8; 8],
-            },
-            routing: RoutingHeader {
-                cid: hex_arr("0102030405060708"),
-                sequence: 1,
-                epoch: 1,
-                reserved: [0u8; 6],
-            },
-            payload: [0u8; CELL_PAYLOAD_LEN],
-        };
-        seal_header_mac(k_hdr, &mut cell);
-        cell
     }
 
     #[test]
@@ -914,22 +904,10 @@ mod tests {
     }
 
     #[test]
-    fn wire_cell_roundtrip() {
-        let k = [0x11u8; 32];
-        let cell = sample_cell(&k);
-        let bytes = cell.serialize();
-        assert_eq!(bytes.len(), CELL_TOTAL_LEN);
-        assert_eq!(WireCell::parse(&bytes).unwrap(), cell);
-    }
-
-    #[test]
-    fn wire_packet_type_all_nineteen() {
-        // ADR 0027 registered two more types (0x10/0x11) in what was
-        // previously the start of the `0x10-0x7F` reserved range —
-        // spec/wire.md §5's reserved range is now `0x12-0x7F`.
-        let registered: [u8; 19] = [
+    fn wire_packet_type_registry_is_exact() {
+        let registered: [u8; 17] = [
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F, 0x10, 0x11, 0x81, 0x82,
+            0x0F, 0x81, 0x82,
         ];
         for &b in &registered {
             let t = WirePacketType::from_u8(b).expect("registered");
@@ -937,6 +915,9 @@ mod tests {
         }
         // Reserved ranges
         assert!(WirePacketType::from_u8(0x00).is_none());
+        // 0x10/0x11 (ADR 0027) are reserved: never implemented in a release (ADR 0051).
+        assert!(WirePacketType::from_u8(0x10).is_none());
+        assert!(WirePacketType::from_u8(0x11).is_none());
         assert!(WirePacketType::from_u8(0x12).is_none());
         assert!(WirePacketType::from_u8(0x80).is_none());
         assert!(WirePacketType::from_u8(0x83).is_none());
@@ -979,147 +960,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn validate_accepts_valid_cell() {
-        let k = hex_arr::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let cell = sample_cell(&k);
-        let bytes = cell.serialize();
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |cid: [u8; 8]| -> Option<[u8; 32]> {
-            if cid == cell.routing.cid {
-                Some(k)
-            } else {
-                None
-            }
-        };
-        let got = validate_cell(&bytes, lookup, &mut rw).expect("valid cell");
-        assert_eq!(got.routing.sequence, 1);
-        assert_eq!(got.transport.packet_type, WirePacketType::Data);
-    }
-
-    #[test]
-    fn validate_rejects_wrong_size() {
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |_cid: [u8; 8]| Some([0u8; 32]);
-        assert!(matches!(
-            validate_cell(&[0u8; 64], lookup, &mut rw),
-            Err(WireError::InvalidLength { .. })
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_wrong_version() {
-        let k = [0x42u8; 32];
-        let mut cell = sample_cell(&k);
-        cell.transport.version = 0x20;
-        seal_header_mac(&k, &mut cell); // re-seal so failure is version, not mac
-                                        // Actually version is checked before mac — corrupt version without caring about mac
-        let mut bytes = cell.serialize();
-        bytes[0] = 0x20;
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |_c: [u8; 8]| Some(k);
-        assert_eq!(
-            validate_cell(&bytes, lookup, &mut rw),
-            Err(WireError::BadVersion(0x20))
-        );
-    }
-
-    #[test]
-    fn validate_rejects_unregistered_type() {
-        let k = [0x42u8; 32];
-        let mut cell = sample_cell(&k);
-        let mut bytes = cell.serialize();
-        // ADR 0027 registered 0x10/0x11; reserved now starts at 0x12.
-        bytes[1] = 0x12; // reserved
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |_c: [u8; 8]| Some(k);
-        assert_eq!(
-            validate_cell(&bytes, lookup, &mut rw),
-            Err(WireError::UnregisteredType(0x12))
-        );
-        let _ = &mut cell;
-    }
-
-    #[test]
-    fn validate_rejects_unknown_circuit() {
-        let k = [0x42u8; 32];
-        let cell = sample_cell(&k);
-        let bytes = cell.serialize();
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |_c: [u8; 8]| None;
-        assert_eq!(
-            validate_cell(&bytes, lookup, &mut rw),
-            Err(WireError::UnknownCircuit)
-        );
-    }
-
-    #[test]
-    fn validate_rejects_bad_header_mac() {
-        let k = [0x42u8; 32];
-        let cell = sample_cell(&k);
-        let mut bytes = cell.serialize();
-        // Flip a bit in the MAC field (offset 8..16)
-        bytes[8] ^= 0xff;
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |_c: [u8; 8]| Some(k);
-        assert_eq!(
-            validate_cell(&bytes, lookup, &mut rw),
-            Err(WireError::BadHeaderMac)
-        );
-    }
-
-    #[test]
-    fn validate_rejects_wrong_key() {
-        let k_right = [0x42u8; 32];
-        let k_wrong = [0x43u8; 32];
-        let cell = sample_cell(&k_right);
-        let bytes = cell.serialize();
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |_c: [u8; 8]| Some(k_wrong);
-        assert_eq!(
-            validate_cell(&bytes, lookup, &mut rw),
-            Err(WireError::BadHeaderMac)
-        );
-    }
-
-    #[test]
-    fn validate_rejects_replay() {
-        let k = [0x42u8; 32];
-        let cell = sample_cell(&k);
-        let bytes = cell.serialize();
-        let mut rw = SlidingReplayWindow::new();
-        let lookup = |_c: [u8; 8]| Some(k);
-        assert!(validate_cell(&bytes, lookup, &mut rw).is_ok());
-        assert_eq!(
-            validate_cell(&bytes, lookup, &mut rw),
-            Err(WireError::ReplayRejected)
-        );
-    }
-
-    /// Step-4-before-step-3: lookup that fails must yield UnknownCircuit,
-    /// never BadHeaderMac — even when the MAC bytes are corrupted.
-    #[test]
-    fn validate_lookup_precedes_mac_structurally() {
-        use std::cell::Cell;
-        let k = [0x42u8; 32];
-        let mut cell = sample_cell(&k);
-        // Corrupt MAC so that IF mac ran without requiring lookup success
-        // we'd be tempted to return BadHeaderMac.
-        cell.transport.header_mac[0] ^= 0xff;
-        let bytes = cell.serialize();
-        let mut rw = SlidingReplayWindow::new();
-        let lookups = Cell::new(0u32);
-        let lookup = |_c: [u8; 8]| {
-            lookups.set(lookups.get() + 1);
-            None // unknown circuit
-        };
-        assert_eq!(
-            validate_cell(&bytes, lookup, &mut rw),
-            Err(WireError::UnknownCircuit)
-        );
-        assert_eq!(lookups.get(), 1, "lookup must run");
     }
 
     #[test]

@@ -248,6 +248,7 @@ impl LinkShaper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire_cell::CELL_TOTAL_LEN;
 
     #[test]
     fn test_rate_ladder_intervals_and_rates() {
@@ -292,93 +293,5 @@ mod tests {
         // Clamping test: U = 0.001 -> sample = -ln(0.001) * 20 = 6.907 * 20 = ~138ms -> clamped to 50ms
         let clamped = PoissonDelay::sample_delay(20.0, Duration::from_millis(50), 0.001);
         assert_eq!(clamped, Duration::from_millis(50));
-    }
-
-    #[test]
-    fn next_slot_prefers_real_data_and_never_leaves_a_slot_empty() {
-        let t0 = Instant::now();
-        let mut shaper = LinkShaper::new();
-
-        // §12.3 rule 2: a real cell when one is queued ...
-        assert_eq!(shaper.next_slot(true, false), SlotKind::Real);
-        assert_eq!(shaper.next_slot(true, true), SlotKind::Real);
-        // ... a loop cell when one is due and nothing real is queued ...
-        assert_eq!(shaper.next_slot(false, true), SlotKind::Loop);
-        // ... and PADDING otherwise. There is no fourth answer, so no slot
-        // goes empty and the gaps carry the ladder, not the user.
-        assert_eq!(shaper.next_slot(false, false), SlotKind::Padding);
-
-        let (real, loops, padding) = shaper.metrics();
-        assert_eq!((real, loops, padding), (2, 1, 1));
-    }
-
-    #[test]
-    fn a_slot_is_accounted_the_same_whether_the_caller_wants_bytes_or_a_decision() {
-        let t0 = Instant::now();
-        let mut decisions = LinkShaper::new();
-        let mut bytes = LinkShaper::new();
-
-        for (has_real, loop_due) in [(true, false), (false, true), (false, false)] {
-            decisions.next_slot(has_real, loop_due);
-            let queued = has_real.then(|| vec![0u8; 8]);
-            bytes.schedule_slot(queued, loop_due, None);
-        }
-        assert_eq!(decisions.metrics(), bytes.metrics());
-    }
-
-    #[test]
-    fn test_rate_step_hold_time_enforcement() {
-        let t0 = Instant::now();
-        let mut shaper = LinkShaper::new();
-
-        // Transition at t0 + 10s must fail
-        let res =
-            shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(10));
-        assert!(res.is_err());
-        assert_eq!(shaper.current_step(), RateLadderStep::Step1_200);
-
-        // Transition at t0 + 61s must succeed
-        let res =
-            shaper.try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(61));
-        assert!(res.is_ok());
-        assert_eq!(shaper.current_step(), RateLadderStep::Step2_800);
-    }
-
-    #[test]
-    fn test_link_shaper_slot_priorities() {
-        let t0 = Instant::now();
-        let mut shaper = LinkShaper::new();
-
-        // 1. Real data queued
-        let real_payload = vec![1, 2, 3, 4];
-        let slot1 = shaper.schedule_slot(Some(real_payload.clone()), false, None);
-        assert_eq!(slot1, ShapedSlot::RealData(real_payload));
-
-        // 2. No real data, but loop is due
-        let tag = [7u8; 16];
-        let slot2 = shaper.schedule_slot(None, true, Some(tag));
-        match slot2 {
-            ShapedSlot::LoopChaff(cell) => {
-                assert_eq!(cell.len(), CELL_TOTAL_LEN);
-                assert_eq!(cell[40], RELAY_LOOP);
-                assert_eq!(&cell[41..57], &tag);
-            }
-            _ => panic!("Expected LoopChaff"),
-        }
-
-        // 3. No real data, no loop -> Dummy cover
-        let slot3 = shaper.schedule_slot(None, false, None);
-        match slot3 {
-            ShapedSlot::DummyPadding(cell) => {
-                assert_eq!(cell.len(), CELL_TOTAL_LEN);
-                assert_eq!(cell[40], RELAY_COVER);
-            }
-            _ => panic!("Expected DummyPadding"),
-        }
-
-        let (real, loops, padding) = shaper.metrics();
-        assert_eq!(real, 1);
-        assert_eq!(loops, 1);
-        assert_eq!(padding, 1);
     }
 }

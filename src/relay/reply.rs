@@ -72,8 +72,6 @@ mod tests {
             max_delay: Duration::from_millis(5),
             batch_min: usize::MAX,
             lambda_ms,
-            constant_cover: false,
-            cover_interval_ms: 0,
         }
     }
 

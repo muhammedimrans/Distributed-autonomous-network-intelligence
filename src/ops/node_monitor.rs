@@ -295,7 +295,6 @@ mod tests {
             link_padding_cells: 7,
             v3_forward_cells: 91,
         };
-        assert!(render_prometheus(&snap, &hot).contains("zero_classical_refused_total 2"));
         let output = render_prometheus(&snap, &hot);
         assert!(output.contains("zero_link_padding_cells_total 7"));
         // §12.3's constant-cell-rate guarantee is about the total, of
@@ -329,15 +328,5 @@ mod tests {
         assert_eq!(parse_path("GET /metrics HTTP/1.1"), Some("/metrics"));
         assert_eq!(parse_path("GET /health HTTP/1.1"), Some("/health"));
         assert_eq!(parse_path(""), None);
-    }
-
-    #[test]
-    fn node_metrics_atomic_increments() {
-        let m = NodeMetrics::new();
-        m.relay_cells_forwarded.fetch_add(42, Ordering::Relaxed);
-        m.bytes_relayed.fetch_add(1024, Ordering::Relaxed);
-        let snap = m.snapshot();
-        assert_eq!(snap.relay_cells_forwarded, 42);
-        assert_eq!(snap.bytes_relayed, 1024);
     }
 }

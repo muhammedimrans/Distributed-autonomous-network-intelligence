@@ -21,6 +21,10 @@
 
 #![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
+use crate::crypto::dual_sign;
+use crate::descriptor::SignatureEntry;
+use crate::descriptor::ALG_ED25519;
+use crate::descriptor::ALG_ML_DSA65;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -568,6 +572,20 @@ pub(crate) fn sign_raw(
 // TASK 14 items 1-10 — Admin DA tests
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "internals"))]
+impl DevAdminDaState {
+    pub fn accepted_count(&self) -> usize {
+        self.accepted.len()
+    }
+
+    pub fn measurement_for(
+        &self,
+        fingerprint: &str,
+    ) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
+        self.measurements.get(fingerprint)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,7 +839,7 @@ mod tests {
             .iter()
             .map(|d| d.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None))
             .collect();
-        let ctx = crate::dirauth::AggregateContext {
+        let ctx = crate::dirauth::consensus::AggregateContext {
             period: 500,
             k,
             previous_min_client_version: None,
@@ -831,7 +849,7 @@ mod tests {
             prior_period_commits: std::collections::BTreeMap::new(),
             previous_revocations: Vec::new(),
         };
-        crate::dirauth::aggregate(&votes, &ctx).expect("aggregate")
+        crate::dirauth::consensus::aggregate(&votes, &ctx).expect("aggregate")
     }
 
     #[test]

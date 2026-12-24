@@ -201,6 +201,20 @@ impl Attributor {
     }
 }
 
+#[cfg(any(test, feature = "internals"))]
+impl Attributor {
+    /// Swap in a refreshed snapshot.
+    pub fn reload(&mut self, dataset: AttributionDataset) {
+        self.dataset = dataset;
+        self.cache.clear();
+    }
+
+    /// Fresh dataset lookups performed so far (cache misses).
+    pub fn lookups(&self) -> u64 {
+        self.lookups
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

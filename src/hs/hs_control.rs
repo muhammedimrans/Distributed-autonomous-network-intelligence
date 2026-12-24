@@ -223,6 +223,8 @@ fn three_keys(b: &[u8]) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onion_fwd::FLAG_INTRO;
+    use crate::onion_fwd::FLAG_RENDEZVOUS;
     use serde_json::Value;
 
     fn vectors() -> Value {

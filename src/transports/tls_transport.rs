@@ -346,3 +346,13 @@ pub async fn run_tls_udp_bridge(session: GuardTlsSession, main_addr: SocketAddr)
         }
     }
 }
+
+#[cfg(any(test, feature = "internals"))]
+impl GuardTlsListener {
+    /// The address actually bound, which differs from the requested one
+    /// whenever port 0 was asked for (tests, and any operator who lets the
+    /// OS choose).
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}

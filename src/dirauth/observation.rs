@@ -26,6 +26,7 @@ impl ObservationSource {
             Self::DirectoryHttp => "DirectoryHttp",
             Self::KeepalivePeer => "KeepalivePeer",
             Self::InNetwork => "InNetwork",
+            #[cfg(any(test, feature = "internals"))]
             Self::Test => "Test",
         }
     }
@@ -207,6 +208,28 @@ impl ObservedConsensusHashes {
                 break;
             }
         }
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl ObservedConsensusHashes {
+    pub fn with_max_periods(max_periods: usize) -> Self {
+        Self {
+            max_periods: max_periods.max(1),
+            ..Self::new()
+        }
+    }
+
+    pub fn hashes_for(&self, period: u64) -> Option<&BTreeSet<[u8; 32]>> {
+        self.map.get(&period)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 }
 

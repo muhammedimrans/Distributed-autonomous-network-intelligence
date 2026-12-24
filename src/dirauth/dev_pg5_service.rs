@@ -458,6 +458,39 @@ pub async fn start_publication_server(
 // because nothing outside a dev/test scenario should construct a
 // multi-process-shaped topology in a single Tokio runtime.
 
+#[cfg(any(test, feature = "internals"))]
+/// POST `descriptor` to a running [`AdminDaSubmissionServer`] at `addr`,
+/// returning the raw HTTP status line's code. Test/orchestration helper —
+/// a real relay would use its own HTTP client, not this function.
+/// `token`, when `Some`, is sent as `Authorization: Bearer <token>` (ADR
+/// 0034) — pass `None` against an Admin DA that has admission disabled.
+pub async fn submit_descriptor_over_http(
+    addr: std::net::SocketAddr,
+    descriptor: &RelayDescriptor,
+    token: Option<&str>,
+) -> std::io::Result<u16> {
+    crate::relay_publish::submit_descriptor_over_http(addr, descriptor, token).await
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl PublicationState {
+    pub fn current_period(&self) -> u64 {
+        self.0
+            .read()
+            .expect("publication state lock poisoned")
+            .0
+            .period
+    }
+
+    pub fn current_document(&self) -> ConsensusDocument {
+        self.0
+            .read()
+            .expect("publication state lock poisoned")
+            .0
+            .clone()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod topology {
     use super::*;

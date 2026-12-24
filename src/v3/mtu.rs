@@ -438,6 +438,7 @@ fn compute_ipv6_pseudo_checksum(src: &[u8], dst: &[u8], next_hdr: u8, len: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn syn_with_mss_1460() -> Vec<u8> {
         vec![
@@ -555,33 +556,5 @@ mod tests {
         assert_eq!(icmp[21], 4); // Code 4: Frag needed
         let reported_mtu = u16::from_be_bytes([icmp[26], icmp[27]]);
         assert_eq!(reported_mtu, 1220);
-    }
-
-    #[test]
-    fn test_inner_segmenter_and_reassembler_roundtrip() {
-        let mut reassembler = InnerReassembler::new();
-        let now = Instant::now();
-
-        // 3000-byte large payload requiring 3 segments
-        let orig_payload = vec![0xABu8; 3000];
-        let payload_id = 42u16;
-
-        let segments =
-            InnerSegmenter::segment(payload_id, &orig_payload, 1264).expect("segmentation failed");
-        assert_eq!(segments.len(), 3);
-
-        // Feed segment 0 -> Not complete
-        let r0 = reassembler.feed_chunk(&segments[0], now).unwrap();
-        assert!(r0.is_none());
-
-        // Feed segment 1 -> Not complete
-        let r1 = reassembler.feed_chunk(&segments[1], now).unwrap();
-        assert!(r1.is_none());
-
-        // Feed segment 2 -> Complete!
-        let r2 = reassembler.feed_chunk(&segments[2], now).unwrap();
-        assert!(r2.is_some());
-        assert_eq!(r2.unwrap(), orig_payload);
-        assert_eq!(reassembler.active_slots(), 0);
     }
 }

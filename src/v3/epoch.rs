@@ -370,6 +370,16 @@ impl ClientEpochs {
     }
 }
 
+#[cfg(any(test, feature = "internals"))]
+impl ClientEpochs {
+    /// Force a rekey now (tests and operator tooling). `false` if the
+    /// epoch counter is exhausted or the circuit is closed.
+    pub fn rekey_now(&self, now: Instant) -> bool {
+        let mut s = self.lock();
+        !s.closed && s.ratchet(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

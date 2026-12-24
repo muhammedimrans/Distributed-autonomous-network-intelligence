@@ -1366,6 +1366,45 @@ fn sign_ed25519(secret_key_hex: &str, message: &[u8]) -> Result<String, String> 
 // NOT catch.
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "internals"))]
+impl DirectoryClient {
+    /// The verified consensus hash `handshake_engine::client_complete()`
+    /// requires as `consensus_hash`. Reads the shared tip (`live_consensus_tip()`
+    /// singleton, F-029) — `None` until some `DirectoryClient` anywhere in
+    /// the process has completed a verified fetch.
+    pub fn consensus_hash(&self) -> Option<[u8; 32]> {
+        self.tip
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .map(|(_period, hash)| hash)
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl DirectoryClient {
+    /// Record a peer keepalive hash into the observation store (fail closed on conflict).
+    pub fn observe_keepalive(
+        &self,
+        period: u64,
+        hash: [u8; 32],
+    ) -> Result<(), crate::dirauth::EquivocationDetected> {
+        let mut g = self
+            .observations
+            .lock()
+            .map_err(|_| crate::dirauth::EquivocationDetected {
+                period,
+                hashes: vec![hash],
+                sources: vec!["lock-poisoned".into()],
+            })?;
+        g.observe(
+            period,
+            hash,
+            crate::dirauth::ObservationSource::KeepalivePeer,
+        )
+    }
+}
+
 #[cfg(test)]
 mod f031_revocation_wiring_tests {
     use super::*;

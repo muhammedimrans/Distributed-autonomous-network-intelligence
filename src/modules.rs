@@ -35,9 +35,6 @@ pub mod deep_tests;
 pub mod dirauth;
 #[path = "ip_pkt.rs"]
 pub mod ip_pkt;
-#[cfg(test)]
-#[path = "level_tests.rs"]
-pub mod level_tests;
 #[path = "obs.rs"]
 pub mod obs;
 #[path = "packet.rs"]
@@ -119,8 +116,6 @@ pub mod reply;
 pub mod guard_link;
 #[path = "transports/tls_transport.rs"]
 pub mod tls_transport;
-#[path = "transports/transport.rs"]
-pub mod transport;
 
 // ── v3 ──────────────────────────────────────────────────────────
 #[path = "v3/bwd_reassembly.rs"]

@@ -692,3 +692,9 @@ pub fn install_node_with(
 
     Ok((identity, config_path))
 }
+
+#[cfg(any(test, feature = "internals"))]
+/// Generate a hardened systemd service unit file content for the node.
+pub fn generate_systemd_unit(role: &NodeRole, bind_addr: &str) -> String {
+    generate_systemd_unit_with(role, bind_addr, None)
+}

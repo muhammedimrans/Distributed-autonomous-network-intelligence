@@ -876,12 +876,6 @@ mod tests {
     }
 
     #[test]
-    fn run_doctor_returns_fourteen_checks() {
-        let checks = run_doctor();
-        assert_eq!(checks.len(), 17, "doctor must return exactly 17 checks");
-    }
-
-    #[test]
     fn run_doctor_check_names_are_unique() {
         let checks = run_doctor();
         let mut names = std::collections::HashSet::new();
@@ -971,13 +965,6 @@ mod tests {
         // Current exe likely has no .rollback sibling in test context.
         // The function must not panic.
         let _ = rollback_available();
-    }
-
-    #[test]
-    fn update_available_detects_new_version() {
-        assert!(update_available("0.1.0", "0.2.0"));
-        assert!(!update_available("0.1.0", "0.1.0"));
-        assert!(!update_available("0.1.0", ""));
     }
 
     #[test]

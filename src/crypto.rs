@@ -230,6 +230,16 @@ pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
 // Tests
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "internals"))]
+/// Ed25519 keypair: (verifying_key 32 B, seed 32 B). NEW thin wrapper — does not
+/// replace call sites that use `ed25519_dalek` directly.
+pub fn ed25519_generate_keypair() -> ([u8; 32], [u8; 32]) {
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+    let sk = SigningKey::generate(&mut OsRng);
+    (sk.verifying_key().to_bytes(), sk.to_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -176,6 +176,28 @@ pub fn aggregate_shared_random(
     compute_shared_random(&eligible, k, &prev)
 }
 
+#[cfg(any(test, feature = "internals"))]
+/// Build commit+reveal material from RN and target period.
+pub fn commit_reveal_from_rn(rn: &[u8; 32], target_period: u64) -> (SrCommit, SrReveal, [u8; 40]) {
+    let timestamp = target_period.saturating_mul(3600);
+    let r_hash = blake2b_256(rn);
+    let mut reveal = [0u8; 40];
+    reveal[..8].copy_from_slice(&timestamp.to_be_bytes());
+    reveal[8..].copy_from_slice(&r_hash);
+    let commit_digest = blake2b_256(&reveal);
+    let commit = SrCommit {
+        version: SR_VERSION,
+        timestamp,
+        commit_hex: hex::encode(commit_digest),
+    };
+    let rev = SrReveal {
+        version: SR_VERSION,
+        timestamp,
+        reveal_hash_hex: hex::encode(r_hash),
+    };
+    (commit, rev, reveal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

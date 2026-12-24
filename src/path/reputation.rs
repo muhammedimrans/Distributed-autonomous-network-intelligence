@@ -388,3 +388,14 @@ impl ReputationStore {
         self.record_circuit_success(&pubkey_to_rep_key(pk))
     }
 }
+
+#[cfg(any(test, feature = "internals"))]
+impl ReputationStore {
+    /// Create an empty in-memory store not backed by disk — for tests and CLI validation.
+    pub fn new_in_memory() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            path: std::path::PathBuf::from("/dev/null"),
+        }
+    }
+}

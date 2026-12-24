@@ -1010,25 +1010,6 @@ pub async fn run_node_typed_with_monitor(
         });
     }
 
-    // ── Persistent global replay window ─────────────────────────────────────
-    // Loaded from disk on startup so nonces seen before a restart are still
-    // rejected. Saved every 60 s in a background task and on clean shutdown.
-    let global_replay = Arc::new(tokio::sync::Mutex::new(
-        crate::replay::ReplayWindow::load_for_port(bind_port),
-    ));
-    {
-        let gr = global_replay.clone();
-        let port = bind_port;
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                gr.lock().await.save_for_port(port);
-            }
-        });
-    }
-
     let zero_cfg = crate::config::ZeroConfig::load();
 
     // ── Real TLS 1.3 guard listener (L3 enforced; L1/L2 opt-in) ─────────────

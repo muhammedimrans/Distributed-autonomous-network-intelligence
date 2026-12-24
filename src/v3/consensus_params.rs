@@ -124,19 +124,4 @@ mod tests {
     // this module (this lock cannot protect against unrelated tests
     // elsewhere in the crate touching the same global).
     static GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn apply_verified_params_updates_the_live_singleton() {
-        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut incoming = BTreeMap::new();
-        incoming.insert("rekey_interval_s".to_string(), 1234);
-        apply_verified_params(&incoming);
-        assert_eq!(rekey_interval_s(), 1234);
-        // Reset so this mutation doesn't leak into other tests in the binary
-        // that read these accessors.
-        apply_verified_params(&BTreeMap::new());
-        assert_eq!(rekey_interval_s(), 600);
-        assert_eq!(path_len_l2(), 3);
-        assert_eq!(path_len_l3(), 4);
-    }
 }

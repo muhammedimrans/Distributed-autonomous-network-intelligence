@@ -25,6 +25,10 @@
 
 #![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
+#[cfg(any(test, feature = "internals"))]
+use crate::crypto::dual_verify;
+#[cfg(any(test, feature = "internals"))]
+use crate::dirauth::trust::TrustedAuthority;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crypto::{dual_sign, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN};
@@ -381,6 +385,36 @@ pub fn sign(
 // ---------------------------------------------------------------------------
 // TASK 14 items 11-26 — Trust Anchor tests
 // ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "internals"))]
+impl DevTrustAnchorIdentity {
+    /// Build the `TrustedAuthority` roster entry a client/relay would use
+    /// to verify this identity's signature — same type client-side
+    /// verification already uses, reused unchanged.
+    pub fn as_trusted_authority(&self) -> TrustedAuthority {
+        TrustedAuthority {
+            key_id: self.key_id.clone(),
+            ml_dsa65_pk_hex: hex::encode(&self.ml_dsa65_pk),
+            ed25519_pk_hex: hex::encode(self.ed25519_pk),
+            revoked: false,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+/// Standalone verification helper reused by tests to prove an admin
+/// signature cannot be mistaken for a trust-anchor signature (`dual_verify`
+/// against a `TrustedAuthority` built from a trust-anchor identity, never
+/// an admin one — the two rosters are never merged anywhere in this
+/// module).
+pub fn verify_signer(
+    ml_dsa65_pk: &[u8],
+    ed25519_pk: &[u8; 32],
+    message: &[u8],
+    sig: &DualSignature,
+) -> bool {
+    dual_verify(ml_dsa65_pk, ed25519_pk, message, sig)
+}
 
 #[cfg(test)]
 mod tests {

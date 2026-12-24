@@ -215,6 +215,7 @@ impl ConsensusDocument {
 #[cfg(test)]
 mod chain_hash_tests {
     use super::*;
+    use crate::dirauth::sr::SHARED_RANDOM_PLACEHOLDER;
 
     fn sample_doc(period: u64, prev_hash: &str) -> ConsensusDocument {
         ConsensusDocument {

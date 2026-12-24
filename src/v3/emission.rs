@@ -100,6 +100,24 @@ impl Default for EmissionQueue {
     }
 }
 
+#[cfg(any(test, feature = "internals"))]
+impl EmissionQueue {
+    /// Packets currently waiting.
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// No packet is waiting, so the next slot carries PADDING.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Most packets the queue will hold.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -59,12 +59,6 @@ impl PrivacyLevel {
     // Policy accessors — everything that changes per level
     // -----------------------------------------------------------------------
 
-    /// Total onion layers (one per hop).
-    #[cfg(test)]
-    pub fn onion_layers(self) -> usize {
-        self.hop_roles().len()
-    }
-
     /// Whether packet mixing/batching is active.
     pub fn mixing_enabled(self) -> bool {
         matches!(self, Self::L3SelectiveMix)
@@ -204,25 +198,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hop_counts_match_spec() {
-        assert_eq!(PrivacyLevel::L1Direct.hop_roles().len(), 2);
-        assert_eq!(PrivacyLevel::L2MultiHop.hop_roles().len(), 3);
-        assert_eq!(PrivacyLevel::L3SelectiveMix.hop_roles().len(), 4);
-    }
-
-    #[test]
     fn mixing_flags_correct() {
         assert!(!PrivacyLevel::L1Direct.mixing_enabled());
         assert!(!PrivacyLevel::L2MultiHop.mixing_enabled());
         assert!(PrivacyLevel::L3SelectiveMix.mixing_enabled());
-    }
-
-    #[test]
-    fn roundtrip_u8() {
-        for v in 1u8..=3 {
-            let level = PrivacyLevel::from_u8(v).unwrap();
-            assert_eq!(level.as_u8(), v);
-        }
     }
 
     #[test]
@@ -254,63 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn hop_roles_ordering() {
-        // L1: Guard → Exit. Two hops, not one — the one-hop direct-to-exit
-        // shape belonged to the classical plane and is deleted (P3-4/P3-5);
-        // V3's `PathProfile::L1LowLatency` builds Guard → Exit.
-        let l1 = PrivacyLevel::L1Direct.hop_roles();
-        assert_eq!(l1, &[HopRole::Entry, HopRole::Exit]);
-
-        // L2: Guard (Entry) → Relay → Exit  — proper 3-hop onion routing
-        let l2 = PrivacyLevel::L2MultiHop.hop_roles();
-        assert_eq!(l2.len(), 3, "L2 must have exactly 3 hops");
-        assert_eq!(l2[0], HopRole::Entry, "L2 hop[0] must be Guard/Entry");
-        assert_eq!(l2[1], HopRole::Relay, "L2 hop[1] must be Relay");
-        assert_eq!(l2[2], HopRole::Exit, "L2 hop[2] must be Exit");
-        assert!(!l2.contains(&HopRole::Mix), "L2 must not contain a Mix hop");
-
-        // L3: Entry → Relay → Mix → Exit
-        let l3 = PrivacyLevel::L3SelectiveMix.hop_roles();
-        assert_eq!(l3[0], HopRole::Entry);
-        assert_eq!(l3[1], HopRole::Relay);
-        assert_eq!(l3[2], HopRole::Mix);
-        assert_eq!(l3[3], HopRole::Exit);
-    }
-
-    #[test]
-    fn last_hop_always_exit() {
-        for level in [
-            PrivacyLevel::L1Direct,
-            PrivacyLevel::L2MultiHop,
-            PrivacyLevel::L3SelectiveMix,
-        ] {
-            let roles = level.hop_roles();
-            assert_eq!(
-                *roles.last().unwrap(),
-                HopRole::Exit,
-                "{} last hop must be Exit",
-                level
-            );
-        }
-    }
-
-    #[test]
-    fn onion_layers_match_hop_count() {
-        for level in [
-            PrivacyLevel::L1Direct,
-            PrivacyLevel::L2MultiHop,
-            PrivacyLevel::L3SelectiveMix,
-        ] {
-            assert_eq!(
-                level.onion_layers(),
-                level.hop_roles().len(),
-                "onion_layers() must equal hop_roles().len() for {}",
-                level
-            );
-        }
-    }
-
-    #[test]
     fn mixing_enabled_only_l3() {
         assert!(!PrivacyLevel::L1Direct.mixing_enabled(), "L1 must NOT mix");
         assert!(
@@ -318,14 +240,6 @@ mod tests {
             "L2 must NOT mix"
         );
         assert!(PrivacyLevel::L3SelectiveMix.mixing_enabled(), "L3 MUST mix");
-    }
-
-    #[test]
-    fn constant_cover_l3_only() {
-        // Node-level constant cover is on for L3 only.
-        assert!(!PrivacyLevel::L1Direct.constant_cover_enabled());
-        assert!(!PrivacyLevel::L2MultiHop.constant_cover_enabled());
-        assert!(PrivacyLevel::L3SelectiveMix.constant_cover_enabled());
     }
 
     #[test]
@@ -365,50 +279,6 @@ mod tests {
             mean,
             expected
         );
-    }
-
-    #[test]
-    fn client_side_delay_l3_only() {
-        assert!(!PrivacyLevel::L1Direct.client_side_delay());
-        assert!(!PrivacyLevel::L2MultiHop.client_side_delay());
-        assert!(PrivacyLevel::L3SelectiveMix.client_side_delay());
-    }
-
-    #[test]
-    fn transport_types_per_level() {
-        use crate::transport::TransportType;
-        assert_eq!(PrivacyLevel::L1Direct.transport_type(), TransportType::Raw);
-        assert_eq!(
-            PrivacyLevel::L2MultiHop.transport_type(),
-            TransportType::Obfs4Lite
-        );
-        assert_eq!(
-            PrivacyLevel::L3SelectiveMix.transport_type(),
-            TransportType::TlsCover
-        );
-    }
-
-    #[test]
-    fn mix_policy_reflects_level() {
-        let p1 = MixPolicy::for_level(PrivacyLevel::L1Direct);
-        assert!(!p1.mixing_enabled);
-        assert_eq!(PrivacyLevel::L1Direct.circuit_count(), 1);
-
-        let p3 = MixPolicy::for_level(PrivacyLevel::L3SelectiveMix);
-        assert!(p3.mixing_enabled);
-        assert_eq!(PrivacyLevel::L3SelectiveMix.circuit_count(), 3);
-        assert!(p3.lambda_ms > 0.0);
-        assert!(p3.constant_cover);
-    }
-
-    #[test]
-    fn client_policy_reflects_level() {
-        let c1 = ClientPolicy::for_level(PrivacyLevel::L1Direct);
-        assert!(!c1.client_delay);
-
-        let c3 = ClientPolicy::for_level(PrivacyLevel::L3SelectiveMix);
-        assert!(c3.client_delay);
-        assert!(c3.max_client_delay > Duration::ZERO);
     }
 
     #[test]

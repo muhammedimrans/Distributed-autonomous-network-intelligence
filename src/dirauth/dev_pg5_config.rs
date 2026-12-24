@@ -88,6 +88,33 @@ impl AuthorityPoolConfig {
     }
 }
 
+#[cfg(any(test, feature = "internals"))]
+/// This dev/test program's starting population — likewise NOT a
+/// production decision. The gradual-growth program begins here and grows
+/// toward [`DEV_TEST_ONLY_MAX_AUTHORITY_COUNT`].
+pub const DEV_TEST_ONLY_INITIAL_AUTHORITY_COUNT: usize = 1;
+
+#[cfg(any(test, feature = "internals"))]
+/// Human-readable warning attached to every `n < 3` configuration — no
+/// authority pool below 3 members has any Byzantine fault tolerance (a
+/// 1-of-1 or 2-of-2 threshold means a single compromised or offline
+/// member either controls or halts the pool). Bootstrap/testing only,
+/// never production-safe.
+pub const DEV_TEST_ONLY_INSUFFICIENT_BFT_WARNING: &str =
+    "DEV_TEST_ONLY / INSUFFICIENT FOR PRODUCTION BYZANTINE FAULT TOLERANCE";
+
+#[cfg(any(test, feature = "internals"))]
+impl AuthorityPoolConfig {
+    /// `n < 3` — no Byzantine fault tolerance at all (see
+    /// [`DEV_TEST_ONLY_INSUFFICIENT_BFT_WARNING`]). Bootstrap/testing
+    /// configuration only; callers presenting this pool's status to an
+    /// operator MUST surface this, and no production configuration path
+    /// may silently accept such a pool.
+    pub fn is_below_bft_safe_minimum(&self) -> bool {
+        self.n < 3
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
