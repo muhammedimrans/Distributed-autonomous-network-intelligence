@@ -67,7 +67,6 @@ pub struct NodeIdentity {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub identity: NodeIdentity,
-    pub admission_token: Option<String>,
     /// Directory (consensus) URL. Empty when the node was installed without a
     /// network profile — the runtime does not read this field; the service unit's
     /// `--dir` argument is what the node process actually uses.
@@ -183,7 +182,7 @@ pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
 /// This is the strict, legacy check: the address must be publicly routable. It is
 /// still what `install_node` applies when no separate announce address is given.
 pub fn validate_bind_addr(addr: &str) -> Result<(), String> {
-    crate::zero_dns::validate_announce_addr(addr).map_err(|e| e.to_string())
+    crate::url_validation::validate_announce_addr(addr).map_err(|e| e.to_string())
 }
 
 /// Validate a *local listen* address (ADR 0041): any parseable `ip:port` with a
@@ -664,7 +663,6 @@ pub fn install_node_with(
             bind_addr: bind_addr.to_string(),
             created_at: identity.created_at,
         },
-        admission_token: None,
         dir_url: opts.dir_url.clone().unwrap_or_default(),
         log_level: "info".to_string(),
         announce_addr: announce.clone(),
@@ -728,47 +726,4 @@ pub fn install_node_with(
     );
 
     Ok((identity, config_path))
-}
-
-/// Offline node self-registration validation.
-///
-/// Checks that the node has a valid identity (node.toml) and passes admission
-/// configuration. Returns `NodeRegistrationStatus` without making any network calls.
-pub fn register_node_offline_check() -> crate::bootstrap_registry::NodeRegistrationStatus {
-    let dir = config_dir();
-    let node_toml = dir.join("node.toml");
-
-    // 1. Identity check
-    let identity_valid = if node_toml.exists() {
-        match std::fs::read_to_string(&node_toml) {
-            Ok(s) => toml::from_str::<NodeConfig>(&s).is_ok(),
-            Err(_) => false,
-        }
-    } else {
-        false
-    };
-
-    if !identity_valid {
-        return crate::bootstrap_registry::NodeRegistrationStatus::fail(
-            "node.toml missing or corrupt — run: zero node install",
-        );
-    }
-
-    // 2. Admission check (not required but noted)
-    let admission_cfg = crate::admission::AdmissionConfig::load();
-    let admission_valid = !admission_cfg.enabled || !admission_cfg.allowed_tokens.is_empty();
-
-    if !admission_valid {
-        return crate::bootstrap_registry::NodeRegistrationStatus {
-            success: false,
-            identity_valid: true,
-            admission_valid: false,
-            detail: "admission is enabled but no tokens configured — run: zero admission add"
-                .to_string(),
-        };
-    }
-
-    crate::bootstrap_registry::NodeRegistrationStatus::ok(
-        "identity valid, admission configured — ready to register",
-    )
 }

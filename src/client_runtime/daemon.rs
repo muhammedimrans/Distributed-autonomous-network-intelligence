@@ -642,8 +642,6 @@ struct DaemonState {
     vpn: VpnState,
     /// Timestamp of daemon start — used to reject stale queued IPC commands
     started_at: std::time::Instant,
-    /// DHT client for DNS operations. Some when VPN is connected, None otherwise.
-    pub(crate) dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
 
     /// Live accounting counters — shared between VPN session and HS listener.
     pub(crate) acct_metrics: std::sync::Arc<crate::accounting::AccountingMetrics>,
@@ -654,7 +652,6 @@ impl DaemonState {
         Self {
             vpn: VpnState::Disconnected,
             started_at: std::time::Instant::now(),
-            dht: None,
             acct_metrics: std::sync::Arc::new(crate::accounting::AccountingMetrics::new()),
         }
     }
@@ -1672,115 +1669,6 @@ async fn handle_command(
                 Err(e) => DaemonResponse::err(&e),
             }
         }
-
-        DaemonCommand::DnsPublish { signed_record } => {
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            let dht = match dht {
-                Some(d) => d,
-                None => return DaemonResponse::err("DHT not available — connect VPN first"),
-            };
-            let record = match crate::zero_dns::ZeroDnsRecord::deserialize(&signed_record) {
-                Some((r, _)) => r,
-                None => return DaemonResponse::err("invalid record format"),
-            };
-            if !record.verify() {
-                return DaemonResponse::err("invalid signature or stale record");
-            }
-            if crate::zero_dns::is_reserved_domain(&record.domain) {
-                return DaemonResponse::err("domain is reserved");
-            }
-            dht.replicate_value(&record).await;
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: None,
-            }
-        }
-
-        DaemonCommand::DnsRemove { signed_tombstone } => {
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            let dht = match dht {
-                Some(d) => d,
-                None => return DaemonResponse::err("DHT not available — connect VPN first"),
-            };
-            let record = match crate::zero_dns::ZeroDnsRecord::deserialize(&signed_tombstone) {
-                Some((r, _)) => r,
-                None => return DaemonResponse::err("invalid tombstone format"),
-            };
-            if !record.verify() {
-                return DaemonResponse::err("invalid signature");
-            }
-            if !record.is_tombstone() {
-                return DaemonResponse::err("not a tombstone (value must be empty, ttl must be 0)");
-            }
-            dht.replicate_value(&record).await;
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: None,
-            }
-        }
-
-        DaemonCommand::DnsLookup {
-            domain,
-            record_type,
-        } => {
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            let dht = match dht {
-                Some(d) => d,
-                None => return DaemonResponse::err("DHT not available — connect VPN first"),
-            };
-            let key = crate::zero_dns::dht_key_for_domain(&domain);
-            let records = dht.iterative_find_value(key).await;
-
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-
-            let filtered: Vec<crate::ipc::ZeroDnsRecordInfo> = records
-                .into_iter()
-                .filter(|r| {
-                    if let Some(ref rt) = record_type {
-                        crate::zero_dns::ZeroDnsType::from_str(rt) == Some(r.record_type)
-                    } else {
-                        true
-                    }
-                })
-                .map(|r| {
-                    let expires_at = r.timestamp + r.ttl as u64;
-                    let expires_in = expires_at as i64 - now as i64;
-                    crate::ipc::ZeroDnsRecordInfo {
-                        domain: r.domain.clone(),
-                        record_type: r.record_type.as_str().to_string(),
-                        value: r.value.clone(),
-                        ttl: r.ttl,
-                        owner: hex::encode(r.owner_pubkey),
-                        version: r.version,
-                        timestamp: r.timestamp,
-                        expires_in,
-                    }
-                })
-                .collect();
-
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: Some(filtered),
-            }
-        }
     }
 }
 
@@ -1830,75 +1718,6 @@ async fn start_vpn(
 
     // ── DHT peer discovery + NodeList (shared across all circuits) ─────────────
     let dir = crate::directory::DirectoryClient::new(dir_url);
-    let dht_tmp_ssk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
-    let (dht_xpk_b, _) = crate::crypto::generate_keypair();
-    let dht_spk_b: [u8; 32] = dht_tmp_ssk.verifying_key().to_bytes();
-    let dht_desc = crate::dht::NodeDescriptor::create(
-        "127.0.0.1:0".into(),
-        dht_spk_b,
-        dht_xpk_b,
-        crate::dht::NodeRole::Mix,
-        &dht_tmp_ssk,
-    );
-    let dht_client = std::sync::Arc::new(
-        crate::dht::DhtNode::new_client(dht_desc)
-            .await
-            .expect("dht client socket"),
-    );
-    {
-        let dc = dht_client.clone();
-        tokio::spawn(dc.run());
-    }
-    // L1/L2 skip DHT bootstrap — they connect directly to seed nodes and
-    // don't need peer discovery. Avoids 200ms initial sleep + bootstrap latency.
-    let dir_metrics = std::sync::Arc::new(crate::bootstrap::DirectoryMetrics::new());
-    eprintln!(
-        "[TIMING][vpn] +{}ms DHT bootstrap start (L{})",
-        t_vpn.elapsed().as_millis(),
-        level_u8
-    );
-    // The bootstrap pings the DHT seed addresses from the client's own
-    // address, before containment: those hosts are not the Guard and are not
-    // in the verified consensus, so by default the client does not contact
-    // them (`dht_direct_bootstrap`, ZERO_DHT_DIRECT_BOOTSTRAP=1 to opt in).
-    if level_u8 >= 3 && zero_cfg.dht_direct_bootstrap {
-        eprintln!(
-            "[TIMING][vpn] +{}ms DHT pre-sleep 200ms",
-            t_vpn.elapsed().as_millis()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let t_boot = std::time::Instant::now();
-        let br = crate::bootstrap::bootstrap_network(&dht_client, &zero_cfg, &dir_metrics).await;
-        eprintln!(
-            "[TIMING][vpn] +{}ms DHT bootstrap finish {}ms peers={} via {}",
-            t_vpn.elapsed().as_millis(),
-            t_boot.elapsed().as_millis(),
-            br.peer_count,
-            br.source
-        );
-    } else {
-        eprintln!(
-            "[TIMING][vpn] +{}ms DHT: no direct bootstrap (L{}, dht_direct_bootstrap={})",
-            t_vpn.elapsed().as_millis(),
-            level_u8,
-            zero_cfg.dht_direct_bootstrap
-        );
-    }
-    // Store DHT reference in state for DNS IPC commands
-    {
-        let mut s = state.lock().await;
-        s.dht = Some(dht_client.clone());
-    }
-    // Spawn periodic sweep for expired DNS records
-    dht_client.clone().spawn_sweep_task();
-
-    // P3-10: the DHT/gossip/seed-node candidate list that used to feed path
-    // selection is gone. A relay's keys and address now come only from the
-    // verified consensus (`dir.fetch_nodes()` below) — CLAUDE.md, "Relay
-    // public keys come from the verified consensus". The DHT client above
-    // stays: it still serves `.zero` name resolution and peer discovery,
-    // neither of which decides who a circuit is built through.
-
     // ADR 0006 Part A: load consensus tip for 0x04 advertise even when path
     // selection used DHT/seeds (non-fatal if directory unreachable).
     //
@@ -2234,24 +2053,11 @@ async fn start_vpn(
     }
 
     // ── Fix 1: Install split-default routes with interface pinning + verify ──
-    // Bypass routes must cover ALL circuit hop IPs — not just the 4 hardcoded
-    // seed IPs — so that circuits[1,2] can send Sphinx packets directly to their
-    // guards without being re-routed through the TUN (which would loop).
     let _tun_ifindex: u32 = {
         let mut bypass_set: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-        // Always include the 4 hardcoded node IPs from config
-        for ip in zero_cfg.node_ips() {
-            if !ip.is_empty() {
-                bypass_set.insert(ip);
-            }
-        }
-        // Also add the first-hop (guard) IP from every built circuit so that
-        // each circuit's outbound Sphinx packets route directly to the guard
-        // rather than through the TUN.
-        // Also add the last-hop (exit) IP so that connect_exit() in tun_stack
-        // reaches the ZERO_PROXY TCP listener directly and does not recurse
-        // back through the TUN.
+        // Only each circuit's Guard is reached directly; everything else goes
+        // through the TUN (ADR 0028: the Guard is the client's only peer).
         for core in &circuit_cores {
             if let Some(first_hop) = core.path.hops.first() {
                 let guard_ip = first_hop.address.ip().to_string();
@@ -2739,13 +2545,9 @@ async fn start_vpn(
 
     // ── DNS over HTTPS proxy ─────────────────────────────────────────────────
     {
-        let dht_for_dns = {
-            let s = state.lock().await;
-            s.dht.clone()
-        };
         let dns_cancel = cancel.clone();
         tokio::spawn(async move {
-            crate::dns::run_dns_proxy(dns_cancel, dht_for_dns).await;
+            crate::dns::run_dns_proxy(dns_cancel).await;
         });
         eprintln!(
             "[daemon] DNS proxy started on {}",
@@ -2776,17 +2578,13 @@ async fn start_vpn(
                 .unwrap_or_else(|| "204.168.195.49:10004".parse().unwrap())
         };
         let s5_cancel = cancel.clone();
-        let s5_dht = {
-            let s = state.lock().await;
-            s.dht.clone()
-        };
         // V3 bridge context — SOCKS5 is V3-only (P3-5).
         let s5_v3 = crate::socks5::Socks5V3Context {
             sphinx_tx: sphinx_pkt_tx.clone(),
             flows: socks5_v3_flows.clone(),
         };
         tokio::spawn(async move {
-            crate::socks5::start_socks5_proxy(exit_addr, s5_dht, s5_cancel, s5_v3).await;
+            crate::socks5::start_socks5_proxy(exit_addr, s5_cancel, s5_v3).await;
         });
         eprintln!(
             "[daemon] SOCKS5 proxy started on 127.0.0.1:1080 -> {}",
@@ -3652,7 +3450,6 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
     // Clear DHT reference on disconnect
     {
         let mut s = state.lock().await;
-        s.dht = None;
     }
     if let Some(t) = token {
         // Disconnect ordering per spec:

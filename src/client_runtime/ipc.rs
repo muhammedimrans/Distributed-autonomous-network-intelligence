@@ -222,33 +222,11 @@ pub enum DaemonCommand {
     Status,
     /// Change privacy level while connected (reconnects the circuit).
     SetLevel { level: u8 },
-    /// Publish a signed DNS record. The record is already signed by the CLI —
-    /// the daemon only verifies and stores. Private key never crosses IPC.
-    DnsPublish { signed_record: Vec<u8> },
-    /// Remove a DNS record (publish a tombstone signed by the owner).
-    DnsRemove { signed_tombstone: Vec<u8> },
-    /// Look up .zero DNS records from the DHT.
-    DnsLookup {
-        domain: String,
-        record_type: Option<String>,
-    },
 }
 
 // ---------------------------------------------------------------------------
 // Responses (daemon → client)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ZeroDnsRecordInfo {
-    pub domain: String,
-    pub record_type: String,
-    pub value: String,
-    pub ttl: u32,
-    pub owner: String,
-    pub version: u64,
-    pub timestamp: u64,
-    pub expires_in: i64,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonResponse {
@@ -257,8 +235,6 @@ pub struct DaemonResponse {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<DaemonStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub records: Option<Vec<ZeroDnsRecordInfo>>,
 }
 
 impl DaemonResponse {
@@ -267,7 +243,6 @@ impl DaemonResponse {
             ok: true,
             error: None,
             status: Some(status),
-            records: None,
         }
     }
     pub fn err(msg: &str) -> Self {
@@ -275,7 +250,6 @@ impl DaemonResponse {
             ok: false,
             error: Some(msg.to_string()),
             status: None,
-            records: None,
         }
     }
 }

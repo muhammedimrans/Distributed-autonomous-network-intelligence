@@ -127,33 +127,6 @@ impl RemoteNode {
     pub fn has_consensus_identity(&self) -> bool {
         is_consensus_fingerprint(&self.fingerprint) && is_hex_of_len(&self.x25519_pk, 32)
     }
-
-    pub fn from_dht(desc: &crate::dht::NodeDescriptor) -> Self {
-        RemoteNode {
-            address: desc.address.clone(),
-            public_key: hex::encode(desc.x25519_pk),
-            node_type: desc.role.name().to_string(),
-            weight: 100,
-            bandwidth: 0,
-            uptime: 1.0,
-            online: true,
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
-            x25519_pk: String::new(),
-            ml_kem_768: String::new(),
-            // DHT gossip carries no verified consensus descriptor — §4.1
-            // diversity checks never treat these as a match against anything.
-            fingerprint: String::new(),
-            family: Vec::new(),
-            stake: crate::descriptor::Stake::default(),
-            // No verified consensus descriptor to check against — see
-            // `revoked`'s doc comment above.
-            revoked: false,
-            // Same reasoning as `revoked` above — no verified consensus
-            // descriptor to cross-reference against.
-            network_attribution: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

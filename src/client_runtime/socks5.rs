@@ -240,7 +240,6 @@ pub struct Socks5V3Context {
 
 pub async fn start_socks5_proxy(
     exit_addr: SocketAddr,
-    dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
     cancel: tokio_util::sync::CancellationToken,
     v3: Socks5V3Context,
 ) {
@@ -262,10 +261,9 @@ pub async fn start_socks5_proxy(
                 match result {
                     Ok((stream, _from)) => {
                         let exit = exit_addr;
-                        let dht2 = dht.clone();
                         let v3_2 = v3.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_socks5(stream, exit, dht2, v3_2).await {
+                            if let Err(e) = handle_socks5(stream, exit, v3_2).await {
                                 eprintln!("[socks5] connection failed: {}", e);
                             }
                         });
@@ -280,7 +278,6 @@ pub async fn start_socks5_proxy(
 async fn handle_socks5(
     mut client: TcpStream,
     exit_addr: SocketAddr,
-    dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
     v3: Socks5V3Context,
 ) -> Result<(), String> {
     let mut buf = [0u8; 256];
@@ -402,7 +399,7 @@ async fn handle_socks5(
     // .zero domain interception: bypass normal DNS and route through DHT.
     // Full circuit integration is pending Release 4C (intro+rendezvous circuits).
     if host.ends_with(".zero") {
-        return handle_zero_domain(&mut client, &host, port, exit_addr, dht.as_ref()).await;
+        return handle_zero_domain(&mut client, &host, port, exit_addr).await;
     }
 
     // P3-5: every SOCKS5 CONNECT goes through the real V3 onion path. The
@@ -609,7 +606,6 @@ async fn handle_zero_domain(
     domain: &str,
     _port: u16,
     _exit_addr: std::net::SocketAddr,
-    _dht: Option<&std::sync::Arc<crate::dht::DhtNode>>,
 ) -> Result<(), String> {
     let _ = client
         .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])

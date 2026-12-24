@@ -16,8 +16,6 @@ pub mod nat;
 pub mod socks5;
 #[path = "client_runtime/socks5_resolve.rs"]
 pub mod socks5_resolve;
-#[path = "client_runtime/stun.rs"]
-pub mod stun;
 #[path = "client_runtime/tun.rs"]
 pub mod tun;
 #[cfg(target_os = "windows")]
@@ -53,16 +51,6 @@ pub mod url_validation;
 pub mod dev_consensus_service;
 
 // ── discovery ───────────────────────────────────────────────────
-#[path = "discovery/bootstrap.rs"]
-pub mod bootstrap;
-#[path = "discovery/bootstrap_registry.rs"]
-pub mod bootstrap_registry;
-#[path = "discovery/dht.rs"]
-pub mod dht;
-#[path = "discovery/node_ads.rs"]
-pub mod node_ads;
-#[path = "discovery/zero_dns.rs"]
-pub mod zero_dns;
 
 // ── hs ──────────────────────────────────────────────────────────
 #[path = "hs/hidden_service.rs"]
@@ -73,18 +61,10 @@ pub mod hs_client;
 pub mod hs_control;
 #[path = "hs/hs_relay_v3.rs"]
 pub mod hs_relay_v3;
-#[path = "hs/hs_v3.rs"]
-pub mod hs_v3;
 #[path = "hs/hs_v3_conn.rs"]
 pub mod hs_v3_conn;
-#[path = "hs/intro_point.rs"]
-pub mod intro_point;
-#[path = "hs/rendezvous.rs"]
-pub mod rendezvous;
 
 // ── identity ────────────────────────────────────────────────────
-#[path = "identity/admission.rs"]
-pub mod admission;
 #[path = "identity/descriptor.rs"]
 pub mod descriptor;
 #[path = "identity/key_protect.rs"]

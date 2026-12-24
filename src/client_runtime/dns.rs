@@ -36,10 +36,7 @@ struct CacheEntry {
 
 type DnsCache = Arc<Mutex<HashMap<Vec<u8>, CacheEntry>>>;
 
-pub async fn run_dns_proxy(
-    cancel: CancellationToken,
-    dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
-) {
+pub async fn run_dns_proxy(cancel: CancellationToken) {
     let sock = match UdpSocket::bind(DNS_PROXY_ADDR).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -82,13 +79,12 @@ pub async fn run_dns_proxy(
                 let client2 = client.clone();
                 let urls2   = doh_urls.clone();
                 let sem     = inflight.clone();
-                let dht2    = dht.clone();
                 tokio::spawn(async move {
                     let _permit = match sem.acquire().await {
                         Ok(p) => p,
                         Err(_) => return,
                     };
-                    handle_query(query, src, sock2, cache2, client2, urls2, dht2).await;
+                    handle_query(query, src, sock2, cache2, client2, urls2).await;
                 });
             }
         }
@@ -166,38 +162,78 @@ async fn send_servfail(sock: &UdpSocket, query: &[u8], src: SocketAddr) -> std::
     sock.send_to(&resp, src).await.map(|_| ())
 }
 
-async fn handle_zero_query(
-    qname: &str,
-    qtype: u16,
-    query: &[u8],
-    src: SocketAddr,
-    sock: Arc<UdpSocket>,
-    dht: std::sync::Arc<crate::dht::DhtNode>,
-) {
-    let key = crate::zero_dns::dht_key_for_domain(qname);
-    let all_records = dht.iterative_find_value(key).await;
+pub fn is_zero_domain(qname: &str) -> bool {
+    qname == "zero" || qname.ends_with(".zero")
+}
 
-    // Filter by requested type (QTYPE 255 = ANY returns all)
-    let matching: Vec<crate::zero_dns::ZeroDnsRecord> = if qtype == 255 {
-        all_records
+/// Parse DNS query name starting at byte 12.
+/// Returns (name, offset_after_root_label) or None.
+pub fn parse_query_name(msg: &[u8]) -> Option<(String, usize)> {
+    if msg.len() < 13 {
+        return None;
+    }
+    let mut pos = 12;
+    let mut labels = Vec::new();
+    loop {
+        if pos >= msg.len() {
+            return None;
+        }
+        let len = msg[pos] as usize;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        // No compression support (query messages don't use compression)
+        if len & 0xc0 == 0xc0 {
+            // Pointer — skip 2 bytes
+            pos += 2;
+            break;
+        }
+        pos += 1;
+        if pos + len > msg.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&msg[pos..pos + len]).ok()?;
+        labels.push(label.to_string());
+        pos += len;
+    }
+    let name = labels.join(".").to_lowercase();
+    Some((name, pos))
+}
+
+/// Build an NXDOMAIN (RCODE=3) response.
+pub fn build_nxdomain(query: &[u8]) -> Vec<u8> {
+    if query.len() < 12 {
+        return vec![0, 0, 0x81, 0x83, 0, 0, 0, 0, 0, 0, 0, 0];
+    }
+    // Find end of question section
+    let question_section = if let Some((_, name_end)) = parse_query_name(query) {
+        let end = (name_end + 4).min(query.len());
+        query[12..end].to_vec()
     } else {
-        all_records
-            .into_iter()
-            .filter(|r| {
-                crate::zero_dns::ZeroDnsType::from_dns_qtype(qtype)
-                    .map_or(false, |t| t == r.record_type)
-            })
-            .collect()
+        vec![]
     };
 
-    let response = if matching.is_empty() {
-        crate::zero_dns::build_nxdomain(query)
+    let mut resp = vec![
+        // ID
+        query[0],
+        query[1],
+        // Flags: QR=1, RA=1, RCODE=3 (NXDOMAIN)
+        0x80 | (query[2] & 0x01),
+        0x83,
+    ];
+    // QDCOUNT=1 (if we have a question), ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    if !question_section.is_empty() {
+        resp.extend_from_slice(&1u16.to_be_bytes());
     } else {
-        crate::zero_dns::build_dns_response(query, &matching)
-            .unwrap_or_else(|| crate::zero_dns::build_nxdomain(query))
-    };
-
-    let _ = sock.send_to(&response, src).await;
+        resp.extend_from_slice(&0u16.to_be_bytes());
+    }
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    // Echo question section
+    resp.extend_from_slice(&question_section);
+    resp
 }
 
 async fn handle_query(
@@ -207,19 +243,14 @@ async fn handle_query(
     cache: DnsCache,
     client: Arc<reqwest::Client>,
     doh_urls: Arc<Vec<String>>,
-    dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
 ) {
-    // Route .zero domains to DHT
-    if query.len() >= 12 {
-        if let Some((qname, name_end)) = crate::zero_dns::parse_query_name(&query) {
-            if crate::zero_dns::is_zero_domain(&qname) {
-                if let Some(ref dht_node) = dht {
-                    let qtype = crate::zero_dns::parse_query_type(&query, name_end).unwrap_or(1);
-                    handle_zero_query(&qname, qtype, &query, src, sock, dht_node.clone()).await;
-                    return;
-                }
-                // DHT not available — fall through to DoH (will SERVFAIL for .zero)
-            }
+    // `.zero` names are private to this network and have no resolver yet
+    // (hidden services are reached with `zero hs-connect`). Answer NXDOMAIN
+    // here: such a name must never be sent to a public DoH server.
+    if let Some((qname, _)) = parse_query_name(&query) {
+        if is_zero_domain(&qname) {
+            let _ = sock.send_to(&build_nxdomain(&query), src).await;
+            return;
         }
     }
 

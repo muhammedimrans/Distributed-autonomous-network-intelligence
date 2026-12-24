@@ -22,9 +22,7 @@ pub struct MetricsSnapshot {
     // Protocol
     pub reputation_entries: u64,
     pub accounting_earned_units: u64,
-    pub dht_peer_count: u64,
     pub hs_key_count: u64,
-    pub bootstrap_healthy_peers: u64,
     // System (Linux /proc, 0 on other platforms)
     pub memory_rss_kb: u64,
     pub uptime_secs: u64,
@@ -161,17 +159,6 @@ pub fn collect_protocol_metrics() -> MetricsSnapshot {
         })
         .unwrap_or(0);
 
-    // DHT peer count from bootstrap cache
-    let dht_peer_count = std::fs::read_to_string(config_dir.join("bootstrap.cache"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("peers")
-                .and_then(|p| p.as_array())
-                .map(|a| a.len() as u64)
-        })
-        .unwrap_or(0);
-
     // HS key count
     let hs_key_count = config_dir
         .join("hs")
@@ -183,25 +170,10 @@ pub fn collect_protocol_metrics() -> MetricsSnapshot {
         })
         .unwrap_or(0);
 
-    // Healthy bootstrap peers from peer_health.json
-    let bootstrap_healthy_peers = std::fs::read_to_string(config_dir.join("peer_health.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("peers").and_then(|p| p.as_object()).map(|m| {
-                m.values()
-                    .filter(|v| v.get("healthy").and_then(|h| h.as_bool()).unwrap_or(false))
-                    .count() as u64
-            })
-        })
-        .unwrap_or(0);
-
     MetricsSnapshot {
         reputation_entries,
         accounting_earned_units,
-        dht_peer_count,
         hs_key_count,
-        bootstrap_healthy_peers,
         memory_rss_kb,
         uptime_secs,
         process_start_unix,
@@ -240,19 +212,9 @@ pub fn render_prometheus(snap: &MetricsSnapshot, hot: &HotPathSnapshot) -> Strin
         snap.accounting_earned_units
     );
     gauge!(
-        "zero_dht_peer_count",
-        "Number of DHT peers in bootstrap cache",
-        snap.dht_peer_count
-    );
-    gauge!(
         "zero_hs_key_count",
         "Number of hidden service keys on disk",
         snap.hs_key_count
-    );
-    gauge!(
-        "zero_bootstrap_healthy_peers",
-        "Number of healthy bootstrap peers",
-        snap.bootstrap_healthy_peers
     );
     gauge!(
         "zero_memory_rss_kilobytes",
@@ -387,9 +349,7 @@ mod tests {
         let snap = MetricsSnapshot {
             reputation_entries: 5,
             accounting_earned_units: 100,
-            dht_peer_count: 3,
             hs_key_count: 2,
-            bootstrap_healthy_peers: 4,
             memory_rss_kb: 15000,
             uptime_secs: 3600,
             process_start_unix: 0,

@@ -1,8 +1,20 @@
 //! Client-side hidden service connection for Release 4.
 #![allow(clippy::needless_borrows_for_generic_args)]
 
-use crate::zero_dns::RendezvousCookie;
 use subtle::ConstantTimeEq;
+
+/// Names one pending rendezvous. Random, single use.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RendezvousCookie(pub [u8; 32]);
+
+impl RendezvousCookie {
+    pub fn generate() -> Self {
+        use rand::RngCore;
+        let mut b = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut b);
+        Self(b)
+    }
+}
 
 /// Session keys for an established rendezvous connection.
 #[derive(Clone)]
