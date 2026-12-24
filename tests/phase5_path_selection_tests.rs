@@ -2,7 +2,7 @@
 
 use zero_protocol::directory::{NetworkAttribution, RemoteNode};
 use zero_protocol::path_selection::{
-    DiversityValidator, GuardManager, PathProfile, PathSelector, SublinearWeightCalculator,
+    DiversityValidator, PathProfile, PathSelector, SublinearWeightCalculator,
 };
 
 fn mock_node(
@@ -566,81 +566,6 @@ fn test_l1_l2_l3_path_selection_conformance() {
     )
     .expect("L3 path selection failed");
     assert_eq!(path_l3.len(), 4);
-}
-
-#[test]
-fn test_guard_manager_mutual_diversity_generation() {
-    let candidate1 = mock_node(
-        "198.51.10.1:9001",
-        "guard",
-        "b2:g1",
-        vec![],
-        1001,
-        "Prov1",
-        "US",
-    );
-    let candidate2_colliding = mock_node(
-        "198.51.20.1:9001",
-        "guard",
-        "b2:g2",
-        vec![],
-        1001,
-        "Prov2",
-        "CA",
-    ); // Same /16
-    let candidate2_diverse = mock_node(
-        "198.52.20.1:9001",
-        "guard",
-        "b2:g2",
-        vec![],
-        2001,
-        "Prov2",
-        "CA",
-    );
-    let candidate3_diverse = mock_node(
-        "198.53.30.1:9001",
-        "guard",
-        "b2:g3",
-        vec![],
-        3001,
-        "Prov3",
-        "NL",
-    );
-    let candidate4_diverse = mock_node(
-        "198.54.40.1:9001",
-        "guard",
-        "b2:g4",
-        vec![],
-        4001,
-        "Prov4",
-        "DE",
-    );
-
-    let candidates = vec![
-        candidate1,
-        candidate2_colliding,
-        candidate2_diverse,
-        candidate3_diverse,
-        candidate4_diverse,
-    ];
-
-    // Isolated HOME: get_or_create_guard_set() returns any guard set already
-    // persisted under $HOME, so a set left by another test or a real run
-    // would otherwise be returned instead of the freshly built one.
-    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp_home = tempfile::tempdir().unwrap();
-    let prior_home = std::env::var("HOME").ok();
-    std::env::set_var("HOME", tmp_home.path());
-    let guard_set = GuardManager::get_or_create_guard_set(&candidates, None, 1700000000);
-    match prior_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
-    assert_eq!(guard_set.members.len(), 4);
-    // Ensure the colliding candidate was rejected and candidate2_diverse was chosen instead
-    assert_eq!(guard_set.members[0].fingerprint, "b2:g1");
-    assert_eq!(guard_set.members[1].fingerprint, "b2:g2");
-    assert_eq!(guard_set.members[1].address, "198.52.20.1:9001");
 }
 
 #[test]

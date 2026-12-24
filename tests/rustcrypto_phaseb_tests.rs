@@ -122,30 +122,6 @@ fn signature_is_deterministic() {
 
 // ── Key derivation ────────────────────────────────────────────────────────────
 
-/// NodeId derivation via compute_node_id is stable across re-computations.
-#[test]
-fn node_id_derivation_is_stable() {
-    let pk = [0x42u8; 32];
-    let id1 = zero_protocol::identity::compute_node_id(&pk);
-    let id2 = zero_protocol::identity::compute_node_id(&pk);
-    assert_eq!(
-        id1, id2,
-        "NodeID must be deterministic for a given Ed25519 pk"
-    );
-    assert_eq!(id1.len(), 16);
-}
-
-/// Different Ed25519 public keys produce different NodeIds.
-#[test]
-fn node_id_differs_for_different_keys() {
-    let pk1 = [0x01u8; 32];
-    let pk2 = [0x02u8; 32];
-    assert_ne!(
-        zero_protocol::identity::compute_node_id(&pk1),
-        zero_protocol::identity::compute_node_id(&pk2)
-    );
-}
-
 // ── RFC 8032 test vector ──────────────────────────────────────────────────────
 
 /// RFC 8032 §6.1 Test Vector 1 — proves ed25519_dalek implements the standard

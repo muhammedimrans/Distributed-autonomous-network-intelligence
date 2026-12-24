@@ -16,9 +16,10 @@
 //! the test-runner flag instead since these tests live in a separate
 //! binary from that mutex.
 
-use zero_protocol::crypto::{MLKEM768_DK_SIZE, MLKEM768_EK_SIZE};
+use zero_protocol::crypto::MLKEM768_DK_SIZE;
+use zero_protocol::crypto::MLKEM768_EK_SIZE;
 use zero_protocol::descriptor::RelayDescriptor;
-use zero_protocol::dirauth::{ingest_relay_descriptor, IntakeError};
+use zero_protocol::dirauth::intake::{ingest_relay_descriptor, IntakeError};
 use zero_protocol::node_install::{
     decode_node_secret_bytes_hex, decode_node_secret_key_hex, generate_identity, write_node_config,
     NodeConfig, NodeIdentity, NodeRole,
@@ -30,7 +31,7 @@ use zero_protocol::relay_publish::{
 fn sample_config(identity: NodeIdentity) -> NodeConfig {
     NodeConfig {
         identity,
-        admission_token: None,
+
         dir_url: "https://dir.zero.network".to_string(),
         log_level: "info".to_string(),
         announce_addr: String::new(),

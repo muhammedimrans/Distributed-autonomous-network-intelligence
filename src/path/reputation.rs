@@ -382,11 +382,6 @@ impl ReputationStore {
     // ------------------------------------------------------------------
     // Ed25519-pubkey-keyed accessors (Release 9)
     // ------------------------------------------------------------------
-
-    /// Record a successful circuit build using an Ed25519 pubkey as the node ID.
-    pub fn record_circuit_success_by_pk(&mut self, pk: &[u8; 32]) {
-        self.record_circuit_success(&pubkey_to_rep_key(pk))
-    }
 }
 
 #[cfg(any(test, feature = "internals"))]

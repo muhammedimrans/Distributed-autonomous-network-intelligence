@@ -181,6 +181,14 @@ pub enum DiversityTestOverride {
 }
 
 impl DiversityTestOverride {
+    #[cfg(any(test, feature = "internals"))]
+    pub const ALL: [Self; 4] = [
+        Self::SameSubnet,
+        Self::SameAs,
+        Self::SameProvider,
+        Self::SameCountry,
+    ];
+
     /// Master switch relaxing every rule above.
     pub const ALL_ENV: &'static str = "ZERO_V3_TEST_RELAX_NODE_RULES";
 

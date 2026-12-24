@@ -1899,19 +1899,10 @@ async fn start_vpn(
                         idx,
                         c.path.hops.len()
                     );
-                    // Record success for every hop in this circuit.
-                    // Use Ed25519 pubkey as the reputation key (Release 9) so
-                    // reputation is node-identity-bound, not address-bound.
+                    // Credit every hop under the same key (its address) that
+                    // penalties and blacklist checks use.
                     for hop in &c.path.hops {
-                        if let Ok(pk_bytes) = hex::decode(&hop.ed25519_pk) {
-                            if let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes.as_slice()) {
-                                rep.record_circuit_success_by_pk(&pk_arr);
-                            } else {
-                                rep.record_circuit_success(&hop.address.to_string());
-                            }
-                        } else {
-                            rep.record_circuit_success(&hop.address.to_string());
-                        }
+                        rep.record_circuit_success(&hop.address.to_string());
                     }
                     circuit_cores.push(c);
                 }

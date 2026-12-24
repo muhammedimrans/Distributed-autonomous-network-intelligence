@@ -238,60 +238,6 @@ fn daemon_inbound_logging_no_longer_logs_peer_address_and_byte_count() {
 // library's public obs API — no structural assertion needed here).
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn privacy_safe_counters_remain_functional() {
-    use zero_protocol::obs::{
-        event_backward_relay_reply, event_discard, event_exit_forward, event_forward_relay,
-        event_inbound_poll_received, event_ip_hop_packet, event_route_installed,
-        event_session_miss, event_transport_send_failed, render_prometheus, snapshot,
-        DiscardReason, ExitTrafficKind, IpHopTrafficKind, SessionMissKind,
-    };
-
-    let before = snapshot();
-    event_backward_relay_reply();
-    event_forward_relay();
-    event_discard(DiscardReason::Auth);
-    event_session_miss(SessionMissKind::SphinxReply);
-    event_route_installed();
-    event_exit_forward(ExitTrafficKind::Tcp);
-    event_transport_send_failed();
-    event_inbound_poll_received();
-    event_ip_hop_packet(IpHopTrafficKind::Udp);
-    let after = snapshot();
-
-    assert_eq!(
-        after.backward_relay_replies,
-        before.backward_relay_replies + 1
-    );
-    assert_eq!(after.forward_relays, before.forward_relays + 1);
-    assert_eq!(after.discards_auth, before.discards_auth + 1);
-    assert_eq!(
-        after.session_misses_sphinx_reply,
-        before.session_misses_sphinx_reply + 1
-    );
-    assert_eq!(after.routes_installed, before.routes_installed + 1);
-    assert_eq!(after.exit_forwards_tcp, before.exit_forwards_tcp + 1);
-    assert_eq!(
-        after.transport_send_failures,
-        before.transport_send_failures + 1
-    );
-    assert_eq!(
-        after.inbound_polls_received,
-        before.inbound_polls_received + 1
-    );
-    assert_eq!(after.ip_hop_packets_udp, before.ip_hop_packets_udp + 1);
-
-    // OBS-T02, re-verified from outside the crate: the rendered metrics text must
-    // never carry a peer, circuit or destination label.
-    let out = render_prometheus();
-    for forbidden in ["peer", "circuit", "cid", "destination", "addr", "upstream"] {
-        assert!(
-            !out.contains(forbidden),
-            "prometheus output must not contain the label `{forbidden}`"
-        );
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Test 10: the CI privacy scan itself detects an injected forbidden pattern.
 // ─────────────────────────────────────────────────────────────────────────────

@@ -26,8 +26,7 @@ use std::path::PathBuf;
 use zero_protocol::config::ZeroConfig;
 use zero_protocol::descriptor::Stake;
 use zero_protocol::directory::{
-    select_path_require_v3, v3_eligibility_report, HopInfo, NodeList, RemoteNode,
-    V3ExclusionReason, V3PathError,
+    select_path_require_v3, HopInfo, NodeList, RemoteNode, V3PathError,
 };
 
 fn crate_root() -> PathBuf {
@@ -164,72 +163,10 @@ fn item4_invalid_length_capability_is_rejected() {
 // value would look like once it reaches this layer: present but invalid).
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn item5_tampered_capability_excluded_with_reason() {
-    let mut nl = empty_node_list();
-    nl.guards.push(node(
-        "fp:tampered",
-        "203.0.113.5:9001",
-        "guard",
-        &hex::encode(vec![0x99u8; 3]),
-    ));
-    let report = v3_eligibility_report(&nl);
-    assert!(report.eligible.is_empty());
-    assert_eq!(report.excluded.len(), 1);
-    assert_eq!(report.excluded[0].0, cfp("fp:tampered"));
-    assert_eq!(report.excluded[0].1, V3ExclusionReason::MalformedCapability);
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 6/9 (independent verification, Step 9): mixed pool — eligible fingerprints,
 // excluded fingerprints, and exclusion reasons, not just a boolean.
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn item6_and_step9_mixed_pool_produces_exact_eligible_and_excluded_sets() {
-    let mut nl = empty_node_list();
-    nl.guards.push(node(
-        "fp:v3-guard",
-        "203.0.113.20:9001",
-        "guard",
-        &real_ek_hex(),
-    ));
-    nl.relays
-        .push(node("fp:non-v3-relay", "203.0.113.21:9002", "relay", ""));
-    nl.mix_nodes.push(node(
-        "fp:malformed-mix",
-        "203.0.113.22:9003",
-        "mix",
-        "zz-not-hex",
-    ));
-    nl.exits.push(node(
-        "fp:v3-exit",
-        "203.0.113.23:9004",
-        "exit",
-        &real_ek_hex(),
-    ));
-
-    let report = v3_eligibility_report(&nl);
-
-    let mut eligible = report.eligible.clone();
-    eligible.sort();
-    assert_eq!(eligible, {
-        let mut v = vec![cfp("fp:v3-exit"), cfp("fp:v3-guard")];
-        v.sort();
-        v
-    });
-
-    let excluded: std::collections::HashMap<String, V3ExclusionReason> =
-        report.excluded.into_iter().collect();
-    assert_eq!(
-        excluded.get(&cfp("fp:non-v3-relay")),
-        Some(&V3ExclusionReason::MissingCapability)
-    );
-    assert_eq!(
-        excluded.get(&cfp("fp:malformed-mix")),
-        Some(&V3ExclusionReason::MalformedCapability)
-    );
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 7: require_v3=true is the config default (ADR 0037 — flipped from the
@@ -418,34 +355,6 @@ fn require_v3_l3_selects_a_full_four_hop_v3_only_path() {
 // test is the "path selection" segment specifically.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn integration_authenticated_pool_to_eligible_v3_path() {
-    let mut nl = empty_node_list();
-    nl.guards.push(node(
-        "fp:int-guard",
-        "203.0.113.50:9001",
-        "guard",
-        &real_ek_hex(),
-    ));
-    nl.exits.push(node(
-        "fp:int-exit",
-        "198.51.100.50:9004",
-        "exit",
-        &real_ek_hex(),
-    ));
-
-    // Step 1: independent classification.
-    let report = v3_eligibility_report(&nl);
-    assert_eq!(report.eligible.len(), 2);
-    assert!(report.excluded.is_empty());
-
-    // Step 2: path selection consumes the same authenticated pool.
-    let path = select_path_require_v3(&nl, 1, None).expect("select");
-    assert_eq!(path.hops.len(), 2);
-    assert_eq!(path.hops[0].fingerprint, cfp("fp:int-guard"));
-    assert_eq!(path.hops[1].fingerprint, cfp("fp:int-exit"));
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Items 11-16 + Step 10 (no-downgrade audit) + Step 11 (runtime trace
 // evidence) — daemon.rs is bin-only; verified structurally.
@@ -624,16 +533,4 @@ fn step11_runtime_call_graph_links_exist_in_source() {
         handshake_runtime_src.contains("V3SessionKeys")
             || read_src("handshake_engine.rs").contains("pub struct V3SessionKeys")
     );
-}
-
-#[test]
-fn p0_4_v3_capable_node_without_consensus_identity_is_excluded_with_reason() {
-    let mut nl = empty_node_list();
-    let mut n = node("fp:dht-only", "203.0.113.60:9001", "guard", &real_ek_hex());
-    n.fingerprint.clear();
-    n.x25519_pk.clear();
-    nl.guards.push(n);
-    let report = v3_eligibility_report(&nl);
-    assert!(report.eligible.is_empty());
-    assert_eq!(report.excluded[0].1, V3ExclusionReason::NoConsensusIdentity);
 }

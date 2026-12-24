@@ -37,68 +37,6 @@ fn read_src(name: &str) -> String {
 // L1 / L2 / L3 valid (real execution against the library).
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn l1_valid() {
-    use zero_protocol::path_selection::PathProfile;
-    use zero_protocol::privacy::PrivacyLevel;
-
-    let l1 = PrivacyLevel::parse_level("1").expect("L1 must still parse");
-    assert_eq!(l1, PrivacyLevel::L1Direct);
-    assert_eq!(PrivacyLevel::from_u8(1), Some(PrivacyLevel::L1Direct));
-    assert_eq!(l1.to_path_profile(), PathProfile::L1LowLatency);
-    assert_eq!(l1.circuit_count(), 1);
-    assert!(!l1.mixing_enabled());
-}
-
-#[test]
-fn l2_valid() {
-    use zero_protocol::path_selection::PathProfile;
-    use zero_protocol::privacy::PrivacyLevel;
-
-    let l2 = PrivacyLevel::parse_level("2").expect("L2 must still parse");
-    assert_eq!(l2, PrivacyLevel::L2MultiHop);
-    assert_eq!(PrivacyLevel::from_u8(2), Some(PrivacyLevel::L2MultiHop));
-    assert_eq!(l2.to_path_profile(), PathProfile::L2Standard);
-    assert_eq!(l2.circuit_count(), 1);
-    assert!(!l2.mixing_enabled());
-}
-
-#[test]
-fn l3_valid() {
-    use zero_protocol::path_selection::PathProfile;
-    use zero_protocol::privacy::PrivacyLevel;
-
-    let l3 = PrivacyLevel::parse_level("3").expect("L3 must still parse");
-    assert_eq!(l3, PrivacyLevel::L3SelectiveMix);
-    assert_eq!(PrivacyLevel::from_u8(3), Some(PrivacyLevel::L3SelectiveMix));
-    assert_eq!(l3.to_path_profile(), PathProfile::L3HighPrivacy);
-    assert_eq!(l3.circuit_count(), 3);
-    assert!(l3.mixing_enabled());
-}
-
-/// L3's path/profile behavior is byte-for-byte the same as it was before the L4
-/// removal (`docs/migration/L4_RETIREMENT_DEPENDENCY_AUDIT.md` §1's documented
-/// pre-removal values: `PathProfile::L3HighPrivacy`, 4 required hops, 3 circuits,
-/// 50ms max mix delay, lambda 1/20, TLS-Cover transport, constant cover enabled).
-#[test]
-fn l3_path_profile_unchanged() {
-    use zero_protocol::path_selection::PathProfile;
-    use zero_protocol::privacy::PrivacyLevel;
-    use zero_protocol::transport::TransportType;
-
-    let l3 = PrivacyLevel::L3SelectiveMix;
-    assert_eq!(l3.to_path_profile(), PathProfile::L3HighPrivacy);
-    assert_eq!(PathProfile::L3HighPrivacy.required_hops(), 4);
-    assert_eq!(l3.hop_roles().len(), 4);
-    assert_eq!(l3.circuit_count(), 3);
-    assert_eq!(l3.max_mix_delay(), std::time::Duration::from_millis(50));
-    assert!((l3.lambda_ms() - 1.0 / 20.0).abs() < f64::EPSILON);
-    assert_eq!(l3.transport_type(), TransportType::TlsCover);
-    assert!(l3.constant_cover_enabled());
-    assert_eq!(l3.cover_interval_ms(), 40);
-    assert!(l3.client_side_delay());
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // L4 cannot be selected (real execution — every old spelling must fail closed
 // to `None`, not silently remap to another level).

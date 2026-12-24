@@ -240,6 +240,9 @@ pub fn ed25519_generate_keypair() -> ([u8; 32], [u8; 32]) {
     (sk.verifying_key().to_bytes(), sk.to_bytes())
 }
 
+#[cfg(any(test, feature = "internals"))]
+pub const MLKEM768_DK_SIZE: usize = 2400; // decapsulation key (secret key)
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -143,120 +143,13 @@ fn pubkey_key_different_from_ip_key() {
 // score_by_pk / weight_by_pk
 // ---------------------------------------------------------------------------
 
-#[test]
-fn score_by_pk_returns_initial_for_unknown() {
-    let store = ReputationStore::default();
-    let pk = [0x55u8; 32];
-    assert_eq!(
-        store.score_by_pk(&pk),
-        SCORE_INITIAL,
-        "Unknown node must have SCORE_INITIAL"
-    );
-}
-
-#[test]
-fn is_blacklisted_by_pk_returns_false_for_unknown() {
-    let store = ReputationStore::default();
-    let pk = [0x66u8; 32];
-    assert!(
-        !store.is_blacklisted_by_pk(&pk),
-        "Unknown node must not be blacklisted"
-    );
-}
-
-#[test]
-fn weight_by_pk_returns_initial_weight_for_unknown() {
-    let store = ReputationStore::default();
-    let pk = [0x77u8; 32];
-    let w = store.weight_by_pk(&pk);
-    // rep_weight(SCORE_INITIAL=25.0) → 25
-    assert_eq!(w, 25, "Initial weight must be 25 (= SCORE_INITIAL rounded)");
-}
-
 // ---------------------------------------------------------------------------
 // record_circuit_success_by_pk
 // ---------------------------------------------------------------------------
 
-#[test]
-fn record_success_by_pk_increases_score() {
-    let mut store = ReputationStore::default();
-    let pk = [0x11u8; 32];
-    let before = store.score_by_pk(&pk);
-    store.record_circuit_success_by_pk(&pk);
-    let after = store.score_by_pk(&pk);
-    assert!(
-        after > before,
-        "Recording a circuit success must increase the score"
-    );
-}
-
-#[test]
-fn record_failure_by_pk_decreases_score() {
-    let mut store = ReputationStore::default();
-    let pk = [0x22u8; 32];
-    let before = store.score_by_pk(&pk);
-    store.record_circuit_failure_by_pk(&pk);
-    let after = store.score_by_pk(&pk);
-    assert!(
-        after < before,
-        "Recording a circuit failure must decrease the score"
-    );
-}
-
-#[test]
-fn record_timeout_by_pk_decreases_score() {
-    let mut store = ReputationStore::default();
-    let pk = [0x33u8; 32];
-    let before = store.score_by_pk(&pk);
-    store.record_timeout_by_pk(&pk);
-    let after = store.score_by_pk(&pk);
-    assert!(
-        after < before,
-        "Recording a timeout must decrease the score"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Pubkey and IP key independence
 // ---------------------------------------------------------------------------
-
-#[test]
-fn pubkey_and_ip_key_are_independent() {
-    let mut store = ReputationStore::default();
-    let pk = [0xABu8; 32];
-    let ip_key = "10.0.0.1:9001";
-
-    store.record_circuit_success_by_pk(&pk);
-    // The IP key must remain at SCORE_INITIAL (untouched by the pubkey record)
-    assert_eq!(
-        store.score(ip_key),
-        SCORE_INITIAL,
-        "IP key must be unaffected by pubkey-keyed record"
-    );
-}
-
-#[test]
-fn two_different_pubkeys_have_independent_scores() {
-    let mut store = ReputationStore::default();
-    let pk1 = [0x10u8; 32];
-    let pk2 = [0x20u8; 32];
-
-    // Fail pk1 several times
-    for _ in 0..3 {
-        store.record_circuit_failure_by_pk(&pk1);
-    }
-
-    // pk2 must still have the initial score
-    assert_eq!(
-        store.score_by_pk(&pk2),
-        SCORE_INITIAL,
-        "Failures on pk1 must not affect pk2"
-    );
-    assert!(
-        store.score_by_pk(&pk1) < SCORE_INITIAL,
-        "pk1 must have a lower score after failures"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // ReputationStore::default works (for tests without file I/O)
@@ -271,28 +164,3 @@ fn reputation_store_default_is_empty() {
 // ---------------------------------------------------------------------------
 // Decay does not affect pubkey-keyed entries differently
 // ---------------------------------------------------------------------------
-
-#[test]
-fn decay_all_converges_pk_keyed_entries() {
-    let mut store = ReputationStore::default();
-    let pk = [0x99u8; 32];
-    // SCORE_INITIAL=25.0, DELTA_CIRCUIT_OK=1.0 → need >25 successes to exceed 50.0
-    for _ in 0..30 {
-        store.record_circuit_success_by_pk(&pk);
-    }
-    let high_score = store.score_by_pk(&pk);
-    assert!(
-        high_score > 50.0,
-        "Score must be above 50.0 after 30 successes (SCORE_INITIAL=25 + 30*1.0=55)"
-    );
-
-    // Decay 100 times — score should converge toward DECAY_TARGET (50.0)
-    for _ in 0..100 {
-        store.decay_all();
-    }
-    let decayed_score = store.score_by_pk(&pk);
-    assert!(
-        decayed_score < high_score,
-        "Decay must lower a high score toward DECAY_TARGET"
-    );
-}

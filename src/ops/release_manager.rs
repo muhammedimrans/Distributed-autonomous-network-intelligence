@@ -571,6 +571,27 @@ pub fn print_release_status(s: &ReleaseStatus) {
     println!();
 }
 
+#[cfg(any(test, feature = "internals"))]
+impl ChannelManifest {
+    /// Sign the manifest with the given signing key; returns hex signature.
+    pub fn sign(&self, sk: &ed25519_dalek::SigningKey) -> String {
+        use ed25519_dalek::Signer;
+        hex::encode(sk.sign(&self.canonical_bytes()).to_bytes())
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl ReleaseServerConfig {
+    /// Manifest URL for this configuration.
+    pub fn manifest_url(&self) -> String {
+        format!(
+            "{}/{}/manifest.json",
+            self.base_url.trim_end_matches('/'),
+            self.channel.as_str()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

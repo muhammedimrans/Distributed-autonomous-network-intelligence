@@ -50,7 +50,7 @@ async fn live_consensus_tip_flows_into_a_real_v3_handshake_and_matches_both_side
     // `new_consensus_tip()` has the identical `Arc<RwLock<Option<(u64,[u8;32])>>>`
     // shape as `live_consensus_tip()` (same type, same read/write API), so
     // exercising it here proves the exact mechanism daemon.rs's fix uses.
-    let tip = zero_protocol::dirauth::new_consensus_tip();
+    let tip = zero_protocol::dirauth::observation::new_consensus_tip();
     let deterministic_period: u64 = 424_242;
     let deterministic_hash: [u8; 32] = [0xD7u8; 32]; // real, non-zero, deterministic
     *tip.write().unwrap() = Some((deterministic_period, deterministic_hash));
@@ -248,7 +248,7 @@ async fn mismatched_consensus_hash_between_client_and_relay_fails_closed() {
 // fail-closed branch checks for.
 #[test]
 fn unpopulated_consensus_tip_reads_as_none_the_fail_closed_trigger_condition() {
-    let fresh_tip = zero_protocol::dirauth::new_consensus_tip();
+    let fresh_tip = zero_protocol::dirauth::observation::new_consensus_tip();
     let consensus_hash: Option<[u8; 32]> = fresh_tip
         .read()
         .ok()

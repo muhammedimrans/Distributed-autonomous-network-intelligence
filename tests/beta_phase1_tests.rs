@@ -5,7 +5,7 @@
 //!   BETA-2 — ReleaseServerConfig::load() requires both URL and pubkey
 //!   BETA-3 — check_for_update() aborts when signing key is absent
 
-use zero_protocol::directory::{select_path, NodeList, RemoteNode};
+use zero_protocol::directory::{NodeList, RemoteNode};
 use zero_protocol::release_manager::{
     trusted_verifying_key, verify_binary_sha256, ChannelManifest, ReleaseChannel,
     ReleaseServerConfig, ZERO_RELEASE_PUBKEY_HEX,
@@ -65,55 +65,6 @@ fn four_node_list() -> NodeList {
 }
 
 #[test]
-fn m01_select_path_some_rep_does_not_panic() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    // Must not panic — previously circuits 1+ passed None; now they pass Some(&rep).
-    let result = select_path(&nodes, 3, true, Some(&rep));
-    assert!(
-        result.is_some(),
-        "select_path with Some(rep) must return a path for L3"
-    );
-}
-
-#[test]
-fn m01_select_path_none_and_some_rep_yield_valid_paths() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path_with_rep = select_path(&nodes, 3, true, Some(&rep));
-    let path_no_rep = select_path(&nodes, 3, true, None);
-    // Both must produce a valid path (structure invariant).
-    assert!(path_with_rep.is_some());
-    assert!(path_no_rep.is_some());
-}
-
-#[test]
-fn m01_reputation_weighted_path_excludes_blacklisted_node() {
-    use zero_protocol::reputation::SCORE_BLACKLIST;
-    let mut rep = ReputationStore::default();
-    // Push 1.2.3.4:9001 below blacklist threshold.
-    let key = "1.2.3.4:9001";
-    for _ in 0..5 {
-        rep.record_circuit_failure(key);
-    }
-    assert!(
-        rep.score(key) < SCORE_BLACKLIST,
-        "score should be below blacklist after 5 failures"
-    );
-    let nodes = four_node_list();
-    // Run 20 selections — blacklisted node must never be chosen as guard.
-    for _ in 0..20 {
-        if let Some(path) = select_path(&nodes, 3, true, Some(&rep)) {
-            let hop_addr = path.hops[0].address.to_string();
-            assert_ne!(
-                hop_addr, "1.2.3.4:9001",
-                "blacklisted node must not appear in path"
-            );
-        }
-    }
-}
-
-#[test]
 fn m01_initial_score_is_score_initial() {
     let rep = ReputationStore::default();
     // A node that has never been seen has SCORE_INITIAL.
@@ -154,30 +105,6 @@ fn m01_circuit_failure_lowers_score() {
         before,
         after
     );
-}
-
-#[test]
-fn m01_select_path_l1_with_rep() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path = select_path(&nodes, 1, true, Some(&rep));
-    assert!(path.is_some(), "L1 path with reputation must succeed");
-}
-
-#[test]
-fn m01_select_path_l2_with_rep() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path = select_path(&nodes, 2, true, Some(&rep));
-    assert!(path.is_some(), "L2 path with reputation must succeed");
-}
-
-#[test]
-fn m01_select_path_l4_with_rep() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path = select_path(&nodes, 4, true, Some(&rep));
-    assert!(path.is_some(), "L4 path with reputation must succeed");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

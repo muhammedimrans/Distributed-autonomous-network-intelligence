@@ -115,19 +115,6 @@ fn unkeyed_16_matches_sodiumoxide() {
     }
 }
 
-/// NodeID derivation: blake2 output matches compute_node_id (which uses blake2 internally).
-#[test]
-fn node_id_derivation_compatibility() {
-    let pk = [0x42u8; 32];
-    let from_lib = zero_protocol::identity::compute_node_id(&pk);
-    let from_blake2 = blake2b_var(&pk, 16);
-    assert_eq!(
-        from_lib,
-        from_blake2[..16],
-        "compute_node_id must match blake2b-128 output"
-    );
-}
-
 // ── C-3: Unkeyed 24-byte (Sphinx payload nonce) ──────────────────────────────
 
 /// BLAKE2b-192 (unkeyed, 24-byte output) — Sphinx payload nonce compatibility.

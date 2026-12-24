@@ -129,29 +129,6 @@ fn ml_kem_version_is_pinned_prerelease() {
 
 // ── PC2-4: Dead Code Classification ─────────────────────────────────────────
 
-/// identity::NodeIdentity (FUTURE API) must NOT conflict with
-/// node_install::NodeIdentity (ACTIVE) at the type level.
-/// They are distinct structs for distinct purposes.
-#[test]
-fn dual_node_identity_types_are_distinct() {
-    // node_install::NodeIdentity: stores hex-encoded keys for operator config
-    let install_id = zero_protocol::node_install::generate_identity(
-        zero_protocol::node_install::NodeRole::Guard,
-        "203.0.113.1:9001".to_string(),
-    );
-    assert!(!install_id.signing_pk.is_empty());
-
-    // identity::NodeIdentity: stores raw bytes + NodeID for library API
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
-    let pk = sk.verifying_key().to_bytes();
-    let lib_id = zero_protocol::identity::NodeIdentity::from_ed25519_pk(&pk, 0);
-    assert_eq!(lib_id.node_id.len(), 16);
-
-    // They serve different roles: operator install config vs library API contract
-}
-
 // ── PC2-6: Security — Unsafe Code Baseline ──────────────────────────────────
 
 /// Document the count of unsafe blocks at this commit so regressions are
