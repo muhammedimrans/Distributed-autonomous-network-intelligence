@@ -220,35 +220,16 @@ fn flush_mix_queue_no_longer_logs_destination_or_payload_first_byte() {
     );
 }
 
-// ── Item 10: backward relay and Exit dispatch are untouched by Part A ─────
+// ── Item 10: replies are mixed like forward cells (ADR 0053) ──────────────
 #[test]
-fn v3_backward_relay_and_exit_dispatch_are_untouched_by_mixing_change() {
+fn both_relay_directions_go_through_the_mix_queue() {
     let src = read_src("node_loop.rs");
-    // The backward-direction relay hop (Mix->Mix->Guard) must still be an
-    // immediate send — Part A's task description scoped mixing strictly to
-    // "V3 ForwardRelay", and the task's own forbidden list bars touching
-    // the TCP/UDP return path, which the backward-relay hop is adjacent to.
-    let bwd_start = src
-        .find("BACKWARD RETURN PATH")
-        .expect("backward relay block must exist");
-    let bwd_end = src[bwd_start..]
-        .find("event_backward_relay_reply")
-        .map(|i| bwd_start + i)
-        .expect("backward relay reply telemetry call must exist");
-    let bwd_body = &src[bwd_start..bwd_end];
-    assert!(
-        bwd_body.contains("socket.send_to(&cell_bytes, sess.upstream)"),
-        "backward-direction relay hop forwarding must remain untouched (immediate send)"
-    );
-    assert!(
-        !bwd_body.contains("mix_queue"),
-        "Part A must not have been applied to the backward-relay path"
-    );
-    // Exit's TCP/UDP dispatch (forward_packet_v3) must be untouched too.
-    assert!(
-        src.contains(".forward_packet_v3(&ip_pkt, &exit_policy, v3_ctx)"),
-        "Exit TCP/UDP dispatch (Runtime-4) must be unmodified"
-    );
+    let start = src.find("BACKWARD RETURN PATH").unwrap();
+    let end = start + src[start..].find("event_backward_relay_reply").unwrap();
+    let body = &src[start..end];
+    assert!(body.contains("crate::reply::forward("));
+    assert!(body.contains("V3_MIX_QUEUE_MAX"), "the queue is bounded");
+    assert!(!body.contains("socket.send_to("), "no way around the queue");
 }
 
 // ===========================================================================

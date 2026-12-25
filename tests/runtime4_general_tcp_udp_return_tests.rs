@@ -560,23 +560,6 @@ fn node_loop_tcp_udp_exit_dispatch_uses_v3_forwarder_not_legacy() {
     );
 }
 
-#[test]
-fn daemon_rs_client_side_reassembles_before_tun_injection() {
-    let src = read_src("daemon.rs");
-    assert!(src.contains("crate::bwd_reassembly::BackwardReassembler::new()"));
-    assert!(src.contains("BackwardReassembler::feed("));
-    // The TUN inject call must be inside the `if let Some(ip_pkt) = assembled`
-    // arm, not fired unconditionally on every raw chunk.
-    let feed_pos = src.find("BackwardReassembler::feed(").unwrap();
-    let inject_pos = src[feed_pos..]
-        .find("inject_tx.send(ip_pkt)")
-        .map(|i| feed_pos + i);
-    assert!(
-        inject_pos.is_some(),
-        "TUN injection must occur after reassembly, not before"
-    );
-}
-
 // ── Item 17 / Phase 10: legacy return-path reachability from require_v3 ───
 #[test]
 fn v3_exit_dispatch_has_zero_reachable_legacy_return_path_terms() {

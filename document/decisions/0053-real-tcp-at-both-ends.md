@@ -44,6 +44,9 @@ A 100 KB page takes 1.4 s. The simulation is `speed_over_a_mixed_link` in `src/r
 
 ## Consequences
 
+- Mixing here is weaker than in a mixnet of single-use packets: a circuit keeps one identifier per link, so the
+  delay blurs timing but does not hide which circuit a cell belongs to (architecture §12.5). Mixing only one
+  direction made even that easy to avoid by watching the other.
 - A round trip gains about 40 ms from mixing the replies.
 - The forward direction is not put back in order: link padding uses the same number sequence, so the exit
   cannot tell a missing cell from padding. The client's kernel tolerates reordering on its own.
