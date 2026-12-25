@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 /// How long a packet waits for the ones before it. The delay of two mixes with
 /// a mean of 20 ms each exceeds this once in 20,000 cells; at half the time it
 /// would be once in 60, and each of those looks like a loss to TCP.
-const HOLD: Duration = Duration::from_millis(250);
+pub const HOLD: Duration = Duration::from_millis(250);
 const TCP: u8 = 6;
 /// Most packets one circuit may have waiting.
 const MAX_WAITING: usize = 2048;

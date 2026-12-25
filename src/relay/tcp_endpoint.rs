@@ -5,13 +5,14 @@
 //! Cells arrive reordered by the mixes and some are lost; ordering, repeats,
 //! windows and congestion are smoltcp's work, one small stack per connection.
 
+use crate::in_order::HOLD;
 use crate::tcp_sender::{data_range, Sender};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpCidr};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -138,6 +139,94 @@ impl Endpoint {
     }
 }
 
+/// The client's data in the order it was sent. The mixes change that order, and
+/// a stack that sees a gap reports a loss at once, which halves the client's
+/// speed. So a packet after a gap waits a moment for what is missing.
+struct Arrivals {
+    /// Position in the stream that comes next, counted from the client's SYN.
+    next: Option<(u64, u32)>,
+    waiting: BTreeMap<u64, (Instant, Vec<u8>)>,
+}
+
+impl Arrivals {
+    /// Most packets that may wait; the socket has no room for more anyway.
+    const MOST: usize = RECEIVE_BUFFER / 1024;
+
+    fn new() -> Self {
+        Self {
+            next: None,
+            waiting: BTreeMap::new(),
+        }
+    }
+
+    /// Take a packet from the client and put what is due into `out`.
+    fn push(&mut self, packet: Vec<u8>, now: Instant, out: &mut VecDeque<Vec<u8>>) {
+        // A FIN takes its place in the stream like data.
+        let place = data_range(&packet).or_else(|| Some((fin_at(&packet)?, 0)));
+        let Some((sequence, length)) = place else {
+            if let (None, Some(syn)) = (self.next, sequence_number(&packet)) {
+                self.next = Some((1 << 32, syn.wrapping_add(1)));
+            }
+            out.push_back(packet);
+            return;
+        };
+        let Some((position, expected)) = self.next else {
+            out.push_back(packet);
+            return;
+        };
+        let ahead = i64::from(sequence.wrapping_sub(expected) as i32);
+        if ahead <= 0 {
+            self.pass(position.saturating_add_signed(ahead), length, packet, out);
+        } else if self.waiting.len() < Self::MOST {
+            let at = position.saturating_add_signed(ahead);
+            self.waiting.entry(at).or_insert((now, packet));
+        }
+        self.due(now, out);
+    }
+
+    fn pass(&mut self, at: u64, length: u32, packet: Vec<u8>, out: &mut VecDeque<Vec<u8>>) {
+        let end = at + u64::from(length);
+        if let Some((position, expected)) = &mut self.next {
+            if end > *position {
+                *expected = expected.wrapping_add((end - *position) as u32);
+                *position = end;
+            }
+        }
+        out.push_back(packet);
+    }
+
+    /// Hand on everything that follows without a gap or has waited long enough.
+    fn due(&mut self, now: Instant, out: &mut VecDeque<Vec<u8>>) {
+        while let (Some((position, _)), Some(first)) = (self.next, self.waiting.first_entry()) {
+            let at = *first.key();
+            if at > position && first.get().0 + HOLD > now {
+                break;
+            }
+            let (_, packet) = first.remove();
+            let length = data_range(&packet).map_or(0, |(_, length)| length);
+            self.pass(at, length, packet, out);
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.waiting
+            .first_key_value()
+            .map(|(_, (at, _))| *at + HOLD)
+    }
+}
+
+/// The sequence number of a packet that ends the stream.
+fn fin_at(packet: &[u8]) -> Option<u32> {
+    const FIN: u8 = 0x01;
+    let flags = *packet.get(crate::ip_pkt::l4_offset(packet)? + 13)?;
+    (flags & FIN != 0).then(|| sequence_number(packet))?
+}
+
+fn sequence_number(packet: &[u8]) -> Option<u32> {
+    let at = crate::ip_pkt::l4_offset(packet)? + 4;
+    Some(u32::from_be_bytes(packet.get(at..at + 4)?.try_into().ok()?))
+}
+
 /// Carry one connection between the client, whose IP packets arrive on
 /// `from_client` starting with the SYN, and `destination`. `local` is the
 /// address the client asked for. Returns when both sides are finished, or
@@ -157,7 +246,9 @@ pub async fn serve(
     let mut writer = Some(writer);
     let mut destination_finished = false;
     let mut sender = Sender::new(SEND_BUFFER);
+    let mut arrivals = Arrivals::new();
     loop {
+        arrivals.due(Instant::now(), &mut end.link.incoming);
         end.poll();
         sender.acknowledged(end.tcp().send_queue());
         let over = !end.tcp().is_open();
@@ -199,22 +290,26 @@ pub async fn serve(
         let room = sender.room();
         let can_read = established && !destination_finished && socket.can_send() && room > 0;
         // With packets waiting for their turn, that turn is the next event.
-        let wait = if end.link.outgoing.is_empty() && !sender.has_repairs() {
+        let mut wait = if end.link.outgoing.is_empty() && !sender.has_repairs() {
             end.next_event()
         } else {
             sender
                 .next_departure()
                 .saturating_duration_since(Instant::now())
         };
+        if let Some(at) = arrivals.deadline() {
+            wait = wait.min(at.saturating_duration_since(Instant::now()));
+        }
 
         tokio::select! {
             packet = from_client.recv() => {
                 let Some(packet) = packet else { return };
                 sender.heard(&packet);
-                end.link.incoming.push_back(packet);
+                let now = Instant::now();
+                arrivals.push(packet, now, &mut end.link.incoming);
                 while let Ok(more) = from_client.try_recv() {
                     sender.heard(&more);
-                    end.link.incoming.push_back(more);
+                    arrivals.push(more, now, &mut end.link.incoming);
                     if end.link.incoming.len() >= BURST {
                         break;
                     }
@@ -500,6 +595,42 @@ mod tests {
                 bytes as f64 / took / 1000.0
             );
         }
+    }
+
+    #[test]
+    fn data_after_a_gap_waits_a_moment() {
+        let (from, to) = ("10.7.0.2".parse().unwrap(), "192.0.2.1".parse().unwrap());
+        let isn = u32::MAX - 1500;
+        let packet = |at: u32, flags: u8, data: &[u8]| {
+            crate::ip_pkt::build_tcp_segment(from, 5, to, 443, isn.wrapping_add(at), 0, flags, data)
+                .unwrap()
+        };
+        let part = |n: u32| packet(1 + n * 1000, 0x18, &[n as u8; 1000]);
+        let (mut a, mut out, t) = (Arrivals::new(), VecDeque::new(), Instant::now());
+        a.push(packet(0, 0x02, &[]), t, &mut out);
+        for n in [0, 2, 3, 1, 1] {
+            a.push(part(n), t, &mut out);
+        }
+        assert_eq!(out.len(), 6, "the SYN, 0 to 3 in order, and the repeat");
+        assert_eq!(
+            out.make_contiguous()[1..5],
+            [part(0), part(1), part(2), part(3)]
+        );
+        out.clear();
+        a.push(part(5), t, &mut out);
+        a.push(packet(4001, 0x10, &[]), t, &mut out);
+        assert_eq!(out.len(), 1, "an acknowledgement does not wait");
+        assert_eq!(a.deadline(), Some(t + HOLD));
+        a.due(t + HOLD, &mut out);
+        assert_eq!(out.pop_back(), Some(part(5)));
+        a.push(part(4), t + HOLD, &mut out);
+        assert_eq!(out.pop_back(), Some(part(4)), "late, but delivered");
+        out.clear();
+        let fin = packet(7001, 0x11, &[]);
+        a.push(fin.clone(), t, &mut out);
+        assert!(out.is_empty(), "the end waits for part 6");
+        a.push(part(6), t, &mut out);
+        assert_eq!(out, [part(6), fin]);
     }
 
     #[tokio::test]

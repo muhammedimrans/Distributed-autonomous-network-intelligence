@@ -11,6 +11,10 @@ use tokio_util::sync::CancellationToken;
 
 pub const DNS_PROXY_ADDR: &str = "127.0.0.1:5354";
 const DNS_MAX_PACKET: usize = 1232;
+const DNS_MESSAGE: &str = "application/dns-message";
+/// A round trip through the circuit is most of a second, and a new TLS
+/// connection needs three.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 /// API-02: Maximum concurrent in-flight DoH requests.
 /// This limits the proxy to 2 simultaneous upstream DoH queries,
 /// preventing abuse of the DoH proxy as an open resolver amplifier.
@@ -276,59 +280,23 @@ async fn handle_query(
         }
     }
 
-    // Parallel DoH fan-out: race all providers simultaneously.
-    // Each task sends its response bytes on the channel only on success (len >= 12).
-    // Errors and short responses are logged inside the task as before.
-    // The first valid response wins; remaining JoinHandles are aborted.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(doh_urls.len());
-
-    let handles: Vec<tokio::task::JoinHandle<()>> = doh_urls
-        .iter()
-        .map(|url| {
-            let url = url.clone();
-            let client = client.clone();
-            let body = query.clone();
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let result = client
-                    .post(&url)
-                    .header("Content-Type", "application/dns-message")
-                    .header("Accept", "application/dns-message")
-                    .body(body)
-                    .send()
-                    .await;
-                match result {
-                    Ok(r) => match r.bytes().await {
-                        Ok(b) if b.len() >= 12 => {
-                            let _ = tx.send(b.to_vec()).await;
-                        }
-                        Ok(b) => {
-                            eprintln!("[dns] DoH short response from {}: {} bytes", url, b.len())
-                        }
-                        Err(e) => eprintln!("[dns] DoH read failed ({}): {}", url, e),
-                    },
-                    Err(e) => eprintln!("[dns] DoH failed ({}): {}", url, e),
-                }
-            })
-        })
-        .collect();
-    // Drop our sender copy so the channel closes when all tasks finish without success.
-    drop(tx);
-
-    let resp_bytes_opt = rx.recv().await;
-
-    // Abort any providers still in-flight — winner has been decided.
-    for h in handles {
-        h.abort();
-    }
-
-    let resp_bytes = match resp_bytes_opt {
-        Some(b) => b,
-        None => {
-            eprintln!("[dns] All DoH servers failed");
-            let _ = send_servfail(&sock, &query, src).await;
-            return;
+    // One resolver sees the name, not all of them; the next is asked only when
+    // one fails.
+    let mut answer = None;
+    for url in doh_urls.iter() {
+        match tokio::time::timeout(ATTEMPT_TIMEOUT, ask(&client, url, &query)).await {
+            Ok(Ok(bytes)) => {
+                answer = Some(bytes);
+                break;
+            }
+            // The resolver and the reason, never the name.
+            Ok(Err(why)) => eprintln!("[dns] no answer from {url}: {why}"),
+            Err(_) => eprintln!("[dns] no answer from {url}: timed out"),
         }
+    }
+    let Some(resp_bytes) = answer else {
+        let _ = send_servfail(&sock, &query, src).await;
+        return;
     };
 
     let ttl_secs = extract_min_ttl(&resp_bytes).clamp(30, 300);
@@ -351,6 +319,46 @@ async fn handle_query(
     }
 
     let _ = sock.send_to(&resp, src).await;
+}
+
+/// Send `query` to the DNS-over-HTTPS resolver at `url` (RFC 8484).
+async fn ask(client: &reqwest::Client, url: &str, query: &[u8]) -> Result<Vec<u8>, String> {
+    let mut body = query.to_vec();
+    if let Some(id) = body.get_mut(..2) {
+        id.fill(0);
+    }
+    let response = client
+        .post(url)
+        .header("Content-Type", DNS_MESSAGE)
+        .header("Accept", DNS_MESSAGE)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    // An error page has a body too, and must not pass for an answer.
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !answers(query, &bytes) {
+        return Err("the reply does not answer the question".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Whether `response` is a DNS response that repeats the question of `query`.
+fn answers(query: &[u8], response: &[u8]) -> bool {
+    const RESPONSE: u8 = 0x80;
+    if !response.get(2).is_some_and(|flags| flags & RESPONSE != 0) {
+        return false;
+    }
+    let Some((name, _)) = parse_query_name(query) else {
+        return false;
+    };
+    parse_query_name(response).is_some_and(|(n, _)| n.eq_ignore_ascii_case(&name))
 }
 
 fn extract_min_ttl(resp: &[u8]) -> u32 {
@@ -401,4 +409,60 @@ fn extract_min_ttl(resp: &[u8]) -> u32 {
     }
     pos += 4;
     u32::from_be_bytes([resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn message(flags: u8, name: &[&str]) -> Vec<u8> {
+        let mut m = vec![7, 7, flags, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name {
+            m.push(label.len() as u8);
+            m.extend_from_slice(label.as_bytes());
+        }
+        m.extend_from_slice(&[0, 0, 1, 0, 1]);
+        m
+    }
+
+    /// Answers one request with `status` and `body`, over plain HTTP.
+    async fn resolver(status: &str, body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/dns-query", listener.local_addr().unwrap());
+        let head = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.read(&mut [0; 2048]).await;
+            let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+        });
+        url
+    }
+
+    /// 25 December testnet: an error page was handed on as the answer, and cached.
+    #[tokio::test]
+    async fn only_a_real_answer_counts() {
+        let client = reqwest::Client::new();
+        let query = message(1, &["example", "com"]);
+        let good = message(0x81, &["Example", "com"]);
+        let page = b"<html>too many requests, try again later</html>".to_vec();
+        for (status, body, accepted) in [
+            ("200 OK", good.clone(), true),
+            ("429 Too Many Requests", page.clone(), false),
+            ("200 OK", page, false),
+            ("503 Service Unavailable", good, false),
+            ("200 OK", message(0x81, &["other", "com"]), false),
+            ("200 OK", query.clone(), false),
+        ] {
+            let url = resolver(status, body).await;
+            assert_eq!(
+                ask(&client, &url, &query).await.is_ok(),
+                accepted,
+                "{status}"
+            );
+        }
+    }
 }
