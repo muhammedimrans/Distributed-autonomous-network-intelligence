@@ -78,11 +78,7 @@ impl TunnelTcp {
             drop(connections);
             // A connection from before the tunnel, or one that has ended. Say
             // so, or the program would wait for minutes.
-            const RST: u8 = 0x04;
-            let is_reset = crate::ip_pkt::l4_offset(&packet)
-                .and_then(|off| packet.get(off + 13))
-                .is_none_or(|flags| flags & RST != 0);
-            if let Some(reset) = crate::forwarder::reset_for(&packet).filter(|_| !is_reset) {
+            if let Some(reset) = stray(&packet) {
                 let _ = self.to_programs.try_send(reset);
             }
             return;
@@ -199,8 +195,19 @@ impl TunnelTcp {
         let connections = self.connections();
         if let Some(open) = port.and_then(|p| connections.tunnel.get(&p)) {
             let _ = open.try_send(packet);
+        } else if let Some(reset) = stray(&packet) {
+            // Tell the exit, or it would repeat this for minutes.
+            let _ = self.to_exit.try_send(reset);
         }
     }
+}
+
+/// The answer to a packet whose connection does not exist, unless it is a reset
+/// itself.
+fn stray(packet: &[u8]) -> Option<Vec<u8>> {
+    const RST: u8 = 0x04;
+    let flags = packet.get(crate::ip_pkt::l4_offset(packet)? + 13)?;
+    (flags & RST == 0).then(|| crate::forwarder::reset_for(packet))?
 }
 
 /// Source and destination of a TCP packet.

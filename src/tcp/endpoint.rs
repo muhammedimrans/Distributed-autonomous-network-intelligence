@@ -15,7 +15,7 @@
 //! its own numbers to match. That saves one round trip per connection.
 
 use crate::ip_pkt::rewrite_tcp;
-use crate::tcp_sender::{data_range, Path, Sender};
+use crate::tcp_sender::{before, data_range, Path, Sender};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
@@ -283,6 +283,88 @@ impl Arrivals {
     }
 }
 
+/// What has arrived beyond a gap, for the other side's [`Sender`]. smoltcp
+/// reports one range per acknowledgement; with several gaps that would make
+/// everything behind the first look lost.
+#[derive(Default)]
+struct Received {
+    /// First sequence number and end, the one that changed last in front.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl Received {
+    /// Most ranges that fit an acknowledgement, and most that are kept.
+    const REPORTED: usize = 4;
+    const KEPT: usize = 256;
+
+    fn add(&mut self, packet: &[u8]) {
+        let Some((from, length)) = data_range(packet) else {
+            return;
+        };
+        let mut new = (from, from.wrapping_add(length));
+        self.ranges.retain(|&(from, to)| {
+            let apart = before(to, new.0) || before(new.1, from);
+            if !apart {
+                new.0 = if before(from, new.0) { from } else { new.0 };
+                new.1 = if before(new.1, to) { to } else { new.1 };
+            }
+            apart
+        });
+        self.ranges.insert(0, new);
+        self.ranges.truncate(Self::KEPT);
+    }
+
+    /// Put the ranges into `packet` if it is an acknowledgement without data.
+    fn report(&mut self, packet: &mut Vec<u8>) {
+        let Some(tcp) = tcp_part(packet).filter(|t| t[13] == ACK) else {
+            return;
+        };
+        let (Some(sequence), Some(acknowledged)) = (word(tcp, 4), word(tcp, 8)) else {
+            return;
+        };
+        self.ranges.retain(|&(_, to)| before(acknowledged, to));
+        let beyond: Vec<_> = self
+            .ranges
+            .iter()
+            .filter(|&&(from, _)| before(acknowledged, from))
+            .take(Self::REPORTED)
+            .collect();
+        if beyond.is_empty() || data_range(packet).is_some() {
+            return;
+        }
+        let window = [tcp[14], tcp[15]];
+        // Two fillers, then the option (RFC 2018).
+        let mut options = vec![1, 1, 5, 2 + 8 * beyond.len() as u8];
+        for (from, to) in &beyond {
+            options.extend_from_slice(&from.to_be_bytes());
+            options.extend_from_slice(&to.to_be_bytes());
+        }
+        let Some((from, to)) = crate::ip_pkt::src_ip(packet).zip(crate::ip_pkt::dst_ip(packet))
+        else {
+            return;
+        };
+        let port = |at: usize| u16::from_be_bytes([tcp[at], tcp[at + 1]]);
+        let full = crate::ip_pkt::build_tcp_segment(
+            from,
+            port(0),
+            to,
+            port(2),
+            sequence,
+            acknowledged,
+            ACK,
+            &options,
+        );
+        if let Some(mut full) = full {
+            // The options were passed as data; make them part of the header.
+            rewrite_tcp(&mut full, |tcp| {
+                tcp[12] = (((20 + options.len()) / 4) as u8) << 4;
+                tcp[14..16].copy_from_slice(&window);
+            });
+            *packet = full;
+        }
+    }
+}
+
 /// How this end begins.
 pub enum Start {
     /// Answer the SYN that is the first packet from the other side.
@@ -335,8 +417,9 @@ pub async fn carry<S>(
     let mut guard = Some(broken.clone().drop_guard());
     let mut tcp = Endpoint::new(local);
     let mut pipe = Pipe::new(stream);
-    let mut sender = path.map(|p| Sender::new(BUFFER, p));
+    let mut sender = path.map(Sender::new);
     let mut arrivals = Arrivals::new();
+    let mut received = Received::default();
     let mut unconfirmed = None;
     // Added to the sequence numbers this end sends.
     let mut shift = 0u32;
@@ -368,11 +451,24 @@ pub async fn carry<S>(
     }
     loop {
         arrivals.due(Instant::now(), &mut tcp.link.incoming);
+        for packet in &tcp.link.incoming {
+            received.add(packet);
+        }
         tcp.poll();
         if let Some(s) = &mut sender {
             s.acknowledged(tcp.socket().send_queue());
         }
-        let over = !tcp.socket().is_open();
+        // Both directions can be finished on the wire while the last data still
+        // waits here for the stream.
+        let state = tcp.socket().state();
+        let over =
+            state == tcp::State::Closed || (state == tcp::State::TimeWait && pipe.write_ended);
+        if over {
+            // The last acknowledgement may be waiting for company. Without it
+            // the other side would send its last data again.
+            tcp.socket().set_ack_delay(None);
+            tcp.poll();
+        }
         if let Some(u) = &mut unconfirmed {
             if u.sent.elapsed() >= SYN_AGAIN * u.tries {
                 if u.tries == SYN_TRIES {
@@ -403,6 +499,7 @@ pub async fn carry<S>(
             if shift != 0 {
                 move_sequence(&mut packet, shift);
             }
+            received.report(&mut packet);
             if sender.as_mut().is_none_or(|s| s.sending(&packet, now))
                 && leaving.send(packet).await.is_err()
             {
@@ -439,6 +536,17 @@ pub async fn carry<S>(
             wait = wait.min((SYN_AGAIN * u.tries).saturating_sub(u.sent.elapsed()));
         }
         let room = sender.as_ref().map_or(BUFFER, Sender::room);
+        let shared = sender.as_ref().map(|s| s.path().clone());
+        let more_room = async {
+            match shared {
+                Some(path) if room == 0 => path.more_room().await,
+                _ => std::future::pending().await,
+            }
+        };
+        if room == 0 {
+            // In case the word came between looking and listening.
+            wait = wait.min(Duration::from_millis(50));
+        }
 
         tokio::select! {
             packet = arriving.recv() => {
@@ -483,6 +591,7 @@ pub async fn carry<S>(
                     Err(_) => tcp.socket().abort(),
                 }
             }
+            _ = more_room => {}
             _ = broken.cancelled() => tcp.socket().abort(),
             _ = tokio::time::sleep(wait) => {}
         }
@@ -627,8 +736,8 @@ fn move_acknowledgement(packet: &mut [u8], shift: u32) {
 mod tests {
     use super::*;
     use rand::{Rng, RngCore, SeedableRng};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::net::{TcpListener, TcpStream};
 
     /// Carries packets with a random delay each, so that they change places,
     /// and loses `loss` of them.
@@ -656,60 +765,6 @@ mod tests {
         (tx, rx)
     }
 
-    /// A client whose TCP is the same stack, sending `upload` and returning
-    /// everything it received until the exit's FIN.
-    async fn client(
-        to: SocketAddr,
-        upload: Vec<u8>,
-        out: mpsc::Sender<Vec<u8>>,
-        mut input: mpsc::Receiver<Vec<u8>>,
-    ) -> Result<Vec<u8>, tcp::State> {
-        let mut end = Endpoint::new("10.7.0.2:40000".parse().unwrap(), 4 << 20);
-        let Endpoint {
-            interface,
-            sockets,
-            socket,
-            ..
-        } = &mut end;
-        sockets
-            .get_mut::<tcp::Socket>(*socket)
-            .connect(interface.context(), to, 40000)
-            .unwrap();
-        let (mut sent, mut received) = (0, Vec::new());
-        loop {
-            end.poll();
-            while let Some(p) = end.link.outgoing.pop_front() {
-                let _ = out.send(p).await;
-            }
-            let s = end.tcp();
-            if s.can_send() && sent < upload.len() {
-                sent += s.send_slice(&upload[sent..]).unwrap();
-                if sent == upload.len() {
-                    s.close();
-                }
-                continue;
-            }
-            if s.can_recv() {
-                s.recv(|b| (b.len(), received.extend_from_slice(b)))
-                    .unwrap();
-                continue;
-            }
-            match s.state() {
-                tcp::State::TimeWait => return Ok(received),
-                tcp::State::Closed => return Err(tcp::State::Closed),
-                _ => {}
-            }
-            let wait = end.next_event();
-            tokio::select! {
-                p = input.recv() => match p {
-                    Some(p) => end.link.incoming.push_back(p),
-                    None => return Err(end.tcp().state()),
-                },
-                _ = tokio::time::sleep(wait) => {}
-            }
-        }
-    }
-
     fn noise(len: usize, seed: u64) -> Vec<u8> {
         let mut v = vec![0; len];
         rand::rngs::StdRng::seed_from_u64(seed).fill_bytes(&mut v);
@@ -717,11 +772,10 @@ mod tests {
     }
 
     /// A path through two mixes, each adding an exponential delay of 20 ms on
-    /// average, with or without the client's reordering.
+    /// average.
     #[derive(Clone, Copy)]
     struct Mixed {
         base: u64,
-        ordered: bool,
         /// Packets per second the narrowest relay passes on, and how many it
         /// queues before it drops the rest.
         rate: Option<(f64, f64)>,
@@ -729,11 +783,9 @@ mod tests {
 
     fn mixed_link(m: Mixed, seed: u64) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
         let (tx, mut rx_in) = mpsc::channel::<Vec<u8>>(256);
-        let (numbered, mut arriving) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
         let (tx_out, rx) = mpsc::channel(65536);
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         tokio::spawn(async move {
-            let mut n = 0;
             let mut free_at = Instant::now();
             while let Some(packet) = rx_in.recv().await {
                 let mut queued = Duration::ZERO;
@@ -741,7 +793,6 @@ mod tests {
                     let now = Instant::now();
                     queued = free_at.saturating_duration_since(now);
                     if queued.as_secs_f64() * rate > holds {
-                        n += 1;
                         continue;
                     }
                     free_at = free_at.max(now) + Duration::from_secs_f64(1.0 / rate);
@@ -750,55 +801,50 @@ mod tests {
                     .map(|_| -20.0 * rng.gen_range(1e-9f64..1.0).ln())
                     .sum();
                 let delay = queued + Duration::from_micros(m.base * 500 + (exp * 1000.0) as u64);
-                let out = numbered.clone();
+                let out = tx_out.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
-                    let _ = out.send((n, packet));
+                    let _ = out.send(packet).await;
                 });
-                n += 1;
-            }
-        });
-        tokio::spawn(async move {
-            let mut queue = crate::in_order::InOrder::default();
-            loop {
-                let due = queue.deadline();
-                let ready = tokio::select! {
-                    a = arriving.recv() => match a {
-                        Some((n, p)) if m.ordered => queue.push(n, p, Instant::now()),
-                        Some((_, p)) => vec![p],
-                        None => return,
-                    },
-                    _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some() =>
-                        queue.due(Instant::now()),
-                };
-                for p in ready {
-                    let _ = tx_out.send(p).await;
-                }
             }
         });
         (tx, rx)
     }
 
-    async fn transfer_over(up: usize, down: usize, m: Mixed) -> Duration {
-        let forward = mixed_link(
-            Mixed {
-                ordered: false,
-                ..m
-            },
-            3,
+    type Link = (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>);
+
+    fn end(local: &str, start: Start, path: &Arc<Path>) -> End {
+        End {
+            local: local.parse().unwrap(),
+            start,
+            path: Some(path.clone()),
+            broken: CancellationToken::new(),
+            answered: None,
+        }
+    }
+
+    /// The two ends of a tunnel with a program at one side and `destination` at
+    /// the other. Returns the program's stream and the two tasks.
+    fn tunnel(
+        to: SocketAddr,
+        destination: TcpStream,
+        (forward, backward): (Link, Link),
+        instant: bool,
+    ) -> (DuplexStream, [tokio::task::JoinHandle<()>; 2]) {
+        let (program, ours) = tokio::io::duplex(64 * 1024);
+        let open = end(
+            "10.7.0.2:40000",
+            Start::Open { to, instant },
+            &Arc::default(),
         );
-        transfer_on(up, down, forward, mixed_link(m, 4)).await
+        let answer = end(&to.to_string(), Start::Answer, &Arc::default());
+        let client = tokio::spawn(carry(open, backward.1, forward.0, ours));
+        let exit = tokio::spawn(carry(answer, forward.1, backward.0, destination));
+        (program, [client, exit])
     }
 
-    async fn transfer(up: usize, down: usize, loss: f64, delay: std::ops::Range<u64>) -> Duration {
-        let forward = rough_link(loss, delay.clone(), 3);
-        transfer_on(up, down, forward, rough_link(loss, delay, 4)).await
-    }
-
-    type Path = (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>);
-
-    async fn transfer_on(up: usize, down: usize, forward: Path, backward: Path) -> Duration {
-        let ((to_exit, exit_in), (to_client, client_in)) = (forward, backward);
+    /// Sends `up` bytes, half-closes, and gets `down` bytes back.
+    async fn transfer(up: usize, down: usize, links: (Link, Link), instant: bool) -> Duration {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = listener.local_addr().unwrap();
         let (upload, download) = (noise(up, 1), noise(down, 2));
@@ -806,51 +852,167 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut got = Vec::new();
-            // Reads to the client's FIN, then answers: half-close must work.
             s.read_to_end(&mut got).await.unwrap();
             s.write_all(&answer).await.unwrap();
             got
         });
         let destination = TcpStream::connect(to).await.unwrap();
-        let exit = tokio::spawn(serve(to, exit_in, to_client, destination));
         let started = Instant::now();
-        let received = client(to, upload.clone(), to_exit, client_in)
-            .await
-            .unwrap();
+        let (program, tasks) = tunnel(to, destination, links, instant);
+        let (mut from_exit, mut to_exit) = tokio::io::split(program);
+        let sent = upload.clone();
+        let sending = tokio::spawn(async move {
+            to_exit.write_all(&sent).await.unwrap();
+            to_exit.shutdown().await.unwrap();
+        });
+        let mut received = Vec::new();
+        from_exit.read_to_end(&mut received).await.unwrap();
         let took = started.elapsed();
         assert!(received == download, "download differs");
         assert!(server.await.unwrap() == upload, "upload differs");
-        exit.abort();
+        sending.await.unwrap();
+        tasks.iter().for_each(|t| t.abort());
         took
     }
 
     #[tokio::test]
     async fn streams_survive_reordering_and_loss() {
         // Two mixes with a mean of 20 ms each reorder almost everything.
-        transfer(200_000, 600_000, 0.01, 20..80).await;
+        for instant in [true, false] {
+            let links = (rough_link(0.01, 20..80, 3), rough_link(0.01, 20..80, 4));
+            transfer(200_000, 600_000, links, instant).await;
+        }
     }
 
-    /// Not a check but a measurement: `cargo test --release speed -- --ignored --nocapture`.
+    #[tokio::test]
+    async fn an_ordered_link_carries_megabytes() {
+        let links = (rough_link(0.0, 1..2, 3), rough_link(0.0, 1..2, 4));
+        transfer(3_000_000, 3_000_000, links, true).await;
+    }
+
+    #[tokio::test]
+    async fn an_instant_connection_saves_a_round_trip() {
+        for (instant, trips) in [(true, 1), (false, 2)] {
+            let links = (rough_link(0.0, 100..101, 3), rough_link(0.0, 100..101, 4));
+            let took = transfer(100, 100, links, instant).await.as_millis();
+            assert!(
+                (trips * 200..trips * 200 + 100).contains(&took),
+                "{instant}: {took} ms"
+            );
+        }
+    }
+
+    /// The first packet of an instant connection carries the numbers of both
+    /// sides, so nothing works until it has arrived.
+    #[tokio::test]
+    async fn a_lost_request_is_repeated() {
+        let (to_exit, mut middle) = mpsc::channel::<Vec<u8>>(256);
+        let (out, exit_in) = mpsc::channel(256);
+        tokio::spawn(async move {
+            middle.recv().await;
+            // The exit keeps what comes before the SYN (`keep_for_syn`).
+            let mut early = Vec::new();
+            while let Some(packet) = middle.recv().await {
+                if !is_syn(&packet) {
+                    early.push(packet);
+                    continue;
+                }
+                let _ = out.send(packet).await;
+                break;
+            }
+            for packet in early {
+                let _ = out.send(packet).await;
+            }
+            while let Some(packet) = middle.recv().await {
+                let _ = out.send(packet).await;
+            }
+        });
+        let links = ((to_exit, exit_in), rough_link(0.0, 1..2, 4));
+        let took = transfer(100, 100, links, true).await;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn everything_is_acknowledged_before_an_end_leaves() {
+        let links = (rough_link(0.0, 30..31, 3), rough_link(0.0, 30..31, 4));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let destination = TcpStream::connect(to).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (mut program, [client, exit]) = tunnel(to, destination, links, true);
+        program.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut [0; 5]).await.unwrap(), 0);
+        server.write_all(b"goodbye").await.unwrap();
+        drop(server);
+        let mut last = Vec::new();
+        program.read_to_end(&mut last).await.unwrap();
+        assert_eq!(last, b"goodbye");
+        client.await.unwrap();
+        // One way, not the second after which the exit would repeat it.
+        tokio::time::timeout(Duration::from_millis(200), exit)
+            .await
+            .expect("the exit is still waiting")
+            .unwrap();
+    }
+
+    /// A program goes away with data still on its way to it. The exit must learn
+    /// that at once, or it repeats the data and takes the silence for loss.
+    #[tokio::test]
+    async fn the_exit_learns_that_a_program_is_gone() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let destination = TcpStream::connect(to).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let links = (rough_link(0.0, 20..21, 5), rough_link(0.0, 20..21, 6));
+        let (mut program, [client, exit]) = tunnel(to, destination, links, true);
+        program.write_all(b"hello").await.unwrap();
+        server.read_exact(&mut [0; 5]).await.unwrap();
+        program.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut [0; 5]).await.unwrap(), 0);
+        drop(program);
+        server.write_all(b"goodbye").await.unwrap();
+        drop(server);
+        let both = async { (client.await.unwrap(), exit.await.unwrap()) };
+        tokio::time::timeout(Duration::from_millis(500), both)
+            .await
+            .expect("one end is still there");
+    }
+
+    #[tokio::test]
+    async fn a_reset_by_the_destination_reaches_the_program() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let destination = TcpStream::connect(to).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        // Closing with a zero linger sends RST instead of FIN.
+        socket2::SockRef::from(&server)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(server);
+        let links = (rough_link(0.0, 0..1, 5), rough_link(0.0, 0..1, 6));
+        let (_program, [client, exit]) = tunnel(to, destination, links, true);
+        let both = async { (client.await.unwrap(), exit.await.unwrap()) };
+        tokio::time::timeout(Duration::from_secs(2), both)
+            .await
+            .expect("both ends finish");
+    }
+
+    /// Not a check but a measurement: `cargo test speed -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "measurement"]
     async fn speed_over_a_mixed_link() {
-        for (ordered, rate, bytes) in [
-            (false, None, 1_000_000),
-            (true, None, 5_000_000),
-            (true, Some((250.0, 150.0)), 5_000_000),
-            // A fast relay whose socket holds ninety packets.
-            (true, Some((20_000.0, 90.0)), 5_000_000),
-            (true, Some((1_000.0, 90.0)), 5_000_000),
-            (true, None, 100_000),
+        for (rate, bytes) in [
+            (None, 5_000_000),
+            (Some((250.0, 150.0)), 5_000_000),
+            (Some((1_000.0, 90.0)), 5_000_000),
+            (None, 100_000),
         ] {
-            let path = Mixed {
-                base: 330,
-                ordered,
-                rate,
-            };
-            let took = transfer_over(100, bytes, path).await.as_secs_f64();
+            let path = Mixed { base: 330, rate };
+            let took = transfer(100, bytes, (mixed_link(path, 3), mixed_link(path, 4)), true)
+                .await
+                .as_secs_f64();
             println!(
-                "ordered={ordered} limit={rate:?} (packets/s, queue): {bytes} bytes in {took:.1} s, {:.0} KB/s",
+                "limit={rate:?} (packets/s, queue): {bytes} bytes in {took:.1} s, {:.0} KB/s",
                 bytes as f64 / took / 1000.0
             );
         }
@@ -890,34 +1052,5 @@ mod tests {
         assert!(out.is_empty(), "the end waits for part 6");
         a.push(part(6), t, &mut out);
         assert_eq!(out, [part(6), fin]);
-    }
-
-    #[tokio::test]
-    async fn an_ordered_link_carries_megabytes() {
-        transfer(1_000_000, 3_000_000, 0.0, 1..2).await;
-    }
-
-    #[tokio::test]
-    async fn a_reset_by_the_destination_reaches_the_client() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let to = listener.local_addr().unwrap();
-        let destination = TcpStream::connect(to).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        // Closing with a zero linger sends RST instead of FIN.
-        socket2::SockRef::from(&server)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
-        drop(server);
-        let (to_exit, exit_in) = rough_link(0.0, 0..1, 5);
-        let (to_client, client_in) = rough_link(0.0, 0..1, 6);
-        let exit = tokio::spawn(serve(to, exit_in, to_client, destination));
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            client(to, vec![1; 10], to_exit, client_in),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, Err(tcp::State::Closed));
-        exit.await.unwrap();
     }
 }
