@@ -326,7 +326,7 @@ mod tests {
         p
     }
 
-    /// Ten packets, 10 ms apart, across the wrap of the sequence numbers.
+    /// Ten packets, 20 ms apart, across the wrap of the sequence numbers.
     fn ten_sent() -> (Sender, Instant, impl Fn(u32) -> u32) {
         let start = u32::MAX - 3500;
         let at = move |n: u32| start.wrapping_add(n * MSS as u32);
@@ -334,7 +334,7 @@ mod tests {
         let t = Instant::now();
         s.given(10 * MSS);
         for n in 0..10 {
-            assert!(s.sending(&data(at(n)), t + Duration::from_millis(10 * u64::from(n))));
+            assert!(s.sending(&data(at(n)), t + Duration::from_millis(20 * u64::from(n))));
         }
         (s, t, at)
     }
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn recent_packets_are_given_time() {
         let (mut s, _, at) = ten_sent();
-        // 8 arrived; 7 left only 10 ms before it and may still be on its way.
+        // 8 arrived; 7 left only 20 ms before it and may still be on its way.
         s.heard(&ack(at(7), &[(at(8), at(9))]));
         assert!(!s.has_repairs());
     }
