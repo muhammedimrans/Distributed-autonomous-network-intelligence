@@ -48,6 +48,19 @@ case "$MODE" in
     done
     ;;
   multiprocess)
+    # These tests run the real client, whose containment firewall blocks this
+    # machine's outgoing traffic and outlives the client on purpose. In the
+    # host's own network that cuts off the CI runner (or your SSH session), so
+    # they get a private network namespace with a dummy uplink.
+    if [ -z "${ZP_TEST_NETNS:-}" ]; then
+      exec unshare --net env ZP_TEST_NETNS=1 "$0" multiprocess
+    fi
+    export CARGO_NET_OFFLINE=true
+    ip link set lo up
+    ip link add zpup0 type dummy
+    ip addr add 10.99.0.2/24 dev zpup0
+    ip link set zpup0 up
+    ip route add default via 10.99.0.1
     scripts/setup_test_ip_aliases.sh add lo
     for t in "${MULTIPROCESS[@]}"; do args+=(--test "$t"); done
     ;;

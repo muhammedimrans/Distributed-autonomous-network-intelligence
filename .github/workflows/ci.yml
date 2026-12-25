@@ -59,6 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fetch
       - run: cargo test --no-run --features dev-fixtures
       - run: sudo -E env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" scripts/run_integration_tests.sh multiprocess
 
