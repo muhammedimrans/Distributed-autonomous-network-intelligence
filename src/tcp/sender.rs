@@ -25,6 +25,12 @@ const SMALLEST_WINDOW: usize = 32 * 1024;
 const LARGEST_WINDOW: usize = 4 << 20;
 /// Every connection may have this much under way, however busy the others are.
 const RESERVED: usize = 16 * 1024;
+/// Losing this much within a round trip is not yet congestion: a share of the
+/// window (as in BBR), and at least a few packets. Radio links and long routes
+/// always lose some, and a queue that is really full drops many at once or has
+/// made the round trip longer before.
+const TOLERATED_SHARE: usize = 50;
+const TOLERATED: usize = 3 * 1220;
 /// Until the round trip has been measured.
 const ASSUMED_ROUND_TRIP: Duration = Duration::from_millis(500);
 /// How long the shortest round trip counts without being reached again.
@@ -32,6 +38,8 @@ const REMEMBERED: Duration = Duration::from_secs(30);
 /// Variation that the mixes cause by themselves, in the round trip and in the
 /// order of arrival.
 const QUEUEING: Duration = Duration::from_millis(60);
+/// The other side may hold back an acknowledgement for some time.
+const ANSWER_DELAY: Duration = Duration::from_millis(25);
 /// How far the sender may catch up after a late timer.
 const CATCH_UP: Duration = Duration::from_millis(4);
 
@@ -58,6 +66,8 @@ struct State {
     round_trip: Option<(Duration, Instant)>,
     /// When the window last shrank.
     shrunk: Option<Instant>,
+    /// Since when losses are counted, how many bytes they are, and packets.
+    losses: (Instant, usize, usize),
     /// What to return to if that was a mistake.
     mistake: Option<Mistake>,
     /// How much later than the shortest round trip a packet may arrive.
@@ -83,6 +93,7 @@ impl Default for Path {
                 under_way: 0,
                 round_trip: None,
                 shrunk: None,
+                losses: (Instant::now(), 0, 0),
                 mistake: None,
                 lateness: QUEUEING,
                 next_departure: Instant::now(),
@@ -146,17 +157,24 @@ impl State {
         }
     }
 
-    /// A packet seems to be lost.
-    fn lost(&mut self, now: Instant) {
+    /// A packet with `length` bytes seems to be lost.
+    fn lost(&mut self, length: u32, now: Instant) {
+        if now.saturating_duration_since(self.losses.0) > self.round_trip() {
+            self.losses = (now, 0, 0);
+        }
+        self.losses.1 += length as usize;
+        self.losses.2 += 1;
+        if self.losses.1 <= TOLERATED.max(self.window / TOLERATED_SHARE) {
+            return;
+        }
         let before = (self.window, self.calm_above);
         if self.shrink_to(self.window / 10 * 7, now) {
             self.mistake = Some(Mistake {
                 window: before.0,
                 calm_above: before.1,
-                missing: 0,
+                missing: self.losses.2,
             });
-        }
-        if let Some(m) = &mut self.mistake {
+        } else if let Some(m) = &mut self.mistake {
             m.missing += 1;
         }
     }
@@ -165,7 +183,9 @@ impl State {
     /// delays of the mixes have no upper limit, so whatever is allowed for them,
     /// this will happen. Once all of them have turned up nothing was lost, and
     /// the window is what it was (the idea of RFC 4015).
-    fn found(&mut self, took: Duration) {
+    fn found(&mut self, length: u32, took: Duration) {
+        self.losses.1 = self.losses.1.saturating_sub(length as usize);
+        self.losses.2 = self.losses.2.saturating_sub(1);
         let late = took.saturating_sub(self.round_trip());
         self.lateness = self.lateness.max(late.mul_f64(1.25));
         let Some(m) = &mut self.mistake else { return };
@@ -225,6 +245,8 @@ struct Sent {
     arrived: bool,
     /// Found lost and waiting to be sent again.
     lost: bool,
+    /// Counted as a loss, and not yet known to be a mistake.
+    counted: bool,
     /// Sent more than once, so its acknowledgement says nothing about time.
     repeated: bool,
 }
@@ -244,6 +266,9 @@ pub struct Sender {
     sent_to: Option<u32>,
     /// The latest bare acknowledgement: number, window, how often it came again.
     bare: Option<(u32, u16, u32)>,
+    /// Since when nothing new was sent or acknowledged, and how often the other
+    /// side was asked since.
+    quiet: (Instant, u32),
 }
 
 /// The received ranges a client can report in one packet: first byte, end.
@@ -264,6 +289,7 @@ impl Sender {
             sent: VecDeque::new(),
             sent_to: None,
             bare: None,
+            quiet: (Instant::now(), 0),
         }
     }
 
@@ -320,6 +346,27 @@ impl Sender {
         self.sent.iter().any(|s| s.lost)
     }
 
+    /// When to ask the other side what it has, if it stays quiet. The loss of the
+    /// last packets shows in no acknowledgement, and smoltcp's timer takes a
+    /// second or more.
+    pub fn ask_at(&self) -> Option<Instant> {
+        if !self.sent.iter().any(|s| !s.arrived) || self.has_repairs() {
+            return None;
+        }
+        let path = self.path.state();
+        let patience = path.round_trip() + path.overtaking() + ANSWER_DELAY;
+        Some(self.quiet.0 + patience * (1 << self.quiet.1.min(6)))
+    }
+
+    /// Ask by sending the last packet again (RFC 8985, tail loss probe). The
+    /// answer tells what else is missing.
+    pub fn ask(&mut self, now: Instant) {
+        if let Some(s) = self.sent.iter_mut().rev().find(|s| !s.arrived) {
+            s.lost = true;
+            self.quiet = (now, self.quiet.1 + 1);
+        }
+    }
+
     /// The next packet to send again. Call it only when a data packet may leave.
     pub fn repair(&mut self, now: Instant) -> Option<Vec<u8>> {
         let s = self.sent.iter_mut().find(|s| s.lost)?;
@@ -339,6 +386,7 @@ impl Sender {
         let mut path = self.path.state();
         if self.sent_to.is_none_or(|high| !before(sequence, high)) {
             self.sent_to = Some(end);
+            self.quiet = (now, 0);
             self.sent.push_back(Sent {
                 sequence,
                 length,
@@ -347,6 +395,7 @@ impl Sender {
                 first: now,
                 arrived: false,
                 lost: false,
+                counted: false,
                 repeated: false,
             });
         } else {
@@ -359,8 +408,8 @@ impl Sender {
                 if s.arrived || now.duration_since(s.at) < path.round_trip() {
                     return false;
                 }
-                (s.lost, s.repeated, s.at) = (false, true, now);
-                path.lost(now);
+                (s.lost, s.repeated, s.counted, s.at) = (false, true, true, now);
+                path.lost(length, now);
             }
             // Anything else was acknowledged long ago: a sign of life.
         }
@@ -406,8 +455,9 @@ impl Sender {
             (!s.repeated || now.saturating_duration_since(s.at) >= soonest).then_some(s.at)
         };
         // Taken for lost, but the first copy has arrived.
-        let was_late = |s: &Sent| s.lost || (s.repeated && left_at(s).is_none());
+        let was_late = |s: &Sent| s.counted && (s.lost || left_at(s).is_none());
         let mut latest: Option<Instant> = None;
+        let before_this = self.sent.iter().filter(|s| !s.arrived).count();
         let mut measured = None;
         while let Some(s) = self.sent.front() {
             if before(acknowledged, s.sequence.wrapping_add(s.length)) {
@@ -415,7 +465,7 @@ impl Sender {
             }
             latest = latest.max(left_at(s));
             if !s.arrived && was_late(s) {
-                path.found(now.saturating_duration_since(s.first));
+                path.found(s.length, now.saturating_duration_since(s.first));
             }
             if !s.repeated && self.measure_from.is_none_or(|m| !before(s.sequence, m)) {
                 measured = Some(now.saturating_duration_since(s.at));
@@ -431,20 +481,23 @@ impl Sender {
             let covered = |(from, to): &(u32, u32)| !before(s.sequence, *from) && !before(*to, end);
             if ranges.iter().flatten().any(covered) {
                 if was_late(s) {
-                    path.found(now.saturating_duration_since(s.first));
+                    path.found(s.length, now.saturating_duration_since(s.first));
                 }
                 (s.arrived, s.lost) = (true, false);
                 latest = latest.max(left_at(s));
             }
         }
         let overtaking = path.overtaking();
+        if self.sent.iter().filter(|s| !s.arrived).count() < before_this {
+            self.quiet = (now, 0);
+        }
         // Whatever left clearly earlier than a packet that has arrived, and
         // has not arrived itself, is lost.
         let Some(latest) = latest else { return };
         for s in self.sent.iter_mut() {
             if !s.arrived && !s.lost && s.at + overtaking < latest {
-                s.lost = true;
-                path.lost(now);
+                (s.lost, s.counted) = (true, true);
+                path.lost(s.length, now);
             }
         }
     }
@@ -605,13 +658,13 @@ mod tests {
     fn late_packets_are_not_lost_ones() {
         let (mut s, t, at) = ten_sent();
         let start = s.path.state().window;
-        // 1 and 2 seem lost. One was repeated, the other not yet.
-        s.heard(&ack(at(1), &[(at(3), at(10))]), t + Duration::from_secs(1));
+        // 1 to 4 seem lost. One was repeated, the others not yet.
+        s.heard(&ack(at(1), &[(at(5), at(10))]), t + Duration::from_secs(1));
         assert!(s.path.state().window < start);
         assert!(s.repair(t + Duration::from_secs(1)).is_some());
         let soon = t + Duration::from_millis(1100);
-        s.heard(&ack(at(2), &[(at(3), at(10))]), soon);
-        assert!(s.path.state().window < start, "2 is still missing");
+        s.heard(&ack(at(4), &[(at(5), at(10))]), soon);
+        assert!(s.path.state().window < start, "4 is still missing");
         s.heard(&ack(at(10), &[]), soon);
         assert!(s.path.state().window >= start);
     }
@@ -622,9 +675,9 @@ mod tests {
         path.measured(Duration::from_millis(400), Instant::now());
         let mut state = path.state();
         assert_eq!(state.overtaking(), Duration::from_millis(100));
-        state.found(Duration::from_millis(520));
+        state.found(1000, Duration::from_millis(520));
         assert_eq!(state.overtaking(), Duration::from_millis(150));
-        state.found(Duration::from_millis(900));
+        state.found(1000, Duration::from_millis(900));
         assert_eq!(state.overtaking(), Duration::from_millis(200), "half of it");
     }
 
@@ -632,11 +685,11 @@ mod tests {
     fn a_real_loss_stays_one() {
         let (mut s, t, at) = ten_sent();
         let start = s.path.state().window;
-        s.heard(&ack(at(1), &[(at(3), at(10))]), t + Duration::from_secs(1));
+        s.heard(&ack(at(1), &[(at(5), at(10))]), t + Duration::from_secs(1));
         while s.repair(t + Duration::from_secs(1)).is_some() {}
-        // 1 was only late, 2 comes a round trip after it was repeated.
+        // 1 to 3 were only late, 4 comes a round trip after it was repeated.
         s.heard(
-            &ack(at(2), &[(at(3), at(10))]),
+            &ack(at(4), &[(at(5), at(10))]),
             t + Duration::from_millis(1100),
         );
         s.heard(&ack(at(10), &[]), t + Duration::from_secs(2));
@@ -664,16 +717,52 @@ mod tests {
 
     #[test]
     fn the_window_shrinks_once_per_loss_event() {
+        let (path, t) = (Path::default(), Instant::now());
+        let mut state = path.state();
+        for ms in 0..10 {
+            state.lost(MSS as u32, t + Duration::from_millis(ms));
+        }
+        assert_eq!(state.window, FIRST_WINDOW / 10 * 7);
+        for ms in 0..10 {
+            state.lost(MSS as u32, t + Duration::from_millis(1100 + ms));
+        }
+        assert!(state.window < FIRST_WINDOW / 10 * 7);
+    }
+
+    #[test]
+    fn a_few_losses_are_not_congestion() {
+        let (path, t) = (Path::default(), Instant::now());
+        let mut state = path.state();
+        for round in 0..20 {
+            for _ in 0..3 {
+                state.lost(MSS as u32, t + Duration::from_secs(round));
+            }
+        }
+        assert_eq!(state.window, FIRST_WINDOW);
+        state.lost(MSS as u32, t + Duration::from_secs(19));
+        assert!(state.window < FIRST_WINDOW);
+    }
+
+    #[test]
+    fn a_lost_tail_is_asked_for() {
         let (mut s, t, at) = ten_sent();
+        s.heard(&ack(at(8), &[]), t + Duration::from_secs(1));
+        let ask = s.ask_at().unwrap();
+        // One round trip, a quarter for late packets, and the held back answer.
+        assert!(ask < t + Duration::from_millis(1700), "{:?}", ask - t);
+        s.ask(ask);
+        assert_eq!(s.repair(ask), Some(data(at(9))));
+        assert_eq!(s.repair(ask), None);
+        assert!(s.ask_at().unwrap() - ask > ask - t - Duration::from_secs(1));
+        // The answer to that shows the other loss.
         s.heard(
-            &ack(at(1), &[(at(2), at(4)), (at(5), at(10))]),
-            t + Duration::from_secs(1),
+            &ack(at(8), &[(at(9), at(10))]),
+            ask + Duration::from_secs(1),
         );
-        let once = s.path.state().window;
-        assert_eq!(once, FIRST_WINDOW / 10 * 7);
-        s.repair(t + Duration::from_secs(1));
-        s.heard(&ack(at(4), &[(at(5), at(10))]), t + Duration::from_secs(1));
-        assert_eq!(s.path.state().window, once);
+        assert_eq!(s.repair(ask + Duration::from_secs(1)), Some(data(at(8))));
+        assert_eq!(s.path.state().window, FIRST_WINDOW, "two are no congestion");
+        s.heard(&ack(at(10), &[]), ask + Duration::from_secs(2));
+        assert_eq!(s.ask_at(), None);
     }
 
     #[test]

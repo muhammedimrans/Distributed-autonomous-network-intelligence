@@ -570,6 +570,12 @@ pub async fn carry<S>(
         if let Some(s) = &mut sender {
             s.acknowledged(tcp.socket().send_queue());
         }
+        if let Some(s) = &mut sender {
+            let now = Instant::now();
+            if s.ask_at().is_some_and(|at| at <= now) {
+                s.ask(now);
+            }
+        }
         // Both directions can be finished on the wire while the last data still
         // waits here for the stream.
         let state = tcp.socket().state();
@@ -650,6 +656,9 @@ pub async fn carry<S>(
             }
             _ => tcp.next_event(),
         };
+        if let Some(at) = sender.as_ref().and_then(Sender::ask_at) {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
         if let Some(at) = arrivals.report {
             wait = wait.min(at.saturating_duration_since(now));
         }
