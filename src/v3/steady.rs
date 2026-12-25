@@ -431,7 +431,7 @@ mod tests {
     fn the_exit_measures_the_clock_and_forgets_pauses() {
         let (slots, mut t) = (Slots::default(), Instant::now());
         slots.make_steady(2);
-        let mut cells = |count: u32, t: &mut Instant| {
+        let cells = |count: u32, t: &mut Instant| {
             for _ in 0..count {
                 slots.cell_came(*t);
                 *t += Duration::from_millis(10);
