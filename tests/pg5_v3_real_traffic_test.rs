@@ -1348,13 +1348,20 @@ async fn run_traffic_pass_with(
         )
         .await;
         let rebuilt = rotated && wait_for_log_line(&log, "rebuilt successfully", 120).await;
-        // Let the old circuit's DESTROY propagate.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let mut now_total = 0u64;
-        for p in &monitor_ports {
-            now_total += metric(*p, "zero_circuits_active")
-                .await
-                .unwrap_or(u64::MAX / 8);
+        // Every relay waits up to 5 s before it passes the old circuit's
+        // DESTROY on (spec/wire.md §5.7). The next rotation is 20 s away.
+        let mut now_total = u64::MAX;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            now_total = 0;
+            for p in &monitor_ports {
+                now_total += metric(*p, "zero_circuits_active")
+                    .await
+                    .unwrap_or(u64::MAX / 8);
+            }
+            if now_total == before {
+                break;
+            }
         }
         let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
         let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
