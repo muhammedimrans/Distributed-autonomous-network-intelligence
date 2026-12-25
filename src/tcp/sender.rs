@@ -58,8 +58,20 @@ struct State {
     round_trip: Option<(Duration, Instant)>,
     /// When the window last shrank.
     shrunk: Option<Instant>,
+    /// What to return to if that was a mistake.
+    mistake: Option<Mistake>,
+    /// How much later than the shortest round trip a packet may arrive.
+    lateness: Duration,
     /// When the next data packet may leave.
     next_departure: Instant,
+}
+
+/// A loss that may turn out to be none: the packets were only late.
+struct Mistake {
+    window: usize,
+    calm_above: usize,
+    /// Packets that were taken for lost and have not turned up yet.
+    missing: usize,
 }
 
 impl Default for Path {
@@ -71,6 +83,8 @@ impl Default for Path {
                 under_way: 0,
                 round_trip: None,
                 shrunk: None,
+                mistake: None,
+                lateness: QUEUEING,
                 next_departure: Instant::now(),
             }),
             room: Notify::new(),
@@ -132,19 +146,56 @@ impl State {
         }
     }
 
+    /// A packet seems to be lost.
     fn lost(&mut self, now: Instant) {
-        self.shrink_to(self.window / 10 * 7, now);
+        let before = (self.window, self.calm_above);
+        if self.shrink_to(self.window / 10 * 7, now) {
+            self.mistake = Some(Mistake {
+                window: before.0,
+                calm_above: before.1,
+                missing: 0,
+            });
+        }
+        if let Some(m) = &mut self.mistake {
+            m.missing += 1;
+        }
     }
 
-    fn shrink_to(&mut self, window: usize, now: Instant) {
+    /// A packet that was taken for lost has turned up `took` after it left. The
+    /// delays of the mixes have no upper limit, so whatever is allowed for them,
+    /// this will happen. Once all of them have turned up nothing was lost, and
+    /// the window is what it was (the idea of RFC 4015).
+    fn found(&mut self, took: Duration) {
+        let late = took.saturating_sub(self.round_trip());
+        self.lateness = self.lateness.max(late.mul_f64(1.25));
+        let Some(m) = &mut self.mistake else { return };
+        m.missing = m.missing.saturating_sub(1);
+        if m.missing == 0 {
+            self.window = self.window.max(m.window);
+            self.calm_above = m.calm_above;
+            self.mistake = None;
+        }
+    }
+
+    /// How much earlier than one that has arrived a packet must have left to be
+    /// taken for lost: at first a quarter of the round trip, as in RFC 8985.
+    fn overtaking(&self) -> Duration {
+        let round_trip = self.round_trip();
+        self.lateness.clamp(round_trip / 4, round_trip / 2)
+    }
+
+    fn shrink_to(&mut self, window: usize, now: Instant) -> bool {
         let settled = self
             .shrunk
             .is_none_or(|at| now.saturating_duration_since(at) > self.round_trip());
-        if settled && window < self.window {
+        let shrinks = settled && window < self.window;
+        if shrinks {
             self.window = window.max(SMALLEST_WINDOW);
             self.calm_above = self.window;
             self.shrunk = Some(now);
+            self.mistake = None;
         }
+        shrinks
     }
 
     /// Count `bytes` that leave now against the rate.
@@ -168,6 +219,8 @@ struct Sent {
     length: u32,
     packet: Vec<u8>,
     at: Instant,
+    /// When it left the first time.
+    first: Instant,
     /// The other side has it, though something before it is missing.
     arrived: bool,
     /// Found lost and waiting to be sent again.
@@ -291,6 +344,7 @@ impl Sender {
                 length,
                 packet: packet.to_vec(),
                 at: now,
+                first: now,
                 arrived: false,
                 lost: false,
                 repeated: false,
@@ -346,6 +400,8 @@ impl Sender {
         let left_at = |s: &Sent| {
             (!s.repeated || now.saturating_duration_since(s.at) >= soonest).then_some(s.at)
         };
+        // Taken for lost, but the first copy has arrived.
+        let was_late = |s: &Sent| s.lost || (s.repeated && left_at(s).is_none());
         let mut latest: Option<Instant> = None;
         let mut measured = None;
         while let Some(s) = self.sent.front() {
@@ -353,6 +409,9 @@ impl Sender {
                 break;
             }
             latest = latest.max(left_at(s));
+            if !s.arrived && was_late(s) {
+                path.found(now.saturating_duration_since(s.first));
+            }
             if !s.repeated && self.measure_from.is_none_or(|m| !before(s.sequence, m)) {
                 measured = Some(now.saturating_duration_since(s.at));
             }
@@ -366,13 +425,14 @@ impl Sender {
             let end = s.sequence.wrapping_add(s.length);
             let covered = |(from, to): &(u32, u32)| !before(s.sequence, *from) && !before(*to, end);
             if ranges.iter().flatten().any(covered) {
+                if was_late(s) {
+                    path.found(now.saturating_duration_since(s.first));
+                }
                 (s.arrived, s.lost) = (true, false);
                 latest = latest.max(left_at(s));
             }
         }
-        // Mixes change the order of packets, the more so the more there are of
-        // them. A quarter of the round trip is what RFC 8985 allows.
-        let overtaking = QUEUEING.max(path.round_trip() / 4);
+        let overtaking = path.overtaking();
         // Whatever left clearly earlier than a packet that has arrived, and
         // has not arrived itself, is lost.
         let Some(latest) = latest else { return };
@@ -534,6 +594,48 @@ mod tests {
         path.measured(Duration::from_millis(900), after(31));
         path.measured(Duration::from_millis(900), after(33));
         assert_eq!(path.state().window, shrunk);
+    }
+
+    #[test]
+    fn late_packets_are_not_lost_ones() {
+        let (mut s, t, at) = ten_sent();
+        let start = s.path.state().window;
+        // 1 and 2 seem lost. One was repeated, the other not yet.
+        s.heard(&ack(at(1), &[(at(3), at(10))]), t + Duration::from_secs(1));
+        assert!(s.path.state().window < start);
+        assert!(s.repair(t + Duration::from_secs(1)).is_some());
+        let soon = t + Duration::from_millis(1100);
+        s.heard(&ack(at(2), &[(at(3), at(10))]), soon);
+        assert!(s.path.state().window < start, "2 is still missing");
+        s.heard(&ack(at(10), &[]), soon);
+        assert!(s.path.state().window >= start);
+    }
+
+    #[test]
+    fn the_allowance_for_late_packets_grows() {
+        let path = Path::default();
+        path.measured(Duration::from_millis(400), Instant::now());
+        let mut state = path.state();
+        assert_eq!(state.overtaking(), Duration::from_millis(100));
+        state.found(Duration::from_millis(520));
+        assert_eq!(state.overtaking(), Duration::from_millis(150));
+        state.found(Duration::from_millis(900));
+        assert_eq!(state.overtaking(), Duration::from_millis(200), "half of it");
+    }
+
+    #[test]
+    fn a_real_loss_stays_one() {
+        let (mut s, t, at) = ten_sent();
+        let start = s.path.state().window;
+        s.heard(&ack(at(1), &[(at(3), at(10))]), t + Duration::from_secs(1));
+        while s.repair(t + Duration::from_secs(1)).is_some() {}
+        // 1 was only late, 2 comes a round trip after it was repeated.
+        s.heard(
+            &ack(at(2), &[(at(3), at(10))]),
+            t + Duration::from_millis(1100),
+        );
+        s.heard(&ack(at(10), &[]), t + Duration::from_secs(2));
+        assert!(s.path.state().window < start);
     }
 
     #[test]
