@@ -62,9 +62,10 @@ Measured in the lab (`scripts/lab`):
 At rate 1 a page of 100 KB takes 1.8 s at level 1, and a download runs at 98 KB/s. At level 3 one download gets a third of the
 rate, because there are three circuits. Rate 4 at level 3 was more than the two processor cores of the lab could do.
 
-A relay spends about 40 µs of processor time per cell in the lab, so one core carries the cover of some 40 users at rate 2. It was
-twice that before this change: every cell cost a key exchange with the neighbouring relay. The key is now kept as long
-as the consensus it came from.
+One client at rate 2 cost the guard 4% of a processor core in the lab, about half of it for running the relay at all. One core
+should therefore carry 25 to 45 such clients; that is calculated, not tested with many clients. It was twice as much before
+this change: every cell cost a key exchange with the neighbouring relay. The key is now kept as long as the consensus it
+came from.
 
 ## Does it work?
 
@@ -91,10 +92,10 @@ This is one simple attack on one simulated network. It shows that the obvious si
 - **Interference.** A guard that holds a user's cells back for a moment and an exit that watches for a gap can still find each
   other. Loop cells (level 3) can show that this happens. They do not prevent it.
 - **Patience.** Who is online whenever a certain account is active can be found out over weeks. Staying connected helps.
-- **A relay that is told to stop.** The number of cells back is up to 32 for one. They only go to the client that asked, over
+- **More comes back than goes in.** Up to 32 cells for one. They only go to the client that asked, over
   its own circuit, so nobody else can be flooded with them.
 - **Relays pay as well.** Every relay on the path carries the cover. A network with many steady users needs more capacity.
-- **Speed.** The rate is also the limit. Calls and pages are fine at rate 2, big downloads are not.
+- **Speed.** The rate is also the limit. Pages are fine at rate 2, big downloads are not. Calls were not tested.
 
 ## What was considered
 
