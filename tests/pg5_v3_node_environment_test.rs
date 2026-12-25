@@ -424,7 +424,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
         let home = homes.join(name);
         let child = spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &["node", addr, "--type", role, "--dir", &dir_url],
             &logs.join(format!("{name}.log")),
             Some(&home),
             &[],

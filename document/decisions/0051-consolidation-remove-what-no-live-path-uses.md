@@ -42,6 +42,7 @@ that were written, tested and never connected. Each cost review time and none pr
 
 | Defect | Effect |
 |---|---|
+| Mixing depended on an optional number on the relay's command line, which the installer never passed | No installed mix ever mixed. Now a mix always mixes, and a guard always opens its TLS port; `[level]` is gone from `zero node` |
 | Guard did the TLS handshake inside its accept loop, without a timeout | One idle connection kept every other client out |
 | Guard kept a socket and task for every TLS client that had left | File handles ran out over time |
 | Any relay a client named last forwarded to the internet | Guards and mixes were open exits |

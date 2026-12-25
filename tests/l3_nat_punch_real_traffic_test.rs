@@ -477,7 +477,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         let home = homes.join(name);
         let child = spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &["node", addr, "--type", role, "--dir", &dir_url],
             &logs.join(format!("{name}.log")),
             Some(&home),
             &[],

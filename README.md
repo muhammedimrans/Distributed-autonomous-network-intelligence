@@ -12,9 +12,12 @@ client but not the destination, the Exit sees the destination but not the client
 
 | Level | Hops | Path | Extra |
 |---|---|---|---|
-| 1 | 2 | Guard → Exit | |
-| 2 | 3 | Guard → Mix → Exit | |
-| 3 | 4 | Guard → Mix → Mix → Exit | random delays and reordering at mixes, loop cells, three circuits, guard link inside real TLS 1.3 |
+| 1 | 2 | Guard → Exit | fastest, no mixing |
+| 2 | 3 | Guard → Mix → Exit | one mix |
+| 3 | 4 | Guard → Mix → Mix → Exit | two mixes, three circuits at once, loop cells |
+
+A mix holds every cell for a random time (20 ms on average) and sends them out in a different order. That costs
+speed; use level 1 when speed matters more.
 
 - **Handshake with each hop:** X25519 + ML-KEM-768, both required. There is no classical fallback.
 - **Relay keys** come only from a consensus signed by a threshold of authorities with ML-DSA-65 and Ed25519.
@@ -23,6 +26,7 @@ client but not the destination, the Exit sees the destination but not the client
 - **The client extends one hop at a time through the circuit.** It never contacts any relay but its Guard.
 - **Containment (Linux):** an nftables table allows only loopback, the tunnel and the Guard. It stays in
   place if the daemon dies, until you disconnect. If it cannot be installed, the client refuses to connect.
+- **TLS to the Guard:** `use_real_tls = true` wraps the first link in TLS 1.3 on port 8443.
 - **DNS** goes through the tunnel (DoH); `.zero` names never leave the machine.
 
 The wire format and handshake are specified in [`spec/`](spec/), with test vectors. Why things are the way

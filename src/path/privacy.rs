@@ -166,7 +166,17 @@ pub struct MixPolicy {
 }
 
 impl MixPolicy {
-    pub fn for_level(level: PrivacyLevel) -> Self {
+    /// Mixing belongs to the role, not to a start-up option: a mix always
+    /// mixes, and no other relay does. A relay cannot tell which level a
+    /// circuit was built for, and must not be able to.
+    pub fn for_role(node_type: &str) -> Self {
+        Self::for_level(match node_type {
+            "mix" => PrivacyLevel::L3SelectiveMix,
+            _ => PrivacyLevel::L2MultiHop,
+        })
+    }
+
+    fn for_level(level: PrivacyLevel) -> Self {
         Self {
             mixing_enabled: level.mixing_enabled(),
             max_delay: level.max_mix_delay(),
@@ -196,6 +206,15 @@ impl MixPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mix_always_mixes_and_nothing_else_does() {
+        assert!(MixPolicy::for_role("mix").mixing_enabled);
+        assert!(MixPolicy::for_role("mix").lambda_ms > 0.0);
+        for role in ["guard", "exit"] {
+            assert!(!MixPolicy::for_role(role).mixing_enabled);
+        }
+    }
 
     #[test]
     fn mixing_flags_correct() {

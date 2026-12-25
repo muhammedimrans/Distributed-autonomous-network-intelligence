@@ -351,7 +351,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
         let home = homes.join(name);
         node_children.push(KillOnDrop(spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &["node", addr, "--type", role, "--dir", &dir_url],
             &logs.join(format!("{name}.log")),
             Some(&home),
         )));

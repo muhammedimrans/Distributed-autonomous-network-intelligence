@@ -377,7 +377,6 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
             &[
                 "node",
                 addr,
-                "2",
                 "--type",
                 role,
                 "--dir",

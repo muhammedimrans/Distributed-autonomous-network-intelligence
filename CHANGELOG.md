@@ -12,7 +12,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - **Consolidation (ADR 0051).** One module tree, no unreachable code, and the documentation cut to what is true
-  now. The table of removed parts and the 15 defects found on the way are in the ADR.
+  now. The table of removed parts and the 16 defects found on the way are in the ADR.
 - Crypto libraries: ml-kem 0.3.8 (was a pre-release), curve25519-dalek 5.1.0 (RUSTSEC-2026-0620), rustls 0.23.49.
   Relays must run `zero node install` again: the ML-KEM secret is now stored as its 64-byte seed.
 - A client retries a hop once, on a new circuit, when the relay still holds the previous hour's consensus

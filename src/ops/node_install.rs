@@ -83,7 +83,7 @@ pub struct NodeConfig {
 /// back to plaintext bytes if no protection mechanism is available (no
 /// ZERO_KEY_PASSPHRASE on Unix, DPAPI unavailable) -- matches the existing
 /// fallback behavior of the runtime key files rather than failing install.
-fn protect_or_plaintext(raw: &[u8; 32]) -> Vec<u8> {
+pub fn protect_or_plaintext(raw: &[u8; 32]) -> Vec<u8> {
     protect_or_plaintext_bytes(raw)
 }
 
@@ -95,8 +95,8 @@ fn protect_or_plaintext_bytes(raw: &[u8]) -> Vec<u8> {
         Some(protected) => protected,
         None => {
             eprintln!(
-                "[install] WARNING: no key protection available (set ZERO_KEY_PASSPHRASE); \
-                 writing node.toml secrets in plaintext"
+                "[keys] WARNING: no key protection available (set ZERO_KEY_PASSPHRASE); \
+                 writing the secret keys in plaintext"
             );
             raw.to_vec()
         }
@@ -299,14 +299,14 @@ pub fn enable_systemd_unit(_role: &NodeRole) -> Result<(), String> {
     Ok(())
 }
 
-/// Enable timer units (backup, doctor, metrics) so they run on reboot.
+/// Enable timer units (backup, doctor) so they run on reboot.
 fn enable_timer_units() {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("systemctl")
             .args(["daemon-reload"])
             .output();
-        for name in &["backup", "doctor", "metrics"] {
+        for name in &["backup", "doctor"] {
             let unit = format!("zero-{}.timer", name);
             let _ = std::process::Command::new("systemctl")
                 .args(["enable", &unit])
@@ -476,34 +476,6 @@ pub fn generate_doctor_timer() -> (String, String) {
     (timer, service)
 }
 
-/// Generate a 15-minute metrics timer + service unit pair.
-pub fn generate_metrics_timer() -> (String, String) {
-    let exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/zero"))
-        .display()
-        .to_string();
-    let timer = "[Unit]\n\
-        Description=Zero Protocol metrics collection\n\
-        \n\
-        [Timer]\n\
-        OnCalendar=*:0/15\n\
-        Persistent=true\n\
-        \n\
-        [Install]\n\
-        WantedBy=timers.target\n"
-        .to_string();
-    let service = format!(
-        "[Unit]\n\
-        Description=Zero Protocol metrics (oneshot)\n\
-        \n\
-        [Service]\n\
-        Type=oneshot\n\
-        ExecStart={exe} metrics\n",
-        exe = exe,
-    );
-    (timer, service)
-}
-
 /// Write a timer + service unit pair to disk.
 ///
 /// On Linux: writes to `SYSTEMD_UNIT_DIR/zero-<name>.timer` and `.service`.
@@ -645,8 +617,6 @@ pub fn install_node_with(
         let _ = write_timer_units("backup", &backup_timer, &backup_svc);
         let (doctor_timer, doctor_svc) = generate_doctor_timer();
         let _ = write_timer_units("doctor", &doctor_timer, &doctor_svc);
-        let (metrics_timer, metrics_svc) = generate_metrics_timer();
-        let _ = write_timer_units("metrics", &metrics_timer, &metrics_svc);
         enable_timer_units();
     }
 

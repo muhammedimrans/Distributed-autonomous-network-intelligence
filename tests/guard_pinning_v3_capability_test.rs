@@ -382,7 +382,7 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
         let home = homes.join(name);
         let child = spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &["node", addr, "--type", role, "--dir", &dir_url],
             &logs.join(format!("{name}.log")),
             Some(&home),
         );

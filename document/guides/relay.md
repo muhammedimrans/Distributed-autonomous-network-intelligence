@@ -1,7 +1,7 @@
 # Running a relay
 
 You need a Linux server (systemd) or Windows Server with a public address and one open UDP port. A Guard
-also needs TCP 8443 for clients that connect inside TLS (level 3). An Exit reaches the internet on behalf of
+also needs TCP 8443, for clients that reach it over TLS. An Exit reaches the internet on behalf of
 others: check that your provider allows it.
 
 You get from the network operator: the directory URL, and `dirauth_roots.toml` (the authorities' public

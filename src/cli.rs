@@ -12,7 +12,6 @@
 //!   zero daemon --connect 2              ← connect at L2
 //!   zero daemon --disconnect             ← disconnect
 
-use crate::privacy::PrivacyLevel;
 use crate::*;
 
 pub async fn run() {
@@ -147,19 +146,18 @@ pub async fn run() {
         }
 
         Some("node") => {
-            let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9001");
-            let level = parse_level(args.get(3).map(String::as_str).unwrap_or("2"));
-            // Allow explicit --type override so operators can register as "guard", "mix", etc.
-            let explicit_type = flag(&args, "--type").map(str::to_string);
+            let (Some(addr), Some(role)) = (args.get(2), flag(&args, "--type")) else {
+                print_node_usage();
+                std::process::exit(1);
+            };
+            if !matches!(role, "guard" | "mix" | "exit") {
+                eprintln!("--type must be guard, mix or exit");
+                std::process::exit(1);
+            }
             // Optional in-process metrics endpoint: --monitor-port N
             let monitor_port: Option<u16> =
                 flag(&args, "--monitor-port").and_then(|v| v.parse().ok());
-            if let Some(t) = explicit_type {
-                node_loop::run_node_typed_with_monitor(addr, level, &dir_url, &t, monitor_port)
-                    .await;
-            } else {
-                node_loop::run_node_with_directory(addr, level, &dir_url).await;
-            }
+            node_loop::run_node(addr, &dir_url, role, monitor_port).await;
         }
 
         Some("dev-consensus-service") => {
@@ -1081,13 +1079,11 @@ async fn node_upgrade(args: &[String]) {
     }
 }
 
-fn parse_level(s: &str) -> PrivacyLevel {
-    PrivacyLevel::parse_level(s).unwrap_or(PrivacyLevel::L2MultiHop)
-}
-
 fn print_node_usage() {
     eprintln!("\nUsage:");
-    eprintln!("  zero node <bind_addr> [level] [--type guard|mix|exit] [--dir <url>] [--monitor-port <port>]");
+    eprintln!(
+        "  zero node <bind_addr> --type <guard|mix|exit> [--dir <url>] [--monitor-port <port>]"
+    );
     eprintln!("  zero node install --type <guard|mix|exit> --bind <addr> [--announce <public-ip:port>] [--dir <https-url>] [--no-service]");
     eprintln!("  zero node enroll init|activate|status     (see `zero node enroll`)");
     eprintln!("  zero node upgrade [--check | --rollback]");
@@ -1116,7 +1112,7 @@ Client (needs root / Administrator)
 Relay
   zero node install --type <guard|mix|exit> --bind <addr> --announce <public-ip:port> --dir <url>
   zero node enroll init|activate|status
-  zero node <bind_addr> 2 --type <guard|mix|exit> --dir <url>
+  zero node <bind_addr> --type <guard|mix|exit> --dir <url>
   zero node --help
 
 Authority (build with --features authority-live)

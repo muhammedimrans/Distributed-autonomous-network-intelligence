@@ -11,11 +11,7 @@
 #![allow(clippy::map_entry)]
 #![allow(clippy::too_many_arguments)]
 
-use crate::{
-    directory::DirectoryClient,
-    packet,
-    privacy::{MixPolicy, PrivacyLevel},
-};
+use crate::{directory::DirectoryClient, packet, privacy::MixPolicy};
 
 use crate::mix_local::{flush_mix_queue, QueueEntry};
 use std::collections::{HashMap, VecDeque};
@@ -309,21 +305,6 @@ fn load_installed_v3_identity(bind: &str) -> Result<InstalledV3Identity, String>
     })
 }
 
-pub async fn run_node_with_directory(bind: &str, level: PrivacyLevel, dir_url: &str) {
-    let node_type = match level {
-        PrivacyLevel::L1Direct => "exit",
-        PrivacyLevel::L2MultiHop => "relay",
-        PrivacyLevel::L3SelectiveMix => "mix",
-    };
-    run_node_typed(bind, level, dir_url, node_type).await;
-}
-
-/// Run a node with an explicit type — used by demo mode which knows each
-/// node's position in the circuit (guard/relay/mix/exit).
-pub async fn run_node_typed(bind: &str, level: PrivacyLevel, dir_url: &str, node_type: &str) {
-    run_node_typed_with_monitor(bind, level, dir_url, node_type, None).await;
-}
-
 /// ADR 0028: resolve the correct `header_mac` key for traffic to/from
 /// `peer_addr` on a V3 session.
 ///
@@ -486,13 +467,7 @@ pub(crate) fn evict_stale_v3_relay_sessions(
     evicted
 }
 
-pub async fn run_node_typed_with_monitor(
-    bind: &str,
-    level: PrivacyLevel,
-    dir_url: &str,
-    node_type: &str,
-    monitor_port: Option<u16>,
-) {
+pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: Option<u16>) {
     // Shared metrics counter — incremented in the Sphinx hot path and served by
     // the optional in-process monitor endpoint.
     let node_metrics = crate::node_monitor::NodeMetrics::new();
@@ -506,7 +481,7 @@ pub async fn run_node_typed_with_monitor(
         eprintln!("[monitor] in-process monitor started on port {}", port);
     }
 
-    let policy = MixPolicy::for_level(level);
+    let policy = MixPolicy::for_role(node_type);
     let is_exit = node_type == "exit";
 
     let socket = UdpSocket::bind(bind)
@@ -515,7 +490,6 @@ pub async fn run_node_typed_with_monitor(
 
     println!("╔══════════════════════════════════════════════════");
     println!("║ Node  : {} [{}]", bind, node_type);
-    println!("║ Level : {}", level);
     println!(
         "║ Mix   : {} (mean ~{:.0}ms exp, batch ≥ {})",
         if policy.mixing_enabled {
@@ -632,10 +606,9 @@ pub async fn run_node_typed_with_monitor(
 
     let zero_cfg = crate::config::ZeroConfig::load();
 
-    // ── Real TLS 1.3 guard listener (L3 enforced; L1/L2 opt-in) ─────────────
-    // Automatically active for L3SelectiveMix; can also be enabled for lower
-    // levels via use_real_tls = true in config.
-    let use_real_tls_effective = zero_cfg.use_real_tls || level == PrivacyLevel::L3SelectiveMix;
+    // ── Real TLS 1.3 listener: every guard, so that a client that wants its
+    // guard link inside TLS finds it open ──────────────────────────────────
+    let use_real_tls_effective = zero_cfg.use_real_tls || node_type == "guard";
     if use_real_tls_effective {
         let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(bind_port);
         let fp = crate::tls_transport::cert_fingerprint(&cert_der);
@@ -1993,33 +1966,9 @@ pub async fn run_node_typed_with_monitor(
                                             );
                                     }
                                     let cell_bytes = cell.serialize().to_vec();
-                                    // Runtime-5: V3 forward relay-hop traffic now goes
-                                    // through the same Poisson-mixing mechanism the
-                                    // classical L3 path already uses — no second mixing
-                                    // system. `reply::forward` (already imported above)
-                                    // is payload-agnostic: it queues `cell_bytes` (a
-                                    // serialized 1320-byte WireCell, unchanged geometry,
-                                    // still ciphertext to every hop but this one) into
-                                    // the same `mix_queue`/`MixPolicy` classical traffic
-                                    // uses, sampling the identical exponential delay
-                                    // (memoryless — timing-correlation resistant) and
-                                    // going through the same shuffle-on-flush as any
-                                    // other queued packet. When `policy.mixing_enabled`
-                                    // is false (L1/L2), `forward()` sends immediately,
-                                    // exactly matching this branch's pre-Runtime-5
-                                    // behavior for those levels — this only changes L3
-                                    // behavior, where mixing was always intended.
-                                    //
-                                    // Bounded queue: `mix_queue` has no built-in size
-                                    // cap (shared with classical traffic, which relies
-                                    // on batch_min/periodic-flush cadence alone); V3
-                                    // relay-hop volume can exceed classical Sphinx/
-                                    // RelayCell volume, so fail closed here rather than
-                                    // let a busy relay grow it unbounded — dropped
-                                    // cells produce no observable response, matching
-                                    // every other bounded structure's failure mode in
-                                    // this codebase (e.g. Runtime-4's `MAX_SEGMENTS`,
-                                    // the 256-entry `sphinx_reply_keys` window).
+                                    // A mix holds the cell for a random time; other
+                                    // roles send it at once. The queue is bounded: a
+                                    // full one drops cells, with no visible response.
                                     if mix_queue.len() >= V3_MIX_QUEUE_MAX {
                                         crate::obs::event_discard(
                                             crate::obs::DiscardReason::Malformed,

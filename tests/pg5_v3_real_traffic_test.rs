@@ -759,7 +759,6 @@ async fn run_traffic_pass_with(
             &[
                 "node",
                 addr,
-                "2",
                 "--type",
                 role,
                 "--dir",

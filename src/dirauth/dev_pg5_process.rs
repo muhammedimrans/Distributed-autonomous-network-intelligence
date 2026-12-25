@@ -276,57 +276,65 @@ impl DevKeyMaterial {
         })
     }
 
+    /// Write the key file, owner-only. The seeds are encrypted when
+    /// `ZERO_KEY_PASSPHRASE` is set, exactly as relay keys are.
     pub fn save(&self, path: &Path) -> Result<(), ProcessError> {
-        let s = toml::to_string(self).map_err(|e| ProcessError::KeyParse {
+        let bad = |detail: String| ProcessError::KeyParse {
             path: path.to_path_buf(),
-            detail: e.to_string(),
-        })?;
-        crate::enrollment::write_atomic(path, s.as_bytes(), 0o600).map_err(|e| {
-            ProcessError::KeyParse {
-                path: path.to_path_buf(),
-                detail: e.to_string(),
-            }
-        })
+            detail,
+        };
+        let seal = |seed: [u8; 32]| hex::encode(crate::node_install::protect_or_plaintext(&seed));
+        let stored = Self {
+            ml_dsa65_seed_hex: seal(self.ml_dsa65_seed()?),
+            ed25519_seed_hex: seal(self.ed25519_seed()?),
+            ..self.clone()
+        };
+        let s = toml::to_string(&stored).map_err(|e| bad(e.to_string()))?;
+        crate::enrollment::write_atomic(path, s.as_bytes(), 0o600).map_err(|e| bad(e.to_string()))
     }
 
-    /// Load and verify `role` matches `expected_role` — fails closed
-    /// (`WrongKeyRole`) rather than loading a mismatched key silently.
-    pub fn load(path: &Path, expected_role: &str) -> Result<Self, ProcessError> {
+    /// Read a key file of any role, decrypting the seeds if necessary.
+    fn read(path: &Path) -> Result<Self, ProcessError> {
         if !path.exists() {
             return Err(ProcessError::KeyMissing {
                 path: path.to_path_buf(),
             });
         }
-        let raw = std::fs::read_to_string(path).map_err(|e| ProcessError::KeyParse {
+        let bad = |detail: &str| ProcessError::KeyParse {
             path: path.to_path_buf(),
-            detail: e.to_string(),
-        })?;
-        let material: DevKeyMaterial =
-            toml::from_str(&raw).map_err(|e| ProcessError::KeyParse {
-                path: path.to_path_buf(),
-                detail: e.to_string(),
+            detail: detail.to_string(),
+        };
+        let raw = std::fs::read_to_string(path).map_err(|e| bad(&e.to_string()))?;
+        // Not the parser's own message: it would quote the secret line.
+        let mut key: Self = toml::from_str(&raw).map_err(|_| bad("not a key file"))?;
+        for seed in [&mut key.ml_dsa65_seed_hex, &mut key.ed25519_seed_hex] {
+            let plain = crate::node_install::decode_node_secret_key_hex(seed).ok_or_else(|| {
+                bad("the seeds cannot be read (wrong or missing ZERO_KEY_PASSPHRASE?)")
             })?;
-        if material.role != expected_role {
+            *seed = hex::encode(plain);
+        }
+        Ok(key)
+    }
+
+    /// Load and verify `role` matches `expected_role` — fails closed
+    /// (`WrongKeyRole`) rather than loading a mismatched key silently.
+    pub fn load(path: &Path, expected_role: &str) -> Result<Self, ProcessError> {
+        let key = Self::read(path)?;
+        if key.role != expected_role {
             return Err(ProcessError::WrongKeyRole {
                 path: path.to_path_buf(),
                 expected: expected_role.to_string(),
-                found: material.role.clone(),
+                found: key.role,
             });
         }
-        Ok(material)
+        Ok(key)
     }
 
     /// The public half, as the `[[table]]` entry that authority configs and
     /// clients' trust roots contain.
     pub fn roster_entry(path: &Path, table: &str) -> Result<String, ProcessError> {
         use ml_dsa::Keypair;
-        let bad = |detail: String| ProcessError::KeyParse {
-            path: path.to_path_buf(),
-            detail,
-        };
-        let raw = std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?;
-        // Not the parse error itself: it would quote the secret line.
-        let key: Self = toml::from_str(&raw).map_err(|_| bad("not a key file".into()))?;
+        let key = Self::read(path)?;
         let ml = crate::crypto::ml_dsa65_signing_key_from_seed(&key.ml_dsa65_seed()?)
             .verifying_key()
             .encode();
