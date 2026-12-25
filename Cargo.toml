@@ -102,7 +102,7 @@ windows-sys = { version = "0.52", features = [
 [dependencies.reqwest]
 version = "0.12"
 default-features = false
-features = ["rustls-tls", "json"]
+features = ["rustls-tls", "json", "http2"]
 
 [dev-dependencies]
 zero_protocol = { path = ".", features = ["internals"] }

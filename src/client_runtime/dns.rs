@@ -15,10 +15,14 @@ const DNS_MESSAGE: &str = "application/dns-message";
 /// A round trip through the circuit is most of a second, and a new TLS
 /// connection needs three.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
-/// API-02: Maximum concurrent in-flight DoH requests.
-/// This limits the proxy to 2 simultaneous upstream DoH queries,
-/// preventing abuse of the DoH proxy as an open resolver amplifier.
-const MAX_INFLIGHT: usize = 20;
+/// Most questions under way at one time. They share one HTTP/2 connection, and
+/// one web page can ask for dozens of names at once.
+const MAX_INFLIGHT: usize = 64;
+/// Most answers that are kept.
+const MAX_CACHED: usize = 4096;
+/// The question for the root's name servers. It opens the connection to the
+/// resolver before the first real question needs it.
+const WARM_UP: [u8; 17] = [0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
 
 fn doh_urls_from_config() -> Vec<String> {
     let cfg = crate::config::ZeroConfig::load();
@@ -36,6 +40,9 @@ fn doh_urls_from_config() -> Vec<String> {
 struct CacheEntry {
     response: Vec<u8>,
     expires: Instant,
+    /// From here on the next use also asks again, so that a name in regular use
+    /// never makes anybody wait. Moves on when that has been done.
+    renew: Instant,
 }
 
 type DnsCache = Arc<Mutex<HashMap<Vec<u8>, CacheEntry>>>;
@@ -52,8 +59,14 @@ pub async fn run_dns_proxy(cancel: CancellationToken) {
     eprintln!("[dns] DoH proxy listening on {}", DNS_PROXY_ADDR);
 
     let cache: DnsCache = Arc::new(Mutex::new(HashMap::new()));
+    // A new connection costs two round trips before the first answer, so one
+    // is kept, and HTTP/2 carries all questions over it side by side.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
+        .pool_idle_timeout(None)
+        .http2_keep_alive_interval(Duration::from_secs(45))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .resolve("cloudflare-dns.com", "1.1.1.1:443".parse().unwrap())
         .resolve("dns.google", "8.8.8.8:443".parse().unwrap())
         .resolve("dns.quad9.net", "9.9.9.9:443".parse().unwrap())
@@ -62,6 +75,10 @@ pub async fn run_dns_proxy(cancel: CancellationToken) {
     let client = Arc::new(client);
     let doh_urls = Arc::new(doh_urls_from_config());
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT));
+    {
+        let (client, urls) = (client.clone(), doh_urls.clone());
+        tokio::spawn(async move { ask_in_turn(&client, &urls, &WARM_UP).await });
+    }
 
     let mut buf = vec![0u8; DNS_MAX_PACKET];
 
@@ -264,61 +281,71 @@ async fn handle_query(
         query.clone()
     };
 
-    {
-        let mut map = cache.lock().await;
-        if let Some(entry) = map.get(&cache_key) {
-            if entry.expires > Instant::now() {
-                let mut resp = entry.response.clone();
-                if resp.len() >= 2 && query.len() >= 2 {
-                    resp[0] = query[0];
-                    resp[1] = query[1];
-                }
-                let _ = sock.send_to(&resp, src).await;
-                return;
+    let now = Instant::now();
+    let known = cache.lock().await.get_mut(&cache_key).and_then(|entry| {
+        (entry.expires > now).then(|| {
+            let renew = entry.renew <= now;
+            if renew {
+                entry.renew = entry.expires;
             }
-            map.remove(&cache_key);
+            (entry.response.clone(), renew)
+        })
+    });
+    if let Some((response, renew)) = known {
+        let _ = sock.send_to(&with_id_of(&query, response), src).await;
+        if !renew {
+            return;
         }
+        if let Some(response) = ask_in_turn(&client, &doh_urls, &query).await {
+            keep(&cache, cache_key, response).await;
+        }
+        return;
     }
+    let Some(response) = ask_in_turn(&client, &doh_urls, &query).await else {
+        let _ = send_servfail(&sock, &query, src).await;
+        return;
+    };
+    keep(&cache, cache_key, response.clone()).await;
+    let _ = sock.send_to(&with_id_of(&query, response), src).await;
+}
 
-    // One resolver sees the name, not all of them; the next is asked only when
-    // one fails.
-    let mut answer = None;
-    for url in doh_urls.iter() {
-        match tokio::time::timeout(ATTEMPT_TIMEOUT, ask(&client, url, &query)).await {
-            Ok(Ok(bytes)) => {
-                answer = Some(bytes);
-                break;
-            }
+fn with_id_of(query: &[u8], mut response: Vec<u8>) -> Vec<u8> {
+    if let (Some(to), Some(from)) = (response.get_mut(..2), query.get(..2)) {
+        to.copy_from_slice(from);
+    }
+    response
+}
+
+async fn keep(cache: &DnsCache, key: Vec<u8>, response: Vec<u8>) {
+    let ttl = Duration::from_secs(extract_min_ttl(&response).clamp(30, 300).into());
+    let now = Instant::now();
+    let mut map = cache.lock().await;
+    if map.len() >= MAX_CACHED {
+        map.retain(|_, entry| entry.expires > now);
+    }
+    if map.len() >= MAX_CACHED {
+        map.clear();
+    }
+    let entry = CacheEntry {
+        response,
+        expires: now + ttl,
+        renew: now + ttl / 2,
+    };
+    map.insert(key, entry);
+}
+
+/// One resolver sees the name, not all of them; the next is asked only when one
+/// fails.
+async fn ask_in_turn(client: &reqwest::Client, urls: &[String], query: &[u8]) -> Option<Vec<u8>> {
+    for url in urls {
+        match tokio::time::timeout(ATTEMPT_TIMEOUT, ask(client, url, query)).await {
+            Ok(Ok(response)) => return Some(response),
             // The resolver and the reason, never the name.
             Ok(Err(why)) => eprintln!("[dns] no answer from {url}: {why}"),
             Err(_) => eprintln!("[dns] no answer from {url}: timed out"),
         }
     }
-    let Some(resp_bytes) = answer else {
-        let _ = send_servfail(&sock, &query, src).await;
-        return;
-    };
-
-    let ttl_secs = extract_min_ttl(&resp_bytes).clamp(30, 300);
-
-    {
-        let mut map = cache.lock().await;
-        map.insert(
-            cache_key,
-            CacheEntry {
-                response: resp_bytes.clone(),
-                expires: Instant::now() + Duration::from_secs(ttl_secs as u64),
-            },
-        );
-    }
-
-    let mut resp = resp_bytes;
-    if resp.len() >= 2 && query.len() >= 2 {
-        resp[0] = query[0];
-        resp[1] = query[1];
-    }
-
-    let _ = sock.send_to(&resp, src).await;
+    None
 }
 
 /// Send `query` to the DNS-over-HTTPS resolver at `url` (RFC 8484).
@@ -464,5 +491,47 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// A name in use is asked for again before its answer runs out, and only once.
+    #[tokio::test]
+    async fn a_name_in_use_is_renewed_in_time() {
+        let query = message(1, &["example", "com"]);
+        let mut old = message(0x81, &["example", "com"]);
+        let mut new = old.clone();
+        (old[3], new[3]) = (1, 2);
+        let cache: DnsCache = Arc::default();
+        let key = query[2..].to_vec();
+        keep(&cache, key.clone(), old.clone()).await;
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let program = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = program.local_addr().unwrap();
+        // The resolver answers one question and is gone.
+        let urls = Arc::new(vec![resolver("200 OK", new.clone()).await]);
+        let client = Arc::new(reqwest::Client::new());
+        let question = || {
+            let (query, sock, cache) = (query.clone(), sock.clone(), cache.clone());
+            handle_query(query, src, sock, cache, client.clone(), urls.clone())
+        };
+        let mut buffer = [0; 512];
+        question().await;
+        let (n, _) = program.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(buffer[..n], old, "fresh");
+        assert_eq!(cache.lock().await[&key].response, old, "nobody was asked");
+        cache.lock().await.get_mut(&key).unwrap().renew = Instant::now();
+        question().await;
+        let (n, _) = program.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(buffer[..n], old, "the answer does not wait");
+        let cached = cache.lock().await;
+        assert_eq!(cached[&key].response, new);
+        assert!(cached[&key].renew > Instant::now());
+    }
+
+    #[test]
+    fn the_warm_up_is_a_question() {
+        assert_eq!(
+            parse_query_name(&WARM_UP).map(|(name, _)| name),
+            Some("".into())
+        );
     }
 }
