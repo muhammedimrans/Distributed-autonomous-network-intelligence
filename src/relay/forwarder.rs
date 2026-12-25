@@ -328,19 +328,14 @@ const UPSTREAM_DNS_V6: &str = "[2001:4860:4860::8888]:53";
 /// Classical `TcpConnTable`/`tcp_conns` is untouched by this type.
 #[derive(Clone)]
 struct V3TcpFlow {
-    /// Write half only. The read half is owned exclusively by this flow's
-    /// read loop task (moved in at connect time, never shared) so that an
-    /// in-flight destination read — which can legitimately block for up to
-    /// `TCP_IDLE_TIMEOUT` — never holds a lock a concurrent client-data
-    /// write also needs. A single `Mutex<TcpStream>` guarding both
-    /// directions previously self-deadlocked: the read loop held the lock
-    /// across its `.read().await`, so the write task (which must send the
-    /// client's own request before the destination has anything to reply
-    /// with) could never acquire it to write — a real destination echoing
-    /// input would never be reached by any request/response protocol.
-    write_half: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
-    /// Next byte we expect from the client — our ACK number toward the client.
-    client_seq: Arc<AtomicU32>,
+    /// The client's bytes, back in order.
+    from_client: Arc<Mutex<crate::tcp_reassembly::Reassembler>>,
+    /// In-order bytes for the destination. One task writes them, so their
+    /// order cannot change again; when the sender is dropped it closes the
+    /// destination's receiving side.
+    to_destination: Arc<Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>>,
+    /// Ends the flow's reading task when the client resets the connection.
+    cancel: tokio_util::sync::CancellationToken,
     /// Next byte we send toward the client — our SEQ number toward the client.
     server_seq: Arc<AtomicU32>,
     /// The exit's own initial sequence number — the one its SYN-ACK carried.
@@ -532,31 +527,13 @@ impl ExitForwarder {
                     tc.get(&(flow.clone(), v3_ctx.cid)).cloned()
                 };
 
-                if is_rst || is_fin {
+                if is_rst {
                     let removed = {
                         let mut tc = self.v3_tcp_conns.lock().unwrap();
                         tc.remove(&(flow.clone(), v3_ctx.cid))
                     };
-                    // Acknowledge the client's own FIN with a real FIN+ACK so
-                    // its kernel completes a clean close instead of sitting
-                    // in FIN_WAIT — the read-loop below does the same for a
-                    // destination-initiated close.
-                    if is_fin {
-                        if let Some(flow_state) = removed {
-                            let ack = client_seq_in_pkt.wrapping_add(1);
-                            let seq = flow_state.server_seq.load(Ordering::Relaxed);
-                            if let Some(ip_pkt) = build_v3_tcp_reply_ip(
-                                &[],
-                                dst_sock,
-                                orig_ip,
-                                orig_port,
-                                seq,
-                                ack,
-                                0x11,
-                            ) {
-                                send_v3_backward_ip(&v3_ctx, &ip_pkt).await;
-                            }
-                        }
+                    if let Some(flow_state) = removed {
+                        flow_state.cancel.cancel();
                     }
                 } else if flow_opt.is_none() && is_syn {
                     // Step 5 — bounded flow table: refuse new flows once at
@@ -618,23 +595,34 @@ impl ExitForwarder {
                         {
                             Ok(Ok(stream)) => {
                                 let our_isn: u32 = rand::random();
-                                let client_seq =
-                                    Arc::new(AtomicU32::new(client_isn.wrapping_add(1)));
+                                let from_client =
+                                    Arc::new(Mutex::new(crate::tcp_reassembly::Reassembler::new(
+                                        client_isn.wrapping_add(1),
+                                    )));
+                                let cancel = tokio_util::sync::CancellationToken::new();
                                 let server_seq = Arc::new(AtomicU32::new(our_isn.wrapping_add(1)));
-                                // Split so the read loop below (which blocks
-                                // on `.read()` for up to TCP_IDLE_TIMEOUT) and
-                                // a concurrent client-data write never
-                                // contend for the same lock — see the
-                                // `V3TcpFlow::write_half` doc comment.
-                                let (mut read_half, write_half) = stream.into_split();
-                                let write_half = Arc::new(tokio::sync::Mutex::new(write_half));
+                                let (mut read_half, mut write_half) = stream.into_split();
+                                let (to_destination, mut in_order) =
+                                    tokio::sync::mpsc::channel::<Vec<u8>>(256);
+                                tokio::spawn(async move {
+                                    use tokio::io::AsyncWriteExt;
+                                    while let Some(bytes) = in_order.recv().await {
+                                        if write_half.write_all(&bytes).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    let _ = write_half.shutdown().await;
+                                });
                                 {
                                     let mut tc = v3_tcp_conns.lock().unwrap();
                                     tc.insert(
                                         (flow_clone.clone(), flow_cid),
                                         V3TcpFlow {
-                                            write_half: write_half.clone(),
-                                            client_seq: client_seq.clone(),
+                                            from_client: from_client.clone(),
+                                            to_destination: Arc::new(Mutex::new(Some(
+                                                to_destination,
+                                            ))),
+                                            cancel: cancel.clone(),
                                             server_seq: server_seq.clone(),
                                             our_isn,
                                             client_isn,
@@ -669,11 +657,13 @@ impl ExitForwarder {
                                     // used instead of outbound-SYN MSS
                                     // clamping (architecture §10.3 item 1).
                                     let mut buf = vec![0u8; crate::onion_bwd::MAX_BWD_IP_LEN - 40];
-                                    let read_result = tokio::time::timeout(
-                                        TCP_IDLE_TIMEOUT,
-                                        read_half.read(&mut buf),
-                                    )
-                                    .await;
+                                    let read_result = tokio::select! {
+                                        _ = cancel.cancelled() => return,
+                                        r = tokio::time::timeout(
+                                            TCP_IDLE_TIMEOUT,
+                                            read_half.read(&mut buf),
+                                        ) => r,
+                                    };
                                     let n = match read_result {
                                         Ok(Ok(n)) => n,
                                         Ok(Err(_)) => {
@@ -690,7 +680,7 @@ impl ExitForwarder {
                                                 // is untouched.
                                                 tc.remove(&(flow_clone.clone(), flow_cid));
                                             }
-                                            let ack = client_seq.load(Ordering::Relaxed);
+                                            let ack = from_client.lock().unwrap().ack();
                                             let seq = server_seq.load(Ordering::Relaxed);
                                             if let Some(rst) = build_v3_tcp_reply_ip(
                                                 &[],
@@ -712,7 +702,7 @@ impl ExitForwarder {
                                             let mut tc = v3_tcp_conns.lock().unwrap();
                                             tc.remove(&(flow_clone.clone(), flow_cid));
                                         }
-                                        let ack = client_seq.load(Ordering::Relaxed);
+                                        let ack = from_client.lock().unwrap().ack();
                                         let seq = server_seq.load(Ordering::Relaxed);
                                         if let Some(fin) = build_v3_tcp_reply_ip(
                                             &[],
@@ -727,7 +717,7 @@ impl ExitForwarder {
                                         }
                                         break;
                                     }
-                                    let ack = client_seq.load(Ordering::Relaxed);
+                                    let ack = from_client.lock().unwrap().ack();
                                     let seq = server_seq.fetch_add(n as u32, Ordering::Relaxed);
                                     if let Some(ip_pkt) = build_v3_tcp_reply_ip(
                                         &buf[..n],
@@ -813,38 +803,35 @@ impl ExitForwarder {
                         }
                         return Some(());
                     }
-                    if !payload.is_empty() {
-                        let ack = flow_state
-                            .client_seq
-                            .fetch_add(payload.len() as u32, Ordering::Relaxed)
-                            .wrapping_add(payload.len() as u32);
-                        let seq = flow_state.server_seq.load(Ordering::Relaxed);
-                        let v3_ctx = v3_ctx.clone();
-                        let write_half = flow_state.write_half.clone();
-                        tokio::spawn(async move {
-                            use tokio::io::AsyncWriteExt;
-                            // Real ACK for the client's data — the exit now
-                            // owns the real stream, so this is a genuine ACK,
-                            // not the client-local fake one tun_stack.rs used
-                            // to synthesize for a connection it never actually
-                            // controlled the far end of.
-                            if let Some(ack_pkt) = build_v3_tcp_reply_ip(
-                                &[],
-                                dst_sock,
-                                orig_ip,
-                                orig_port,
-                                seq,
-                                ack,
-                                0x10,
-                            ) {
-                                send_v3_backward_ip(&v3_ctx, &ack_pkt).await;
+                    if !payload.is_empty() || is_fin {
+                        let ack = {
+                            let mut out = flow_state.to_destination.lock().unwrap();
+                            // The destination is too slow: say nothing, so
+                            // that the client slows down and sends it again.
+                            // (This lock is the only way in, so room seen here
+                            // is still there below.)
+                            if out.as_ref().is_some_and(|s| s.capacity() == 0) {
+                                return Some(());
                             }
-                            // Locks only the write half — never contends with
-                            // this flow's read loop, which owns the read half
-                            // exclusively (see `V3TcpFlow::write_half`).
-                            let mut w = write_half.lock().await;
-                            let _ = w.write_all(&payload).await;
-                        });
+                            let mut rx = flow_state.from_client.lock().unwrap();
+                            let ready = rx.push(client_seq_in_pkt, &payload, is_fin);
+                            if let (Some(s), false) = (out.as_ref(), ready.is_empty()) {
+                                let _ = s.try_send(ready);
+                            }
+                            if rx.finished() {
+                                *out = None;
+                            }
+                            rx.ack()
+                        };
+                        // Acknowledge what is in order, and only that. After a
+                        // gap this repeats the last number, which is how the
+                        // client learns that something is missing.
+                        let seq = flow_state.server_seq.load(Ordering::Relaxed);
+                        if let Some(ack_pkt) =
+                            build_v3_tcp_reply_ip(&[], dst_sock, orig_ip, orig_port, seq, ack, 0x10)
+                        {
+                            send_v3_backward_ip(&v3_ctx, &ack_pkt).await;
+                        }
                     }
                 }
                 crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Tcp);
@@ -1202,6 +1189,71 @@ mod v3_tcp_bridge_tests {
         }
     }
 
+    /// Mixes reorder cells and clients retransmit: the destination must still
+    /// get the client's exact bytes, then the end of the stream.
+    #[tokio::test]
+    async fn reordered_and_repeated_segments_reach_the_destination_in_order() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let received = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut all = Vec::new();
+            sock.read_to_end(&mut all).await.unwrap();
+            all
+        });
+        let forwarder = ExitForwarder::new();
+        let sess = single_hop_session_pair(0xC7).await;
+        let (ctx, upstream_sock) = test_ctx(&sess, [0xC7u8; 8]).await;
+        let policy = permissive_policy();
+        let send = |seq: u32, flags: u8, data: &[u8]| {
+            crate::ip_pkt::build_tcp_segment(
+                IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+                55200,
+                dst.ip(),
+                dst.port(),
+                seq,
+                0,
+                flags,
+                data,
+            )
+            .unwrap()
+        };
+        let isn = u32::MAX - 700; // crosses the 32-bit wrap
+        forwarder
+            .forward_packet_v3(&send(isn, 0x02, &[]), &policy, ctx.clone())
+            .await;
+        let _ = recv_and_open(&upstream_sock, &sess).await;
+
+        let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        let at = |i: usize| isn.wrapping_add(1 + i as u32);
+        let mut last_ack = 0;
+        // FIN first, then the segments backwards, one of them twice.
+        for (start, len, flags) in [
+            (3000, 0, 0x11),
+            (2000, 1000, 0x18),
+            (1000, 1000, 0x18),
+            (1000, 1000, 0x18),
+            (0, 1000, 0x18),
+        ] {
+            let pkt = send(at(start), flags, &data[start..start + len]);
+            forwarder
+                .forward_packet_v3(&pkt, &policy, ctx.clone())
+                .await;
+            let (_, ack) = recv_and_open(&upstream_sock, &sess).await;
+            last_ack = u32::from_be_bytes(ack[28..32].try_into().unwrap());
+            if start != 0 {
+                assert_eq!(last_ack, at(0), "nothing is acknowledged across a gap");
+            }
+        }
+        assert_eq!(last_ack, at(3001), "all data and the FIN are acknowledged");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), received)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got == data, "the destination got a different stream");
+    }
+
     // ── Items 8, 9, 10: real SYN → real exit-side connect → real SYN-ACK, ──
     // then real echoed data, both returned as genuine V3 backward cells the
     // client-side keys open to the exact same bytes an application sent.
@@ -1506,10 +1558,11 @@ mod v3_tcp_bridge_tests {
             }
         });
         let stream = tokio::net::TcpStream::connect(dst).await.unwrap();
-        let (_read_half, write_half) = stream.into_split();
+        drop(stream);
         let filler = V3TcpFlow {
-            write_half: std::sync::Arc::new(tokio::sync::Mutex::new(write_half)),
-            client_seq: std::sync::Arc::new(AtomicU32::new(0)),
+            from_client: Arc::new(Mutex::new(crate::tcp_reassembly::Reassembler::new(1))),
+            to_destination: Arc::new(Mutex::new(None)),
+            cancel: tokio_util::sync::CancellationToken::new(),
             server_seq: std::sync::Arc::new(AtomicU32::new(0)),
             our_isn: 0,
             client_isn: 0,

@@ -110,6 +110,8 @@ pub mod mix_local;
 pub mod node_loop;
 #[path = "relay/reply.rs"]
 pub mod reply;
+#[path = "relay/tcp_reassembly.rs"]
+pub mod tcp_reassembly;
 
 // ── transports ──────────────────────────────────────────────────
 #[path = "transports/guard_link.rs"]

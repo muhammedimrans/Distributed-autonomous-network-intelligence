@@ -500,7 +500,8 @@ async fn handle_connect_v3(
     let sphinx_tx = v3.sphinx_tx.clone();
 
     let read_to_v3 = async {
-        let mut buf = vec![0u8; 8192];
+        // One read is one segment, and a segment must fit one cell.
+        let mut buf = vec![0u8; crate::tun::TUN_MTU - 40];
         loop {
             let n = match cr.read(&mut buf).await {
                 Ok(0) => break,
