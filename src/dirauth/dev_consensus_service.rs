@@ -1,10 +1,6 @@
 //! Development/testnet-only local consensus service.
 //!
-//! `--directory=dht` mode has no HTTP DirAuth server to fetch a verified
-//! consensus from (see `docs/migration/DHT_V3_CONSENSUS_SOURCE_ARCHITECTURE_DECISION.md`),
-//! so the V3 handshake's transcript-binding fail-closed check
-//! (`live_consensus_tip` empty) blocks every circuit on a real multi-process
-//! testnet. This module exposes — as a standalone runnable process instead
+//! Without a verified consensus every handshake fails closed. This module exposes — as a standalone runnable process instead
 //! of a `#[cfg(test)]` helper — exactly the pattern already proven correct
 //! by `directory.rs`'s `consensus_hash_singleton_tests::signed_bootstrap_document`:
 //! construct a real `ConsensusDocument`, dual-sign it for real with

@@ -11,7 +11,7 @@
 //! CLI arm), and every node/daemon process fetches/verifies the
 //! authority's real published consensus via its own unmodified
 //! `--dir <url>` directory-fetch path (`directory_mode` defaults to
-//! `"legacy"` — the authoritative HTTP path, never DHT-only trust).
+//! `"legacy"` — the authoritative HTTP path).
 //!
 //! DEV_TEST_ONLY. Loopback addresses with distinct ports stand in for
 //! distinct hosts for the authority chain (this session's established
@@ -329,6 +329,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         ta_children.push(KillOnDrop(spawn_logged(
@@ -371,6 +372,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     let _merge_child = KillOnDrop(spawn_logged(
@@ -424,7 +426,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
         let home = homes.join(name);
         let child = spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &["node", addr, "--type", role, "--dir", &dir_url],
             &logs.join(format!("{name}.log")),
             Some(&home),
             &[],
@@ -435,21 +437,13 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
     // Each relay process must independently fetch/verify that SAME
     // consensus via its own directory loop (Parts F/H/I/J/K).
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(
-            &logs.join(format!("{name}.log")),
-            "Registered with directory",
-            60,
-        )
-        .await;
+        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await;
         assert!(ok, "{name} process log must show a successful directory registration against the real authority consensus");
     }
 
     // ===================================================================
     // 5. A real client daemon, trusting the SAME authoritative roster,
-    //    against the SAME real published consensus (Part L — never
-    //    DHT-only trust; `directory_mode` defaults to "legacy", the
-    //    authoritative HTTP path, and no `--directory=dht` flag is
-    //    passed here).
+    //    against the SAME real published consensus.
     // ===================================================================
     let client_home = homes.join("client");
     std::fs::create_dir_all(client_home.join(".zero_protocol")).unwrap();

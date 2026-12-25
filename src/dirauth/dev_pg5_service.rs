@@ -280,34 +280,14 @@ impl AdminDaSubmissionServer {
     ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
-        let handle = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((conn, _)) => {
-                        let st = state.clone();
-                        let dir = state_dir.clone();
-                        let adm = admission.clone();
-                        tokio::spawn(handle_submit_conn(conn, st, dir, adm));
-                    }
-                    Err(_) => break,
-                }
-            }
+        let handle = crate::dirauth::serve(listener, move |conn| {
+            let st = state.clone();
+            let dir = state_dir.clone();
+            let adm = admission.clone();
+            handle_submit_conn(conn, st, dir, adm)
         });
         Ok((addr, handle))
     }
-}
-
-/// POST `descriptor` to a running [`AdminDaSubmissionServer`] at `addr`,
-/// returning the raw HTTP status line's code. Test/orchestration helper —
-/// a real relay would use its own HTTP client, not this function.
-/// `token`, when `Some`, is sent as `Authorization: Bearer <token>` (ADR
-/// 0034) — pass `None` against an Admin DA that has admission disabled.
-pub async fn submit_descriptor_over_http(
-    addr: std::net::SocketAddr,
-    descriptor: &RelayDescriptor,
-    token: Option<&str>,
-) -> std::io::Result<u16> {
-    crate::relay_publish::submit_descriptor_over_http(addr, descriptor, token).await
 }
 
 // ---------------------------------------------------------------------------
@@ -392,22 +372,6 @@ impl PublicationState {
             .clone()
     }
 
-    pub fn current_period(&self) -> u64 {
-        self.0
-            .read()
-            .expect("publication state lock poisoned")
-            .0
-            .period
-    }
-
-    pub fn current_document(&self) -> ConsensusDocument {
-        self.0
-            .read()
-            .expect("publication state lock poisoned")
-            .0
-            .clone()
-    }
-
     /// Replace the currently served consensus with `candidate` — only if
     /// `candidate` is signed and its period is newer than (or a
     /// byte-identical resubmission of) what is currently served. Holds
@@ -461,16 +425,9 @@ pub async fn start_publication_server(
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     let st = state.clone();
-    let handle = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((conn, _)) => {
-                    let s = st.clone();
-                    tokio::spawn(handle_consensus_conn(conn, s));
-                }
-                Err(_) => break,
-            }
-        }
+    let handle = crate::dirauth::serve(listener, move |conn| {
+        let s = st.clone();
+        handle_consensus_conn(conn, s)
     });
     Ok((addr, state, handle))
 }
@@ -487,6 +444,39 @@ pub async fn start_publication_server(
 // because nothing outside a dev/test scenario should construct a
 // multi-process-shaped topology in a single Tokio runtime.
 
+#[cfg(any(test, feature = "internals"))]
+/// POST `descriptor` to a running [`AdminDaSubmissionServer`] at `addr`,
+/// returning the raw HTTP status line's code. Test/orchestration helper —
+/// a real relay would use its own HTTP client, not this function.
+/// `token`, when `Some`, is sent as `Authorization: Bearer <token>` (ADR
+/// 0034) — pass `None` against an Admin DA that has admission disabled.
+pub async fn submit_descriptor_over_http(
+    addr: std::net::SocketAddr,
+    descriptor: &RelayDescriptor,
+    token: Option<&str>,
+) -> std::io::Result<u16> {
+    crate::relay_publish::submit_descriptor_over_http(addr, descriptor, token).await
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl PublicationState {
+    pub fn current_period(&self) -> u64 {
+        self.0
+            .read()
+            .expect("publication state lock poisoned")
+            .0
+            .period
+    }
+
+    pub fn current_document(&self) -> ConsensusDocument {
+        self.0
+            .read()
+            .expect("publication state lock poisoned")
+            .0
+            .clone()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod topology {
     use super::*;
@@ -500,6 +490,7 @@ pub(crate) mod topology {
     use std::collections::{BTreeMap, BTreeSet};
 
     #[derive(Debug)]
+    #[allow(dead_code)] // printed through Debug in assertions
     pub enum RoundError {
         InvalidAdminPool(AuthorityPoolConfigError),
         InvalidTrustPool(AuthorityPoolConfigError),
@@ -1020,35 +1011,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Item 36 — DHT record cannot become authoritative: this whole PG-5
-    // path never reads `--directory=dht` state, and the client used to
-    // verify (`DirectoryClient::fetch_nodes`) only trusts
-    // `verify_consensus_raw` output — never a DHT-sourced value. Assert
-    // the negative directly: no symbol in this module or its callees
-    // references DHT node-list state.
-    // -----------------------------------------------------------------
-    #[test]
-    fn test_36_dht_record_cannot_become_authoritative() {
-        // Structural assertion: `run_pg5_round`'s only outputs are a
-        // `ConsensusDocument` (dual-signed) and counts — nothing here
-        // constructs or consults `crate::dht`'s node-list types. Proven
-        // by the fact this module never imports them (compiles without
-        // `crate::dht` in scope for any type used above).
-        let descs = vec![one_relay_desc("203.0.121.9")];
-        let outcome = run_pg5_round(
-            &descs,
-            5,
-            &all_online(5),
-            5,
-            &all_online(5),
-            current_period(),
-            now(),
-        )
-        .expect("round");
-        assert!(!outcome.signed_doc.signatures.is_empty());
-    }
-
-    // -----------------------------------------------------------------
     // Item 37 — old (already-superseded) consensus rejected: two rounds
     // at the same period must be byte-identical (deterministic), so a
     // client that already holds round 1's tip rejects a same-period
@@ -1447,7 +1409,7 @@ mod tests {
         // Roster non-overlap, independent of any particular round.
         let admin_roster = TrustedAuthoritySet {
             authorities: (1u8..=5)
-                .map(|i| DevAdminDaIdentity::dev_fixture(i))
+                .map(DevAdminDaIdentity::dev_fixture)
                 .map(|id| TrustedAuthority {
                     key_id: id.key_id,
                     ml_dsa65_pk_hex: hex::encode(&id.ml_dsa65_pk),
@@ -1871,20 +1833,6 @@ mod tests {
         assert_eq!(nodes.mix_nodes.len(), 1);
         assert_eq!(nodes.exits.len(), 1);
         reset_shared_consensus_state();
-    }
-
-    /// §13 item 20 — B′ remains unchanged: the production settlement gate
-    /// this task requires preserved, re-checked directly (not merely
-    /// asserted in a doc comment) from inside this authority-growth test
-    /// module. Only meaningful when `payments_bprime` is actually
-    /// compiled in — B′ is a separate, non-default feature from
-    /// `dev-fixtures`, so this test is itself feature-gated on it rather
-    /// than assuming it is present.
-    #[test]
-    #[cfg(feature = "payments_bprime")]
-    fn test_b_prime_remains_unchanged() {
-        assert!(!crate::payments_bprime::config::PRODUCTION_SETTLEMENT_ENABLED);
-        assert!(!crate::payments_bprime::config::BPrimeConfig::default().enabled);
     }
 
     // -----------------------------------------------------------------

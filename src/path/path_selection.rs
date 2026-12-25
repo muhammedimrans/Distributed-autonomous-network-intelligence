@@ -25,7 +25,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 
 use crate::directory::{HopInfo, NetworkAttribution, RemoteNode};
-use crate::guard::{GuardSet, GuardSetMember, GuardSetRole};
+use crate::guard::{GuardSet, GuardSetMember};
 use crate::reputation::ReputationStore;
 
 /// Latency and Privacy Profile for circuit construction.
@@ -64,9 +64,6 @@ pub enum PathSelectionError {
     EmptyPool {
         role: String,
     },
-    DiversityExhaustion {
-        reason: String,
-    },
     GuardExitCountryCollusion {
         guard_country: String,
         exit_country: String,
@@ -86,9 +83,6 @@ impl std::fmt::Display for PathSelectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptyPool { role } => write!(f, "no candidate nodes available for role '{role}'"),
-            Self::DiversityExhaustion { reason } => {
-                write!(f, "path diversity constraint violation: {reason}")
-            }
             Self::GuardExitCountryCollusion {
                 guard_country,
                 exit_country,
@@ -175,6 +169,7 @@ impl DiversityCandidate for GuardSetMember {
 /// - Client side only: persisted guard-set construction (`guard::construct_set`)
 ///   never honours these switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // named after the rule each relaxes
 pub enum DiversityTestOverride {
     /// Rule 3 — same IPv4 /16 or IPv6 /32.
     SameSubnet,
@@ -187,15 +182,17 @@ pub enum DiversityTestOverride {
 }
 
 impl DiversityTestOverride {
-    /// Master switch relaxing every rule above.
-    pub const ALL_ENV: &'static str = "ZERO_V3_TEST_RELAX_NODE_RULES";
-
+    #[cfg(any(test, feature = "internals"))]
     pub const ALL: [Self; 4] = [
         Self::SameSubnet,
         Self::SameAs,
         Self::SameProvider,
         Self::SameCountry,
     ];
+
+    /// Master switch relaxing every rule above.
+    #[cfg(any(test, feature = "testnet-unsafe-diversity", feature = "internals"))]
+    pub const ALL_ENV: &'static str = "ZERO_V3_TEST_RELAX_NODE_RULES";
 
     /// The environment variable controlling this rule.
     pub fn env(self) -> &'static str {
@@ -490,72 +487,6 @@ impl SublinearWeightCalculator {
 
         let composite = (100.0 * rep_factor * bw_factor * st_factor).round();
         composite.max(1.0) as u32
-    }
-}
-
-/// Helper for managing and checking persistent guards in Step 1.
-pub struct GuardManager;
-
-impl GuardManager {
-    /// Loads or constructs the persistent guard set from disk, ensuring mutual 5-point diversity.
-    ///
-    /// `rep` enforces ADR 0013 §4 step 1's `rep >= 25` at construction time:
-    /// a candidate below the guard reputation floor, or blacklisted, is
-    /// never pinned. Without it a node the client has already scored into
-    /// the ground was still pinned as Primary purely because it came first
-    /// in `candidates`, and pinning then kept it there — the blacklist had
-    /// no effect on guards at all. An *already-pinned* member that later
-    /// drops below the floor is not touched here; that is
-    /// `guard::check_and_rotate`'s `RotationTrigger::LowReputation`.
-    pub fn get_or_create_guard_set(
-        candidates: &[RemoteNode],
-        rep: Option<&ReputationStore>,
-        now_ts: i64,
-    ) -> GuardSet {
-        if let Some(existing) = crate::guard::load_set() {
-            if !existing.members.is_empty() {
-                return existing;
-            }
-        }
-
-        // Construct fresh 4-member guard set with mutual 5-point diversity
-        let mut members: Vec<GuardSetMember> = Vec::new();
-        for node in candidates
-            .iter()
-            .filter(|n| n.online && !n.revoked)
-            .filter(|n| crate::guard::meets_reputation_floor(rep, &n.address))
-        {
-            if members.len() >= crate::guard::GUARD_SET_SIZE {
-                break;
-            }
-            let chosen_refs: Vec<&GuardSetMember> = members.iter().collect();
-            if DiversityValidator::check_diversity(node, &chosen_refs).is_ok() {
-                let role = if members.len() < crate::guard::GUARD_SET_PRIMARY_COUNT {
-                    GuardSetRole::Primary
-                } else {
-                    GuardSetRole::Warm
-                };
-                members.push(GuardSetMember {
-                    address: node.address.clone(),
-                    public_key: node.public_key.clone(),
-                    node_type: node.node_type.clone(),
-                    fingerprint: node.fingerprint.clone(),
-                    family: node.family.clone(),
-                    network_attribution: node.network_attribution.clone(),
-                    ml_kem_768: node.ml_kem_768.clone(),
-                    ml_dsa65_pk: node.ml_dsa65_pk.clone(),
-                    ed25519_pk: node.ed25519_pk.clone(),
-                    chosen_at: now_ts,
-                    last_seen: now_ts,
-                    role,
-                    settle_until: None,
-                });
-            }
-        }
-
-        let new_set = GuardSet { members };
-        crate::guard::save_set(&new_set);
-        new_set
     }
 }
 

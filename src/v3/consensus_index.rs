@@ -8,14 +8,6 @@
 //! new trust source. Per CLAUDE.md's relay-key-handling invariant, this is
 //! the ONLY place next-hop identity or address is ever resolved from —
 //! never from the wire.
-//!
-//! `pub(crate)`-only and consumed exclusively by `node_loop.rs`, which is
-//! declared in `main.rs` only (the `zero` binary's module tree) and not in
-//! `lib.rs`. `cargo clippy --lib` compiles this file as part of the
-//! separate `zero_protocol` library crate, where nothing calls into it —
-//! hence the file-level allow, matching the same lib/bin split already
-//! documented on `bridge.rs`/`transport_selector.rs`.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -162,9 +154,7 @@ mod tests {
 
     #[test]
     fn test_index_skips_nodes_with_empty_fingerprint() {
-        // Nodes sourced outside verified consensus (DHT/gossip/seed) carry
-        // an empty fingerprint by convention (directory.rs doc comment) —
-        // must never be indexed as a resolvable next hop.
+        // A node without a consensus identity must never be indexed as a resolvable next hop.
         let list = NodeList {
             guards: vec![node("", "127.0.0.1:9201")],
             relays: vec![],

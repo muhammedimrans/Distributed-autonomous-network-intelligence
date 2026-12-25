@@ -50,7 +50,7 @@ async fn live_consensus_tip_flows_into_a_real_v3_handshake_and_matches_both_side
     // `new_consensus_tip()` has the identical `Arc<RwLock<Option<(u64,[u8;32])>>>`
     // shape as `live_consensus_tip()` (same type, same read/write API), so
     // exercising it here proves the exact mechanism daemon.rs's fix uses.
-    let tip = zero_protocol::dirauth::new_consensus_tip();
+    let tip = zero_protocol::dirauth::observation::new_consensus_tip();
     let deterministic_period: u64 = 424_242;
     let deterministic_hash: [u8; 32] = [0xD7u8; 32]; // real, non-zero, deterministic
     *tip.write().unwrap() = Some((deterministic_period, deterministic_hash));
@@ -248,7 +248,7 @@ async fn mismatched_consensus_hash_between_client_and_relay_fails_closed() {
 // fail-closed branch checks for.
 #[test]
 fn unpopulated_consensus_tip_reads_as_none_the_fail_closed_trigger_condition() {
-    let fresh_tip = zero_protocol::dirauth::new_consensus_tip();
+    let fresh_tip = zero_protocol::dirauth::observation::new_consensus_tip();
     let consensus_hash: Option<[u8; 32]> = fresh_tip
         .read()
         .ok()
@@ -286,9 +286,7 @@ fn both_circuit_builders_fail_closed_on_missing_verified_consensus() {
     // P3-6: only build_one_circuit_v3 remains; it reads the verified
     // consensus through `fresh_consensus_hash()` and has a `None` arm that
     // returns an Err — never a placeholder hash.
-    let fresh_reads = src
-        .matches("crate::dirauth::fresh_consensus_hash(now_unix)")
-        .count();
+    let fresh_reads = src.matches("crate::dirauth::fresh_consensus_hash(").count();
     assert_eq!(
         fresh_reads, 1,
         "expected exactly one fresh_consensus_hash() read in build_one_circuit_v3 \
@@ -395,7 +393,9 @@ fn node_loop_rs_relay_no_longer_substitutes_a_zero_consensus_hash() {
          falling through with a default value"
     );
     assert!(
-        handler_body.contains("crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);\n                        continue;\n                    };"),
+        handler_body.contains(
+            "crate::obs::event_handshake_failed();\n                        continue;\n                    };"
+        ),
         "the relay's fail-closed path must emit no response and continue the loop \
          (spec §9.7: no error cell, no observable difference from any other handshake failure)"
     );
@@ -416,7 +416,7 @@ fn client_and_relay_extract_the_consensus_hash_via_the_identical_read_chain() {
     // true by construction.
     let daemon_src = read_daemon_src();
     let node_loop_src = read_node_loop_src();
-    let shared = "crate::dirauth::fresh_consensus_hash(now_unix)";
+    let shared = "crate::dirauth::fresh_consensus_hash(";
     assert!(
         daemon_src.contains(shared),
         "daemon.rs (client) must read the consensus hash via fresh_consensus_hash()"

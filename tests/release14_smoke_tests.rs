@@ -4,12 +4,10 @@
 /// well-formed outputs without network access or a running daemon.
 /// Each test corresponds to one R14 requirement area.
 use zero_protocol::{
-    accounting::AccountingStore,
-    bootstrap::BootstrapCache,
-    node_install::{generate_identity, install_node, NodeRole},
+    node_install::{generate_identity, NodeRole},
     node_ops::{
-        backup_to, collect_metrics, config_dir, default_backup_path, doctor_passed, restore_from,
-        rollback_available, run_doctor, update_available, CheckStatus, DoctorCheck,
+        backup_to, config_dir, default_backup_path, doctor_passed, restore_from,
+        rollback_available, run_doctor, CheckStatus, DoctorCheck,
     },
     reputation::ReputationStore,
 };
@@ -71,17 +69,6 @@ fn r14_node_role_from_str_unknown_returns_none() {
     assert!(NodeRole::from_str("").is_none());
 }
 
-#[test]
-fn r14_install_node_rejects_invalid_bind_addr() {
-    // Port 0 is allowed by validate_announce_addr for testing
-    // An obviously broken address should fail
-    let result = install_node(NodeRole::Guard, "not_an_address");
-    assert!(
-        result.is_err(),
-        "install_node must reject invalid bind address"
-    );
-}
-
 // ── R14-2: Node Upgrade Framework ────────────────────────────────────────────
 
 #[test]
@@ -98,68 +85,29 @@ fn r14_rollback_available_false_in_test_context() {
     let _ = result;
 }
 
-#[test]
-fn r14_update_available_detects_new_version() {
-    assert!(update_available("0.1.0", "0.2.0"));
-}
-
-#[test]
-fn r14_update_available_same_version_returns_false() {
-    assert!(!update_available("0.1.0", "0.1.0"));
-}
-
-#[test]
-fn r14_update_available_empty_version_returns_false() {
-    assert!(!update_available("0.1.0", ""));
-}
-
 // ── R14-3: Automatic Bootstrap ───────────────────────────────────────────────
 
-#[test]
-fn r14_bootstrap_cache_load_does_not_panic() {
-    let cache = BootstrapCache::load();
-    // May be empty (no cache file in test env) — must not panic.
-    let _ = cache.peer_addresses();
-}
-
-#[test]
-fn r14_bootstrap_cache_fresh_peers_subset_of_all_entries() {
-    let cache = BootstrapCache::load();
-    let fresh = cache.peer_addresses();
-    assert!(
-        fresh.len() <= cache.entries.len(),
-        "fresh peers must be a subset of all entries"
-    );
-}
-
 // ── R14-4: Production Configuration Validation (zero doctor) ─────────────────
-
-#[test]
-fn r14_run_doctor_returns_exactly_nine_checks() {
-    let checks = run_doctor();
-    // R15 extended doctor from 9 to 14 checks; R16 extended from 14 to 17 (Bootstrap, Peer Discovery, Network Validation).
-    assert_eq!(
-        checks.len(),
-        17,
-        "doctor must produce exactly 17 checks (R16 extended from 14)"
-    );
-}
 
 #[test]
 fn r14_doctor_check_names_cover_all_subsystems() {
     let checks = run_doctor();
     let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
-    for expected in &[
+    let expected_names = [
         "Keys",
         "Config",
         "Ports",
         "DNS",
-        "DHT",
         "Hidden Services",
         "Directory",
         "Reputation",
-        "Accounting",
-    ] {
+        "Release",
+        "Backup",
+        "Signatures",
+        "PQ Routing",
+    ];
+    assert_eq!(names.len(), expected_names.len(), "got: {names:?}");
+    for expected in &expected_names {
         assert!(
             names.contains(expected),
             "doctor must include check named '{}', got: {:?}",
@@ -228,35 +176,6 @@ fn r14_check_status_values_are_correct() {
 }
 
 // ── R14-5: Operational Metrics ────────────────────────────────────────────────
-
-#[test]
-fn r14_collect_metrics_does_not_panic() {
-    let m = collect_metrics();
-    assert!(
-        m.pq_routing_available,
-        "PQ routing must be available — compiled in via R13"
-    );
-}
-
-#[test]
-fn r14_collect_metrics_circuits_zero_when_daemon_not_running() {
-    let m = collect_metrics();
-    // Without a daemon, active_circuits reads from no live source → 0.
-    assert_eq!(m.active_circuits, 0);
-}
-
-#[test]
-fn r14_collect_metrics_reputation_entries_non_negative() {
-    let m = collect_metrics();
-    // Just ensure the count is sensible (no negative overflow).
-    let _ = m.reputation_entries;
-}
-
-#[test]
-fn r14_collect_metrics_accounting_units_non_negative() {
-    let m = collect_metrics();
-    let _ = m.accounting_units; // u64 is always ≥ 0
-}
 
 // ── R14-6: Backup & Recovery ──────────────────────────────────────────────────
 
@@ -362,12 +281,6 @@ fn r14_reputation_store_load_does_not_panic() {
     let store = ReputationStore::load();
     let _ = store.entries.len();
     let _ = store.blacklisted_count();
-}
-
-#[test]
-fn r14_accounting_store_load_does_not_panic() {
-    let store = AccountingStore::load("r14-smoke-test");
-    let _ = store.snapshot.earnings.earned_units;
 }
 
 #[test]

@@ -9,6 +9,24 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Consolidation (ADR 0051).** One module tree, no unreachable code, and the documentation cut to what is true
+  now. The table of removed parts and the 16 defects found on the way are in the ADR.
+- Crypto libraries: ml-kem 0.3.8 (was a pre-release), curve25519-dalek 5.1.0 (RUSTSEC-2026-0620), rustls 0.23.49.
+  Relays must run `zero node install` again: the ML-KEM secret is now stored as its 64-byte seed.
+- A client retries a hop once, on a new circuit, when the relay still holds the previous hour's consensus
+  (ADR 0050).
+- **TCP that survives mixing (ADR 0053).** The exit runs a real TCP stack (smoltcp); SOCKS5 uses the kernel's,
+  bound to the tunnel, and accepts IPv6 addresses. Returning packets are put back in order.
+- **Mixes delay replies too (ADR 0053).**
+- **Each consensus chains to the published one (ADR 0052).** A relay joining during an hour no longer makes the
+  next hour's document unacceptable. Trust Anchors need `reconstruct_from_url`; a published period is final.
+- The client's short random hold before sending no longer limits its speed, and it writes no log line per packet.
+- **DNS:** one resolver is asked at a time instead of three at once, and only a real answer to the question counts.
+- A failed connect removes its TUN device. Relay scores are kept across restarts.
+- New command `zero roster` prints the public half of authority keys.
+
 ### Security
 
 - **NEW-01 (HIGH):** Obfs4-Lite morphing listener and TLS 1.3 guard listener now

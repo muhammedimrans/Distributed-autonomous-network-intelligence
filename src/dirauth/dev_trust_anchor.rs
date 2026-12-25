@@ -25,35 +25,38 @@
 
 #![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
+#[cfg(any(test, feature = "internals"))]
+use crate::crypto::dual_verify;
+#[cfg(any(test, feature = "internals"))]
+use crate::dirauth::trust::TrustedAuthority;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::crypto::{
-    dual_sign, dual_verify, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN,
-};
+use crate::crypto::{dual_sign, ml_dsa65_signing_key_from_seed, DualSignature, MLDSA65_SEED_LEN};
 use crate::descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
 use crate::dirauth::consensus::{aggregate, AggregateContext, ConsensusDocument};
 use crate::dirauth::sr::SrCommit;
-use crate::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet, MAX_CLOCK_SKEW_SECS};
+use crate::dirauth::trust::{TrustedAuthoritySet, MAX_CLOCK_SKEW_SECS};
 use crate::dirauth::verify::parse_rfc3339_z;
 use crate::dirauth::vote::ConsensusVote;
 
-/// This module has no fixed pool size either — same gradual-growth
-/// program as [`super::dev_admin_da`] (`n = 1 → 2 → 3 → 4 → 5`, `5` being
-/// this program's MAXIMUM testnet population, not a default), via the
-/// SAME shared [`super::dev_pg5_config::AuthorityPoolConfig`] type,
-/// constructed and passed in independently of the admin-DA pool's own
-/// `n` (the two pools are never assumed equal — see
-/// `document/V3_MASTER.md`'s PG-5 escalation table: `TRUST_ANCHOR_COUNT`
-/// carries only a DEFAULT RECOMMENDATION, formally unratified). `TRUST_K
-/// > 1` is independently DECIDED by governance text ("threshold-signed")
-/// regardless of the exact count, which is why `n=1` here is explicitly
-/// flagged [`super::dev_pg5_config::DEV_TEST_ONLY_INSUFFICIENT_BFT_WARNING`] —
-/// dev/test bootstrap only, never production-safe.
+// This module has no fixed pool size either — same gradual-growth
+// program as [`super::dev_admin_da`] (`n = 1 → 2 → 3 → 4 → 5`, `5` being
+// this program's MAXIMUM testnet population, not a default), via the
+// SAME shared [`super::dev_pg5_config::AuthorityPoolConfig`] type,
+// constructed and passed in independently of the admin-DA pool's own
+// `n` (the two pools are never assumed equal — see
+// `document/V3_MASTER.md`'s PG-5 escalation table: `TRUST_ANCHOR_COUNT`
+// carries only a DEFAULT RECOMMENDATION, formally unratified). `TRUST_K
+// > 1` is independently DECIDED by governance text ("threshold-signed")
+// regardless of the exact count, which is why `n=1` here is explicitly
+// flagged [`super::dev_pg5_config::DEV_TEST_ONLY_INSUFFICIENT_BFT_WARNING`] —
+// dev/test bootstrap only, never production-safe.
 
 /// Domain-separation label for deriving dev trust-anchor key seeds —
 /// distinct from [`super::dev_admin_da::dev_admin_da_seeds`]'s own label.
 /// `key_separation_tests` proves this distinctness is real, not merely a
-/// comment.
+/// > comment.
+#[cfg(any(test, feature = "dev-fixtures"))]
 const TRUST_ANCHOR_SEED_DOMAIN: &[u8] = b"zero-pg5-dev-trust-anchor-v1";
 
 /// Deterministic, PUBLIC, dev-only seed pair for trust-anchor fixture `i`
@@ -83,6 +86,7 @@ pub fn dev_trust_anchor_seeds(i: u8) -> ([u8; MLDSA65_SEED_LEN], [u8; 32]) {
 }
 
 /// One dev trust-anchor's identity.
+#[allow(dead_code)] // public halves: read by tests only
 pub struct DevTrustAnchorIdentity {
     pub key_id: String,
     ml_dsa65_seed: [u8; MLDSA65_SEED_LEN],
@@ -137,18 +141,6 @@ impl DevTrustAnchorIdentity {
             ed25519_seed,
             ml_dsa65_pk,
             ed25519_pk,
-        }
-    }
-
-    /// Build the `TrustedAuthority` roster entry a client/relay would use
-    /// to verify this identity's signature — same type client-side
-    /// verification already uses, reused unchanged.
-    pub fn as_trusted_authority(&self) -> TrustedAuthority {
-        TrustedAuthority {
-            key_id: self.key_id.clone(),
-            ml_dsa65_pk_hex: hex::encode(&self.ml_dsa65_pk),
-            ed25519_pk_hex: hex::encode(self.ed25519_pk),
-            revoked: false,
         }
     }
 }
@@ -230,9 +222,6 @@ impl std::fmt::Display for ValidationError {
 pub struct ValidatedConsensusBody(ConsensusDocument);
 
 impl ValidatedConsensusBody {
-    pub fn document(&self) -> &ConsensusDocument {
-        &self.0
-    }
     pub fn into_document(self) -> ConsensusDocument {
         self.0
     }
@@ -344,10 +333,10 @@ pub fn validate_candidate(
     // check step 8 cannot provide, since valid_from/valid_until are pure
     // functions of `held.period`, not of real time.
     let earliest = parse_rfc3339_z(&rederived.valid_from)
-        .map_err(|e| ValidationError::Canonicalize(e))?
+        .map_err(ValidationError::Canonicalize)?
         .saturating_sub(MAX_CLOCK_SKEW_SECS);
     let latest = parse_rfc3339_z(&rederived.valid_until)
-        .map_err(|e| ValidationError::Canonicalize(e))?
+        .map_err(ValidationError::Canonicalize)?
         .saturating_add(MAX_CLOCK_SKEW_SECS);
     if now_unix < earliest || now_unix > latest {
         return Err(ValidationError::ValidityWindow);
@@ -395,6 +384,26 @@ pub fn sign(
     Ok(doc)
 }
 
+// ---------------------------------------------------------------------------
+// TASK 14 items 11-26 — Trust Anchor tests
+// ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "internals"))]
+impl DevTrustAnchorIdentity {
+    /// Build the `TrustedAuthority` roster entry a client/relay would use
+    /// to verify this identity's signature — same type client-side
+    /// verification already uses, reused unchanged.
+    pub fn as_trusted_authority(&self) -> TrustedAuthority {
+        TrustedAuthority {
+            key_id: self.key_id.clone(),
+            ml_dsa65_pk_hex: hex::encode(&self.ml_dsa65_pk),
+            ed25519_pk_hex: hex::encode(self.ed25519_pk),
+            revoked: false,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
 /// Standalone verification helper reused by tests to prove an admin
 /// signature cannot be mistaken for a trust-anchor signature (`dual_verify`
 /// against a `TrustedAuthority` built from a trust-anchor identity, never
@@ -408,10 +417,6 @@ pub fn verify_signer(
 ) -> bool {
     dual_verify(ml_dsa65_pk, ed25519_pk, message, sig)
 }
-
-// ---------------------------------------------------------------------------
-// TASK 14 items 11-26 — Trust Anchor tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -434,7 +439,7 @@ mod tests {
 
     fn roster(n: u8) -> TrustedAuthoritySet {
         let authorities = (1..=n)
-            .map(|i| DevAdminDaIdentity::dev_fixture(i))
+            .map(DevAdminDaIdentity::dev_fixture)
             .map(|id| TrustedAuthority {
                 key_id: id.key_id.clone(),
                 ml_dsa65_pk_hex: hex::encode(&id.ml_dsa65_pk),
@@ -480,8 +485,8 @@ mod tests {
     #[test]
     fn test_11_candidate_parsing_happy_path() {
         let mut a1 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
-        let mut a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
-        let mut a3 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(3));
+        let a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
+        let a3 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(3));
         let fp = accept_one_relay(&mut a1);
         // Same relay identity independently ingested by 2 more admin DAs —
         // easiest way to get 3 byte-identical RelayListing entries is to
@@ -605,7 +610,7 @@ mod tests {
     #[test]
     fn test_13_admin_k_is_authoritative_from_held_state() {
         let mut a1 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
-        let mut a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
+        let a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
         let _fp1 = accept_one_relay(&mut a1);
         let period = current_period();
         let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
@@ -664,7 +669,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: vec![],
         };
-        let unsigned = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let unsigned = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         let raw = RawCandidate {
             unsigned_document: unsigned,
             vote_set: vec![vote1],
@@ -691,7 +696,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: vec![],
         };
-        let mut tampered = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let mut tampered = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         // A malicious admin-side aggregator injects a relay never actually
         // voted for.
         tampered.relays.push(crate::dirauth::vote::RelayListing {
@@ -752,7 +757,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: vec![],
         };
-        let unsigned = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let unsigned = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         let raw = RawCandidate {
             unsigned_document: unsigned,
             vote_set: vec![vote1],
@@ -799,7 +804,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: vec![],
         };
-        let wrong_prev_hash_doc = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let wrong_prev_hash_doc = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         let raw = RawCandidate {
             unsigned_document: wrong_prev_hash_doc,
             vote_set: vec![vote1],
@@ -887,7 +892,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: vec![],
         };
-        let unsigned = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let unsigned = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         let raw = RawCandidate {
             unsigned_document: unsigned,
             vote_set: vec![vote1],
@@ -903,7 +908,7 @@ mod tests {
     #[test]
     fn test_20_invalid_protocol_version_rejected() {
         let mut a1 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(1));
-        let mut a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
+        let a2 = DevAdminDaState::new(DevAdminDaIdentity::dev_fixture(2));
         let _fp1 = accept_one_relay(&mut a1);
         let period = current_period();
         let vote1 = a1.produce_vote(period, vec!["3.0".into()], "3.0.0".into(), None, None);
@@ -957,7 +962,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: vec![],
         };
-        let mut tampered = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let mut tampered = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         // path_len_l2's real clamp range is 2-4 (ADR 0005 §4.2) — inject
         // an out-of-range value a correct re-derivation would never
         // produce.
@@ -1006,7 +1011,7 @@ mod tests {
             prior_period_commits: held.prior_period_commits.clone(),
             previous_revocations: vec![],
         };
-        let unsigned = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let unsigned = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         assert_ne!(
             unsigned.shared_random,
             crate::dirauth::sr::SHARED_RANDOM_PLACEHOLDER,
@@ -1039,7 +1044,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: vec![],
         };
-        let mut tampered = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let mut tampered = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         tampered.shared_random = "ff".repeat(32);
         let raw = RawCandidate {
             unsigned_document: tampered,
@@ -1072,7 +1077,7 @@ mod tests {
             prior_period_commits: BTreeMap::new(),
             previous_revocations: held.previous_revocations.clone(),
         };
-        let correct = aggregate(&[vote1.clone()], &ctx).unwrap();
+        let correct = aggregate(std::slice::from_ref(&vote1), &ctx).unwrap();
         assert_eq!(
             correct.revocations, held.previous_revocations,
             "carry-forward must appear"
@@ -1129,36 +1134,6 @@ mod tests {
         assert!(
             !verify_signer(&anchor.ml_dsa65_pk, &anchor.ed25519_pk, msg, &admin_sig),
             "admin signature MUST NOT verify against a trust-anchor public key"
-        );
-    }
-
-    /// Item 26 — a raw `ConsensusDocument` cannot reach `sign()`. This is
-    /// a COMPILE-TIME guarantee, not a runtime one: `ValidatedConsensusBody`'s
-    /// tuple field is private to this module, and no public constructor
-    /// exists anywhere except `validate_candidate`'s own `Ok` path — `sign`'s
-    /// parameter type is `ValidatedConsensusBody`, so `sign(some_document, ...)`
-    /// where `some_document: ConsensusDocument` simply does not type-check.
-    /// Proven by inspection of this module's own visibility (`struct
-    /// ValidatedConsensusBody(ConsensusDocument);` with no `pub` on the
-    /// field, no `pub fn new`), not by a runtime assertion — there is
-    /// nothing for a runtime test to call that would even compile if this
-    /// property were false.
-    #[test]
-    fn test_26_signing_boundary_is_a_compile_time_guarantee() {
-        // This test exists to be a permanent, greppable marker for the
-        // property described above, and to fail loudly (a compile error)
-        // if a future edit ever adds a public constructor to
-        // ValidatedConsensusBody or changes sign()'s parameter type.
-        fn _typecheck_only(v: ValidatedConsensusBody) -> ValidatedConsensusBody {
-            v
-        }
-        // If this line compiled with `ConsensusDocument` instead of
-        // `ValidatedConsensusBody`, the guarantee this test documents
-        // would be broken:
-        //   let _ = sign(some_consensus_document, &[]);   // <-- would not compile
-        assert!(
-            true,
-            "see doc comment — the real guarantee is enforced by the type system"
         );
     }
 }

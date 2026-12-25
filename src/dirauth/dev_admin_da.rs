@@ -2,9 +2,7 @@
 //!
 //! **This module is NOT production PG-5.** Production Administrative DA
 //! headcount, key custody, and rate-limit policy remain governance-gated —
-//! see `document/V3_MASTER.md`'s PG-5 governance-decision-package entries
-//! and `docs/migration/PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` item
-//! "X" (thresholds pending operator recruitment). Every numeric default
+//! thresholds wait for operators. Every numeric default
 //! here is `DEV_TEST_ONLY` and MUST NOT be read as a production decision.
 //!
 //! Reuses existing, unmodified primitives only: [`ConsensusVote`],
@@ -27,22 +25,22 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{dual_sign, ml_dsa65_signing_key_from_seed, MLDSA65_SEED_LEN};
-use crate::descriptor::{RelayDescriptor, SignatureEntry, ALG_ED25519, ALG_ML_DSA65};
+use crate::crypto::{ml_dsa65_signing_key_from_seed, MLDSA65_SEED_LEN};
+use crate::descriptor::RelayDescriptor;
 use crate::dirauth::intake::ingest_relay_descriptor;
 use crate::dirauth::sr::{SrCommit, SrReveal};
 use crate::dirauth::verify::parse_rfc3339_z;
 use crate::dirauth::vote::{ConsensusVote, RelayListing};
 
-/// This module has no fixed pool size. The dev/test program is a gradual
-/// growth curve — `n = 1 → 2 → 3 → 4 → 5`, `5` being this program's
-/// MAXIMUM testnet population, never a default or a production decision
-/// — see [`super::dev_pg5_config`] for the shared `AuthorityPoolConfig`
-/// (`n`, derived `k = floor(n/2)+1`) every admin-DA-pool caller
-/// constructs and passes in explicitly. Nothing in this module hardcodes
-/// a headcount; see `document/V3_MASTER.md`'s PG-5 escalation table for
-/// why (`ADMIN_DA_COUNT` is OPEN — no source assigns this role a
-/// production headcount).
+// This module has no fixed pool size. The dev/test program is a gradual
+// growth curve — `n = 1 → 2 → 3 → 4 → 5`, `5` being this program's
+// MAXIMUM testnet population, never a default or a production decision
+// — see [`super::dev_pg5_config`] for the shared `AuthorityPoolConfig`
+// (`n`, derived `k = floor(n/2)+1`) every admin-DA-pool caller
+// constructs and passes in explicitly. Nothing in this module hardcodes
+// a headcount; see `document/V3_MASTER.md`'s PG-5 escalation table for
+// why (`ADMIN_DA_COUNT` is OPEN — no source assigns this role a
+// production headcount).
 
 /// DEV_TEST_ONLY per-fingerprint resubmission cooldown. Bounds processing
 /// cost of repeated resubmission even once freshness makes a resubmission
@@ -61,6 +59,7 @@ pub const DEV_TEST_ONLY_GLOBAL_MAX_PER_WINDOW: usize = 100;
 /// from [`super::dev_trust_anchor::dev_trust_anchor_seeds`]'s own label.
 /// This distinctness is what `key_separation_tests` proves is real, not
 /// merely asserted in a comment.
+#[cfg(any(test, feature = "dev-fixtures"))]
 const ADMIN_DA_SEED_DOMAIN: &[u8] = b"zero-pg5-dev-admin-da-v1";
 
 /// Deterministic, PUBLIC, dev-only seed pair for admin-DA fixture `i`
@@ -283,10 +282,6 @@ impl DevAdminDaState {
         Ok(())
     }
 
-    pub fn accepted_count(&self) -> usize {
-        self.accepted.len()
-    }
-
     /// The network address this Admin DA would probe for `fingerprint`,
     /// derived from the relay's own accepted, signature-verified
     /// descriptor (its first advertised endpoint) — `None` if the
@@ -356,13 +351,6 @@ impl DevAdminDaState {
         }
         self.measurements.insert(fingerprint.to_string(), record);
         Ok(measured_mbps)
-    }
-
-    pub fn measurement_for(
-        &self,
-        fingerprint: &str,
-    ) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
-        self.measurements.get(fingerprint)
     }
 
     pub fn measurements_for_period(
@@ -549,35 +537,23 @@ pub fn load_admin_durable_state(state_dir: &std::path::Path) -> Option<DevAdminD
     serde_json::from_str(&raw).ok()
 }
 
-/// Convenience: sign an already-built vote content with an explicit
-/// key_id override, used only by tests that need to construct a
-/// deliberately-forged vote (e.g. a wrong-voter signature) — kept in this
-/// module rather than duplicated in every test file needing it. Not used
-/// by any real admission path.
-#[cfg(test)]
-pub(crate) fn sign_raw(
-    ml_dsa65_seed: &[u8; MLDSA65_SEED_LEN],
-    ed25519_seed: &[u8; 32],
-    msg: &[u8],
-) -> Vec<SignatureEntry> {
-    let dual = dual_sign(ml_dsa65_seed, ed25519_seed, msg).expect("dual_sign");
-    vec![
-        SignatureEntry {
-            alg: ALG_ML_DSA65.to_string(),
-            key_id: "unused".to_string(),
-            sig: hex::encode(&dual.ml_dsa65),
-        },
-        SignatureEntry {
-            alg: ALG_ED25519.to_string(),
-            key_id: "unused".to_string(),
-            sig: hex::encode(dual.ed25519),
-        },
-    ]
-}
-
 // ---------------------------------------------------------------------------
 // TASK 14 items 1-10 — Admin DA tests
 // ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "internals"))]
+impl DevAdminDaState {
+    pub fn accepted_count(&self) -> usize {
+        self.accepted.len()
+    }
+
+    pub fn measurement_for(
+        &self,
+        fingerprint: &str,
+    ) -> Option<&crate::dirauth::dev_measure::MeasurementRecord> {
+        self.measurements.get(fingerprint)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -832,7 +808,7 @@ mod tests {
             .iter()
             .map(|d| d.produce_vote(500, vec!["3.0".into()], "3.0.0".into(), None, None))
             .collect();
-        let ctx = crate::dirauth::AggregateContext {
+        let ctx = crate::dirauth::consensus::AggregateContext {
             period: 500,
             k,
             previous_min_client_version: None,
@@ -842,7 +818,7 @@ mod tests {
             prior_period_commits: std::collections::BTreeMap::new(),
             previous_revocations: Vec::new(),
         };
-        crate::dirauth::aggregate(&votes, &ctx).expect("aggregate")
+        crate::dirauth::consensus::aggregate(&votes, &ctx).expect("aggregate")
     }
 
     #[test]

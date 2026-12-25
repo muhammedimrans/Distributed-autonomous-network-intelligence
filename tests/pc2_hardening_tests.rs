@@ -111,46 +111,7 @@ fn cargo_pkg_name_is_correct() {
 
 // ── PC2-2: Dependency Validation ─────────────────────────────────────────────
 
-/// Verify that the ml-kem dependency is the pinned pre-release version.
-/// Unpinning this could silently introduce a wire-format change.
-#[test]
-fn ml_kem_version_is_pinned_prerelease() {
-    // The version is baked into the build via Cargo.lock.
-    // This test documents the intended pinning; CI cargo-audit verifies it.
-    // The pinned version "=0.3.0-pre" is in Cargo.toml.
-    // pq_sphinx.rs is retired; ML-KEM is now exercised via client_initiate.
-    // The ek size (1184 B) is a property of ml_kem =0.3.0-pre; a different
-    // version would produce a compile error or a different field size.
-    use zero_protocol::handshake_engine;
-    let (create, _pending) =
-        handshake_engine::client_initiate(0, 0x0300, 0x0001, 0x0000_0003, 0, 0);
-    assert_eq!(create.client_mlkem_ek.len(), 1184);
-}
-
 // ── PC2-4: Dead Code Classification ─────────────────────────────────────────
-
-/// identity::NodeIdentity (FUTURE API) must NOT conflict with
-/// node_install::NodeIdentity (ACTIVE) at the type level.
-/// They are distinct structs for distinct purposes.
-#[test]
-fn dual_node_identity_types_are_distinct() {
-    // node_install::NodeIdentity: stores hex-encoded keys for operator config
-    let install_id = zero_protocol::node_install::generate_identity(
-        zero_protocol::node_install::NodeRole::Guard,
-        "203.0.113.1:9001".to_string(),
-    );
-    assert!(!install_id.signing_pk.is_empty());
-
-    // identity::NodeIdentity: stores raw bytes + NodeID for library API
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
-    let pk = sk.verifying_key().to_bytes();
-    let lib_id = zero_protocol::identity::NodeIdentity::from_ed25519_pk(&pk, 0);
-    assert_eq!(lib_id.node_id.len(), 16);
-
-    // They serve different roles: operator install config vs library API contract
-}
 
 // ── PC2-6: Security — Unsafe Code Baseline ──────────────────────────────────
 
@@ -169,6 +130,6 @@ fn unsafe_block_inventory_documented() {
     // key_protect.rs:115-162 — DPAPI via windows-sys (JUSTIFIED: Windows key protection)
     //
     // Total: 29 unsafe blocks. 0 REMOVE. 0 REVIEW. All 29 JUSTIFIED.
-    // No unsafe in: protocol, crypto, DHT, reputation, accounting, sphinx.
+    // No unsafe in: protocol, crypto, reputation.
     // unsafe inventory documented above
 }

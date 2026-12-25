@@ -10,9 +10,7 @@ use zero_protocol::descriptor::{
     Bandwidth, Endpoint, ExitPolicy, IdentityKey, OnionKeys, SignatureEntry, Stake, ALG_ED25519,
     ALG_ML_DSA65,
 };
-use zero_protocol::dirauth::consensus::{
-    validity_window, ConsensusDocument, SHARED_RANDOM_PLACEHOLDER,
-};
+use zero_protocol::dirauth::consensus::{validity_window, ConsensusDocument};
 use zero_protocol::dirauth::trust::{fixture_seeds, TrustedAuthoritySet};
 use zero_protocol::dirauth::vote::RelayListing;
 
@@ -90,7 +88,7 @@ fn unsigned_body(period: u64, prev: &str) -> ConsensusDocument {
         }],
         families: vec![],
         bandwidth_weights: BTreeMap::from([("Wgg".into(), 1u64)]),
-        shared_random: SHARED_RANDOM_PLACEHOLDER.into(),
+        shared_random: zero_protocol::dirauth::sr::SHARED_RANDOM_PLACEHOLDER.into(),
         revocations: vec![],
         // Pre-existing gap unrelated to this session's PG-5 work: ADR
         // 0010/0023 added these two fields after this tool's fixture was

@@ -1,31 +1,6 @@
-//! Relay descriptor self-publication — C3-2.
-//!
-//! Architecture §3.3's admission pipeline: `zero node install` generates the
-//! full identity (Ed25519 + ML-DSA-65 + X25519 + ML-KEM-768), then
-//! "publish descriptor to DirAuths + DHT". This module implements the
-//! construct-and-sign half of that step for the consensus/DirAuth channel,
-//! using a relay's real, persisted [`NodeIdentity`] — never a placeholder,
-//! zero-filled, or test key.
-//!
-//! What this module deliberately does **not** implement: network
-//! transmission of the signed descriptor to a DirAuth. No such channel
-//! exists anywhere in this repository for *any* descriptor field, not just
-//! `ml_kem_768` — confirmed empirically in
-//! `docs/migration/CRITICAL3_ARCHITECTURE_DECISIONS.md` Decision 3, whose
-//! own conclusion is that this may be separate, out-of-repo operator/DirAuth
-//! tooling. Inventing a client→DirAuth submission wire protocol from
-//! scratch here would be new, unspecified wire surface (no message type in
-//! `spec/wire.md`, no ADR) — exactly what this task's scope excludes
-//! ("do not redesign V3", "do not create a new ADR unless unavoidable").
-//! Instead, [`write_self_descriptor`] persists the signed descriptor to disk
-//! next to `node.toml`, the artifact a submission mechanism would pick up
-//! and forward — the same shape Tor-style relays use to hand a descriptor to
-//! separate upload tooling.
-//!
-//! Additive-only module, same pattern as `descriptor.rs`'s own header
-//! comment: does not touch `node_ads.rs`'s DHT publication path (out of
-//! scope per Decision 2 — DHT is not an authorized V3 relay-discovery
-//! channel) or `node_loop.rs`'s runtime handshake-key loading.
+//! Builds and signs this relay's own descriptor from its stored identity and
+//! writes it next to `node.toml`. `zero node submit-descriptor` hands it to an
+//! Admin DA (ADR 0034).
 
 use std::path::PathBuf;
 
@@ -104,16 +79,6 @@ fn default_capabilities(role: &node_install::NodeRole) -> Vec<String> {
         .to_string(),
     );
     caps
-}
-
-/// Build and dual-sign this relay's real self-descriptor from its persisted
-/// identity. `onion_keys.ml_kem_768` is `identity.ml_kem_768_pk` verbatim —
-/// the relay's actual, real ML-KEM-768 encapsulation key, not a stand-in.
-#[allow(dead_code)]
-pub fn build_self_descriptor(
-    identity: &NodeIdentity,
-) -> Result<RelayDescriptor, DescriptorPublishError> {
-    build_self_descriptor_for(identity, &identity.bind_addr)
 }
 
 /// Like [`build_self_descriptor`], advertising `announce_addr` (the externally
@@ -213,46 +178,6 @@ pub fn read_self_descriptor() -> Option<RelayDescriptor> {
     RelayDescriptor::from_json(&s).ok()
 }
 
-/// POST `descriptor` to an Admin DA's `POST /submit` endpoint at `addr`, returning
-/// the HTTP status code. `token`, when `Some`, is sent as
-/// `Authorization: Bearer <token>` (ADR 0034).
-///
-/// This is the relay-side half of the existing submission wire (same JSON body,
-/// same route, same header the Admin DA already parses in
-/// `dirauth::dev_pg5_service`). Raw cleartext HTTP to a bare `SocketAddr`: this is the
-/// authority-side test/dev harness client only and is compiled out of the operator
-/// release binary, which submits through [`submit_descriptor`] (https, or loopback
-/// http; never a cleartext hop to a remote host). The token is never logged.
-#[cfg(any(test, feature = "dev-fixtures", feature = "authority-live"))]
-pub async fn submit_descriptor_over_http(
-    addr: std::net::SocketAddr,
-    descriptor: &RelayDescriptor,
-    token: Option<&str>,
-) -> std::io::Result<u16> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let body = serde_json::to_vec(descriptor).map_err(std::io::Error::other)?;
-    let mut conn = tokio::net::TcpStream::connect(addr).await?;
-    let auth_header = match token {
-        Some(t) => format!("authorization: Bearer {t}\r\n"),
-        None => String::new(),
-    };
-    let req = format!(
-        "POST /submit HTTP/1.1\r\ncontent-length: {}\r\n{auth_header}connection: close\r\n\r\n",
-        body.len()
-    );
-    conn.write_all(req.as_bytes()).await?;
-    conn.write_all(&body).await?;
-    let mut buf = vec![0u8; 4096];
-    let n = conn.read(&mut buf).await?;
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    Ok(resp
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0))
-}
-
 /// Validate and normalise an Admin DA submission URL to `<scheme>://<authority>/submit`.
 ///
 /// The Admin DA speaks plain HTTP by design (ADR 0034 rejected in-process TLS): it is
@@ -319,6 +244,57 @@ pub async fn submit_descriptor(
         )
     })?;
     Ok(resp.status().as_u16())
+}
+
+#[cfg(any(test, feature = "internals"))]
+/// Build and dual-sign this relay's real self-descriptor from its persisted
+/// identity. `onion_keys.ml_kem_768` is `identity.ml_kem_768_pk` verbatim —
+/// the relay's actual, real ML-KEM-768 encapsulation key, not a stand-in.
+pub fn build_self_descriptor(
+    identity: &NodeIdentity,
+) -> Result<RelayDescriptor, DescriptorPublishError> {
+    build_self_descriptor_for(identity, &identity.bind_addr)
+}
+
+#[cfg(any(test, feature = "internals"))]
+/// POST `descriptor` to an Admin DA's `POST /submit` endpoint at `addr`, returning
+/// the HTTP status code. `token`, when `Some`, is sent as
+/// `Authorization: Bearer <token>` (ADR 0034).
+///
+/// This is the relay-side half of the existing submission wire (same JSON body,
+/// same route, same header the Admin DA already parses in
+/// `dirauth::dev_pg5_service`). Raw cleartext HTTP to a bare `SocketAddr`: this is the
+/// authority-side test/dev harness client only and is compiled out of the operator
+/// release binary, which submits through [`submit_descriptor`] (https, or loopback
+/// http; never a cleartext hop to a remote host). The token is never logged.
+#[cfg(any(test, feature = "dev-fixtures", feature = "authority-live"))]
+pub async fn submit_descriptor_over_http(
+    addr: std::net::SocketAddr,
+    descriptor: &RelayDescriptor,
+    token: Option<&str>,
+) -> std::io::Result<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let body = serde_json::to_vec(descriptor).map_err(std::io::Error::other)?;
+    let mut conn = tokio::net::TcpStream::connect(addr).await?;
+    let auth_header = match token {
+        Some(t) => format!("authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "POST /submit HTTP/1.1\r\ncontent-length: {}\r\n{auth_header}connection: close\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(req.as_bytes()).await?;
+    conn.write_all(&body).await?;
+    let mut buf = vec![0u8; 4096];
+    let n = conn.read(&mut buf).await?;
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    Ok(resp
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0))
 }
 
 #[cfg(test)]

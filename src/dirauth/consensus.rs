@@ -14,7 +14,6 @@ use super::sr::{aggregate_shared_random, SrCommit, SrReveal};
 use super::vote::{ConsensusVote, RelayListing, RelayNetworkInfo};
 use crate::descriptor::SignatureEntry;
 
-pub use super::sr::SHARED_RANDOM_PLACEHOLDER;
 /// §2.6 defaults (emitted when &lt; k votes propose a key).
 ///
 /// `min_stake_mix/guard/exit` (§16.3: 1x/3x/5x "base") use a placeholder
@@ -114,7 +113,7 @@ pub struct ConsensusDocument {
     /// consensus document fixtures predate it.
     #[serde(default)]
     pub network_attribution: Vec<RelayNetworkInfo>,
-    /// ADR 0023 — 32-byte Blake2b-256 Merkle root of the active ZDIL knowledge state for this epoch.
+    /// Reserved (ADR 0023). Always absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merkle_knowledge_root: Option<String>,
     pub signatures: Vec<SignatureEntry>,
@@ -216,6 +215,7 @@ impl ConsensusDocument {
 #[cfg(test)]
 mod chain_hash_tests {
     use super::*;
+    use crate::dirauth::sr::SHARED_RANDOM_PLACEHOLDER;
 
     fn sample_doc(period: u64, prev_hash: &str) -> ConsensusDocument {
         ConsensusDocument {
@@ -662,11 +662,6 @@ pub fn aggregate(
         shared_random,
         revocations,
         network_attribution: out_network_attribution,
-        // Not computed/populated by this aggregation function (see
-        // docs/migration/V3_COMPLETE_INDEPENDENT_VALIDATION_AUDIT.md §13/§29,
-        // Phase 1F) — R0 is a build-restoration pass only, and wiring ZDIL's
-        // Merkle knowledge root into consensus construction is explicitly
-        // out of scope. Preserves current (never-populated) behavior.
         merkle_knowledge_root: None,
         signatures: vec![],
     })

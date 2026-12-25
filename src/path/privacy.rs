@@ -16,16 +16,10 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::path_selection::PathProfile;
-use crate::traffic_shaping::RateLadderStep;
-
 // ---------------------------------------------------------------------------
 // PrivacyLevel
 // ---------------------------------------------------------------------------
 
-/// `Serialize`/`Deserialize` are derived only for the B′ payments
-/// prototype's durable-persistence use (`payments_bprime::persistence`,
-/// feature-gated) — purely additive.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -39,24 +33,6 @@ pub enum PrivacyLevel {
 }
 
 impl PrivacyLevel {
-    /// Canonical name aliases for L1 (Fast), L2 (Standard), L3 (Maximum).
-    pub const L1_FAST: Self = Self::L1Direct;
-    pub const L2_STANDARD: Self = Self::L2MultiHop;
-    pub const L3_MAXIMUM: Self = Self::L3SelectiveMix;
-
-    /// Parse from a CLI string ("1"/"l1"/"fast"/"direct" etc.)
-    pub fn parse_level(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "1" | "l1" | "fast" | "direct" => Some(Self::L1Direct),
-            "2" | "l2" | "standard" | "multihop" => Some(Self::L2MultiHop),
-            "3" | "l3" | "selective" | "maximum" | "max" => Some(Self::L3SelectiveMix),
-            _ => None,
-        }
-    }
-
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::L1Direct),
@@ -66,50 +42,9 @@ impl PrivacyLevel {
         }
     }
 
-    /// Map privacy level to Phase 5 PathProfile for circuit construction (§12 / ADR 0013).
-    pub fn to_path_profile(self) -> PathProfile {
-        match self {
-            Self::L1Direct => PathProfile::L1LowLatency,
-            Self::L2MultiHop => PathProfile::L2Standard,
-            Self::L3SelectiveMix => PathProfile::L3HighPrivacy,
-        }
-    }
-
-    /// Link-level constant-rate shaping ladder step (§12.3).
-    /// All 3 profiles default to Step 1 (200 cells/s) for wire indistinguishability.
-    pub fn rate_ladder_step(self) -> RateLadderStep {
-        RateLadderStep::Step1_200
-    }
-
-    /// Loop traffic emission rate (packets per minute) (§12.4).
-    pub fn loop_rate_per_min(self) -> u32 {
-        match self {
-            Self::L3SelectiveMix => 4,
-            _ => 0,
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Policy accessors — everything that changes per level
     // -----------------------------------------------------------------------
-
-    /// Ordered list of node roles from client outward.
-    /// The last role is always Exit; previous roles are intermediate hops.
-    pub fn hop_roles(self) -> &'static [HopRole] {
-        match self {
-            // V3 L1 is Guard → Exit (`PathProfile::L1LowLatency` = 2 hops
-            // in path_selection.rs). It was one hop on the classical plane,
-            // whose direct-to-exit path is deleted (P3-4/P3-5).
-            Self::L1Direct => &[HopRole::Entry, HopRole::Exit],
-            Self::L2MultiHop => &[HopRole::Entry, HopRole::Relay, HopRole::Exit],
-            Self::L3SelectiveMix => &[HopRole::Entry, HopRole::Relay, HopRole::Mix, HopRole::Exit],
-        }
-    }
-    /// Total onion layers (one per hop).
-    #[cfg(test)]
-    pub fn onion_layers(self) -> usize {
-        self.hop_roles().len()
-    }
 
     /// Whether packet mixing/batching is active.
     pub fn mixing_enabled(self) -> bool {
@@ -170,37 +105,6 @@ impl PrivacyLevel {
         }
     }
 
-    /// Transport obfuscation type for this privacy level.
-    ///
-    /// L1: Raw        — no obfuscation, maximum performance
-    /// L2: Obfs4-Lite — random-noise XOR scrambling, hides protocol identity
-    /// L3: TLS-Cover  — full TLS 1.3 mimic (RFC 8446); classified as HTTPS
-    ///                  by all commodity DPI — the default level must have
-    ///                  the strongest transport disguise
-    pub fn transport_type(self) -> crate::transport::TransportType {
-        match self {
-            Self::L1Direct => crate::transport::TransportType::Raw,
-            Self::L2MultiHop => crate::transport::TransportType::Obfs4Lite,
-            Self::L3SelectiveMix => crate::transport::TransportType::TlsCover,
-        }
-    }
-
-    /// Whether this level should inject constant-rate cover traffic.
-    /// Cover packets fill idle gaps so traffic volume stays constant.
-    pub fn constant_cover_enabled(self) -> bool {
-        matches!(self, Self::L3SelectiveMix)
-    }
-
-    /// Interval between cover packet injections in milliseconds.
-    /// Set to mean mix delay so cover rate matches expected real rate.
-    ///   L3: 40ms  (25 packets/sec)
-    pub fn cover_interval_ms(self) -> u64 {
-        match self {
-            Self::L3SelectiveMix => 40,
-            _ => 0,
-        }
-    }
-
     /// Minimum batch size before a mix node flushes.
     pub fn mix_batch_min(self) -> usize {
         match self {
@@ -210,49 +114,11 @@ impl PrivacyLevel {
         }
     }
 
-    /// Whether probabilistic per-hop delays are applied at the *client* side
-    /// (in addition to any mixing done by intermediate nodes).
-    pub fn client_side_delay(self) -> bool {
-        matches!(self, Self::L3SelectiveMix)
-    }
-
-    /// Maximum client-side random delay before sending (adds unpredictability
-    /// against a local traffic observer even before the packet hits the network).
-    pub fn max_client_delay(self) -> Duration {
-        match self {
-            Self::L3SelectiveMix => Duration::from_millis(20),
-            _ => Duration::ZERO,
-        }
-    }
-
-    /// Human-readable summary of all policies for this level.
-    pub fn describe(self) -> LevelDescription {
-        LevelDescription {
-            level: self,
-            mode_name: self.mode_name(),
-            route: self.route_str(),
-            hops: self.hop_roles(),
-            mixing: self.mixing_enabled(),
-            max_mix_delay: self.max_mix_delay(),
-            mix_batch_min: self.mix_batch_min(),
-            client_delay: self.client_side_delay(),
-            max_client_delay: self.max_client_delay(),
-        }
-    }
-
     fn mode_name(self) -> &'static str {
         match self {
             Self::L1Direct => "Direct Encrypted Tunnel",
             Self::L2MultiHop => "Onion Routing (3-hop)",
             Self::L3SelectiveMix => "Selective Mixnet",
-        }
-    }
-
-    fn route_str(self) -> &'static str {
-        match self {
-            Self::L1Direct => "Client → Guard → Exit",
-            Self::L2MultiHop => "Client → Guard → Relay → Exit",
-            Self::L3SelectiveMix => "Client → Entry → Relay → Mix → Exit",
         }
     }
 }
@@ -267,105 +133,9 @@ impl fmt::Display for PrivacyLevel {
 // HopRole — what each node in the path does
 // ---------------------------------------------------------------------------
 
-/// The role a node plays at a specific position in the circuit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HopRole {
-    /// Knows the real client IP; strips it before forwarding.
-    Entry,
-    /// Knows only prev and next hop; blind to both client and destination.
-    Relay,
-    /// Batches, delays, and shuffles packets before forwarding.
-    Mix,
-    /// Knows the destination; delivers the decrypted payload.
-    Exit,
-}
-
-impl fmt::Display for HopRole {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HopRole::Entry => write!(f, "Entry"),
-            HopRole::Relay => write!(f, "Relay"),
-            HopRole::Mix => write!(f, "Mix"),
-            HopRole::Exit => write!(f, "Exit"),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // LevelDescription — a snapshot of all policy values for one level
 // ---------------------------------------------------------------------------
-
-pub struct LevelDescription {
-    pub level: PrivacyLevel,
-    pub mode_name: &'static str,
-    pub route: &'static str,
-    pub hops: &'static [HopRole],
-    pub mixing: bool,
-    pub max_mix_delay: Duration,
-    pub mix_batch_min: usize,
-    pub client_delay: bool,
-    pub max_client_delay: Duration,
-}
-
-impl fmt::Display for LevelDescription {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hops_str: Vec<String> = self.hops.iter().map(|h| h.to_string()).collect();
-
-        writeln!(
-            f,
-            "┌─ Privacy Level {} ─────────────────────────────",
-            self.level
-        )?;
-        writeln!(f, "│  Mode          : {}", self.mode_name)?;
-        writeln!(f, "│  Route         : {}", self.route)?;
-        writeln!(f, "│  Hop roles     : Client → {}", hops_str.join(" → "))?;
-        writeln!(f, "│  Onion layers  : {}", self.hops.len())?;
-        writeln!(
-            f,
-            "│  Mixing        : {}",
-            if self.mixing { "ON" } else { "OFF" }
-        )?;
-        if self.mixing {
-            writeln!(f, "│    Max delay   : {:?}", self.max_mix_delay)?;
-            writeln!(f, "│    Batch min   : {} pkts", self.mix_batch_min)?;
-        }
-        writeln!(
-            f,
-            "│  Cover traffic : {}",
-            if self.level.constant_cover_enabled() {
-                "ON"
-            } else {
-                "OFF"
-            }
-        )?;
-        if self.level.constant_cover_enabled() {
-            writeln!(
-                f,
-                "│    Node cover  : {}ms interval (constant rate)",
-                self.level.cover_interval_ms()
-            )?;
-        }
-        writeln!(
-            f,
-            "│  Transport     : {}",
-            self.level.transport_type().name()
-        )?;
-        writeln!(
-            f,
-            "│  Circuits      : {} (multipath)",
-            self.level.circuit_count()
-        )?;
-        writeln!(
-            f,
-            "│  Client delay  : {}",
-            if self.client_delay { "ON" } else { "OFF" }
-        )?;
-        if self.client_delay {
-            writeln!(f, "│    Max delay   : {:?}", self.max_client_delay)?;
-        }
-        write!(f, "└────────────────────────────────────────────────")
-    }
-}
 
 // ---------------------------------------------------------------------------
 // MixPolicy — runtime parameters passed to node loop
@@ -380,21 +150,25 @@ pub struct MixPolicy {
     pub batch_min: usize,
     /// Lambda for exponential delay distribution (0.0 = no mixing)
     pub lambda_ms: f64,
-    /// Whether to inject constant-rate cover packets
-    pub constant_cover: bool,
-    /// Interval between cover injections (ms)
-    pub cover_interval_ms: u64,
 }
 
 impl MixPolicy {
-    pub fn for_level(level: PrivacyLevel) -> Self {
+    /// Mixing belongs to the role, not to a start-up option: a mix always
+    /// mixes, and no other relay does. A relay cannot tell which level a
+    /// circuit was built for, and must not be able to.
+    pub fn for_role(node_type: &str) -> Self {
+        Self::for_level(match node_type {
+            "mix" => PrivacyLevel::L3SelectiveMix,
+            _ => PrivacyLevel::L2MultiHop,
+        })
+    }
+
+    fn for_level(level: PrivacyLevel) -> Self {
         Self {
             mixing_enabled: level.mixing_enabled(),
             max_delay: level.max_mix_delay(),
             batch_min: level.mix_batch_min(),
             lambda_ms: level.lambda_ms(),
-            constant_cover: level.constant_cover_enabled(),
-            cover_interval_ms: level.cover_interval_ms(),
         }
     }
 
@@ -412,25 +186,6 @@ impl MixPolicy {
 // ClientPolicy — runtime parameters for the client send loop
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct ClientPolicy {
-    pub client_delay: bool,
-    pub max_client_delay: Duration,
-    pub rate_ladder_step: RateLadderStep,
-    pub loop_rate_per_min: u32,
-}
-
-impl ClientPolicy {
-    pub fn for_level(level: PrivacyLevel) -> Self {
-        Self {
-            client_delay: level.client_side_delay(),
-            max_client_delay: level.max_client_delay(),
-            rate_ladder_step: level.rate_ladder_step(),
-            loop_rate_per_min: level.loop_rate_per_min(),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -440,10 +195,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hop_counts_match_spec() {
-        assert_eq!(PrivacyLevel::L1Direct.hop_roles().len(), 2);
-        assert_eq!(PrivacyLevel::L2MultiHop.hop_roles().len(), 3);
-        assert_eq!(PrivacyLevel::L3SelectiveMix.hop_roles().len(), 4);
+    fn a_mix_always_mixes_and_nothing_else_does() {
+        assert!(MixPolicy::for_role("mix").mixing_enabled);
+        assert!(MixPolicy::for_role("mix").lambda_ms > 0.0);
+        for role in ["guard", "exit"] {
+            assert!(!MixPolicy::for_role(role).mixing_enabled);
+        }
     }
 
     #[test]
@@ -454,96 +211,11 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_u8() {
-        for v in 1u8..=3 {
-            let level = PrivacyLevel::from_u8(v).unwrap();
-            assert_eq!(level.as_u8(), v);
-        }
-    }
-
-    #[test]
-    fn from_str_aliases() {
-        assert_eq!(
-            PrivacyLevel::parse_level("l1"),
-            Some(PrivacyLevel::L1Direct)
-        );
-        assert_eq!(
-            PrivacyLevel::parse_level("direct"),
-            Some(PrivacyLevel::L1Direct)
-        );
-        assert_eq!(PrivacyLevel::parse_level("garbage"), None);
-    }
-
-    /// C3-1: L4 (ADR 0014 "Dead Code & Migration" — `L4FullMix` removed) must no
-    /// longer be selectable through any of its old string or numeric spellings.
-    /// `from_str`/`from_u8` returning `None` is the existing, already-shipped,
-    /// safe-failure contract (see `main.rs::parse_level`,
-    /// `client.rs`/`vpn.rs`'s `.unwrap_or(PrivacyLevel::L2MultiHop)`,
-    /// `daemon.rs`'s `.unwrap_or(PrivacyLevel::L3SelectiveMix)` /
-    /// `.ok_or_else(...)?` — none of which were changed by this removal).
-    #[test]
-    fn l4_cannot_be_selected() {
-        assert_eq!(PrivacyLevel::parse_level("4"), None);
-        assert_eq!(PrivacyLevel::parse_level("l4"), None);
-        assert_eq!(PrivacyLevel::parse_level("full"), None);
-        assert_eq!(PrivacyLevel::from_u8(4), None);
-    }
-
-    #[test]
-    fn hop_roles_ordering() {
-        // L1: Guard → Exit. Two hops, not one — the one-hop direct-to-exit
-        // shape belonged to the classical plane and is deleted (P3-4/P3-5);
-        // V3's `PathProfile::L1LowLatency` builds Guard → Exit.
-        let l1 = PrivacyLevel::L1Direct.hop_roles();
-        assert_eq!(l1, &[HopRole::Entry, HopRole::Exit]);
-
-        // L2: Guard (Entry) → Relay → Exit  — proper 3-hop onion routing
-        let l2 = PrivacyLevel::L2MultiHop.hop_roles();
-        assert_eq!(l2.len(), 3, "L2 must have exactly 3 hops");
-        assert_eq!(l2[0], HopRole::Entry, "L2 hop[0] must be Guard/Entry");
-        assert_eq!(l2[1], HopRole::Relay, "L2 hop[1] must be Relay");
-        assert_eq!(l2[2], HopRole::Exit, "L2 hop[2] must be Exit");
-        assert!(!l2.contains(&HopRole::Mix), "L2 must not contain a Mix hop");
-
-        // L3: Entry → Relay → Mix → Exit
-        let l3 = PrivacyLevel::L3SelectiveMix.hop_roles();
-        assert_eq!(l3[0], HopRole::Entry);
-        assert_eq!(l3[1], HopRole::Relay);
-        assert_eq!(l3[2], HopRole::Mix);
-        assert_eq!(l3[3], HopRole::Exit);
-    }
-
-    #[test]
-    fn last_hop_always_exit() {
-        for level in [
-            PrivacyLevel::L1Direct,
-            PrivacyLevel::L2MultiHop,
-            PrivacyLevel::L3SelectiveMix,
-        ] {
-            let roles = level.hop_roles();
-            assert_eq!(
-                *roles.last().unwrap(),
-                HopRole::Exit,
-                "{} last hop must be Exit",
-                level
-            );
-        }
-    }
-
-    #[test]
-    fn onion_layers_match_hop_count() {
-        for level in [
-            PrivacyLevel::L1Direct,
-            PrivacyLevel::L2MultiHop,
-            PrivacyLevel::L3SelectiveMix,
-        ] {
-            assert_eq!(
-                level.onion_layers(),
-                level.hop_roles().len(),
-                "onion_layers() must equal hop_roles().len() for {}",
-                level
-            );
-        }
+    fn only_levels_one_to_three_exist() {
+        assert!((1..=3).all(|n| PrivacyLevel::from_u8(n).is_some()));
+        assert!([0, 4, 255]
+            .iter()
+            .all(|n| PrivacyLevel::from_u8(*n).is_none()));
     }
 
     #[test]
@@ -554,14 +226,6 @@ mod tests {
             "L2 must NOT mix"
         );
         assert!(PrivacyLevel::L3SelectiveMix.mixing_enabled(), "L3 MUST mix");
-    }
-
-    #[test]
-    fn constant_cover_l3_only() {
-        // Node-level constant cover is on for L3 only.
-        assert!(!PrivacyLevel::L1Direct.constant_cover_enabled());
-        assert!(!PrivacyLevel::L2MultiHop.constant_cover_enabled());
-        assert!(PrivacyLevel::L3SelectiveMix.constant_cover_enabled());
     }
 
     #[test]
@@ -601,50 +265,6 @@ mod tests {
             mean,
             expected
         );
-    }
-
-    #[test]
-    fn client_side_delay_l3_only() {
-        assert!(!PrivacyLevel::L1Direct.client_side_delay());
-        assert!(!PrivacyLevel::L2MultiHop.client_side_delay());
-        assert!(PrivacyLevel::L3SelectiveMix.client_side_delay());
-    }
-
-    #[test]
-    fn transport_types_per_level() {
-        use crate::transport::TransportType;
-        assert_eq!(PrivacyLevel::L1Direct.transport_type(), TransportType::Raw);
-        assert_eq!(
-            PrivacyLevel::L2MultiHop.transport_type(),
-            TransportType::Obfs4Lite
-        );
-        assert_eq!(
-            PrivacyLevel::L3SelectiveMix.transport_type(),
-            TransportType::TlsCover
-        );
-    }
-
-    #[test]
-    fn mix_policy_reflects_level() {
-        let p1 = MixPolicy::for_level(PrivacyLevel::L1Direct);
-        assert!(!p1.mixing_enabled);
-        assert_eq!(PrivacyLevel::L1Direct.circuit_count(), 1);
-
-        let p3 = MixPolicy::for_level(PrivacyLevel::L3SelectiveMix);
-        assert!(p3.mixing_enabled);
-        assert_eq!(PrivacyLevel::L3SelectiveMix.circuit_count(), 3);
-        assert!(p3.lambda_ms > 0.0);
-        assert!(p3.constant_cover);
-    }
-
-    #[test]
-    fn client_policy_reflects_level() {
-        let c1 = ClientPolicy::for_level(PrivacyLevel::L1Direct);
-        assert!(!c1.client_delay);
-
-        let c3 = ClientPolicy::for_level(PrivacyLevel::L3SelectiveMix);
-        assert!(c3.client_delay);
-        assert!(c3.max_client_delay > Duration::ZERO);
     }
 
     #[test]

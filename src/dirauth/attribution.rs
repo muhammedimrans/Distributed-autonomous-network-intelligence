@@ -166,17 +166,6 @@ impl Attributor {
         }
     }
 
-    /// Swap in a refreshed snapshot.
-    pub fn reload(&mut self, dataset: AttributionDataset) {
-        self.dataset = dataset;
-        self.cache.clear();
-    }
-
-    /// Fresh dataset lookups performed so far (cache misses).
-    pub fn lookups(&self) -> u64 {
-        self.lookups
-    }
-
     /// This DA's `network_attribution` for `relays`: one entry per relay
     /// whose IP resolves, sorted by fingerprint (ADR 0010 §2).
     pub fn attribute(&mut self, relays: &[RelayListing]) -> Vec<RelayNetworkInfo> {
@@ -209,6 +198,20 @@ impl Attributor {
         self.cache.retain(|fp, _| live.contains(fp.as_str()));
         out.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
         out
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl Attributor {
+    /// Swap in a refreshed snapshot.
+    pub fn reload(&mut self, dataset: AttributionDataset) {
+        self.dataset = dataset;
+        self.cache.clear();
+    }
+
+    /// Fresh dataset lookups performed so far (cache misses).
+    pub fn lookups(&self) -> u64 {
+        self.lookups
     }
 }
 

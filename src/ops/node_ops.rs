@@ -1,6 +1,5 @@
 //! Release 14 — Production node operations: doctor, upgrade, backup, restore, metrics.
 //! Release 15 — Encrypted backup, recovery workflow, extended doctor.
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -149,28 +148,6 @@ pub fn run_doctor() -> Vec<DoctorCheck> {
         ));
     }
 
-    // 5. DHT (bootstrap cache)
-    let cache_file = dir.join("bootstrap.cache");
-    if cache_file.exists() {
-        let size = std::fs::metadata(&cache_file).map(|m| m.len()).unwrap_or(0);
-        if size > 2 {
-            checks.push(DoctorCheck::pass(
-                "DHT",
-                format!("bootstrap.cache present ({} bytes)", size),
-            ));
-        } else {
-            checks.push(DoctorCheck::warn(
-                "DHT",
-                "bootstrap.cache empty — will use seed nodes on first connect",
-            ));
-        }
-    } else {
-        checks.push(DoctorCheck::warn(
-            "DHT",
-            "bootstrap.cache absent — will use seed nodes on first connect",
-        ));
-    }
-
     // 6. Hidden Services
     let hs_dir = dir.join("hs");
     if hs_dir.exists() {
@@ -224,21 +201,6 @@ pub fn run_doctor() -> Vec<DoctorCheck> {
         checks.push(DoctorCheck::warn(
             "Reputation",
             "reputation.db absent — will initialize on first circuit",
-        ));
-    }
-
-    // 9. Accounting
-    let acct_file = dir.join("accounting.db");
-    if acct_file.exists() {
-        let size = std::fs::metadata(&acct_file).map(|m| m.len()).unwrap_or(0);
-        checks.push(DoctorCheck::pass(
-            "Accounting",
-            format!("accounting.db present ({} bytes)", size),
-        ));
-    } else {
-        checks.push(DoctorCheck::warn(
-            "Accounting",
-            "accounting.db absent — will initialize on first circuit",
         ));
     }
 
@@ -300,142 +262,13 @@ pub fn run_doctor() -> Vec<DoctorCheck> {
         ));
     }
 
-    // 13. Admission
-    let admission_cfg = crate::admission::AdmissionConfig::load();
-    if admission_cfg.enabled && !admission_cfg.allowed_tokens.is_empty() {
-        checks.push(DoctorCheck::pass(
-            "Admission",
-            format!("{} token(s) configured", admission_cfg.allowed_tokens.len()),
-        ));
-    } else {
-        checks.push(DoctorCheck::warn(
-            "Admission",
-            "admission disabled or no tokens — open node (run: zero admission add)",
-        ));
-    }
-
     // 14. PQ Routing
     checks.push(DoctorCheck::pass(
         "PQ Routing",
         "ML-KEM-768 + X25519 hybrid available (R13)",
     ));
 
-    // 15. Bootstrap Registry
-    let bootstrap_toml = dir.join(crate::bootstrap_registry::BOOTSTRAP_CONFIG_FILE);
-    if bootstrap_toml.exists() {
-        let reg = crate::bootstrap_registry::BootstrapRegistry::load();
-        let hp = reg.healthy_primary_count();
-        let hf = reg.healthy_fallback_count();
-        checks.push(DoctorCheck::pass(
-            "Bootstrap",
-            format!(
-                "bootstrap.toml present — {} healthy primary + {} healthy fallback",
-                hp, hf
-            ),
-        ));
-    } else {
-        let reg = crate::bootstrap_registry::BootstrapRegistry::defaults();
-        checks.push(DoctorCheck::warn(
-            "Bootstrap",
-            format!(
-                "bootstrap.toml absent — using defaults ({} primary + {} fallback hardcoded seeds)",
-                reg.primary.len(),
-                reg.fallback.len()
-            ),
-        ));
-    }
-
-    // 16. Peer Discovery
-    {
-        let cache = crate::bootstrap::BootstrapCache::load();
-        let fresh = cache.peer_addresses();
-        if fresh.len() >= crate::dht::MIN_NODES {
-            checks.push(DoctorCheck::pass(
-                "Peer Discovery",
-                format!(
-                    "{} fresh cached peers (≥MIN_NODES={})",
-                    fresh.len(),
-                    crate::dht::MIN_NODES
-                ),
-            ));
-        } else if !fresh.is_empty() {
-            checks.push(DoctorCheck::warn(
-                "Peer Discovery",
-                format!(
-                    "{} fresh cached peers — below MIN_NODES={} (connect to bootstrap network)",
-                    fresh.len(),
-                    crate::dht::MIN_NODES
-                ),
-            ));
-        } else {
-            checks.push(DoctorCheck::warn(
-                "Peer Discovery",
-                "no fresh cached peers — will use hardcoded seeds on connect",
-            ));
-        }
-    }
-
-    // 17. Network Validation — G4: uses PeerHealthTracker (actual bootstrap outcomes)
-    // not BootstrapRegistry defaults which always return healthy:true
-    {
-        let tracker = crate::bootstrap::PeerHealthTracker::load();
-        if tracker.peers.is_empty() {
-            checks.push(DoctorCheck::warn(
-                "Network Validation",
-                "no bootstrap history — start the node to record actual peer health",
-            ));
-        } else {
-            let healthy_count = tracker.healthy_peers().len();
-            let total = tracker.peers.len();
-            if healthy_count >= 4 {
-                checks.push(DoctorCheck::pass(
-                    "Network Validation",
-                    format!(
-                        "{}/{} bootstrap peers healthy (runtime-recorded state)",
-                        healthy_count, total
-                    ),
-                ));
-            } else if healthy_count > 0 {
-                checks.push(DoctorCheck::warn(
-                    "Network Validation",
-                    format!(
-                        "{}/{} bootstrap peers healthy — need ≥4 for full Guard→Mix1→Mix2→Exit",
-                        healthy_count, total
-                    ),
-                ));
-            } else {
-                checks.push(DoctorCheck::fail(
-                    "Network Validation",
-                    format!(
-                        "0/{} bootstrap peers healthy — all connections failed (check network)",
-                        total
-                    ),
-                ));
-            }
-        }
-    }
-
     checks
-}
-
-/// Compute a readiness score from 0..=100.
-///
-/// Each check contributes: PASS=10, WARN=5, FAIL=0 points.
-/// Score = total_points / (checks.len() * 10) * 100.
-pub fn compute_readiness_score(checks: &[DoctorCheck]) -> u8 {
-    if checks.is_empty() {
-        return 0;
-    }
-    let max = checks.len() * 10;
-    let earned: usize = checks
-        .iter()
-        .map(|c| match c.status {
-            CheckStatus::Pass => 10,
-            CheckStatus::Warn => 5,
-            CheckStatus::Fail => 0,
-        })
-        .sum();
-    ((earned * 100) / max) as u8
 }
 
 /// Print the doctor report to stdout.
@@ -472,77 +305,6 @@ pub fn print_doctor_report(checks: &[DoctorCheck]) {
 /// Returns true if overall doctor result has no failures.
 pub fn doctor_passed(checks: &[DoctorCheck]) -> bool {
     checks.iter().all(|c| c.status != CheckStatus::Fail)
-}
-
-// ── Operational Metrics ───────────────────────────────────────────────────────
-
-#[derive(Debug, Default)]
-pub struct OperationalMetrics {
-    /// Active VPN circuits (0 when daemon not running — read from IPC in production).
-    pub active_circuits: usize,
-    /// Hidden service .key files found on disk.
-    pub active_hidden_services: usize,
-    /// Cached DHT peers from bootstrap.cache.
-    pub dht_peers: usize,
-    /// Reputation store entries.
-    pub reputation_entries: usize,
-    /// Accounting: earned units total.
-    pub accounting_units: u64,
-    /// PQ Sphinx V2 support compiled in (always true post-R13).
-    pub pq_routing_available: bool,
-}
-
-/// Collect operational metrics from local files (no daemon required).
-pub fn collect_metrics() -> OperationalMetrics {
-    let mut m = OperationalMetrics {
-        pq_routing_available: true, // R13 compiled in
-        ..Default::default()
-    };
-
-    let rep_store = crate::reputation::ReputationStore::load();
-    m.reputation_entries = rep_store.entries.len();
-
-    let acct = crate::accounting::AccountingStore::load("local");
-    m.accounting_units = acct.snapshot.earnings.earned_units;
-
-    let cache = crate::bootstrap::BootstrapCache::load();
-    m.dht_peers = cache.peer_addresses().len();
-
-    let hs_dir = config_dir().join("hs");
-    if hs_dir.exists() {
-        m.active_hidden_services = std::fs::read_dir(&hs_dir)
-            .map(|r| {
-                r.filter_map(|e| e.ok())
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "key"))
-                    .count()
-            })
-            .unwrap_or(0);
-    }
-
-    m
-}
-
-/// Print operational metrics to stdout.
-pub fn print_metrics(m: &OperationalMetrics) {
-    println!();
-    println!("+--------------------------------------------------------------+");
-    println!("|       Zero Protocol — Operational Metrics (zero metrics)     |");
-    println!("+--------------------------------------------------------------+");
-    println!("  Active circuits:        {}", m.active_circuits);
-    println!("  Active hidden services: {}", m.active_hidden_services);
-    println!("  DHT peers (cached):     {}", m.dht_peers);
-    println!("  Reputation entries:     {}", m.reputation_entries);
-    println!("  Accounting units:       {}", m.accounting_units);
-    println!(
-        "  PQ routing (R13):       {}",
-        if m.pq_routing_available {
-            "available"
-        } else {
-            "disabled"
-        }
-    );
-    println!("+--------------------------------------------------------------+");
-    println!();
 }
 
 // ── Node Upgrade ──────────────────────────────────────────────────────────────
@@ -599,12 +361,6 @@ pub fn atomic_binary_replace(new_binary: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Check whether an update is available by comparing version strings.
-/// Returns `Some(available_version)` if `available > current`, else `None`.
-pub fn update_available(current: &str, available: &str) -> bool {
-    available != current && !available.is_empty()
-}
-
 // ── Backup & Restore ──────────────────────────────────────────────────────────
 
 /// Manifest stored in the backup archive.
@@ -630,8 +386,7 @@ pub fn default_backup_path() -> PathBuf {
 /// Backup all critical configuration files into a single JSON archive.
 ///
 /// Files included (when present):
-///   node.toml, dns_signing.key, reputation.db, accounting.db,
-///   hs_vanguards.json, admission.toml, hs/*.key
+///   node.toml, dns_signing.key, reputation.db, admission.toml, hs/*.key
 ///
 /// Returns the number of files backed up.
 pub fn backup_to(output_path: &Path) -> Result<usize, String> {
@@ -642,8 +397,6 @@ pub fn backup_to(output_path: &Path) -> Result<usize, String> {
         "node.toml",
         "dns_signing.key",
         "reputation.db",
-        "accounting.db",
-        "hs_vanguards.json",
         "admission.toml",
     ];
 
@@ -698,7 +451,7 @@ pub fn backup_to(output_path: &Path) -> Result<usize, String> {
         }
     }
 
-    std::fs::write(output_path, archive.to_string())
+    crate::enrollment::write_atomic(output_path, archive.to_string().as_bytes(), 0o600)
         .map_err(|e| format!("cannot write backup archive: {}", e))?;
 
     Ok(file_count)
@@ -715,8 +468,6 @@ fn collect_backup_bytes() -> Result<(usize, Vec<u8>), String> {
         "node.toml",
         "dns_signing.key",
         "reputation.db",
-        "accounting.db",
-        "hs_vanguards.json",
         "admission.toml",
     ];
 
@@ -785,12 +536,23 @@ fn restore_from_value(json: &serde_json::Value) -> Result<usize, String> {
         let bytes =
             hex::decode(hex_str).map_err(|e| format!("invalid hex for '{}': {}", rel, e))?;
 
+        // The archive is input: it may only name files below our directory.
+        let inside = !rel.is_empty()
+            && std::path::Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !inside {
+            return Err(format!(
+                "backup names a file outside the config directory: '{rel}'"
+            ));
+        }
         let full = dir.join(rel);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create dir for '{}': {}", rel, e))?;
         }
-        std::fs::write(&full, &bytes).map_err(|e| format!("cannot write '{}': {}", rel, e))?;
+        crate::enrollment::write_atomic(&full, &bytes, 0o600)
+            .map_err(|e| format!("cannot write '{}': {}", rel, e))?;
         count += 1;
     }
 
@@ -916,7 +678,7 @@ pub fn backup_encrypted(output_path: &Path, password: &str) -> Result<usize, Str
         }
     }
 
-    std::fs::write(output_path, encrypted)
+    crate::enrollment::write_atomic(output_path, encrypted.as_ref(), 0o600)
         .map_err(|e| format!("cannot write encrypted backup: {}", e))?;
 
     Ok(file_count)
@@ -1115,16 +877,10 @@ mod tests {
     fn doctor_check_constructors() {
         let p = DoctorCheck::pass("Keys", "ok");
         assert_eq!(p.status, CheckStatus::Pass);
-        let w = DoctorCheck::warn("DHT", "no cache");
+        let w = DoctorCheck::warn("Backup", "none yet");
         assert_eq!(w.status, CheckStatus::Warn);
         let f = DoctorCheck::fail("Config", "missing");
         assert_eq!(f.status, CheckStatus::Fail);
-    }
-
-    #[test]
-    fn run_doctor_returns_fourteen_checks() {
-        let checks = run_doctor();
-        assert_eq!(checks.len(), 17, "doctor must return exactly 17 checks");
     }
 
     #[test]
@@ -1205,6 +961,14 @@ mod tests {
     }
 
     #[test]
+    fn restore_refuses_paths_outside_the_config_directory() {
+        for rel in ["../escape", "/etc/escape", "a/../../escape", "./x/../y", ""] {
+            let json = serde_json::json!({ "data": { rel: "00" } });
+            assert!(restore_from_value(&json).is_err(), "{rel:?} was accepted");
+        }
+    }
+
+    #[test]
     fn backup_invalid_json_fails() {
         let tmp = TempDir::new().unwrap();
         let archive = tmp.path().join("bad.json");
@@ -1220,13 +984,6 @@ mod tests {
     }
 
     #[test]
-    fn update_available_detects_new_version() {
-        assert!(update_available("0.1.0", "0.2.0"));
-        assert!(!update_available("0.1.0", "0.1.0"));
-        assert!(!update_available("0.1.0", ""));
-    }
-
-    #[test]
     fn default_backup_path_is_in_config_dir() {
         let p = default_backup_path();
         let file_name = p.file_name().unwrap().to_string_lossy().to_string();
@@ -1238,12 +995,6 @@ mod tests {
             file_name.ends_with(".json"),
             "backup filename must end with .json"
         );
-    }
-
-    #[test]
-    fn collect_metrics_does_not_panic() {
-        let m = collect_metrics();
-        assert!(m.pq_routing_available);
     }
 
     #[test]

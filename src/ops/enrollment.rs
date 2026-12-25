@@ -15,7 +15,6 @@
 //! Secrets: nothing in this module reads a private key. The request artifact holds
 //! the public, signed descriptor only. Access codes are accepted from stdin, a
 //! 0600 file or a no-echo terminal prompt — never from a command-line argument.
-#![allow(dead_code)]
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -220,11 +219,6 @@ impl NetworkProfile {
             .map_err(|e| format!("profile dir_url: {e}"))?;
         crate::relay_publish::normalize_submit_url(&self.admin_da_submit_url)?;
         validate_roots(&self.roots)
-    }
-
-    /// The normalised submission URL (HTTPS, or loopback HTTP only).
-    pub fn submit_url(&self) -> Result<String, String> {
-        crate::relay_publish::normalize_submit_url(&self.admin_da_submit_url)
     }
 
     pub fn from_toml_file(path: &Path) -> Result<Self, String> {

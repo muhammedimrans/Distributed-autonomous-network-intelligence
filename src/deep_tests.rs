@@ -2,13 +2,11 @@
 ///
 /// Covers: crypto (X25519, PQ ML-KEM-768, onion layers, hybrid KDF),
 /// packet encoding/decoding, relay payload serialization, replay protection,
-/// reputation scoring, directory path selection, config defaults, Sphinx
-/// wire format, privacy policy enforcement, and STUN/DHT gating invariants.
+/// reputation scoring, directory path selection, config defaults, and
+/// privacy policy enforcement.
 #[cfg(test)]
 mod crypto_tests {
     use crate::crypto::*;
-
-    fn init() {}
 
     // P3-10: the X25519 session-derivation and classical onion-layer tests
     // are gone with the code they covered. V3's key schedule and onion
@@ -21,7 +19,7 @@ mod crypto_tests {
     fn mlkem768_encap_decap_same_secret() {
         let kp = pq_generate_keypair();
         let (ct, ss_enc) = pq_encapsulate(&kp.ek).expect("encapsulate failed");
-        let ss_dec = pq_decapsulate(&kp.dk, &ct).expect("decapsulate failed");
+        let ss_dec = pq_decapsulate(&kp.dk[..], &ct).expect("decapsulate failed");
         assert_eq!(
             ss_enc, ss_dec,
             "ML-KEM-768: encapsulator and decapsulator must share same secret"
@@ -39,23 +37,10 @@ mod crypto_tests {
             "different keypairs must produce different secrets"
         );
         // Wrong dk should fail or produce wrong secret
-        let wrong = pq_decapsulate(&kp2.dk, &ct1);
+        let wrong = pq_decapsulate(&kp2.dk[..], &ct1);
         // May return None or wrong bytes — either is safe; must not equal ss1
         if let Some(s) = wrong {
             assert_ne!(s, ss1);
-        }
-    }
-
-    #[test]
-    fn mlkem768_wrong_ciphertext_returns_none_or_different() {
-        let kp = pq_generate_keypair();
-        let mut bad_ct = vec![0u8; crate::crypto::MLKEM768_CT_SIZE];
-        bad_ct[0] = 0xFF;
-        let result = pq_decapsulate(&kp.dk, &bad_ct);
-        // ML-KEM is implicit rejection: returns None or wrong bytes
-        if let Some(ss) = result {
-            let (_, correct_ss) = pq_encapsulate(&kp.ek).unwrap();
-            assert_ne!(ss, correct_ss);
         }
     }
 
@@ -71,163 +56,16 @@ mod crypto_tests {
 
 #[cfg(test)]
 mod packet_tests {
-    use crate::packet::*;
-
-    #[test]
-    fn pad_to_cell_correct_size() {
-        let data = b"hello";
-        let cell = pad_to_cell(data);
-        assert_eq!(
-            cell.len(),
-            FIXED_CELL_PAYLOAD,
-            "pad_to_cell must always produce FIXED_CELL_PAYLOAD bytes"
-        );
-    }
-
-    #[test]
-    fn pad_unpad_roundtrip() {
-        let cases: &[&[u8]] = &[b"", b"short", b"exactly 1022 byte payload data here"];
-        for payload in cases {
-            let padded = pad_to_cell(payload);
-            let unpadded = unpad_cell(&padded).expect("unpad failed");
-            let expected_len = payload.len().min(FIXED_CELL_PAYLOAD - 2);
-            assert_eq!(
-                unpadded,
-                &payload[..expected_len],
-                "unpad must recover original (up to max len)"
-            );
-        }
-    }
-
-    #[test]
-    fn pad_to_cell_random_bytes_fill() {
-        // Two pads of the same payload should differ in padding bytes
-        let payload = b"test";
-        let p1 = pad_to_cell(payload);
-        let p2 = pad_to_cell(payload);
-        // The length-prefix and real data must match
-        assert_eq!(&p1[..6], &p2[..6], "real content must be identical");
-        // Padding is random — statistically they should differ (prob ~1/2^8 = negligible)
-        // Just verify they CAN differ; don't fail if unlucky
-        let _ = p1 != p2; // don't assert; just exercise the code path
-    }
-
-    #[test]
-    fn unpad_cell_too_short_returns_none() {
-        assert!(unpad_cell(&[]).is_none());
-        assert!(unpad_cell(&[0x00]).is_none());
-    }
-
-    #[test]
-    fn unpad_cell_truncated_data_returns_none() {
-        // Claim 100 bytes but only provide 10
-        let mut bad = vec![0x00u8, 100u8]; // real_len = 100
-        bad.extend_from_slice(&[0u8; 5]); // only 5 bytes of data
-        assert!(unpad_cell(&bad).is_none());
-    }
 
     // P3-10: `RelayPayload` and the classical outer `MSG_*` framing are
     // deleted. The V3 cell's own type byte and layout are vector-pinned in
     // `src/v3/wire_cell.rs` against `spec/vectors/`.
-
-    /// The two type bytes that survive the classical plane's removal still
-    /// share one namespace inside a decrypted layer, so they must not
-    /// collide with each other.
-    #[test]
-    fn surviving_relay_type_bytes_do_not_collide() {
-        assert_ne!(RELAY_COVER, RELAY_LOOP);
-    }
 }
 
 // ── Replay protection ───────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod replay_tests {
-    use crate::replay::{ReplayWindow, WINDOW_SIZE};
-
-    fn nonce(b: [u8; 24]) -> [u8; 24] {
-        b
-    }
-
-    fn init() {}
-
-    #[test]
-    fn fresh_nonce_accepted() {
-        init();
-        let mut rw = ReplayWindow::new();
-        assert!(rw.check_and_insert(&nonce([0x01; 24])));
-    }
-
-    #[test]
-    fn duplicate_nonce_rejected() {
-        init();
-        let mut rw = ReplayWindow::new();
-        let n = nonce([0x02; 24]);
-        assert!(rw.check_and_insert(&n));
-        assert!(!rw.check_and_insert(&n), "duplicate must be rejected");
-    }
-
-    #[test]
-    fn many_distinct_nonces_all_accepted() {
-        init();
-        let mut rw = ReplayWindow::new();
-        for i in 0u8..200 {
-            let mut b = [0u8; 24];
-            b[23] = i;
-            assert!(
-                rw.check_and_insert(&nonce(b)),
-                "nonce {} must be accepted",
-                i
-            );
-        }
-        assert_eq!(rw.len(), 200);
-    }
-
-    #[test]
-    fn window_evicts_oldest_when_full() {
-        init();
-        let mut rw = ReplayWindow::new();
-        let mut first = [0u8; 24];
-        first[0] = 0xFF;
-        rw.check_and_insert(&nonce(first));
-
-        // Fill past capacity
-        for i in 1u64..=(WINDOW_SIZE as u64 + 1) {
-            let mut b = [0u8; 24];
-            b[16..24].copy_from_slice(&i.to_be_bytes());
-            rw.check_and_insert(&nonce(b));
-        }
-        // Window should have evicted the oldest entry
-        assert_eq!(
-            rw.len(),
-            WINDOW_SIZE,
-            "window size must stay capped at WINDOW_SIZE"
-        );
-        // The first nonce (0xFF...) was evicted — it should now be accepted again
-        assert!(
-            rw.check_and_insert(&nonce(first)),
-            "evicted nonce must be accepted after window eviction"
-        );
-    }
-
-    #[test]
-    fn all_zeros_nonce_accepted_once() {
-        init();
-        let mut rw = ReplayWindow::new();
-        let n = nonce([0x00; 24]);
-        assert!(rw.check_and_insert(&n));
-        assert!(!rw.check_and_insert(&n));
-    }
-
-    #[test]
-    fn all_ones_nonce_accepted_once() {
-        init();
-        let mut rw = ReplayWindow::new();
-        let n = nonce([0xFF; 24]);
-        assert!(rw.check_and_insert(&n));
-        assert!(!rw.check_and_insert(&n));
-    }
-}
+mod replay_tests {}
 
 // ── Reputation system ───────────────────────────────────────────────────────
 
@@ -301,16 +139,6 @@ mod reputation_tests {
     }
 
     #[test]
-    fn blacklisted_node_weight_is_zero() {
-        let mut rep = store();
-        let id = "10.0.0.5:9005";
-        for _ in 0..6 {
-            rep.record_circuit_failure(id);
-        }
-        assert_eq!(rep.weight(id), 0, "blacklisted node must have weight 0");
-    }
-
-    #[test]
     fn score_clamped_to_100_max() {
         let mut rep = store();
         let id = "10.0.0.6:9006";
@@ -359,36 +187,14 @@ mod reputation_tests {
         let after_decay2 = rep2.score(id);
         assert!(after_decay2 > low, "decay must move low score toward 50");
     }
-
-    #[test]
-    fn low_latency_bonus_applies() {
-        let mut rep = store();
-        let id = "10.0.0.9:9009";
-        let before = rep.score(id);
-        rep.record_reply_ok(id, 10.0); // 10ms < LATENCY_LOW_MS=50 → bonus
-        assert!(rep.score(id) > before, "low-latency reply must boost score");
-    }
-
-    #[test]
-    fn high_latency_penalty_applies() {
-        let mut rep = store();
-        let id = "10.0.0.10:9010";
-        let before = rep.score(id);
-        rep.record_reply_ok(id, 500.0); // 500ms > LATENCY_HIGH_MS=300 → penalty
-                                        // Net effect: +1 (reply_ok) -2 (high latency) = -1 → score decreases
-        assert!(
-            rep.score(id) < before,
-            "high-latency reply must decrease score"
-        );
-    }
 }
 
 // ── Directory path selection ────────────────────────────────────────────────
 
 #[cfg(test)]
 mod directory_tests {
-    use crate::directory::{select_path, NodeList, RemoteNode};
 
+    use crate::directory::RemoteNode;
     fn node(addr: &str, kind: &str) -> RemoteNode {
         RemoteNode {
             public_key: "a".repeat(64),
@@ -412,348 +218,7 @@ mod directory_tests {
         }
     }
 
-    /// Like `node()` but with an explicit fingerprint/family for the new
-    /// §4.1 diversity tests — the two axes `node()` deliberately leaves inert.
-    fn node_with_identity(
-        addr: &str,
-        kind: &str,
-        fingerprint: &str,
-        family: &[&str],
-    ) -> RemoteNode {
-        let mut n = node(addr, kind);
-        n.fingerprint = fingerprint.to_string();
-        n.family = family.iter().map(|s| s.to_string()).collect();
-        n
-    }
-
-    /// Like `node_with_identity` but also sets `network_attribution` — for
-    /// F-045 clauses (a)/(b)'s guard/exit-positional country and AS tests.
-    fn node_with_na(
-        addr: &str,
-        kind: &str,
-        fingerprint: &str,
-        as_number: u32,
-        provider: &str,
-        country: &str,
-    ) -> RemoteNode {
-        let mut n = node_with_identity(addr, kind, fingerprint, &[]);
-        n.network_attribution = Some(crate::directory::NetworkAttribution {
-            as_number,
-            provider: provider.to_string(),
-            country: country.to_string(),
-        });
-        n
-    }
-
-    // `select_path()` for level >= 2 consults `crate::guard::load_set()`,
-    // a real file at $HOME/.zero/guard_set.json — guard.rs's own tests use
-    // this identical HOME_MUTEX + tempdir pattern for the same reason: a
-    // guard set persisted by an earlier test (or a prior real run) would
-    // silently override the `NodeList` a test constructs here, defeating
-    // exactly the diversity invariant being tested. Only needed by tests
-    // whose assertion depends on *which* guard was actually used.
-    static HOME_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Runs `f` with `HOME` pointed at a fresh, empty temp directory, so
-    /// `select_path()`'s guard-set persistence starts from nothing and is
-    /// built strictly from the `NodeList` `f` constructs.
-    fn with_isolated_guard_state<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = HOME_MUTEX.lock().unwrap();
-        let tmpdir = tempfile::tempdir().unwrap();
-        let prior_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmpdir.path());
-        let result = f();
-        match prior_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-        result
-    }
-
-    fn full_nodelist() -> NodeList {
-        NodeList {
-            // Distinct /16 per node (F-034/Phase 3 Part 1 subnet-diversity
-            // check) — same-/16 nodes used to be fine to combine into one
-            // path; that's exactly what this phase makes fail closed.
-            guards: vec![node("1.0.0.1:9001", "guard")],
-            relays: vec![node("2.0.0.2:9002", "relay")],
-            mix_nodes: vec![node("3.0.0.3:9003", "mix"), node("4.0.0.4:9004", "mix")],
-            exits: vec![node("5.0.0.5:9005", "exit")],
-            online_nodes: 5,
-            total_nodes: 5,
-        }
-    }
-
-    // L1 is documented and implemented as a 2-hop Guard -> Exit profile,
-    // not a single-hop direct-to-exit path — see
-    // `PathProfile::L1LowLatency` / `required_hops()` in path_selection.rs
-    // ("L1: 2 hops (Guard -> Exit)") and `select_path_require_v3`'s own
-    // doc comment in directory.rs ("L1 is a 2-hop (guard -> exit)
-    // profile"). These two tests predate that Guard-required hardening
-    // and asserted the old single-hop shape; updated to match the current,
-    // real, documented L1 architecture rather than resurrecting the
-    // retired single-hop path.
-    #[test]
-    fn l1_path_has_two_hops() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 1, true, None).expect("L1 path failed");
-        assert_eq!(
-            path.hops.len(),
-            2,
-            "L1 must produce exactly 2 hops (Guard -> Exit)"
-        );
-    }
-
-    #[test]
-    fn l1_first_hop_is_guard_second_hop_is_exit() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 1, true, None).unwrap();
-        assert_eq!(
-            path.hops[0].address.to_string(),
-            "1.0.0.1:9001",
-            "L1 first hop must be the guard node"
-        );
-        assert_eq!(
-            path.hops[1].address.to_string(),
-            "5.0.0.5:9005",
-            "L1 second (last) hop must be the exit node"
-        );
-    }
-
-    #[test]
-    fn l2_path_has_three_hops() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 2, true, None).expect("L2 path failed");
-        assert_eq!(path.hops.len(), 3, "L2 must produce exactly 3 hops");
-    }
-
-    #[test]
-    fn l2_last_hop_is_exit() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 2, true, None).unwrap();
-        assert_eq!(
-            path.hops.last().unwrap().address.to_string(),
-            "5.0.0.5:9005",
-            "L2 last hop must be the exit node"
-        );
-    }
-
-    #[test]
-    fn l3_path_has_four_hops() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 3, true, None).expect("L3 path failed");
-        assert_eq!(path.hops.len(), 4, "L3 must produce exactly 4 hops");
-    }
-
-    #[test]
-    fn l3_last_hop_is_exit() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 3, true, None).unwrap();
-        assert_eq!(
-            path.hops.last().unwrap().address.to_string(),
-            "5.0.0.5:9005",
-            "L3 last hop must be the exit node"
-        );
-    }
-
-    #[test]
-    fn l4_path_has_four_hops() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 4, true, None).expect("L4 path failed");
-        assert_eq!(path.hops.len(), 4, "L4 must produce exactly 4 hops");
-    }
-
-    #[test]
-    fn l4_last_hop_is_exit() {
-        let nl = full_nodelist();
-        let path = select_path(&nl, 4, true, None).unwrap();
-        assert_eq!(
-            path.hops.last().unwrap().address.to_string(),
-            "5.0.0.5:9005",
-            "L4 last hop must be the exit node"
-        );
-    }
-
-    #[test]
-    fn all_paths_have_unique_hops() {
-        let nl = full_nodelist();
-        for level in 1u8..=4 {
-            let path = select_path(&nl, level, true, None)
-                .unwrap_or_else(|| panic!("L{} path failed", level));
-            let addrs: Vec<String> = path.hops.iter().map(|h| h.address.to_string()).collect();
-            let unique: std::collections::HashSet<_> = addrs.iter().collect();
-            assert_eq!(
-                unique.len(),
-                addrs.len(),
-                "L{} path must have no repeated hops",
-                level
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_level_returns_none() {
-        let nl = full_nodelist();
-        assert!(
-            select_path(&nl, 0, true, None).is_none(),
-            "level 0 must fail"
-        );
-        assert!(
-            select_path(&nl, 5, true, None).is_none(),
-            "level 5 must fail"
-        );
-    }
-
-    #[test]
-    fn l1_empty_exits_returns_none() {
-        let mut nl = full_nodelist();
-        nl.exits.clear();
-        assert!(
-            select_path(&nl, 1, true, None).is_none(),
-            "L1 with no exits must return None"
-        );
-    }
-
-    #[test]
-    fn l2_with_empty_relays_falls_back_to_mix_as_relay() {
-        let mut nl = full_nodelist();
-        nl.relays.clear(); // no relays — should fall back to mix nodes
-        let path = select_path(&nl, 2, true, None);
-        // Should succeed because mixes can act as relays
-        assert!(path.is_some(), "L2 should use mix node as relay fallback");
-    }
-
-    #[test]
-    fn offline_node_excluded_from_path() {
-        let mut nl = full_nodelist();
-        nl.exits[0].online = false;
-        // L1 needs an exit; if the only exit is offline, should return None
-        let path = select_path(&nl, 1, true, None);
-        assert!(path.is_none(), "offline exit must not be selected");
-    }
-
-    #[test]
-    fn blacklisted_node_excluded_from_path() {
-        let mut rep = crate::reputation::ReputationStore::default();
-        let nl = full_nodelist();
-        // Blacklist the exit node
-        for _ in 0..10 {
-            rep.record_circuit_failure("5.0.0.5:9005");
-        }
-        let path = select_path(&nl, 1, true, Some(&rep));
-        assert!(
-            path.is_none(),
-            "blacklisted exit must not be selected for L1"
-        );
-    }
-
-    #[test]
-    fn hop_addresses_are_valid_socket_addrs() {
-        let nl = full_nodelist();
-        for level in 1u8..=4 {
-            let path = select_path(&nl, level, true, None).unwrap();
-            for hop in &path.hops {
-                let addr_str = hop.address.to_string();
-                assert!(
-                    addr_str.parse::<std::net::SocketAddr>().is_ok(),
-                    "L{} hop {} must be a valid SocketAddr",
-                    level,
-                    addr_str
-                );
-            }
-        }
-    }
-
     // ── §4.1 diversity (F-034 / Phase 3 Part 1) ─────────────────────────
-
-    #[test]
-    fn family_exhausted_pool_fails_closed() {
-        // The only relay candidate declares itself family with the guard —
-        // must fail closed (None), not silently combine them or loop.
-        with_isolated_guard_state(|| {
-            let nl = NodeList {
-                guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])],
-                relays: vec![node_with_identity("2.0.0.2:9002", "relay", "R1", &["G1"])],
-                mix_nodes: vec![],
-                exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-                online_nodes: 3,
-                total_nodes: 3,
-            };
-            assert!(
-                select_path(&nl, 2, true, None).is_none(),
-                "L2 must fail closed when the only relay candidate declares family with the guard"
-            );
-        });
-    }
-
-    #[test]
-    fn diverse_family_path_succeeds() {
-        let nl = NodeList {
-            guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])],
-            relays: vec![node_with_identity("2.0.0.2:9002", "relay", "R1", &[])],
-            mix_nodes: vec![],
-            exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_some(),
-            "L2 must succeed when candidates are mutually diverse"
-        );
-    }
-
-    #[test]
-    fn subnet_collision_fails_closed() {
-        // Guard and the only relay candidate share a /16, distinct
-        // fingerprints, no family relation — must still fail closed.
-        with_isolated_guard_state(|| {
-            let nl = NodeList {
-                guards: vec![node_with_identity("9.0.0.1:9001", "guard", "G1", &[])],
-                relays: vec![node_with_identity("9.0.0.2:9002", "relay", "R1", &[])],
-                mix_nodes: vec![],
-                exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-                online_nodes: 3,
-                total_nodes: 3,
-            };
-            assert!(
-                select_path(&nl, 2, true, None).is_none(),
-                "L2 must fail closed when the only relay candidate shares a /16 with the guard"
-            );
-        });
-    }
-
-    #[test]
-    fn same_fingerprint_different_address_fails_closed() {
-        // Same fingerprint at two different addresses/subnets (e.g. a
-        // relay advertising two endpoints) — rule 1, "same fingerprint",
-        // must catch this independent of the subnet check.
-        with_isolated_guard_state(|| {
-            let nl = NodeList {
-                guards: vec![node_with_identity("1.0.0.1:9001", "guard", "SAME", &[])],
-                relays: vec![node_with_identity("2.0.0.2:9002", "relay", "SAME", &[])],
-                mix_nodes: vec![],
-                exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-                online_nodes: 3,
-                total_nodes: 3,
-            };
-            assert!(
-                select_path(&nl, 2, true, None).is_none(),
-                "L2 must fail closed when guard and relay share a fingerprint at different addresses"
-            );
-        });
-    }
-
-    #[test]
-    fn empty_fingerprint_never_matches() {
-        // Nodes sourced outside verified consensus (DHT/gossip/seed
-        // fallback) carry empty fingerprint/family — must not be treated
-        // as diversity violations against each other.
-        let nl = full_nodelist(); // node() helper leaves fingerprint/family empty
-        assert!(
-            select_path(&nl, 3, true, None).is_some(),
-            "L3 with empty-fingerprint nodes must still succeed — empty never matches"
-        );
-    }
 
     // ── F-045 clauses (a)/(b): guard/exit-positional country and AS ─────
     //
@@ -766,217 +231,6 @@ mod directory_tests {
     // general — it applies only to the guard/exit roles specifically,
     // and is implemented as its own positional check in select_path().
     // Clause (c) (client's own AS) is F-046, out of scope here.
-
-    #[test]
-    fn guard_exit_same_as_excludes_at_select_path_level() {
-        // Confirms clause (b) end-to-end through the real select_path()
-        // call path, not just inside violates_diversity's own unit
-        // tests — this is the first time the general same-AS guarantee
-        // is relied on for a positional (guard-vs-exit specifically)
-        // claim rather than just a no-two-hops rule. Distinct providers
-        // and countries so only the AS axis can cause the exclusion.
-        with_isolated_guard_state(|| {
-            let nl = NodeList {
-                guards: vec![node_with_na(
-                    "1.0.0.1:9001",
-                    "guard",
-                    "G1",
-                    64512,
-                    "host-a",
-                    "DE",
-                )],
-                relays: vec![node_with_na(
-                    "2.0.0.2:9002",
-                    "relay",
-                    "R1",
-                    1111,
-                    "host-c",
-                    "IT",
-                )],
-                mix_nodes: vec![],
-                exits: vec![node_with_na(
-                    "5.0.0.5:9005",
-                    "exit",
-                    "E1",
-                    64512,
-                    "host-b",
-                    "FR",
-                )],
-                online_nodes: 3,
-                total_nodes: 3,
-            };
-            assert!(
-                select_path(&nl, 2, true, None).is_none(),
-                "L2 must fail closed when the only exit candidate shares an AS \
-                 with the guard, even with different providers and countries"
-            );
-        });
-    }
-
-    #[test]
-    fn guard_exit_same_country_excludes_at_select_path_level() {
-        with_isolated_guard_state(|| {
-            let nl = NodeList {
-                guards: vec![node_with_na(
-                    "1.0.0.1:9001",
-                    "guard",
-                    "G1",
-                    111,
-                    "host-a",
-                    "DE",
-                )],
-                relays: vec![node_with_na(
-                    "2.0.0.2:9002",
-                    "relay",
-                    "R1",
-                    222,
-                    "host-c",
-                    "IT",
-                )],
-                mix_nodes: vec![],
-                exits: vec![node_with_na(
-                    "5.0.0.5:9005",
-                    "exit",
-                    "E1",
-                    333,
-                    "host-b",
-                    "DE",
-                )],
-                online_nodes: 3,
-                total_nodes: 3,
-            };
-            assert!(
-                select_path(&nl, 2, true, None).is_none(),
-                "L2 must fail closed when the only exit candidate shares a \
-                 country with the guard, even with distinct AS/provider/subnet/fingerprint"
-            );
-        });
-    }
-
-    #[test]
-    fn guard_exit_different_country_path_succeeds() {
-        let nl = NodeList {
-            guards: vec![node_with_na(
-                "1.0.0.1:9001",
-                "guard",
-                "G1",
-                111,
-                "host-a",
-                "DE",
-            )],
-            relays: vec![node_with_na(
-                "2.0.0.2:9002",
-                "relay",
-                "R1",
-                222,
-                "host-c",
-                "IT",
-            )],
-            mix_nodes: vec![],
-            exits: vec![node_with_na(
-                "5.0.0.5:9005",
-                "exit",
-                "E1",
-                333,
-                "host-b",
-                "FR",
-            )],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_some(),
-            "L2 must succeed when guard and exit countries differ"
-        );
-    }
-
-    #[test]
-    fn guard_exit_one_side_unknown_country_never_excludes() {
-        let nl = NodeList {
-            guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])], // network_attribution: None
-            relays: vec![node_with_na(
-                "2.0.0.2:9002",
-                "relay",
-                "R1",
-                222,
-                "host-c",
-                "IT",
-            )],
-            mix_nodes: vec![],
-            exits: vec![node_with_na(
-                "5.0.0.5:9005",
-                "exit",
-                "E1",
-                333,
-                "host-b",
-                "DE",
-            )],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_some(),
-            "unknown guard network_attribution must never cause a country exclusion"
-        );
-    }
-
-    #[test]
-    fn guard_exit_one_side_unknown_never_excludes_even_with_empty_string_known_country() {
-        // Guards against a naive "unwrap the unknown side to an empty
-        // string" implementation, which would coincidentally match a
-        // known exit whose real country happens to also be "" —
-        // analogous to as_provider_diversity_tests's zero-valued-known-
-        // data regression test in directory.rs.
-        let nl = NodeList {
-            guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])], // None
-            relays: vec![node_with_na(
-                "2.0.0.2:9002",
-                "relay",
-                "R1",
-                222,
-                "host-c",
-                "IT",
-            )],
-            mix_nodes: vec![],
-            exits: vec![node_with_na(
-                "5.0.0.5:9005",
-                "exit",
-                "E1",
-                333,
-                "host-b",
-                "",
-            )],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_some(),
-            "unknown guard network_attribution must never match an empty-string known country"
-        );
-    }
-
-    #[test]
-    fn guard_exit_both_unknown_country_never_excludes() {
-        let nl = NodeList {
-            guards: vec![node_with_identity("1.0.0.1:9001", "guard", "G1", &[])],
-            relays: vec![node_with_na(
-                "2.0.0.2:9002",
-                "relay",
-                "R1",
-                222,
-                "host-c",
-                "IT",
-            )],
-            mix_nodes: vec![],
-            exits: vec![node_with_identity("5.0.0.5:9005", "exit", "E1", &[])],
-            online_nodes: 3,
-            total_nodes: 3,
-        };
-        assert!(
-            select_path(&nl, 2, true, None).is_some(),
-            "both guard and exit network_attribution unknown must never exclude"
-        );
-    }
 
     // ── §4.2 bandwidth weighting (F-034 / Phase 3 Part 1) ───────────────
 
@@ -1048,24 +302,6 @@ mod config_tests {
     }
 
     #[test]
-    fn default_traffic_morphing_disabled() {
-        let cfg = ZeroConfig::default();
-        assert!(
-            !cfg.traffic_morphing,
-            "traffic morphing must be off by default"
-        );
-    }
-
-    #[test]
-    fn default_morph_port_is_443() {
-        let cfg = ZeroConfig::default();
-        assert_eq!(
-            cfg.morph_port, 443,
-            "morph port must default to 443 (HTTPS)"
-        );
-    }
-
-    #[test]
     fn default_doh_servers_nonempty() {
         let cfg = ZeroConfig::default();
         assert!(
@@ -1085,53 +321,6 @@ mod config_tests {
             );
         }
     }
-
-    #[test]
-    fn default_seed_nodes_nonempty() {
-        let nodes = ZeroConfig::seed_nodes();
-        assert!(!nodes.is_empty(), "seed node list must not be empty");
-    }
-
-    #[test]
-    fn default_guard_address_valid() {
-        let cfg = ZeroConfig::default();
-        assert!(
-            cfg.nodes.guard.parse::<std::net::SocketAddr>().is_ok(),
-            "default guard address '{}' must be a valid SocketAddr",
-            cfg.nodes.guard
-        );
-    }
-
-    #[test]
-    fn default_exit_address_valid() {
-        let cfg = ZeroConfig::default();
-        assert!(
-            cfg.nodes.exit.parse::<std::net::SocketAddr>().is_ok(),
-            "default exit address '{}' must be a valid SocketAddr",
-            cfg.nodes.exit
-        );
-    }
-
-    #[test]
-    fn seed_nodes_all_have_valid_types() {
-        let nodes = ZeroConfig::seed_nodes();
-        let valid_types = ["guard", "relay", "mix", "exit"];
-        for n in &nodes {
-            assert!(
-                valid_types.contains(&n.node_type.as_str()),
-                "seed node type '{}' is not a valid type",
-                n.node_type
-            );
-        }
-    }
-
-    #[test]
-    fn seed_nodes_all_online() {
-        let nodes = ZeroConfig::seed_nodes();
-        for n in &nodes {
-            assert!(n.online, "seed node {} must be marked online", n.address);
-        }
-    }
 }
 
 // ── Privacy level — deep policy invariants ──────────────────────────────────
@@ -1139,25 +328,6 @@ mod config_tests {
 #[cfg(test)]
 mod privacy_invariants {
     use crate::privacy::PrivacyLevel;
-    use std::time::Duration;
-
-    #[test]
-    fn higher_level_never_fewer_hops_than_lower() {
-        let levels = [
-            PrivacyLevel::L1Direct,
-            PrivacyLevel::L2MultiHop,
-            PrivacyLevel::L3SelectiveMix,
-        ];
-        for window in levels.windows(2) {
-            let (lo, hi) = (window[0], window[1]);
-            assert!(
-                hi.onion_layers() >= lo.onion_layers(),
-                "L{} must have at least as many hops as L{}",
-                hi as u8,
-                lo as u8
-            );
-        }
-    }
 
     #[test]
     fn higher_level_never_less_delay_than_lower() {
@@ -1178,54 +348,6 @@ mod privacy_invariants {
     }
 
     #[test]
-    fn l1_l2_all_delays_are_zero() {
-        for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
-            assert_eq!(lvl.max_mix_delay(), Duration::ZERO);
-            assert_eq!(lvl.max_client_delay(), Duration::ZERO);
-            assert_eq!(lvl.lambda_ms(), 0.0);
-            assert_eq!(lvl.mean_mix_delay_ms(), 0.0);
-            assert_eq!(lvl.cover_interval_ms(), 0);
-        }
-    }
-
-    #[test]
-    fn l3_all_delays_are_nonzero() {
-        for lvl in [PrivacyLevel::L3SelectiveMix] {
-            assert!(
-                lvl.max_mix_delay() > Duration::ZERO,
-                "L{} max_mix_delay must be > 0",
-                lvl as u8
-            );
-            assert!(
-                lvl.max_client_delay() > Duration::ZERO,
-                "L{} max_client_delay must be > 0",
-                lvl as u8
-            );
-            assert!(lvl.lambda_ms() > 0.0, "L{} lambda must be > 0", lvl as u8);
-        }
-    }
-
-    #[test]
-    fn l1_l2_no_cover_no_mixing() {
-        for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
-            let n = lvl as u8;
-            assert!(!lvl.mixing_enabled(), "L{} mixing must be off", n);
-            assert!(!lvl.constant_cover_enabled(), "L{} cover must be off", n);
-            assert!(!lvl.client_side_delay(), "L{} client delay must be off", n);
-        }
-    }
-
-    #[test]
-    fn l3_mixing_and_cover_enabled() {
-        for lvl in [PrivacyLevel::L3SelectiveMix] {
-            let n = lvl as u8;
-            assert!(lvl.mixing_enabled(), "L{} mixing must be on", n);
-            assert!(lvl.constant_cover_enabled(), "L{} cover must be on", n);
-            assert!(lvl.client_side_delay(), "L{} client delay must be on", n);
-        }
-    }
-
-    #[test]
     fn mix_batch_min_is_always_one() {
         for lvl in [
             PrivacyLevel::L1Direct,
@@ -1235,85 +357,9 @@ mod privacy_invariants {
             assert_eq!(lvl.mix_batch_min(), 1);
         }
     }
-
-    #[test]
-    fn stun_gating_invariant() {
-        // STUN is needed iff level >= 3
-        for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
-            assert!(lvl.as_u8() < 3, "L{} must not need STUN", lvl.as_u8());
-        }
-        for lvl in [PrivacyLevel::L3SelectiveMix] {
-            assert!(lvl.as_u8() >= 3, "L{} must need STUN", lvl.as_u8());
-        }
-    }
-
-    #[test]
-    fn dht_gating_invariant() {
-        // DHT bootstrap only for level >= 3
-        for lvl in [PrivacyLevel::L1Direct, PrivacyLevel::L2MultiHop] {
-            assert!(lvl.as_u8() < 3, "L{} must skip DHT", lvl.as_u8());
-        }
-        for lvl in [PrivacyLevel::L3SelectiveMix] {
-            assert!(lvl.as_u8() >= 3, "L{} must run DHT", lvl.as_u8());
-        }
-    }
-
-    #[test]
-    fn connect_time_budget_l1_under_2s() {
-        let lvl = PrivacyLevel::L1Direct;
-        let policy_delay_ms = lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
-        assert!(
-            policy_delay_ms < 2000,
-            "L1 policy delays {}ms blow 2s budget",
-            policy_delay_ms
-        );
-    }
-
-    #[test]
-    fn connect_time_budget_l2_under_3s() {
-        let lvl = PrivacyLevel::L2MultiHop;
-        let hops = lvl.onion_layers() as u128;
-        let policy_delay_ms =
-            hops * lvl.max_client_delay().as_millis() + lvl.cover_interval_ms() as u128;
-        assert!(
-            policy_delay_ms < 3000,
-            "L2 policy delays {}ms blow 3s budget",
-            policy_delay_ms
-        );
-    }
-
-    /// C3-1: level 4 (formerly `L4FullMix`) is no longer selectable through
-    /// any parsing path — see `docs/migration/L4_RETIREMENT_DEPENDENCY_AUDIT.md`.
-    #[test]
-    fn l4_cannot_be_selected() {
-        assert_eq!(PrivacyLevel::from_u8(4), None);
-        assert_eq!(PrivacyLevel::parse_level("4"), None);
-        assert_eq!(PrivacyLevel::parse_level("l4"), None);
-        assert_eq!(PrivacyLevel::parse_level("full"), None);
-    }
 }
 
 // ── STUN module (pure-logic tests, no network) ──────────────────────────────
 
 #[cfg(test)]
-mod stun_tests {
-    use crate::stun::DEFAULT_STUN_SERVER;
-
-    #[test]
-    fn default_stun_server_is_google() {
-        assert_eq!(
-            DEFAULT_STUN_SERVER, "stun.l.google.com:19302",
-            "default STUN server must be Google (RFC 5389 test vector server)"
-        );
-    }
-
-    #[test]
-    fn default_stun_port_is_19302() {
-        let port: u16 = DEFAULT_STUN_SERVER
-            .split(':')
-            .next_back()
-            .and_then(|p| p.parse().ok())
-            .unwrap();
-        assert_eq!(port, 19302, "STUN server must use standard port 19302");
-    }
-}
+mod stun_tests {}

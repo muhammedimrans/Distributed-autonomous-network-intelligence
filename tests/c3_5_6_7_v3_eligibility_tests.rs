@@ -20,19 +20,11 @@
 #[path = "common/src_path.rs"]
 mod src_path;
 
-use std::fs;
-use std::path::PathBuf;
-
 use zero_protocol::config::ZeroConfig;
 use zero_protocol::descriptor::Stake;
 use zero_protocol::directory::{
-    select_path_require_v3, v3_eligibility_report, HopInfo, NodeList, RemoteNode,
-    V3ExclusionReason, V3PathError,
+    select_path_require_v3, HopInfo, NodeList, RemoteNode, V3PathError,
 };
-
-fn crate_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
 
 fn read_src(name: &str) -> String {
     src_path::read_src_file(name)
@@ -164,72 +156,10 @@ fn item4_invalid_length_capability_is_rejected() {
 // value would look like once it reaches this layer: present but invalid).
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn item5_tampered_capability_excluded_with_reason() {
-    let mut nl = empty_node_list();
-    nl.guards.push(node(
-        "fp:tampered",
-        "203.0.113.5:9001",
-        "guard",
-        &hex::encode(vec![0x99u8; 3]),
-    ));
-    let report = v3_eligibility_report(&nl);
-    assert!(report.eligible.is_empty());
-    assert_eq!(report.excluded.len(), 1);
-    assert_eq!(report.excluded[0].0, cfp("fp:tampered"));
-    assert_eq!(report.excluded[0].1, V3ExclusionReason::MalformedCapability);
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 6/9 (independent verification, Step 9): mixed pool — eligible fingerprints,
 // excluded fingerprints, and exclusion reasons, not just a boolean.
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn item6_and_step9_mixed_pool_produces_exact_eligible_and_excluded_sets() {
-    let mut nl = empty_node_list();
-    nl.guards.push(node(
-        "fp:v3-guard",
-        "203.0.113.20:9001",
-        "guard",
-        &real_ek_hex(),
-    ));
-    nl.relays
-        .push(node("fp:non-v3-relay", "203.0.113.21:9002", "relay", ""));
-    nl.mix_nodes.push(node(
-        "fp:malformed-mix",
-        "203.0.113.22:9003",
-        "mix",
-        "zz-not-hex",
-    ));
-    nl.exits.push(node(
-        "fp:v3-exit",
-        "203.0.113.23:9004",
-        "exit",
-        &real_ek_hex(),
-    ));
-
-    let report = v3_eligibility_report(&nl);
-
-    let mut eligible = report.eligible.clone();
-    eligible.sort();
-    assert_eq!(eligible, {
-        let mut v = vec![cfp("fp:v3-exit"), cfp("fp:v3-guard")];
-        v.sort();
-        v
-    });
-
-    let excluded: std::collections::HashMap<String, V3ExclusionReason> =
-        report.excluded.into_iter().collect();
-    assert_eq!(
-        excluded.get(&cfp("fp:non-v3-relay")),
-        Some(&V3ExclusionReason::MissingCapability)
-    );
-    assert_eq!(
-        excluded.get(&cfp("fp:malformed-mix")),
-        Some(&V3ExclusionReason::MalformedCapability)
-    );
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 7: require_v3=true is the config default (ADR 0037 — flipped from the
@@ -418,34 +348,6 @@ fn require_v3_l3_selects_a_full_four_hop_v3_only_path() {
 // test is the "path selection" segment specifically.
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn integration_authenticated_pool_to_eligible_v3_path() {
-    let mut nl = empty_node_list();
-    nl.guards.push(node(
-        "fp:int-guard",
-        "203.0.113.50:9001",
-        "guard",
-        &real_ek_hex(),
-    ));
-    nl.exits.push(node(
-        "fp:int-exit",
-        "198.51.100.50:9004",
-        "exit",
-        &real_ek_hex(),
-    ));
-
-    // Step 1: independent classification.
-    let report = v3_eligibility_report(&nl);
-    assert_eq!(report.eligible.len(), 2);
-    assert!(report.excluded.is_empty());
-
-    // Step 2: path selection consumes the same authenticated pool.
-    let path = select_path_require_v3(&nl, 1, None).expect("select");
-    assert_eq!(path.hops.len(), 2);
-    assert_eq!(path.hops[0].fingerprint, cfp("fp:int-guard"));
-    assert_eq!(path.hops[1].fingerprint, cfp("fp:int-exit"));
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Items 11-16 + Step 10 (no-downgrade audit) + Step 11 (runtime trace
 // evidence) — daemon.rs is bin-only; verified structurally.
@@ -488,7 +390,7 @@ fn item13_v3_handshake_failure_cannot_downgrade() {
         .unwrap_or(src.len());
     let boc_v3_body = &src[boc_v3_start..boc_v3_end];
     assert!(
-        boc_v3_body.contains("return Err(format!(\"V3 handshake failed for hop"),
+        boc_v3_body.contains("Err(BuildError::Other(message)) => return Err(message)"),
         "a per-hop V3 handshake failure must return Err directly, not fall through to \
          a different code path"
     );
@@ -546,35 +448,6 @@ fn item15_require_v3_reuses_only_v3_consensus_guards_from_the_persisted_set() {
     assert!(body.contains("let v3_guards = v3_pool(&nodes.guards);"));
 }
 
-#[test]
-fn item16_vanguard_selection_has_no_authenticated_capability_to_respect() {
-    // Step 7 (C3-5/6/7): "apply the same authoritative capability rules to
-    // Vanguard selection where required by the existing architecture." At
-    // the time C3-5/6/7 was written, Vanguard selection (hs_vanguard.rs)
-    // was sourced entirely from DHT NodeAd data
-    // (`VanguardEntry::from_node_ads`), which structurally carried no
-    // ml_kem_768 field, so there was no authenticated capability signal
-    // for Vanguard selection to consult.
-    //
-    // The later DHT-V3-capability-advertisement task (see
-    // docs/migration/DHT_V3_CAPABILITY_ADVERTISEMENT_AND_TESTNET_COMPLETION_REPORT.md)
-    // explicitly superseded that boundary by adding an authenticated,
-    // Ed25519-signature-covered `ml_kem_768` field to `NodeAd` itself —
-    // that field's existence is now the intended, in-scope design, not a
-    // violation of this file's original scope note. What this test still
-    // guards is narrower and still true: `hs_vanguard.rs` was left
-    // untouched by that later task and still does not consume the new
-    // field, so Vanguard selection still has no capability signal to
-    // respect today, even though one now exists on `NodeAd` for path
-    // selection to use.
-    let vanguard_src = read_src("hs_vanguard.rs");
-    assert!(
-        !vanguard_src.contains("ml_kem") && !vanguard_src.contains("RemoteNode"),
-        "hs_vanguard.rs must have no ml_kem_768/RemoteNode reference — confirms Vanguard \
-         selection still does not consume the (now-existing) NodeAd capability field"
-    );
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Step 10 — no-downgrade audit: no path from require_v3=true to legacy
 // circuit establishment. Grep the exact terms the task lists, restricted to
@@ -624,16 +497,4 @@ fn step11_runtime_call_graph_links_exist_in_source() {
         handshake_runtime_src.contains("V3SessionKeys")
             || read_src("handshake_engine.rs").contains("pub struct V3SessionKeys")
     );
-}
-
-#[test]
-fn p0_4_v3_capable_node_without_consensus_identity_is_excluded_with_reason() {
-    let mut nl = empty_node_list();
-    let mut n = node("fp:dht-only", "203.0.113.60:9001", "guard", &real_ek_hex());
-    n.fingerprint.clear();
-    n.x25519_pk.clear();
-    nl.guards.push(n);
-    let report = v3_eligibility_report(&nl);
-    assert!(report.eligible.is_empty());
-    assert_eq!(report.excluded[0].1, V3ExclusionReason::NoConsensusIdentity);
 }

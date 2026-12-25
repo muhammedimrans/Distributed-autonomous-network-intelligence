@@ -294,13 +294,6 @@ impl ClientEpochs {
         }
     }
 
-    /// Force a rekey now (tests and operator tooling). `false` if the
-    /// epoch counter is exhausted or the circuit is closed.
-    pub fn rekey_now(&self, now: Instant) -> bool {
-        let mut s = self.lock();
-        !s.closed && s.ratchet(now)
-    }
-
     /// The one slot a `DESTROY` is built with (current epoch, a fresh
     /// sequence, no rekey), then close: every key is dropped. `None` if
     /// already closed — a circuit is destroyed at most once.
@@ -374,6 +367,16 @@ impl ClientEpochs {
         let mut s = self.lock();
         let n = s.loops.expire(now);
         (n, s.loops.sent, s.loops.returned, s.loops.lost)
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl ClientEpochs {
+    /// Force a rekey now (tests and operator tooling). `false` if the
+    /// epoch counter is exhausted or the circuit is closed.
+    pub fn rekey_now(&self, now: Instant) -> bool {
+        let mut s = self.lock();
+        !s.closed && s.ratchet(now)
     }
 }
 

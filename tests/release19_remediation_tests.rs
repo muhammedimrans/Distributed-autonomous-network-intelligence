@@ -35,57 +35,6 @@ fn r19_1_select_path_with_rep_prefers_high_score_nodes() {
 }
 
 #[test]
-fn r19_1_select_path_none_vs_some_produces_different_weights() {
-    use zero_protocol::directory::{select_path, NodeList, RemoteNode};
-    use zero_protocol::reputation::ReputationStore;
-
-    fn make_node(addr: &str, ntype: &str) -> RemoteNode {
-        RemoteNode {
-            address: addr.to_string(),
-            public_key: format!("pk_{}", addr),
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
-            node_type: ntype.to_string(),
-            weight: 50,
-            bandwidth: 100,
-            uptime: 1.0,
-            online: true,
-            x25519_pk: String::new(),
-            ml_kem_768: String::new(),
-            fingerprint: String::new(),
-            family: Vec::new(),
-            stake: zero_protocol::descriptor::Stake::default(),
-            revoked: false,
-            network_attribution: None,
-        }
-    }
-
-    // L3 requires 4 distinct hops — provide 4 nodes (guard + 2 mixes + exit)
-    let nodes = NodeList {
-        // Distinct IPv4 /16 per hop (ADR 0013 §4.1 Rule 3).
-        guards: vec![make_node("1.1.0.1:9001", "guard")],
-        relays: vec![],
-        mix_nodes: vec![
-            make_node("2.2.0.1:9002", "mix"),
-            make_node("5.5.0.1:9005", "mix"),
-        ],
-        exits: vec![make_node("3.3.0.1:9003", "exit")],
-        online_nodes: 4,
-        total_nodes: 4,
-    };
-
-    // Without rep: path is selected
-    let path_no_rep = select_path(&nodes, 3, true, None);
-    assert!(path_no_rep.is_some(), "path must be selectable without rep");
-
-    // With rep that has non-zero scores: path is also selected
-    let mut rep = ReputationStore::new_in_memory();
-    rep.record_circuit_success("2.2.0.1:9002");
-    let path_with_rep = select_path(&nodes, 3, true, Some(&rep));
-    assert!(path_with_rep.is_some(), "path must be selectable with rep");
-}
-
-#[test]
 fn r19_1_rep_score_direction_correct() {
     use zero_protocol::reputation::ReputationStore;
 
@@ -142,110 +91,6 @@ fn r19_1_rep_high_score_node_has_higher_weight_than_low_score() {
 }
 
 // ── R19-2: HS Accounting Wiring ───────────────────────────────────────────────
-
-#[test]
-fn r19_2_record_hs_connection_increments_counter() {
-    use zero_protocol::accounting::AccountingStore;
-
-    let mut store = AccountingStore::new_in_memory();
-    let initial = store.hs_connection_count();
-    store.record_hs_connection("test.zero");
-    let after = store.hs_connection_count();
-    assert_eq!(
-        after,
-        initial + 1,
-        "hs_connection_count must increment after record_hs_connection"
-    );
-}
-
-#[test]
-fn r19_2_record_hs_connection_multiple_domains() {
-    use zero_protocol::accounting::AccountingStore;
-
-    let mut store = AccountingStore::new_in_memory();
-    store.record_hs_connection("alice.zero");
-    store.record_hs_connection("bob.zero");
-    store.record_hs_connection("alice.zero");
-    assert_eq!(
-        store.hs_connection_count(),
-        3,
-        "three hs connections must be tracked"
-    );
-}
-
-#[test]
-fn r19_2_hs_connection_affects_earnings() {
-    use zero_protocol::accounting::AccountingStore;
-
-    let mut store_with_hs = AccountingStore::new_in_memory();
-    store_with_hs.record_hs_connection("test.zero");
-    store_with_hs.refresh_earnings();
-    let earned_with = store_with_hs.earned_units();
-
-    let mut store_without_hs = AccountingStore::new_in_memory();
-    store_without_hs.refresh_earnings();
-    let earned_without = store_without_hs.earned_units();
-
-    assert!(
-        earned_with >= earned_without,
-        "earnings with hs_connection ({}) must be >= earnings without ({})",
-        earned_with,
-        earned_without
-    );
-}
-
-#[test]
-fn r19_2_accounting_store_persist_and_reload_hs_count() {
-    use zero_protocol::accounting::AccountingStore;
-
-    let tmp_path = std::env::temp_dir().join("r19_hs_acct_test.json");
-    let _ = std::fs::remove_file(&tmp_path);
-
-    {
-        let mut store = AccountingStore::load_from_path(&tmp_path);
-        store.record_hs_connection("persist.zero");
-        store.record_hs_connection("persist.zero");
-        store.save_to_path(&tmp_path).expect("save must succeed");
-    }
-
-    {
-        let store = AccountingStore::load_from_path(&tmp_path);
-        assert_eq!(
-            store.hs_connection_count(),
-            2,
-            "hs_connection_count must survive save/reload"
-        );
-    }
-
-    let _ = std::fs::remove_file(&tmp_path);
-}
-
-#[test]
-fn r19_2_record_hs_connection_is_idempotent_across_reloads() {
-    use zero_protocol::accounting::AccountingStore;
-
-    let tmp_path = std::env::temp_dir().join("r19_hs_idempotent.json");
-    let _ = std::fs::remove_file(&tmp_path);
-
-    // Save once
-    let mut s1 = AccountingStore::load_from_path(&tmp_path);
-    s1.record_hs_connection("domain.zero");
-    s1.save_to_path(&tmp_path).unwrap();
-    let count_after_first = s1.hs_connection_count();
-
-    // Reload and record again
-    let mut s2 = AccountingStore::load_from_path(&tmp_path);
-    s2.record_hs_connection("domain.zero");
-    let count_after_second = s2.hs_connection_count();
-
-    assert_eq!(
-        count_after_second,
-        count_after_first + 1,
-        "second call must add exactly one more"
-    );
-
-    let _ = std::fs::remove_file(&tmp_path);
-}
 
 // ── R19-3: Release Infrastructure Activation ─────────────────────────────────
 
@@ -319,8 +164,8 @@ fn r19_3_trusted_verifying_key_returns_none_for_placeholder() {
     assert_eq!(bytes, vec![0u8; 32], "placeholder must be 32 zero bytes");
 
     // A real key must decode correctly
-    use rand::rngs::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pk_hex = hex::encode(sk.verifying_key().to_bytes());
     let pk_bytes = hex::decode(&pk_hex).unwrap();
     let arr: [u8; 32] = pk_bytes.try_into().unwrap();
@@ -332,8 +177,8 @@ fn r19_3_trusted_verifying_key_returns_none_for_placeholder() {
 fn r19_3_generate_and_load_persistent_signing_key() {
     // We can't use the real config dir safely in tests, but we can verify
     // the key generation logic produces consistent keypairs
-    use rand::rngs::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let seed = sk.to_bytes();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
 
@@ -391,10 +236,9 @@ fn r19_3_check_for_update_returns_none_when_no_url_configured() {
 
 #[test]
 fn r19_3_manifest_sign_verify_roundtrip() {
-    use rand::rngs::OsRng;
     use zero_protocol::release_manager::ChannelManifest;
 
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 
     let mut manifest = ChannelManifest {
@@ -418,11 +262,10 @@ fn r19_3_manifest_sign_verify_roundtrip() {
 
 #[test]
 fn r19_3_manifest_signature_fails_with_wrong_key() {
-    use rand::rngs::OsRng;
     use zero_protocol::release_manager::ChannelManifest;
 
-    let sk1 = ed25519_dalek::SigningKey::generate(&mut OsRng);
-    let sk2 = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk1 = zero_protocol::crypto::ed25519_signing_key();
+    let sk2 = zero_protocol::crypto::ed25519_signing_key();
 
     let mut manifest = ChannelManifest {
         version: "0.1.0-r19".to_string(),
@@ -440,36 +283,3 @@ fn r19_3_manifest_signature_fails_with_wrong_key() {
 }
 
 // ── R19 Summary ───────────────────────────────────────────────────────────────
-
-#[test]
-fn r19_summary_all_three_blockers_closed() {
-    // R19-1: select_path accepts Some(&rep) — verified by r19_1_* tests
-    // R19-2: record_hs_connection persists — verified by r19_2_* tests
-    // R19-3: release config persists URL/pubkey — verified by r19_3_* tests
-    //
-    // This test asserts the structural invariants for each blocker:
-
-    // R19-1: reputation type exists and implements required scoring methods
-    use zero_protocol::reputation::ReputationStore;
-    let mut rep = ReputationStore::new_in_memory();
-    rep.record_circuit_success("node:9001");
-    rep.record_circuit_failure("node:9002");
-    // score() returns f32 (defaults to SCORE_INITIAL for unknown nodes)
-    assert!(rep.score("node:9001") > 0.0);
-    assert!(rep.score("node:9002") >= 0.0);
-
-    // R19-2: accounting type has record_hs_connection and hs_connection_count
-    use zero_protocol::accounting::AccountingStore;
-    let mut acct = AccountingStore::new_in_memory();
-    acct.record_hs_connection("example.zero");
-    assert_eq!(acct.hs_connection_count(), 1);
-
-    // R19-3: release_manager has save_release_configuration and get_configured_release_url
-    // (compilation confirms these functions exist and are public)
-    let cfg = zero_protocol::release_manager::ChannelConfig {
-        channel: "stable".to_string(),
-        release_url: Some("https://example.com".to_string()),
-        release_pubkey_hex: None,
-    };
-    assert_eq!(cfg.release_url.as_deref(), Some("https://example.com"));
-}

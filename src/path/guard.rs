@@ -3,64 +3,8 @@
 //! The guard is saved to ~/.zero/guard.json and reused for 24 hours.
 //! If unreachable or expired, a new guard is chosen and saved.
 
-use crate::directory::HopInfo;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-
-pub const GUARD_PATH_SUFFIX: &str = ".zero/guard.json";
-const GUARD_TTL_SECS: i64 = 86_400; // 24 hours
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardRecord {
-    pub address: String,
-    pub public_key: String,
-    pub node_type: String,
-    pub chosen_at: i64,
-    pub last_seen: i64,
-}
-
-impl GuardRecord {
-    pub fn to_hop(&self) -> Option<HopInfo> {
-        let addr: SocketAddr = self.address.parse().ok()?;
-        Some(HopInfo {
-            address: addr,
-            public_key: self.public_key.clone(),
-            node_type: self.node_type.clone(),
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
-            x25519_pk: String::new(),
-            ml_kem_768: String::new(),
-            fingerprint: String::new(),
-        })
-    }
-
-    pub fn is_expired(&self) -> bool {
-        let now = chrono::Utc::now().timestamp();
-        (now - self.last_seen) > GUARD_TTL_SECS
-    }
-}
-
-fn guard_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(std::path::PathBuf::from(home).join(GUARD_PATH_SUFFIX))
-}
-
-pub fn load() -> Option<GuardRecord> {
-    let path = guard_path()?;
-    let data = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&data).ok()
-}
-
-pub fn save(record: &GuardRecord) {
-    let Some(path) = guard_path() else { return };
-    // Ensure ~/.zero/ exists
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(record) {
-        let _ = std::fs::write(&path, json);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Guard SET — §4.3 (F-031's real fix).
@@ -159,20 +103,6 @@ pub struct GuardSetMember {
 }
 
 impl GuardSetMember {
-    pub fn to_hop(&self) -> Option<HopInfo> {
-        let addr: SocketAddr = self.address.parse().ok()?;
-        Some(HopInfo {
-            address: addr,
-            public_key: self.public_key.clone(),
-            node_type: self.node_type.clone(),
-            ed25519_pk: self.ed25519_pk.clone(),
-            ml_dsa65_pk: self.ml_dsa65_pk.clone(),
-            x25519_pk: String::new(),
-            ml_kem_768: self.ml_kem_768.clone(),
-            fingerprint: self.fingerprint.clone(),
-        })
-    }
-
     /// Still inside its post-promotion settle window at `now`. Always
     /// `false` for a member that was never promoted.
     fn is_settling(&self, now: i64) -> bool {
@@ -201,18 +131,6 @@ pub struct GuardSet {
 }
 
 impl GuardSet {
-    /// First Primary member found — existence-check convenience only.
-    /// `connection_order()` below is the real "which one to try" decision
-    /// (it accounts for a just-promoted member's settle window); `active()`
-    /// predates that and is kept only because existing tests assert against
-    /// it as an is-there-a-primary-at-all check.
-    #[allow(dead_code)]
-    pub fn active(&self) -> Option<&GuardSetMember> {
-        self.members
-            .iter()
-            .find(|m| m.role == GuardSetRole::Primary)
-    }
-
     /// Primary members in the order a connection attempt should try them
     /// at `now`. Not a health check — every returned member is a fully
     /// valid, currently-in-the-set primary guard. The ordering exists
@@ -296,7 +214,7 @@ pub fn save_set(set: &GuardSet) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(set) {
-        let _ = std::fs::write(&path, json);
+        let _ = crate::enrollment::write_atomic(&path, json.as_bytes(), 0o600);
     }
 }
 
@@ -359,7 +277,7 @@ pub fn save_excluded(excluded: &ExcludedGuards) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(excluded) {
-        let _ = std::fs::write(&path, json);
+        let _ = crate::enrollment::write_atomic(&path, json.as_bytes(), 0o600);
     }
 }
 
@@ -448,101 +366,12 @@ pub fn construct_set(
 // persisted-set entry point daemon.rs actually calls.
 //
 // `online` on a RemoteNode is a consensus-presence flag, not a liveness
-// signal — every current source (nodelist_from_consensus(), seed_nodes(),
-// gossip, DHT) hardcodes it true. construct_set() itself does no network
+// signal — nodelist_from_consensus() always sets it true. construct_set() itself does no network
 // I/O by design (stays a pure, synchronous, easily-testable function — see
 // its own doc comment). The actual reachability guarantee `load_or_pick()`
 // provides via a live UDP handshake has to come from the caller, applied
 // BEFORE candidates ever reach construct_set().
 // ---------------------------------------------------------------------------
-
-/// Probe cap for guard-set (re)construction — 3x `GUARD_SET_SIZE`. A
-/// starting heuristic, not a tuned constant, same "deliberate but
-/// adjustable" documentation this project already gives
-/// `WARM_PROMOTION_SETTLE_MAX_SECS` and the RETRY-cookie rotation window.
-/// If real-world pool growth later shows this insufficient, that's a
-/// tuning finding for whoever's running the network then — not something
-/// to over-engineer against a network that doesn't exist yet at scale.
-const GUARD_PROBE_POOL_CAP: usize = GUARD_SET_SIZE * 3;
-
-/// Probe up to `GUARD_PROBE_POOL_CAP` candidates in parallel, returning
-/// whichever respond within `is_reachable`'s own ~3s internal timeout.
-/// Concurrent execution means total wall-clock is bounded by the SLOWEST
-/// single probe (~3s), not the sum across the batch. `futures` is not a
-/// dependency of this project (checked `Cargo.toml`/`Cargo.lock` before
-/// assuming — only `futures-core`/`-task`/etc. show up as transitive deps
-/// of something else, not the `futures` crate itself), so this uses
-/// `tokio::task::JoinSet` (tokio 1.50 here, already a direct dependency,
-/// well past `JoinSet`'s 1.21 introduction) instead of
-/// `futures::future::join_all`.
-async fn probe_reachable(
-    candidates: &[crate::directory::RemoteNode],
-) -> Vec<crate::directory::RemoteNode> {
-    let mut set = tokio::task::JoinSet::new();
-    for c in candidates.iter().take(GUARD_PROBE_POOL_CAP).cloned() {
-        set.spawn(async move {
-            let ok = is_reachable(&c.address).await;
-            (c, ok)
-        });
-    }
-    let mut reachable = Vec::new();
-    while let Some(res) = set.join_next().await {
-        if let Ok((c, true)) = res {
-            reachable.push(c);
-        }
-    }
-    reachable
-}
-
-/// Load the persisted guard set if its current primary is reachable,
-/// otherwise (re)construct one from `candidates` and persist it. Returns
-/// the chosen primary's `HopInfo`, or `None` on total failure — same
-/// `Option<HopInfo>` contract as `load_or_pick` (this is its guard-SET
-/// equivalent), so callers can swap between the two without changing
-/// their own `Some`/`None` handling.
-///
-/// Does NOT evaluate §4.3 rotation triggers (`Revoked`/
-/// `RemovedFromConsensus`/`LowReputation`/`UserRequested`/`Unreachable`
-/// via `check_and_rotate`) — that's `probe_and_rotate` below, run on its
-/// own dedicated 10-minute schedule (Step C), deliberately independent of
-/// this function's own per-connect cadence. This only asks the same basic
-/// question `load_or_pick` always asked: is the pinned guard reachable
-/// right now.
-///
-/// If `construct_set()` returns `None` because the reachability-probed
-/// subset didn't have enough mutual diversity, this does NOT retry with a
-/// larger probe batch — that's scope creep into Step C's territory. Falls
-/// through to `None`, same as every other "couldn't build a good set"
-/// case already does.
-pub async fn load_or_construct_set(
-    candidates: &[crate::directory::RemoteNode],
-    excluded: &std::collections::HashSet<String>,
-    rep: Option<&crate::reputation::ReputationStore>,
-) -> Option<HopInfo> {
-    let now = chrono::Utc::now().timestamp();
-
-    if let Some(set) = load_set() {
-        for member in set.connection_order(now) {
-            if is_reachable(&member.address).await {
-                if let Some(hop) = member.to_hop() {
-                    return Some(hop);
-                }
-            }
-        }
-        // Persisted set exists but nothing in it is currently reachable —
-        // fall through to reconstruction below, same as load_or_pick()
-        // falling through to a fresh pick when the saved guard fails its
-        // own reachability probe.
-    }
-
-    let reachable = probe_reachable(candidates).await;
-    let new_set = construct_set(&reachable, excluded, rep)?;
-    save_set(&new_set);
-    new_set
-        .connection_order(now)
-        .into_iter()
-        .find_map(|m| m.to_hop())
-}
 
 // ---------------------------------------------------------------------------
 // Guard SET rotation — §4.3 trigger evaluation + warm→primary promotion.
@@ -630,8 +459,7 @@ const WARM_PROMOTION_SETTLE_MAX_SECS: i64 = 180;
 
 /// One §4.3 rotation trigger. Intentionally carries no address or other
 /// per-node identifying data itself — callers that log a `RotationEvent`
-/// decide what accompanies it, same as the existing `[vanguard]` eprintln
-/// below already logs its own chosen guard's address (this is client-side
+/// decide what accompanies it, and may log its own guard's address (this is client-side
 /// operational state about the client's own guard choice, not the
 /// relay/network-observable telemetry CLAUDE.md's forbidden-logging list
 /// targets — it names destination addresses/circuit IDs/session keys etc.,
@@ -780,6 +608,7 @@ fn triggers_for(
 /// the slot, or `None` if no Warm member was available (only possible for
 /// an unconditional trigger — see `check_and_rotate`'s doc comment).
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // addresses are for tests; they must not be logged
 pub struct RotationEvent {
     pub old_address: String,
     pub old_fingerprint: String,
@@ -1148,136 +977,6 @@ pub async fn probe_and_rotate(
 }
 
 // ---------------------------------------------------------------------------
-// Vanguard — pinned second hop (1–3 days)
-// ---------------------------------------------------------------------------
-
-const VANGUARD_TTL_MIN_SECS: i64 = 86_400; // 1 day
-const VANGUARD_TTL_MAX_SECS: i64 = 3 * 86_400; // 3 days
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VanguardRecord {
-    pub address: String,
-    pub public_key: String,
-    pub node_type: String,
-    pub chosen_at: i64,
-    pub expires_at: i64,
-}
-
-impl VanguardRecord {
-    pub fn to_hop(&self) -> Option<HopInfo> {
-        let addr: SocketAddr = self.address.parse().ok()?;
-        Some(HopInfo {
-            address: addr,
-            public_key: self.public_key.clone(),
-            node_type: self.node_type.clone(),
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
-            x25519_pk: String::new(),
-            ml_kem_768: String::new(),
-            fingerprint: String::new(),
-        })
-    }
-
-    pub fn is_expired(&self) -> bool {
-        chrono::Utc::now().timestamp() >= self.expires_at
-    }
-
-    pub fn days_remaining(&self) -> i64 {
-        let secs = self.expires_at - chrono::Utc::now().timestamp();
-        (secs / 86_400).max(0)
-    }
-}
-
-fn vanguard_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(
-        std::path::PathBuf::from(home)
-            .join(".zero_protocol")
-            .join("vanguards.json"),
-    )
-}
-
-pub fn load_vanguard() -> Option<VanguardRecord> {
-    let path = vanguard_path()?;
-    let data = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&data).ok()
-}
-
-pub fn save_vanguard(record: &VanguardRecord) {
-    let Some(path) = vanguard_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(record) {
-        let _ = std::fs::write(&path, json);
-    }
-}
-
-/// Load the saved vanguard if valid and reachable; otherwise pick a new one
-/// from the candidate list (excluding the guard address) and save it.
-/// Pins the second hop for 1–3 days.
-pub async fn load_or_pick_vanguard(
-    candidates: &[crate::directory::RemoteNode],
-    guard_addr: &str,
-) -> Option<HopInfo> {
-    // Try existing vanguard
-    if let Some(v) = load_vanguard() {
-        if !v.is_expired() && v.address != guard_addr && is_reachable(&v.address).await {
-            eprintln!(
-                "[vanguard] pinned second hop {} for {} days",
-                v.address,
-                v.days_remaining()
-            );
-            return v.to_hop();
-        }
-    }
-
-    // Pick a new vanguard — exclude the guard and exits
-    let online: Vec<&crate::directory::RemoteNode> = candidates
-        .iter()
-        .filter(|n| n.online && n.address != guard_addr && n.node_type != "exit")
-        .collect();
-    if online.is_empty() {
-        return None;
-    }
-
-    let total: u32 = online.iter().map(|n| n.weight.max(1)).sum();
-    let mut rng_val = rand::random::<u32>() % total.max(1);
-    let mut chosen = online.last().copied().unwrap();
-    for node in &online {
-        let w = node.weight.max(1);
-        if rng_val < w {
-            chosen = node;
-            break;
-        }
-        rng_val -= w;
-    }
-
-    if !is_reachable(&chosen.address).await {
-        return None;
-    }
-
-    let now = chrono::Utc::now().timestamp();
-    let ttl = VANGUARD_TTL_MIN_SECS
-        + (rand::random::<u64>() as i64 % (VANGUARD_TTL_MAX_SECS - VANGUARD_TTL_MIN_SECS));
-    let days = (ttl / 86_400).max(1);
-    let record = VanguardRecord {
-        address: chosen.address.clone(),
-        public_key: chosen.public_key.clone(),
-        node_type: chosen.node_type.clone(),
-        chosen_at: now,
-        expires_at: now + ttl,
-    };
-    save_vanguard(&record);
-    eprintln!(
-        "[vanguard] pinned second hop {} for {} days",
-        chosen.address, days
-    );
-
-    record.to_hop()
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1285,103 +984,6 @@ pub async fn load_or_pick_vanguard(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fresh_guard(offset_secs: i64) -> GuardRecord {
-        let now = chrono::Utc::now().timestamp();
-        GuardRecord {
-            address: "127.0.0.1:9001".to_string(),
-            public_key: "aabbcc".to_string(),
-            node_type: "guard".to_string(),
-            chosen_at: now,
-            last_seen: now + offset_secs,
-        }
-    }
-
-    #[test]
-    fn guard_not_expired_when_fresh() {
-        let g = fresh_guard(0);
-        assert!(!g.is_expired(), "a just-seen guard must not be expired");
-    }
-
-    #[test]
-    fn guard_expired_after_ttl() {
-        let now = chrono::Utc::now().timestamp();
-        let g = GuardRecord {
-            address: "127.0.0.1:9001".to_string(),
-            public_key: "aabbcc".to_string(),
-            node_type: "guard".to_string(),
-            chosen_at: now - 90_000,
-            last_seen: now - 90_000, // 25 hours ago
-        };
-        assert!(g.is_expired(), "guard last seen >24h ago must be expired");
-    }
-
-    #[test]
-    fn guard_to_hop_parses_address() {
-        let g = fresh_guard(0);
-        let hop = g.to_hop().expect("to_hop must succeed for valid address");
-        assert_eq!(hop.address.to_string(), "127.0.0.1:9001");
-        assert_eq!(hop.public_key, "aabbcc");
-    }
-
-    #[test]
-    fn guard_to_hop_fails_invalid_address() {
-        let mut g = fresh_guard(0);
-        g.address = "not-a-valid-address".to_string();
-        assert!(g.to_hop().is_none(), "invalid address must return None");
-    }
-
-    #[test]
-    fn vanguard_not_expired_when_fresh() {
-        let now = chrono::Utc::now().timestamp();
-        let v = VanguardRecord {
-            address: "127.0.0.1:9002".to_string(),
-            public_key: "ddeeff".to_string(),
-            node_type: "relay".to_string(),
-            chosen_at: now,
-            expires_at: now + 86_400 * 2, // 2 days from now
-        };
-        assert!(
-            !v.is_expired(),
-            "vanguard expiring in the future must not be expired"
-        );
-        assert!(v.days_remaining() > 0, "days_remaining must be positive");
-    }
-
-    #[test]
-    fn vanguard_expired_in_past() {
-        let now = chrono::Utc::now().timestamp();
-        let v = VanguardRecord {
-            address: "127.0.0.1:9002".to_string(),
-            public_key: "ddeeff".to_string(),
-            node_type: "relay".to_string(),
-            chosen_at: now - 200_000,
-            expires_at: now - 1, // expired 1 second ago
-        };
-        assert!(
-            v.is_expired(),
-            "vanguard with past expires_at must be expired"
-        );
-        assert_eq!(
-            v.days_remaining(),
-            0,
-            "days_remaining must be 0 when expired"
-        );
-    }
-
-    #[test]
-    fn vanguard_to_hop_parses_address() {
-        let now = chrono::Utc::now().timestamp();
-        let v = VanguardRecord {
-            address: "10.0.0.1:443".to_string(),
-            public_key: "112233".to_string(),
-            node_type: "relay".to_string(),
-            chosen_at: now,
-            expires_at: now + 86_400,
-        };
-        let hop = v.to_hop().expect("vanguard to_hop must succeed");
-        assert_eq!(hop.address.to_string(), "10.0.0.1:443");
-    }
 
     // ── Guard SET (F-031 core, F-034/Phase 3 Part 1) ────────────────────
 
@@ -1518,18 +1120,6 @@ mod tests {
             construct_set(&candidates, &no_exclusions(), None).is_none(),
             "must fail closed (None), not return a partial or non-diverse set"
         );
-    }
-
-    #[test]
-    fn active_returns_a_primary_member() {
-        let candidates: Vec<crate::directory::RemoteNode> = (1..=6u8)
-            .map(|i| set_candidate(i, &format!("fp{i}")))
-            .collect();
-        let set = construct_set(&candidates, &no_exclusions(), None).unwrap();
-        let active = set
-            .active()
-            .expect("a freshly constructed set must have an active primary");
-        assert_eq!(active.role, GuardSetRole::Primary);
     }
 
     // ── Rotation triggers (F-031 confirmed design, 2026-08-10) ──────────
@@ -2379,9 +1969,6 @@ mod tests {
     // load_or_construct_set() is the first thing in this module to touch
     // real HOME-based persistence in a test — guard_set_path()/
     // guard_excluded_path() hardcode std::env::var("HOME") internally
-    // (unlike hs_vanguard.rs's manager, which takes an injectable
-    // directory — refactoring guard.rs's persistence layer to match would
-    // be its own out-of-scope change, not part of "wire construct_set()").
     // HOME is process-global env state, so every test touching it holds
     // HOME_MUTEX for its duration — same convention as ZERO_DEV_DIRAUTH's
     // ENV_MUTEX in client.rs/vpn.rs's F-033 tests.
@@ -2439,337 +2026,6 @@ mod tests {
             stake: crate::descriptor::Stake::default(),
             revoked: false,
             network_attribution: None,
-        }
-    }
-
-    #[test]
-    fn probe_pool_cap_is_3x_guard_set_size() {
-        assert_eq!(GUARD_PROBE_POOL_CAP, GUARD_SET_SIZE * 3);
-    }
-
-    #[tokio::test]
-    async fn probe_reachable_returns_empty_for_empty_input() {
-        assert!(probe_reachable(&[]).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn probe_reachable_partitions_reachable_from_unreachable() {
-        let live_addr = spawn_fake_relay("127.0.0.1:0").await;
-        // Port 1 — nothing listens there, same "definitely unreachable"
-        // convention already used by F-033's own tests
-        // (network_unreachable_still_falls_back_to_localhost).
-        let dead_addr = "127.0.0.1:1".to_string();
-
-        let candidates = vec![
-            step_b_candidate(&live_addr, "LIVE"),
-            step_b_candidate(&dead_addr, "DEAD"),
-        ];
-
-        let reachable = probe_reachable(&candidates).await;
-        assert_eq!(reachable.len(), 1);
-        assert_eq!(reachable[0].fingerprint, "LIVE");
-    }
-
-    #[tokio::test]
-    async fn load_or_construct_set_builds_saves_and_reuses_the_persisted_set() {
-        let _guard = HOME_MUTEX.lock().await;
-        let tmpdir = tempfile::tempdir().unwrap();
-        let prior_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmpdir.path());
-
-        let a1 = spawn_fake_relay("127.0.0.1:0").await;
-        let a2 = spawn_fake_relay("127.1.0.1:0").await;
-        let a3 = spawn_fake_relay("127.2.0.1:0").await;
-        let a4 = spawn_fake_relay("127.3.0.1:0").await;
-        let candidates = vec![
-            step_b_candidate(&a1, "G1"),
-            step_b_candidate(&a2, "G2"),
-            step_b_candidate(&a3, "G3"),
-            step_b_candidate(&a4, "G4"),
-        ];
-        let excluded = std::collections::HashSet::new();
-
-        let first = load_or_construct_set(&candidates, &excluded, None).await;
-        assert!(
-            first.is_some(),
-            "4 reachable diverse candidates must build a set"
-        );
-        let saved_after_first = load_set().expect("must be persisted after first call");
-        let first_chosen_at = saved_after_first.members[0].chosen_at;
-
-        // Second call must reuse the persisted set, not rebuild it — proven
-        // by the persisted chosen_at timestamp being unchanged (a rebuild
-        // would stamp a fresh `now`). This is the exact F-029-shaped
-        // mistake (fresh state on every call, defeating the whole point of
-        // persistent pinning) Step B exists to avoid.
-        let second = load_or_construct_set(&candidates, &excluded, None).await;
-        assert!(second.is_some());
-        let saved_after_second = load_set().expect("still persisted");
-        assert_eq!(
-            saved_after_second.members[0].chosen_at, first_chosen_at,
-            "second call must reuse the persisted set, not silently rebuild it"
-        );
-
-        match prior_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-
-    #[tokio::test]
-    async fn load_or_construct_set_returns_none_when_nothing_reachable_and_nothing_persisted() {
-        let _guard = HOME_MUTEX.lock().await;
-        let tmpdir = tempfile::tempdir().unwrap();
-        let prior_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmpdir.path());
-
-        let candidates = vec![
-            step_b_candidate("127.0.0.1:1", "D1"),
-            step_b_candidate("127.1.0.1:1", "D2"),
-        ];
-        let excluded = std::collections::HashSet::new();
-
-        let result = load_or_construct_set(&candidates, &excluded, None).await;
-        assert!(result.is_none());
-
-        match prior_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-
-    /// Dedicated, by-name cold-start coverage — split out from
-    /// `..._builds_saves_and_reuses_the_persisted_set` above (which
-    /// exercises this same precondition incidentally on its first call,
-    /// but is named and focused on the reuse behavior; this coverage
-    /// would silently vanish if that test were ever refactored). The
-    /// real-world case: a brand-new node with no guard_set.json yet.
-    #[tokio::test]
-    async fn load_or_construct_set_cold_start_builds_fresh_set_when_none_persisted() {
-        let _guard = HOME_MUTEX.lock().await;
-        let tmpdir = tempfile::tempdir().unwrap();
-        let prior_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmpdir.path());
-
-        // Confirm the actual precondition under test, not just assume it
-        // from a fresh tempdir.
-        assert!(load_set().is_none(), "precondition: no persisted set yet");
-
-        let a1 = spawn_fake_relay("127.0.0.1:0").await;
-        let a2 = spawn_fake_relay("127.1.0.1:0").await;
-        let a3 = spawn_fake_relay("127.2.0.1:0").await;
-        let a4 = spawn_fake_relay("127.3.0.1:0").await;
-        let candidates = vec![
-            step_b_candidate(&a1, "C1"),
-            step_b_candidate(&a2, "C2"),
-            step_b_candidate(&a3, "C3"),
-            step_b_candidate(&a4, "C4"),
-        ];
-        let excluded = std::collections::HashSet::new();
-
-        let result = load_or_construct_set(&candidates, &excluded, None).await;
-        assert!(
-            result.is_some(),
-            "cold start with reachable diverse candidates must build a set, not fail"
-        );
-        assert!(
-            load_set().is_some(),
-            "must persist the freshly-built set so the NEXT call can pin to it"
-        );
-
-        match prior_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-
-    /// ADR 0035's persistence-gap fix. A `GuardSet` that could only have
-    /// reached disk via the (feature-gated, testing-only) Rule-3 override
-    /// or by hand-editing the file — two members sharing one IPv4 /16 —
-    /// must be discarded on load, not returned stale. Builds and persists
-    /// such a set directly via `save_set()`, bypassing
-    /// `construct_set()`/`get_or_create_guard_set()` entirely (neither
-    /// would ever produce this: both diversity-check every member before
-    /// it's added), then confirms `load_set()` rejects it AND that the
-    /// real call chain (`load_or_construct_set`, this module's own
-    /// load-or-rebuild entry point, same shape as `directory::select_path`'s
-    /// `load_set().or_else(get_or_create_guard_set)`) rebuilds a fresh,
-    /// diverse set rather than resurrecting the discarded one.
-    #[tokio::test]
-    async fn load_set_discards_and_rebuilds_a_persisted_same_subnet_set() {
-        let _guard = HOME_MUTEX.lock().await;
-        let tmpdir = tempfile::tempdir().unwrap();
-        let prior_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmpdir.path());
-
-        let now = chrono::Utc::now().timestamp();
-        // 204.168.177.x / 204.168.174.x — same /16 as the real Hetzner V3
-        // testnet's Mix1/Mix2 (CLAUDE.md's TEMPORARY V3 TEST OVERRIDE
-        // section), the actual scenario this override and this gap exist
-        // for.
-        let same_subnet_member = |host: u8, fp: &str| GuardSetMember {
-            address: format!("204.168.{host}.1:9001"),
-            public_key: format!("pk-{fp}"),
-            node_type: "guard".to_string(),
-            fingerprint: fp.to_string(),
-            family: Vec::new(),
-            network_attribution: None,
-            ml_kem_768: String::new(),
-            ml_dsa65_pk: String::new(),
-            ed25519_pk: String::new(),
-            chosen_at: now,
-            last_seen: now,
-            role: GuardSetRole::Primary,
-            settle_until: None,
-        };
-        let same_subnet_set = GuardSet {
-            members: vec![
-                same_subnet_member(177, "SAME1"),
-                same_subnet_member(174, "SAME2"),
-            ],
-        };
-        // Direct save_set() call — NOT construct_set()/get_or_create_guard_set(),
-        // which would refuse to ever build this set in the first place.
-        save_set(&same_subnet_set);
-
-        assert!(
-            load_set().is_none(),
-            "load_set() must discard a persisted set that fails pairwise \
-             diversity re-validation, not return it stale"
-        );
-
-        let a1 = spawn_fake_relay("127.0.0.1:0").await;
-        let a2 = spawn_fake_relay("127.1.0.1:0").await;
-        let a3 = spawn_fake_relay("127.2.0.1:0").await;
-        let a4 = spawn_fake_relay("127.3.0.1:0").await;
-        let candidates = vec![
-            step_b_candidate(&a1, "REBUILD1"),
-            step_b_candidate(&a2, "REBUILD2"),
-            step_b_candidate(&a3, "REBUILD3"),
-            step_b_candidate(&a4, "REBUILD4"),
-        ];
-        let excluded = std::collections::HashSet::new();
-
-        let rebuilt = load_or_construct_set(&candidates, &excluded, None).await;
-        assert!(
-            rebuilt.is_some(),
-            "must rebuild a fresh diverse set, not stay stuck on the discarded one"
-        );
-
-        let persisted = load_set().expect("rebuild must persist a fresh, diversity-valid set");
-        assert!(
-            !persisted
-                .members
-                .iter()
-                .any(|m| m.fingerprint == "SAME1" || m.fingerprint == "SAME2"),
-            "the rebuilt set must not be the discarded same-subnet set"
-        );
-
-        match prior_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-
-    /// The real-world case: a node whose pinned guard went offline since
-    /// it was last saved. Must fall through to rebuilding from fresh
-    /// candidates — must NOT silently return None, and must NOT hang.
-    /// Not covered by any of the other tests: none of them ever persist a
-    /// STALE set (via save_set() directly) and then supply different,
-    /// reachable candidates to prove the fallback actually triggers.
-    #[tokio::test]
-    async fn load_or_construct_set_rebuilds_when_persisted_primary_is_unreachable() {
-        let _guard = HOME_MUTEX.lock().await;
-        let tmpdir = tempfile::tempdir().unwrap();
-        let prior_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmpdir.path());
-
-        // A persisted set whose primaries point at addresses nothing
-        // listens on — simulates a pinned guard (and its warm backup)
-        // having gone offline since this set was last saved. Four
-        // distinct /16s (127.0-127.3), same loopback-alias convention as
-        // every other test in this section.
-        let now = chrono::Utc::now().timestamp();
-        let stale_member = |octet: u8, fp: &str, role: GuardSetRole| GuardSetMember {
-            address: format!("127.{octet}.0.1:1"), // nothing listens here
-            public_key: format!("stale-pk-{fp}"),
-            node_type: "guard".to_string(),
-            fingerprint: fp.to_string(),
-            family: Vec::new(),
-            network_attribution: None,
-            ml_kem_768: String::new(),
-            ml_dsa65_pk: String::new(),
-            ed25519_pk: String::new(),
-            chosen_at: now - 1000,
-            last_seen: now - 1000,
-            role,
-            settle_until: None,
-        };
-        let stale_set = GuardSet {
-            members: vec![
-                stale_member(0, "STALE1", GuardSetRole::Primary),
-                stale_member(1, "STALE2", GuardSetRole::Primary),
-                stale_member(2, "STALE3", GuardSetRole::Warm),
-                stale_member(3, "STALE4", GuardSetRole::Warm),
-            ],
-        };
-        save_set(&stale_set);
-        assert!(
-            load_set().is_some(),
-            "precondition: a stale set is persisted"
-        );
-
-        // Fresh, reachable, diverse candidates for the rebuild path — a
-        // different four /16s (127.4-127.7) so there's no address overlap
-        // with the stale set.
-        let a1 = spawn_fake_relay("127.4.0.1:0").await;
-        let a2 = spawn_fake_relay("127.5.0.1:0").await;
-        let a3 = spawn_fake_relay("127.6.0.1:0").await;
-        let a4 = spawn_fake_relay("127.7.0.1:0").await;
-        let candidates = vec![
-            step_b_candidate(&a1, "FRESH1"),
-            step_b_candidate(&a2, "FRESH2"),
-            step_b_candidate(&a3, "FRESH3"),
-            step_b_candidate(&a4, "FRESH4"),
-        ];
-        let excluded = std::collections::HashSet::new();
-
-        // Must not hang: the persisted primaries are checked sequentially
-        // (not parallelized like probe_reachable's own candidate pool —
-        // worth noting honestly, not just asserting around it), so 2 dead
-        // primaries at ~3s each is a real ~6s cost before the parallel
-        // rebuild probe even starts. 15s is generous headroom, not a
-        // tight bound — this proves "doesn't hang," not "is fast."
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            load_or_construct_set(&candidates, &excluded, None),
-        )
-        .await
-        .expect("load_or_construct_set must not hang when the persisted primary is unreachable");
-
-        assert!(
-            result.is_some(),
-            "must fall through to rebuilding from fresh reachable candidates, not return None"
-        );
-        let rebuilt = load_set().expect("rebuild must persist a new set");
-        assert!(
-            rebuilt
-                .members
-                .iter()
-                .any(|m| m.fingerprint.starts_with("FRESH")),
-            "the rebuilt set must come from the fresh reachable candidates"
-        );
-        assert!(
-            !rebuilt
-                .members
-                .iter()
-                .any(|m| m.fingerprint.starts_with("STALE")),
-            "the stale unreachable set must actually be replaced, not merely coexist"
-        );
-
-        match prior_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
         }
     }
 
@@ -2932,7 +2188,7 @@ mod tests {
 ///
 /// `spec/handshake.md` §7 relay step 1 makes this exact exchange the
 /// sanctioned liveness signal (ADR 0040 records the decision and its
-/// limits, including why an unlisted bridge must not answer this probe): an unsupported `protocol_version` or
+/// limits, including why an unlisted guard must not answer this probe): an unsupported `protocol_version` or
 /// `suite_id` MAY be answered with `RETRY`, and "the `RETRY` tells it only
 /// that the relay is reachable at this address". Nothing here performs or
 /// provokes asymmetric work — the relay rejects on the two version fields
@@ -3019,77 +2275,6 @@ fn build_liveness_probe_cell() -> Vec<u8> {
     }
     .serialize()
     .to_vec()
-}
-
-/// Load the saved guard if valid and reachable, otherwise pick a new one
-/// from the provided candidate list and save it.
-pub async fn load_or_pick(candidates: &[crate::directory::RemoteNode]) -> Option<HopInfo> {
-    // Try loading saved guard
-    if let Some(mut record) = load() {
-        if !record.is_expired() && is_reachable(&record.address).await {
-            // Refresh empty public_key from the current directory — guard.json may have
-            // been written in an older session before the key was available, which causes
-            // Sphinx build failures (circuit[0] guard key shows as empty while all other
-            // hops have valid keys because they come directly from the live directory).
-            if record.public_key.is_empty() {
-                if let Some(node) = candidates.iter().find(|n| n.address == record.address) {
-                    if !node.public_key.is_empty() {
-                        record.public_key = node.public_key.clone();
-                    }
-                }
-            }
-            // If key is still empty after refresh, treat as invalid and re-pick below.
-            if record.public_key.is_empty() {
-                eprintln!(
-                    "[guard] saved guard {} has no public key and is not in current \
-                    directory — re-picking",
-                    record.address
-                );
-            } else {
-                // Update last_seen and re-save (with potentially refreshed key)
-                record.last_seen = chrono::Utc::now().timestamp();
-                save(&record);
-                return record.to_hop();
-            }
-        }
-    }
-
-    // Pick a new guard from candidates
-    let online: Vec<&crate::directory::RemoteNode> =
-        candidates.iter().filter(|n| n.online).collect();
-    if online.is_empty() {
-        return None;
-    }
-
-    // Weighted pick
-    let total: u32 = online.iter().map(|n| n.weight.max(1)).sum();
-    let mut rng_val = rand::random::<u32>() % total.max(1);
-    let mut chosen = online.last().copied().unwrap();
-    for node in &online {
-        let w = node.weight.max(1);
-        if rng_val < w {
-            chosen = node;
-            break;
-        }
-        rng_val -= w;
-    }
-
-    // Probe reachability
-    if !is_reachable(&chosen.address).await {
-        return None;
-    }
-
-    let now = chrono::Utc::now().timestamp();
-    let record = GuardRecord {
-        address: chosen.address.clone(),
-        public_key: chosen.public_key.clone(),
-        node_type: chosen.node_type.clone(),
-        chosen_at: now,
-        last_seen: now,
-    };
-    save(&record);
-
-    record.to_hop()
 }
 
 #[cfg(test)]

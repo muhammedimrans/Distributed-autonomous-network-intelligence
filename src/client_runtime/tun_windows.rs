@@ -63,7 +63,6 @@ use tokio::sync::mpsc;
 /// Inner MTU (architecture §10.1, CLAUDE.md frozen table): 1220 B. See P0-3.
 pub const TUN_MTU: usize = 1220;
 pub const CLIENT_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 2);
-pub const EXIT_TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 7, 0, 1);
 
 pub struct TunHandle {
     pub interface_name: String,
@@ -666,281 +665,121 @@ pub fn destroy_tun(name: &str) {
     );
 }
 
-const ADAPTER_LIST_PATH: &str = r"C:\Windows\Temp\zp_adapters.txt";
+// ---------------------------------------------------------------------------
+// IPv6 on the physical adapters
+// ---------------------------------------------------------------------------
+//
+// The tunnel routes IPv4 and its own IPv6 prefix; IPv6 on the physical
+// adapters is switched off while connected so that nothing can leave around
+// it. This is not a firewall: Windows Firewall settings are never changed.
 
-pub fn enable_kill_switch(_iface: &str, _node_ips: &[&str]) {
-    let t_ks = std::time::Instant::now();
-    eprintln!("[TIMING][ks] +0ms enable_kill_switch start");
-    use std::os::windows::process::CommandExt;
-
-    // Step 1: enumerate active non-VPN adapters by exact name.
-    eprintln!(
-        "[TIMING][ks] +{}ms PS adapter enum start",
-        t_ks.elapsed().as_millis()
-    );
-    let enum_ps = "Get-NetAdapter | \
-        Where-Object { \
-            $_.Status -eq 'Up' -and \
-            $_.Name -notlike '*zp0*' -and \
-            $_.Name -notlike '*Loopback*' -and \
-            $_.Name -notlike '*WSL*' -and \
-            $_.Name -notlike '*Virtual*' \
-        } | Select-Object -ExpandProperty Name";
-
-    let enum_out = match std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", enum_ps])
-        .creation_flags(0x08000000)
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("[killswitch] ERROR: failed to list adapters: {}", e);
-            return;
+/// Quote `s` as a PowerShell single-quoted string. PowerShell also accepts
+/// the typographic quotes U+2018–U+201B as delimiters.
+fn ps_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
         }
-    };
-
-    if !enum_out.stderr.is_empty() {
-        eprintln!(
-            "[killswitch] adapter list stderr: {}",
-            String::from_utf8_lossy(&enum_out.stderr).trim()
-        );
+        out.push(c);
     }
+    out.push('\'');
+    out
+}
 
-    let stdout = String::from_utf8_lossy(&enum_out.stdout);
-    let adapters: Vec<String> = stdout
-        .lines()
+fn powershell(command: &str) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", command])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+}
+
+/// Which adapters were changed, so that exactly those are changed back — also
+/// after a crash. Kept in the daemon's own directory, not a shared one.
+fn adapter_list_path() -> std::path::PathBuf {
+    crate::node_install::config_dir().join("ipv6_disabled_adapters.txt")
+}
+
+fn physical_adapters(filter: &str) -> Vec<String> {
+    let command = format!(
+        "Get-NetAdapter | Where-Object {{ {filter} $_.Name -notlike '*zp0*' -and \
+         $_.Name -notlike '*Loopback*' -and $_.Name -notlike '*WSL*' -and \
+         $_.Name -notlike '*Virtual*' }} | Select-Object -ExpandProperty Name"
+    );
+    match powershell(&command) {
+        Ok(o) => lines(&String::from_utf8_lossy(&o.stdout)),
+        Err(e) => {
+            eprintln!("[ipv6] cannot list adapters: {e}");
+            Vec::new()
+        }
+    }
+}
+
+fn lines(s: &str) -> Vec<String> {
+    s.lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
-        .collect();
+        .collect()
+}
 
-    eprintln!(
-        "[TIMING][ks] +{}ms PS adapter enum finish found={}",
-        t_ks.elapsed().as_millis(),
-        adapters.len()
-    );
+/// `verb` is `Enable` or `Disable`.
+fn set_ipv6(verb: &str, adapters: &[String]) {
+    for name in adapters {
+        let command = format!(
+            "{verb}-NetAdapterBinding -Name {} -ComponentID ms_tcpip6",
+            ps_quote(name)
+        );
+        match powershell(&command) {
+            Ok(o) if o.status.success() && o.stderr.is_empty() => {
+                eprintln!("[ipv6] {verb}d on '{name}'");
+            }
+            Ok(o) => eprintln!(
+                "[ipv6] ERROR: {verb} on '{name}': {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => eprintln!("[ipv6] ERROR: {verb} on '{name}': {e}"),
+        }
+    }
+}
+
+/// Switch IPv6 off on every active physical adapter.
+pub fn enable_kill_switch() {
+    let adapters = physical_adapters("$_.Status -eq 'Up' -and");
     if adapters.is_empty() {
-        eprintln!("[killswitch] no active physical adapters found — IPv6 not disabled");
+        eprintln!("[ipv6] no active physical adapter found — IPv6 not switched off");
         return;
     }
-    eprintln!("[killswitch] found adapters: {:?}", adapters);
-
-    // Step 2: persist the list so disable_kill_switch re-enables exactly these adapters.
-    if let Err(e) = std::fs::write(ADAPTER_LIST_PATH, adapters.join("\n")) {
-        eprintln!(
-            "[killswitch] WARNING: could not write adapter list to {}: {}",
-            ADAPTER_LIST_PATH, e
-        );
+    let path = adapter_list_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
-
-    // Step 3: disable IPv6 on each adapter individually.
-    eprintln!(
-        "[TIMING][ks] +{}ms PS Disable-NetAdapterBinding IPv6 start",
-        t_ks.elapsed().as_millis()
-    );
-    for name in &adapters {
-        let cmd = format!(
-            "Disable-NetAdapterBinding -Name '{}' -ComponentID ms_tcpip6 \
-             -ErrorAction SilentlyContinue",
-            name
-        );
-        match std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-            .creation_flags(0x08000000)
-            .output()
-        {
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr);
-                if err.trim().is_empty() {
-                    eprintln!("[killswitch] IPv6 disabled on '{}'", name);
-                } else {
-                    eprintln!(
-                        "[killswitch] ERROR disabling IPv6 on '{}': {}",
-                        name,
-                        err.trim()
-                    );
-                }
-            }
-            Err(e) => eprintln!(
-                "[killswitch] ERROR running powershell for '{}': {}",
-                name, e
-            ),
-        }
+    if let Err(e) = std::fs::write(&path, adapters.join("\n")) {
+        eprintln!("[ipv6] cannot save the adapter list: {e}");
     }
+    set_ipv6("Disable", &adapters);
 }
 
-pub fn disable_kill_switch(_iface: &str, _node_ips: &[&str]) {
-    let t_dks = std::time::Instant::now();
-    eprintln!("[TIMING][dks] +0ms disable_kill_switch start");
-    use std::os::windows::process::CommandExt;
-
-    // Step 1: remove every ZP firewall rule any previous version may have set.
-    eprintln!(
-        "[TIMING][dks] +{}ms netsh firewall rule delete start",
-        t_dks.elapsed().as_millis()
-    );
-    for rule in &[
-        "ZP-Block-All",
-        "ZP-Allow-TUN",
-        "ZP-Allow-TUN-IP",
-        "ZP-Allow-Nodes",
-        "ZP-Allow-Local",
-        "ZP-Allow-DNS",
-        "ZP-Block-IPv6-Out",
-        "ZP-Block-IPv6-In",
-    ] {
-        let _ = std::process::Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                &format!("name={}", rule),
-            ])
-            .creation_flags(0x08000000)
-            .output();
-    }
-
-    eprintln!(
-        "[TIMING][dks] +{}ms netsh firewall rule delete finish",
-        t_dks.elapsed().as_millis()
-    );
-    // Step 2: restore outbound policy.
-    eprintln!(
-        "[TIMING][dks] +{}ms netsh firewallpolicy restore start",
-        t_dks.elapsed().as_millis()
-    );
-    match std::process::Command::new("netsh")
-        .args([
-            "advfirewall",
-            "set",
-            "allprofiles",
-            "firewallpolicy",
-            "allowinbound,allowoutbound",
-        ])
-        .creation_flags(0x08000000)
-        .output()
-    {
-        Ok(o) => eprintln!(
-            "[killswitch] firewall restore: {}",
-            String::from_utf8_lossy(&o.stdout).trim()
-        ),
-        Err(e) => eprintln!("[killswitch] ERROR restoring firewall: {}", e),
-    }
-
-    eprintln!(
-        "[TIMING][dks] +{}ms netsh firewallpolicy restore finish",
-        t_dks.elapsed().as_millis()
-    );
-    // Step 3: re-enable IPv6 on the exact adapters that were disabled on connect.
-    eprintln!(
-        "[TIMING][dks] +{}ms PS Enable-NetAdapterBinding IPv6 start",
-        t_dks.elapsed().as_millis()
-    );
-    match std::fs::read_to_string(ADAPTER_LIST_PATH) {
-        Ok(contents) => {
-            let adapters: Vec<&str> = contents
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .collect();
-
-            eprintln!("[killswitch] re-enabling IPv6 on adapters: {:?}", adapters);
-
-            for name in &adapters {
-                let cmd = format!(
-                    "Enable-NetAdapterBinding -Name '{}' -ComponentID ms_tcpip6 \
-                     -ErrorAction SilentlyContinue",
-                    name
-                );
-                match std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-                    .creation_flags(0x08000000)
-                    .output()
-                {
-                    Ok(o) => {
-                        let err = String::from_utf8_lossy(&o.stderr);
-                        if err.trim().is_empty() {
-                            eprintln!("[killswitch] IPv6 re-enabled on '{}'", name);
-                        } else {
-                            eprintln!(
-                                "[killswitch] ERROR re-enabling IPv6 on '{}': {}",
-                                name,
-                                err.trim()
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!(
-                        "[killswitch] ERROR running powershell for '{}': {}",
-                        name, e
-                    ),
-                }
-            }
-
-            if let Err(e) = std::fs::remove_file(ADAPTER_LIST_PATH) {
-                eprintln!("[killswitch] WARNING: could not delete adapter list: {}", e);
-            }
-        }
-        Err(_) => {
-            eprintln!(
-                "[killswitch] no adapter list found at {} — \
-                re-enabling IPv6 on all physical adapters (fallback)",
-                ADAPTER_LIST_PATH
-            );
-            let ps = "Get-NetAdapter | \
-                Where-Object { \
-                    $_.Name -notlike '*zp0*' -and \
-                    $_.Name -notlike '*Loopback*' -and \
-                    $_.Name -notlike '*WSL*' -and \
-                    $_.Name -notlike '*Virtual*' \
-                } | Select-Object -ExpandProperty Name";
-            match std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-                .creation_flags(0x08000000)
-                .output()
-            {
-                Ok(o) => {
-                    let names = String::from_utf8_lossy(&o.stdout);
-                    for name in names.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
-                        let cmd = format!(
-                            "Enable-NetAdapterBinding -Name '{}' -ComponentID ms_tcpip6 \
-                             -ErrorAction SilentlyContinue",
-                            name
-                        );
-                        let _ = std::process::Command::new("powershell")
-                            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
-                            .creation_flags(0x08000000)
-                            .output();
-                        eprintln!("[killswitch] IPv6 re-enabled on '{}' (fallback)", name);
-                    }
-                }
-                Err(e) => eprintln!("[killswitch] ERROR in fallback IPv6 re-enable: {}", e),
-            }
-        }
-    }
-
-    eprintln!(
-        "[TIMING][dks] +{}ms disable_kill_switch complete",
-        t_dks.elapsed().as_millis()
-    );
-    eprintln!("[killswitch] disconnect cleanup complete");
+/// Switch IPv6 back on where [`enable_kill_switch`] switched it off, or on
+/// every physical adapter if that list is missing.
+pub fn disable_kill_switch() {
+    let path = adapter_list_path();
+    let adapters = match std::fs::read_to_string(&path) {
+        Ok(saved) => lines(&saved),
+        Err(_) => physical_adapters(""),
+    };
+    set_ipv6("Enable", &adapters);
+    let _ = std::fs::remove_file(&path);
 }
 
-pub fn check_route(iface: &str) {
-    println!("\n-- WinTUN diagnostics --");
-    println!("route print {}:", iface);
-    let _ = std::process::Command::new("route")
-        .args(["print", "10.7.0.*"])
-        .status();
-    println!("------------------------\n");
-}
-
-pub fn print_setup_instructions(iface: &str, client_ip: Ipv4Addr) {
-    println!();
-    println!("Zero Protocol VPN — Windows Interface Ready");
-    println!("  Adapter  : {}", iface);
-    println!("  Client IP: {}", client_ip); // privacy-ok: fixed local TUN interface address, not a real client IP
-    println!("  Exit IP  : {}", EXIT_TUN_IP);
-    println!();
+#[cfg(test)]
+mod ps_quote_tests {
+    #[test]
+    fn a_quote_cannot_end_the_string() {
+        assert_eq!(super::ps_quote("Wi-Fi 2"), "'Wi-Fi 2'");
+        assert_eq!(super::ps_quote("a'; calc; '"), "'a''; calc; '''");
+        assert_eq!(super::ps_quote("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -953,8 +792,8 @@ pub fn print_setup_instructions(iface: &str, client_ip: Ipv4Addr) {
 pub fn set_adapter_dns(iface: &str) {
     use std::os::windows::process::CommandExt;
     let cmd = format!(
-        "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses '127.0.0.1'",
-        iface
+        "Set-DnsClientServerAddress -InterfaceAlias {} -ServerAddresses '127.0.0.1'",
+        ps_quote(iface)
     );
     match std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
@@ -976,8 +815,8 @@ pub fn set_adapter_dns(iface: &str) {
 pub fn clear_adapter_dns(iface: &str) {
     use std::os::windows::process::CommandExt;
     let cmd = format!(
-        "Set-DnsClientServerAddress -InterfaceAlias '{}' -ResetServerAddresses",
-        iface
+        "Set-DnsClientServerAddress -InterfaceAlias {} -ResetServerAddresses",
+        ps_quote(iface)
     );
     let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
@@ -1069,8 +908,8 @@ pub fn snapshot_and_redirect_physical_dns() -> Result<HashMap<String, Vec<String
         // Using explicit -ServerAddresses rather than -ResetServerAddresses so that
         // DHCP cannot restore the original servers during the session.
         let redirect_cmd = format!(
-            "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses '127.0.0.1'",
-            alias
+            "Set-DnsClientServerAddress -InterfaceAlias {} -ServerAddresses '127.0.0.1'",
+            ps_quote(&alias)
         );
         match std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &redirect_cmd])
@@ -1130,8 +969,9 @@ pub fn restore_physical_dns(snapshot: &HashMap<String, Vec<String>>) -> Result<(
     for (alias, servers) in snapshot {
         let addrs = servers.join(",");
         let cmd = format!(
-            "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses {}",
-            alias, addrs
+            "Set-DnsClientServerAddress -InterfaceAlias {} -ServerAddresses {}",
+            ps_quote(alias),
+            addrs
         );
         match std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])

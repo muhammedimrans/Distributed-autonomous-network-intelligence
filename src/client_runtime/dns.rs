@@ -11,6 +11,10 @@ use tokio_util::sync::CancellationToken;
 
 pub const DNS_PROXY_ADDR: &str = "127.0.0.1:5354";
 const DNS_MAX_PACKET: usize = 1232;
+const DNS_MESSAGE: &str = "application/dns-message";
+/// A round trip through the circuit is most of a second, and a new TLS
+/// connection needs three.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 /// API-02: Maximum concurrent in-flight DoH requests.
 /// This limits the proxy to 2 simultaneous upstream DoH queries,
 /// preventing abuse of the DoH proxy as an open resolver amplifier.
@@ -36,10 +40,7 @@ struct CacheEntry {
 
 type DnsCache = Arc<Mutex<HashMap<Vec<u8>, CacheEntry>>>;
 
-pub async fn run_dns_proxy(
-    cancel: CancellationToken,
-    dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
-) {
+pub async fn run_dns_proxy(cancel: CancellationToken) {
     let sock = match UdpSocket::bind(DNS_PROXY_ADDR).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -82,13 +83,12 @@ pub async fn run_dns_proxy(
                 let client2 = client.clone();
                 let urls2   = doh_urls.clone();
                 let sem     = inflight.clone();
-                let dht2    = dht.clone();
                 tokio::spawn(async move {
                     let _permit = match sem.acquire().await {
                         Ok(p) => p,
                         Err(_) => return,
                     };
-                    handle_query(query, src, sock2, cache2, client2, urls2, dht2).await;
+                    handle_query(query, src, sock2, cache2, client2, urls2).await;
                 });
             }
         }
@@ -166,38 +166,78 @@ async fn send_servfail(sock: &UdpSocket, query: &[u8], src: SocketAddr) -> std::
     sock.send_to(&resp, src).await.map(|_| ())
 }
 
-async fn handle_zero_query(
-    qname: &str,
-    qtype: u16,
-    query: &[u8],
-    src: SocketAddr,
-    sock: Arc<UdpSocket>,
-    dht: std::sync::Arc<crate::dht::DhtNode>,
-) {
-    let key = crate::zero_dns::dht_key_for_domain(qname);
-    let all_records = dht.iterative_find_value(key).await;
+pub fn is_zero_domain(qname: &str) -> bool {
+    qname == "zero" || qname.ends_with(".zero")
+}
 
-    // Filter by requested type (QTYPE 255 = ANY returns all)
-    let matching: Vec<crate::zero_dns::ZeroDnsRecord> = if qtype == 255 {
-        all_records
+/// Parse DNS query name starting at byte 12.
+/// Returns (name, offset_after_root_label) or None.
+pub fn parse_query_name(msg: &[u8]) -> Option<(String, usize)> {
+    if msg.len() < 13 {
+        return None;
+    }
+    let mut pos = 12;
+    let mut labels = Vec::new();
+    loop {
+        if pos >= msg.len() {
+            return None;
+        }
+        let len = msg[pos] as usize;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        // No compression support (query messages don't use compression)
+        if len & 0xc0 == 0xc0 {
+            // Pointer — skip 2 bytes
+            pos += 2;
+            break;
+        }
+        pos += 1;
+        if pos + len > msg.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&msg[pos..pos + len]).ok()?;
+        labels.push(label.to_string());
+        pos += len;
+    }
+    let name = labels.join(".").to_lowercase();
+    Some((name, pos))
+}
+
+/// Build an NXDOMAIN (RCODE=3) response.
+pub fn build_nxdomain(query: &[u8]) -> Vec<u8> {
+    if query.len() < 12 {
+        return vec![0, 0, 0x81, 0x83, 0, 0, 0, 0, 0, 0, 0, 0];
+    }
+    // Find end of question section
+    let question_section = if let Some((_, name_end)) = parse_query_name(query) {
+        let end = (name_end + 4).min(query.len());
+        query[12..end].to_vec()
     } else {
-        all_records
-            .into_iter()
-            .filter(|r| {
-                crate::zero_dns::ZeroDnsType::from_dns_qtype(qtype)
-                    .map_or(false, |t| t == r.record_type)
-            })
-            .collect()
+        vec![]
     };
 
-    let response = if matching.is_empty() {
-        crate::zero_dns::build_nxdomain(query)
+    let mut resp = vec![
+        // ID
+        query[0],
+        query[1],
+        // Flags: QR=1, RA=1, RCODE=3 (NXDOMAIN)
+        0x80 | (query[2] & 0x01),
+        0x83,
+    ];
+    // QDCOUNT=1 (if we have a question), ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    if !question_section.is_empty() {
+        resp.extend_from_slice(&1u16.to_be_bytes());
     } else {
-        crate::zero_dns::build_dns_response(query, &matching)
-            .unwrap_or_else(|| crate::zero_dns::build_nxdomain(query))
-    };
-
-    let _ = sock.send_to(&response, src).await;
+        resp.extend_from_slice(&0u16.to_be_bytes());
+    }
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    // Echo question section
+    resp.extend_from_slice(&question_section);
+    resp
 }
 
 async fn handle_query(
@@ -207,19 +247,14 @@ async fn handle_query(
     cache: DnsCache,
     client: Arc<reqwest::Client>,
     doh_urls: Arc<Vec<String>>,
-    dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
 ) {
-    // Route .zero domains to DHT
-    if query.len() >= 12 {
-        if let Some((qname, name_end)) = crate::zero_dns::parse_query_name(&query) {
-            if crate::zero_dns::is_zero_domain(&qname) {
-                if let Some(ref dht_node) = dht {
-                    let qtype = crate::zero_dns::parse_query_type(&query, name_end).unwrap_or(1);
-                    handle_zero_query(&qname, qtype, &query, src, sock, dht_node.clone()).await;
-                    return;
-                }
-                // DHT not available — fall through to DoH (will SERVFAIL for .zero)
-            }
+    // `.zero` names are private to this network and have no resolver yet
+    // (hidden services are reached with `zero hs-connect`). Answer NXDOMAIN
+    // here: such a name must never be sent to a public DoH server.
+    if let Some((qname, _)) = parse_query_name(&query) {
+        if is_zero_domain(&qname) {
+            let _ = sock.send_to(&build_nxdomain(&query), src).await;
+            return;
         }
     }
 
@@ -245,59 +280,23 @@ async fn handle_query(
         }
     }
 
-    // Parallel DoH fan-out: race all providers simultaneously.
-    // Each task sends its response bytes on the channel only on success (len >= 12).
-    // Errors and short responses are logged inside the task as before.
-    // The first valid response wins; remaining JoinHandles are aborted.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(doh_urls.len());
-
-    let handles: Vec<tokio::task::JoinHandle<()>> = doh_urls
-        .iter()
-        .map(|url| {
-            let url = url.clone();
-            let client = client.clone();
-            let body = query.clone();
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let result = client
-                    .post(&url)
-                    .header("Content-Type", "application/dns-message")
-                    .header("Accept", "application/dns-message")
-                    .body(body)
-                    .send()
-                    .await;
-                match result {
-                    Ok(r) => match r.bytes().await {
-                        Ok(b) if b.len() >= 12 => {
-                            let _ = tx.send(b.to_vec()).await;
-                        }
-                        Ok(b) => {
-                            eprintln!("[dns] DoH short response from {}: {} bytes", url, b.len())
-                        }
-                        Err(e) => eprintln!("[dns] DoH read failed ({}): {}", url, e),
-                    },
-                    Err(e) => eprintln!("[dns] DoH failed ({}): {}", url, e),
-                }
-            })
-        })
-        .collect();
-    // Drop our sender copy so the channel closes when all tasks finish without success.
-    drop(tx);
-
-    let resp_bytes_opt = rx.recv().await;
-
-    // Abort any providers still in-flight — winner has been decided.
-    for h in handles {
-        h.abort();
-    }
-
-    let resp_bytes = match resp_bytes_opt {
-        Some(b) => b,
-        None => {
-            eprintln!("[dns] All DoH servers failed");
-            let _ = send_servfail(&sock, &query, src).await;
-            return;
+    // One resolver sees the name, not all of them; the next is asked only when
+    // one fails.
+    let mut answer = None;
+    for url in doh_urls.iter() {
+        match tokio::time::timeout(ATTEMPT_TIMEOUT, ask(&client, url, &query)).await {
+            Ok(Ok(bytes)) => {
+                answer = Some(bytes);
+                break;
+            }
+            // The resolver and the reason, never the name.
+            Ok(Err(why)) => eprintln!("[dns] no answer from {url}: {why}"),
+            Err(_) => eprintln!("[dns] no answer from {url}: timed out"),
         }
+    }
+    let Some(resp_bytes) = answer else {
+        let _ = send_servfail(&sock, &query, src).await;
+        return;
     };
 
     let ttl_secs = extract_min_ttl(&resp_bytes).clamp(30, 300);
@@ -320,6 +319,46 @@ async fn handle_query(
     }
 
     let _ = sock.send_to(&resp, src).await;
+}
+
+/// Send `query` to the DNS-over-HTTPS resolver at `url` (RFC 8484).
+async fn ask(client: &reqwest::Client, url: &str, query: &[u8]) -> Result<Vec<u8>, String> {
+    let mut body = query.to_vec();
+    if let Some(id) = body.get_mut(..2) {
+        id.fill(0);
+    }
+    let response = client
+        .post(url)
+        .header("Content-Type", DNS_MESSAGE)
+        .header("Accept", DNS_MESSAGE)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    // An error page has a body too, and must not pass for an answer.
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !answers(query, &bytes) {
+        return Err("the reply does not answer the question".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Whether `response` is a DNS response that repeats the question of `query`.
+fn answers(query: &[u8], response: &[u8]) -> bool {
+    const RESPONSE: u8 = 0x80;
+    if !response.get(2).is_some_and(|flags| flags & RESPONSE != 0) {
+        return false;
+    }
+    let Some((name, _)) = parse_query_name(query) else {
+        return false;
+    };
+    parse_query_name(response).is_some_and(|(n, _)| n.eq_ignore_ascii_case(&name))
 }
 
 fn extract_min_ttl(resp: &[u8]) -> u32 {
@@ -370,4 +409,60 @@ fn extract_min_ttl(resp: &[u8]) -> u32 {
     }
     pos += 4;
     u32::from_be_bytes([resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn message(flags: u8, name: &[&str]) -> Vec<u8> {
+        let mut m = vec![7, 7, flags, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name {
+            m.push(label.len() as u8);
+            m.extend_from_slice(label.as_bytes());
+        }
+        m.extend_from_slice(&[0, 0, 1, 0, 1]);
+        m
+    }
+
+    /// Answers one request with `status` and `body`, over plain HTTP.
+    async fn resolver(status: &str, body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/dns-query", listener.local_addr().unwrap());
+        let head = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.read(&mut [0; 2048]).await;
+            let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+        });
+        url
+    }
+
+    /// 25 December testnet: an error page was handed on as the answer, and cached.
+    #[tokio::test]
+    async fn only_a_real_answer_counts() {
+        let client = reqwest::Client::new();
+        let query = message(1, &["example", "com"]);
+        let good = message(0x81, &["Example", "com"]);
+        let page = b"<html>too many requests, try again later</html>".to_vec();
+        for (status, body, accepted) in [
+            ("200 OK", good.clone(), true),
+            ("429 Too Many Requests", page.clone(), false),
+            ("200 OK", page, false),
+            ("503 Service Unavailable", good, false),
+            ("200 OK", message(0x81, &["other", "com"]), false),
+            ("200 OK", query.clone(), false),
+        ] {
+            let url = resolver(status, body).await;
+            assert_eq!(
+                ask(&client, &url, &query).await.is_ok(),
+                accepted,
+                "{status}"
+            );
+        }
+    }
 }

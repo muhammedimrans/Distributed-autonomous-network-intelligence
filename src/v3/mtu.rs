@@ -6,9 +6,6 @@
 //! 3. `InnerReassembler`: Reassembles segmented inner packets with bounded memory and 5-second expiration.
 //! 4. In-place TCP MSS Clamping for IPv4 and IPv6 SYN/SYN-ACK segments with incremental checksum recalculation.
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
-
 /// Standard inner MTU for TUN interface and user payload (§10.1).
 /// Wire cell payload is 1280 bytes − 16-byte redundancy header = 1264 bytes maximum single frame.
 ///
@@ -16,9 +13,7 @@ use std::time::{Duration, Instant};
 /// canonical, production-enforced source of truth for this frozen
 /// CLAUDE.md constant is `onion_bwd::MAX_BWD_IP_LEN` (the constant real
 /// backward-path traffic in `node_loop.rs`/`forwarder.rs` is actually
-/// checked against). This name is kept — rather than deleted — because
-/// `zero_protocol::mtu::INNER_MTU_BYTES` is asserted directly by
-/// `tests/phase1h_zdil_canary_tests.rs`'s CLAUDE.md frozen-table check.
+/// checked against).
 pub const INNER_MTU_BYTES: usize = crate::onion_bwd::MAX_BWD_IP_LEN;
 
 /// Standard IPv4 TCP MSS clamp target (1220 MTU − 20 IP − 20 TCP = 1180 B).
@@ -26,16 +21,6 @@ pub const TCP_MSS_CLAMP_IPV4: u16 = 1180;
 
 /// Standard IPv6 TCP MSS clamp target (1220 MTU − 40 IPv6 − 20 TCP = 1160 B).
 pub const TCP_MSS_CLAMP_IPV6: u16 = 1160;
-
-/// Maximum number of inner segments allowed for a fragmented payload (§10.3).
-pub const MAX_INNER_SEGMENTS: u8 = 8;
-
-/// Reassembly timeout for incomplete multi-segment inner payloads (5 seconds).
-pub const REASSEMBLY_TIMEOUT_SECS: u64 = 5;
-
-/// Header flags for inner segmented frames.
-pub const INNER_FLAG_SEGMENTED: u8 = 0x80;
-pub const INNER_FLAG_LAST_SEGMENT: u8 = 0x40;
 
 // ---------------------------------------------------------------------------
 // TCP MSS Clamping Engine
@@ -46,8 +31,6 @@ pub const INNER_FLAG_LAST_SEGMENT: u8 = 0x40;
 pub enum TrafficDirection {
     /// Client -> Exit / Internet (Outbound)
     Outbound,
-    /// Internet / Exit -> Client (Inbound)
-    Inbound,
 }
 
 /// Clamp TCP MSS option in-place within an IP packet buffer if it exceeds target MSS.
@@ -446,226 +429,6 @@ fn compute_ipv6_pseudo_checksum(src: &[u8], dst: &[u8], next_hdr: u8, len: u32) 
 // Inner Segmentation & Reassembly Engine (§10.3)
 // ---------------------------------------------------------------------------
 
-/// Header for inner segmentation frame:
-/// [0]: `flags` (0x80 = segmented, 0x40 = last segment)
-/// [1]: `segment_idx` (0..7)
-/// [2..4]: `payload_id` (u16 be)
-/// [4..6]: `total_len` (u16 be)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InnerSegmentHeader {
-    pub is_segmented: bool,
-    pub is_last: bool,
-    pub segment_idx: u8,
-    pub payload_id: u16,
-    pub total_len: u16,
-}
-
-impl InnerSegmentHeader {
-    pub const HEADER_LEN: usize = 6;
-
-    pub fn encode(&self) -> [u8; 6] {
-        let mut flags = 0u8;
-        if self.is_segmented {
-            flags |= INNER_FLAG_SEGMENTED;
-        }
-        if self.is_last {
-            flags |= INNER_FLAG_LAST_SEGMENT;
-        }
-        let p_bytes = self.payload_id.to_be_bytes();
-        let l_bytes = self.total_len.to_be_bytes();
-        [
-            flags,
-            self.segment_idx,
-            p_bytes[0],
-            p_bytes[1],
-            l_bytes[0],
-            l_bytes[1],
-        ]
-    }
-
-    pub fn decode(bytes: &[u8; 6]) -> Self {
-        let flags = bytes[0];
-        let is_segmented = (flags & INNER_FLAG_SEGMENTED) != 0;
-        let is_last = (flags & INNER_FLAG_LAST_SEGMENT) != 0;
-        let segment_idx = bytes[1];
-        let payload_id = u16::from_be_bytes([bytes[2], bytes[3]]);
-        let total_len = u16::from_be_bytes([bytes[4], bytes[5]]);
-        Self {
-            is_segmented,
-            is_last,
-            segment_idx,
-            payload_id,
-            total_len,
-        }
-    }
-}
-
-/// Segmenter that splits oversized frames into chunks fitting inside cell payloads.
-pub struct InnerSegmenter;
-
-impl InnerSegmenter {
-    /// Segment an IP frame into a list of inner payload chunks.
-    /// If frame fits in `max_chunk_size`, returns single non-segmented chunk.
-    pub fn segment(
-        payload_id: u16,
-        frame: &[u8],
-        max_chunk_size: usize,
-    ) -> Result<Vec<Vec<u8>>, &'static str> {
-        if frame.is_empty() {
-            return Err("Cannot segment empty frame");
-        }
-
-        let max_payload_per_chunk = max_chunk_size.saturating_sub(InnerSegmentHeader::HEADER_LEN);
-        if max_payload_per_chunk == 0 {
-            return Err("max_chunk_size too small for header");
-        }
-
-        let total_segments = frame.len().div_ceil(max_payload_per_chunk);
-        if total_segments > MAX_INNER_SEGMENTS as usize {
-            return Err("Payload exceeds maximum allowable inner segments (8)");
-        }
-
-        if total_segments == 1 {
-            // Unsegmented single chunk
-            let header = InnerSegmentHeader {
-                is_segmented: false,
-                is_last: true,
-                segment_idx: 0,
-                payload_id,
-                total_len: frame.len() as u16,
-            };
-            let mut out = Vec::with_capacity(InnerSegmentHeader::HEADER_LEN + frame.len());
-            out.extend_from_slice(&header.encode());
-            out.extend_from_slice(frame);
-            return Ok(vec![out]);
-        }
-
-        let mut segments = Vec::with_capacity(total_segments);
-        for idx in 0..total_segments {
-            let start = idx * max_payload_per_chunk;
-            let end = std::cmp::min(start + max_payload_per_chunk, frame.len());
-            let is_last = idx == total_segments - 1;
-
-            let header = InnerSegmentHeader {
-                is_segmented: true,
-                is_last,
-                segment_idx: idx as u8,
-                payload_id,
-                total_len: frame.len() as u16,
-            };
-
-            let mut chunk = Vec::with_capacity(InnerSegmentHeader::HEADER_LEN + (end - start));
-            chunk.extend_from_slice(&header.encode());
-            chunk.extend_from_slice(&frame[start..end]);
-            segments.push(chunk);
-        }
-
-        Ok(segments)
-    }
-}
-
-/// In-progress reassembly entry.
-struct ReassemblySlot {
-    total_len: usize,
-    received_bytes: usize,
-    segments: HashMap<u8, Vec<u8>>,
-    created_at: Instant,
-}
-
-/// Reassembly engine for collecting inner segments and reconstructing original frame.
-pub struct InnerReassembler {
-    slots: HashMap<u16, ReassemblySlot>,
-}
-
-impl InnerReassembler {
-    pub fn new() -> Self {
-        Self {
-            slots: HashMap::new(),
-        }
-    }
-
-    /// Feed an incoming chunk. If the full payload is reassembled, returns `Some(Vec<u8>)`.
-    pub fn feed_chunk(
-        &mut self,
-        chunk: &[u8],
-        now: Instant,
-    ) -> Result<Option<Vec<u8>>, &'static str> {
-        if chunk.len() < InnerSegmentHeader::HEADER_LEN {
-            return Err("Chunk shorter than inner segment header");
-        }
-
-        let mut hdr_bytes = [0u8; 6];
-        hdr_bytes.copy_from_slice(&chunk[0..6]);
-        let header = InnerSegmentHeader::decode(&hdr_bytes);
-        let payload = &chunk[6..];
-
-        // 1. If not segmented, return immediately
-        if !header.is_segmented {
-            return Ok(Some(payload.to_vec()));
-        }
-
-        // 2. Prune expired reassembly slots
-        self.prune_expired(now);
-
-        // 3. Insert into reassembly slot
-        let slot = self
-            .slots
-            .entry(header.payload_id)
-            .or_insert_with(|| ReassemblySlot {
-                total_len: header.total_len as usize,
-                received_bytes: 0,
-                segments: HashMap::new(),
-                created_at: now,
-            });
-
-        if !slot.segments.contains_key(&header.segment_idx) {
-            slot.received_bytes += payload.len();
-            slot.segments.insert(header.segment_idx, payload.to_vec());
-        }
-
-        // 4. Check if complete
-        if slot.received_bytes >= slot.total_len {
-            let mut assembled = Vec::with_capacity(slot.total_len);
-            let total_segments = slot.segments.len();
-            for idx in 0..total_segments {
-                if let Some(seg) = slot.segments.get(&(idx as u8)) {
-                    assembled.extend_from_slice(seg);
-                } else {
-                    return Ok(None); // Gap in segments
-                }
-            }
-
-            self.slots.remove(&header.payload_id);
-            if assembled.len() == header.total_len as usize {
-                Ok(Some(assembled))
-            } else {
-                Err("Reassembled length mismatch")
-            }
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Prune expired entries older than 5 seconds.
-    pub fn prune_expired(&mut self, now: Instant) -> usize {
-        let initial_len = self.slots.len();
-        self.slots.retain(|_, slot| {
-            now.duration_since(slot.created_at) < Duration::from_secs(REASSEMBLY_TIMEOUT_SECS)
-        });
-        initial_len - self.slots.len()
-    }
-
-    pub fn active_slots(&self) -> usize {
-        self.slots.len()
-    }
-}
-
-impl Default for InnerReassembler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
@@ -790,33 +553,5 @@ mod tests {
         assert_eq!(icmp[21], 4); // Code 4: Frag needed
         let reported_mtu = u16::from_be_bytes([icmp[26], icmp[27]]);
         assert_eq!(reported_mtu, 1220);
-    }
-
-    #[test]
-    fn test_inner_segmenter_and_reassembler_roundtrip() {
-        let mut reassembler = InnerReassembler::new();
-        let now = Instant::now();
-
-        // 3000-byte large payload requiring 3 segments
-        let orig_payload = vec![0xABu8; 3000];
-        let payload_id = 42u16;
-
-        let segments =
-            InnerSegmenter::segment(payload_id, &orig_payload, 1264).expect("segmentation failed");
-        assert_eq!(segments.len(), 3);
-
-        // Feed segment 0 -> Not complete
-        let r0 = reassembler.feed_chunk(&segments[0], now).unwrap();
-        assert!(r0.is_none());
-
-        // Feed segment 1 -> Not complete
-        let r1 = reassembler.feed_chunk(&segments[1], now).unwrap();
-        assert!(r1.is_none());
-
-        // Feed segment 2 -> Complete!
-        let r2 = reassembler.feed_chunk(&segments[2], now).unwrap();
-        assert!(r2.is_some());
-        assert_eq!(r2.unwrap(), orig_payload);
-        assert_eq!(reassembler.active_slots(), 0);
     }
 }

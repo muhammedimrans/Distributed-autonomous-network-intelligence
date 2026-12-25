@@ -40,12 +40,6 @@ pub struct RemoteNode {
     /// Hex-encoded ML-DSA-65 relay identity public key — the same key
     /// `fingerprint` is a BLAKE2b-256 hash of. Empty for nodes sourced
     /// outside verified consensus, same convention as `ed25519_pk`.
-    /// Carried through `nodelist_from_consensus` (not previously plumbed
-    /// past `RelayDescriptor.identity`) so a B′ prototype bridge can
-    /// construct the entry Guard's full dual-key identity
-    /// (`payments_bprime::guard_binding::GuardId`) from verified-consensus
-    /// data only, per CLAUDE.md's relay-key-handling invariant — never
-    /// from a handshake message.
     #[serde(default)]
     pub ml_dsa65_pk: String,
     #[serde(default)]
@@ -58,7 +52,7 @@ pub struct RemoteNode {
     #[serde(default)]
     pub ml_kem_768: String,
     /// §4.1 diversity key. Empty for nodes sourced outside verified
-    /// consensus (DHT, gossip, seed fallback) — diversity checks never
+    /// consensus (tests only) — diversity checks never
     /// treat an empty fingerprint as a match (F-034/Phase 3 Part 1).
     #[serde(default)]
     pub fingerprint: String,
@@ -77,7 +71,7 @@ pub struct RemoteNode {
     /// chars, which is structurally disjoint from DirAuth key_id slugs
     /// like `"da-01"`, so there's no practical collision). Populated by
     /// `nodelist_from_consensus()` only — `false` for nodes sourced
-    /// outside verified consensus (DHT, gossip, seed fallback), same
+    /// outside verified consensus (tests only), same
     /// "absence means no signal, not innocence-by-default" caution as
     /// `fingerprint` being empty for those sources. This is
     /// `GuardCheckInput.revoked`'s real data source (F-031/guard-set
@@ -122,37 +116,9 @@ impl RemoteNode {
     /// P0-4 / D-A2: true only when this node carries a consensus-shaped
     /// identity — a `b2:` + 64-hex fingerprint and a 32-byte static X25519
     /// key. Only `nodelist_from_consensus` (verified consensus) produces
-    /// such records; DHT NodeAds, gossip peers and hard-coded seeds never
-    /// do, so they can never be selected for a V3 circuit.
+    /// such records, so nothing else can be selected for a V3 circuit.
     pub fn has_consensus_identity(&self) -> bool {
         is_consensus_fingerprint(&self.fingerprint) && is_hex_of_len(&self.x25519_pk, 32)
-    }
-
-    pub fn from_dht(desc: &crate::dht::NodeDescriptor) -> Self {
-        RemoteNode {
-            address: desc.address.clone(),
-            public_key: hex::encode(desc.x25519_pk),
-            node_type: desc.role.name().to_string(),
-            weight: 100,
-            bandwidth: 0,
-            uptime: 1.0,
-            online: true,
-            ed25519_pk: String::new(),
-            ml_dsa65_pk: String::new(),
-            x25519_pk: String::new(),
-            ml_kem_768: String::new(),
-            // DHT gossip carries no verified consensus descriptor — §4.1
-            // diversity checks never treat these as a match against anything.
-            fingerprint: String::new(),
-            family: Vec::new(),
-            stake: crate::descriptor::Stake::default(),
-            // No verified consensus descriptor to check against — see
-            // `revoked`'s doc comment above.
-            revoked: false,
-            // Same reasoning as `revoked` above — no verified consensus
-            // descriptor to cross-reference against.
-            network_attribution: None,
-        }
     }
 }
 
@@ -263,8 +229,7 @@ fn load_trusted_authorities() -> crate::dirauth::TrustedAuthoritySet {
 /// Two categories, distinguished by [`is_verification_failure`]:
 ///   - Network-class (`Unreachable`, `ServerError`, `ReadFailure`): the
 ///     directory simply didn't answer, or didn't finish answering. Says
-///     nothing about trust — falling back to a lower-trust path (seed
-///     nodes, DHT) is legitimate resilience on this branch.
+///     nothing about trust — keeping the last verified document is right.
 ///   - Verification-class (`Rejected`, `Equivocation`): a consensus WAS
 ///     fetched and is affirmatively untrusted. CLAUDE.md: "never
 ///     downgrade silently" — callers MUST NOT fall back to an unverified
@@ -354,17 +319,6 @@ pub struct DirectoryClient {
     tip: crate::dirauth::ConsensusTip,
     /// Multi-source hash observations (ADR 0006 Part A).
     observations: std::sync::Arc<std::sync::Mutex<crate::dirauth::ObservedConsensusHashes>>,
-    /// P5-6 / ADR 0023: `(period, merkle_knowledge_root)` from the most
-    /// recently *verified* consensus, so the async knowledge fetch in
-    /// `fetch_nodes` can act on it.
-    ///
-    /// Written only where `apply_consensus_knowledge_root` is called —
-    /// i.e. only on the one path where a document has passed the dual
-    /// signature, quorum and period checks. A rejected document never
-    /// reaches it, so this can never hand the fetch a root that some
-    /// unverified party chose. Cleared when a verified consensus carries
-    /// no root, so a withdrawal is a withdrawal.
-    last_knowledge_root: std::sync::RwLock<Option<(u64, String)>>,
 }
 
 impl DirectoryClient {
@@ -383,7 +337,6 @@ impl DirectoryClient {
             observations: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::dirauth::ObservedConsensusHashes::new(),
             )),
-            last_knowledge_root: std::sync::RwLock::new(None),
         }
     }
 
@@ -391,148 +344,10 @@ impl DirectoryClient {
         self.tip.clone()
     }
 
-    /// The verified consensus hash `handshake_engine::client_complete()`
-    /// requires as `consensus_hash`. Reads the shared tip (`live_consensus_tip()`
-    /// singleton, F-029) — `None` until some `DirectoryClient` anywhere in
-    /// the process has completed a verified fetch.
-    pub fn consensus_hash(&self) -> Option<[u8; 32]> {
-        self.tip
-            .read()
-            .ok()
-            .and_then(|g| *g)
-            .map(|(_period, hash)| hash)
-    }
-
     pub fn observations(
         &self,
     ) -> std::sync::Arc<std::sync::Mutex<crate::dirauth::ObservedConsensusHashes>> {
         self.observations.clone()
-    }
-
-    /// Record a peer keepalive hash into the observation store (fail closed on conflict).
-    pub fn observe_keepalive(
-        &self,
-        period: u64,
-        hash: [u8; 32],
-    ) -> Result<(), crate::dirauth::EquivocationDetected> {
-        let mut g = self
-            .observations
-            .lock()
-            .map_err(|_| crate::dirauth::EquivocationDetected {
-                period,
-                hashes: vec![hash],
-                sources: vec!["lock-poisoned".into()],
-            })?;
-        g.observe(
-            period,
-            hash,
-            crate::dirauth::ObservationSource::KeepalivePeer,
-        )
-    }
-
-    /// Register this node with the directory.
-    /// Called once on node startup.
-    /// `signing_secret` is the node's Ed25519 secret key hex (32-byte key, hex-encoded).
-    pub async fn register(
-        &self,
-        public_key: &str,
-        address: &str,
-        node_type: &str,
-        bandwidth: u32,
-        signing_secret: &str,
-        signing_public: &str,
-    ) -> Result<(), String> {
-        let timestamp = chrono::Utc::now().timestamp();
-
-        // Build canonical registration message
-        let msg = registration_message(public_key, address, node_type, timestamp);
-
-        // Sign with Ed25519 private key — directory verifies with signing_public
-        let signature = sign_ed25519(signing_secret, &msg)
-            .map_err(|e| format!("registration signing failed: {}", e))?;
-
-        // Cross-key binding: prove Ed25519 key owns X25519 key
-        let x25519_pk_bytes = hex::decode(public_key).unwrap_or_default();
-        let binding_msg = {
-            let mut m = b"ZERO_REG_BINDING".to_vec();
-            m.extend_from_slice(&x25519_pk_bytes);
-            m.extend_from_slice(address.as_bytes());
-            m.extend_from_slice(node_type.as_bytes());
-            m.extend_from_slice(&timestamp.to_le_bytes());
-            m
-        };
-        let binding_sig = sign_ed25519(signing_secret, &binding_msg)
-            .map_err(|e| format!("binding signing failed: {}", e))?;
-
-        let body = serde_json::json!({
-            "public_key":          public_key,
-            "address":             address,
-            "node_type":           node_type,
-            "bandwidth":           bandwidth,
-            "version":             1,
-            "timestamp":           timestamp,
-            "signing_key":         signing_public,
-            "signature":           signature,
-            "x25519_binding_sig":  binding_sig,
-        });
-
-        let resp = self
-            .client
-            .post(format!("{}/api/v1/nodes/register", self.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP error: {}", e))?;
-
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            let text = resp.text().await.unwrap_or_default();
-            Err(format!("Registration failed: {}", text))
-        }
-    }
-
-    /// Send a heartbeat to keep this node marked online.
-    /// Call every 60 seconds.
-    /// `signing_secret` is the node's Ed25519 secret key hex.
-    /// `signing_public` is the node's Ed25519 public key hex.
-    pub async fn heartbeat(
-        &self,
-        public_key: &str,
-        circuits: u32,
-        bytes_fwd: u64,
-        signing_secret: &str,
-        signing_public: &str,
-    ) -> Result<(), String> {
-        let timestamp = chrono::Utc::now().timestamp();
-
-        let msg = heartbeat_message(public_key, timestamp, circuits, bytes_fwd);
-        let signature = sign_ed25519(signing_secret, &msg)
-            .map_err(|e| format!("heartbeat signing failed: {}", e))?;
-
-        let body = serde_json::json!({
-            "public_key":  public_key,
-            "timestamp":   timestamp,
-            "circuits":    circuits,
-            "bytes_fwd":   bytes_fwd,
-            "signing_key": signing_public,
-            "signature":   signature,
-        });
-
-        let resp = self
-            .client
-            .post(format!("{}/api/v1/nodes/heartbeat", self.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP error: {}", e))?;
-
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            let text = resp.text().await.unwrap_or_default();
-            Err(format!("Heartbeat failed: {}", text))
-        }
     }
 
     /// Fetch consensus, verify §2.3 steps 1–6, map relays → NodeList.
@@ -548,17 +363,6 @@ impl DirectoryClient {
                 let body = r.bytes().await.map_err(DirectoryFetchError::ReadFailure)?;
                 let nodes = self
                     .load_verified_raw(&body, crate::dirauth::ObservationSource::DirectoryHttp)?;
-                // P5-6 / ADR 0023. Only after the document above verified,
-                // and only when the operator turned the fetch on. The
-                // knowledge state is not part of the consensus document —
-                // the document carries a commitment to it — so opening
-                // that commitment is a second, separately verified
-                // request. Its outcome cannot fail this call: a
-                // directory that will not serve a knowledge state is
-                // still a directory that served a valid consensus, and
-                // the client simply keeps the parameters
-                // `apply_consensus_knowledge_root` already put in force.
-                self.sync_knowledge_state().await;
                 Ok(nodes)
             }
             Ok(r) => Err(DirectoryFetchError::ServerError {
@@ -566,35 +370,6 @@ impl DirectoryClient {
             }),
             Err(e) => Err(DirectoryFetchError::Unreachable(e)),
         }
-    }
-
-    /// P5-6 / ADR 0023: open the knowledge commitment carried by the most
-    /// recently verified consensus.
-    ///
-    /// Separate from consensus verification on purpose. A
-    /// `merkle_knowledge_root` is a commitment; the state it commits to
-    /// lives outside the signed document and has to be fetched and
-    /// checked against that root before anything is adopted (ADR 0026:
-    /// the knowledge path is attacker-influenceable, so "the consensus
-    /// mentioned a root" is not evidence about the state). Every failure
-    /// path here is a no-op on the parameters in force.
-    pub async fn sync_knowledge_state(&self) -> crate::zdil::KnowledgeFetchOutcome {
-        if !crate::config::ZeroConfig::load().zdil_knowledge_sync {
-            return crate::zdil::KnowledgeFetchOutcome::Disabled;
-        }
-        let held = self.last_knowledge_root.read().ok().and_then(|g| g.clone());
-        let Some((period, root)) = held else {
-            return crate::zdil::KnowledgeFetchOutcome::NoRoot;
-        };
-        let active_epoch = crate::zdil::active_zdil_params().epoch;
-        crate::zdil::fetch_and_adopt_knowledge(
-            &self.client,
-            &self.base_url,
-            Some(root.as_str()),
-            period,
-            active_epoch,
-        )
-        .await
     }
 
     /// Verify raw consensus bytes (from any source) and, only on success,
@@ -655,20 +430,6 @@ impl DirectoryClient {
             doc.period, doc.valid_until, self.trusted.k
         );
 
-        // P5-6 / ADR 0023: the one place a consensus becomes trusted is the
-        // one place ZDIL parameters may change. Reaching here means the
-        // dual-signature and period checks above have all passed; this call
-        // then decides whether the document's knowledge root is enough to
-        // put new parameters in force (it is not, on its own — see
-        // `zdil::runtime`).
-        crate::zdil::apply_consensus_knowledge_root(doc.merkle_knowledge_root.as_deref());
-        if let Ok(mut slot) = self.last_knowledge_root.write() {
-            *slot = doc
-                .merkle_knowledge_root
-                .as_ref()
-                .map(|r| (doc.period, r.clone()));
-        }
-
         // Update chain state after successful verify (step 8 "load").
         // Hash computation delegates to `ConsensusDocument::chain_hash_bytes()`
         // (single source of truth shared with any Authority-side
@@ -698,6 +459,18 @@ impl DirectoryClient {
                 if let Ok(mut fresh) = crate::dirauth::live_consensus_freshness().write() {
                     *fresh = Some((doc.period, out, latest_unix));
                 }
+                // ADR 0050: what a retry may bind to just after a boundary.
+                crate::dirauth::observation::set_previous_period(
+                    crate::dirauth::verify::parse_rfc3339_z(&doc.valid_from)
+                        .ok()
+                        .and_then(|from| {
+                            crate::dirauth::observation::PreviousPeriod::new(
+                                out,
+                                &doc.prev_hash,
+                                from,
+                            )
+                        }),
+                );
             }
             if let Ok(mut obs) = self.observations.lock() {
                 if let Err(e) = obs.observe(doc.period, out, source.clone()) {
@@ -950,6 +723,7 @@ pub struct CircuitPath {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "internals"), allow(dead_code))] // some fields: tests only
 pub struct HopInfo {
     pub address: SocketAddr,
     pub public_key: String,
@@ -979,143 +753,9 @@ impl HopInfo {
     }
 }
 
-/// Select a circuit path for the given privacy level.
-/// Uses Phase 5 5-Point Diversity & Path Selection Engine (ADR 0013 / Architecture §4).
-pub fn select_path(
-    nodes: &NodeList,
-    level: u8,        // 1-4
-    _use_local: bool, // true = prefer local test nodes
-    rep: Option<&crate::reputation::ReputationStore>,
-) -> Option<CircuitPath> {
-    let profile = crate::path_selection::PathProfile::from_level(level)?;
-    let now_ts = chrono::Utc::now().timestamp();
-
-    // In L2+, if a persistent guard set exists or can be created, try using it
-    let guard_set = if level >= 2 {
-        crate::guard::load_set().or_else(|| {
-            if !nodes.guards.is_empty() {
-                Some(
-                    crate::path_selection::GuardManager::get_or_create_guard_set(
-                        &nodes.guards,
-                        rep,
-                        now_ts,
-                    ),
-                )
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-
-    match crate::path_selection::PathSelector::select_path(
-        profile,
-        &nodes.guards,
-        &nodes.relays,
-        &nodes.mix_nodes,
-        &nodes.exits,
-        guard_set.as_ref(),
-        rep,
-        None,
-        now_ts,
-    ) {
-        Ok(hops) => Some(CircuitPath { hops }),
-        Err(e) => {
-            eprintln!("[path] Path selection failed for L{} profile: {}", level, e);
-            None
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // C3-5/C3-6/C3-7 — V3 (ML-KEM-768) capability eligibility
 // ---------------------------------------------------------------------------
-
-/// Why one candidate was excluded from a `require_v3` eligibility set —
-/// independently inspectable, not just a boolean (Step 9).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum V3ExclusionReason {
-    /// `onion_keys.ml_kem_768` was never populated (empty string) — the
-    /// ordinary case for a pre-C3-2 relay, or one sourced from DHT/gossip/
-    /// seed data that structurally carries no capability field at all.
-    MissingCapability,
-    /// Non-empty but did not decode to exactly `MLKEM768_EK_SIZE` bytes —
-    /// malformed/corrupted/truncated data. This repository's own signing
-    /// pipeline (`relay_publish`) never produces this; seeing it means the
-    /// value did not survive the authenticated path intact.
-    MalformedCapability,
-    /// P0-4: V3-capable key present, but the node has no consensus identity
-    /// (`b2:` fingerprint + static X25519 key) — it came from DHT, gossip or
-    /// seed data, which are never a key source for V3 circuits.
-    NoConsensusIdentity,
-}
-
-impl std::fmt::Display for V3ExclusionReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingCapability => write!(f, "missing ml_kem_768 capability"),
-            Self::MalformedCapability => {
-                write!(f, "malformed/invalid-length ml_kem_768 capability")
-            }
-            Self::NoConsensusIdentity => write!(f, "no verified consensus identity"),
-        }
-    }
-}
-
-/// Independently inspectable classification of every candidate in a
-/// `NodeList` against the `require_v3` capability predicate — eligible
-/// fingerprints, excluded fingerprints, and *why* each was excluded
-/// (Step 9: "do not merely assert a boolean").
-#[derive(Debug, Clone, Default)]
-pub struct V3EligibilityReport {
-    /// Fingerprint (or, if empty/unknown, the address) of every candidate
-    /// that passed `is_v3_capable()`.
-    pub eligible: Vec<String>,
-    /// (identifier, reason) for every candidate that did not.
-    pub excluded: Vec<(String, V3ExclusionReason)>,
-}
-
-impl V3EligibilityReport {
-    fn record(&mut self, n: &RemoteNode) {
-        let id = if !n.fingerprint.is_empty() {
-            n.fingerprint.clone()
-        } else {
-            n.address.clone()
-        };
-        if n.is_v3_capable() && n.has_consensus_identity() {
-            self.eligible.push(id);
-        } else if n.is_v3_capable() {
-            self.excluded
-                .push((id, V3ExclusionReason::NoConsensusIdentity));
-        } else if n.ml_kem_768.is_empty() {
-            self.excluded
-                .push((id, V3ExclusionReason::MissingCapability));
-        } else {
-            self.excluded
-                .push((id, V3ExclusionReason::MalformedCapability));
-        }
-    }
-}
-
-/// Classify every candidate across all four role pools of `nodes` against
-/// the `require_v3` capability predicate. Pure, synchronous, independent
-/// of path selection itself — usable on its own to inspect exactly which
-/// relays would be eligible before (or instead of) actually building a
-/// path (Step 9 independent verification).
-pub fn v3_eligibility_report(nodes: &NodeList) -> V3EligibilityReport {
-    let mut report = V3EligibilityReport::default();
-    for n in nodes
-        .guards
-        .iter()
-        .chain(nodes.relays.iter())
-        .chain(nodes.mix_nodes.iter())
-        .chain(nodes.exits.iter())
-    {
-        report.record(n);
-    }
-    report
-}
 
 /// Error returned by `select_path_require_v3` — always a hard failure,
 /// never a signal to fall back to a non-V3 path (CLAUDE.md "never
@@ -1230,8 +870,7 @@ pub fn select_hs_path_to(
 ///
 /// 1. **Consensus-only candidates (P0-4, D-A2).** Every pool is filtered to
 ///    nodes that are `is_v3_capable()` *and* `has_consensus_identity()`.
-///    DHT NodeAds, gossip peers and seed nodes carry no consensus identity
-///    and can never be chosen.
+///    Nothing else carries a consensus identity.
 /// 2. **Keys re-bound from the consensus record (P0-4).** After selection
 ///    every hop's static keys and fingerprint are copied from its verified
 ///    record, so nothing (e.g. a persisted guard entry) can inject keys.
@@ -1482,7 +1121,7 @@ impl DiversityIdentity for RemoteNode {
 /// of either. Tracked as its own note, not silently folded in here.
 ///
 /// An empty/unknown fingerprint never matches anything, on either side —
-/// nodes sourced outside verified consensus (DHT, gossip, seed fallback)
+/// nodes sourced outside verified consensus (tests only)
 /// carry no fingerprint and are simply not diversity-checked on that axis.
 /// AS/provider follow the identical rule (ADR 0010 §2): `None` on either
 /// side never matches, including `None` vs `None` — same "absence is not
@@ -1576,45 +1215,6 @@ pub(crate) fn pick_weighted<'a>(nodes: &[&'a RemoteNode]) -> Option<&'a RemoteNo
 // Signing helpers (simplified for v1 — production uses proper Ed25519)
 // ---------------------------------------------------------------------------
 
-fn registration_message(
-    public_key: &str,
-    address: &str,
-    node_type: &str,
-    timestamp: i64,
-) -> Vec<u8> {
-    // CRYPTO-12: versioned domain separator — "\x00\x01" = NUL + version 1, unambiguous prefix.
-    let mut msg = b"ZERO_REG\x00\x01".to_vec();
-    msg.extend_from_slice(public_key.as_bytes());
-    msg.extend_from_slice(address.as_bytes());
-    msg.extend_from_slice(node_type.as_bytes());
-    msg.extend_from_slice(&timestamp.to_le_bytes());
-    msg
-}
-
-fn heartbeat_message(public_key: &str, timestamp: i64, circuits: u32, bytes_fwd: u64) -> Vec<u8> {
-    // CRYPTO-12: versioned domain separator — "\x00\x01" = NUL + version 1, unambiguous prefix.
-    let mut msg = b"ZERO_HB\x00\x01".to_vec();
-    msg.extend_from_slice(public_key.as_bytes());
-    msg.extend_from_slice(&timestamp.to_le_bytes());
-    msg.extend_from_slice(&circuits.to_le_bytes());
-    msg.extend_from_slice(&bytes_fwd.to_le_bytes());
-    msg
-}
-
-/// Sign a message with an Ed25519 private key.
-/// Returns the signature as a hex string (128 chars), or an error if the key is malformed.
-/// CRYPTO-09: replaced `.expect()` panic with proper error propagation.
-fn sign_ed25519(secret_key_hex: &str, message: &[u8]) -> Result<String, String> {
-    use ed25519_dalek::{Signer, SigningKey};
-    let sk_bytes =
-        hex::decode(secret_key_hex).map_err(|e| format!("invalid signing key hex: {}", e))?;
-    let sk_arr: [u8; 32] = sk_bytes
-        .try_into()
-        .map_err(|_| "signing key must be exactly 32 bytes".to_string())?;
-    let signing_key = SigningKey::from_bytes(&sk_arr);
-    Ok(hex::encode(signing_key.sign(message).to_bytes()))
-}
-
 // ---------------------------------------------------------------------------
 // F-031/guard-set wiring, Step A — nodelist_from_consensus() must correctly
 // derive RemoteNode::revoked from ConsensusDocument.revocations. This is the
@@ -1625,6 +1225,45 @@ fn sign_ed25519(secret_key_hex: &str, message: &[u8]) -> Result<String, String> 
 // instead of once, etc.) is exactly what a pure-function extraction would
 // NOT catch.
 // ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "internals"))]
+impl DirectoryClient {
+    /// The verified consensus hash `handshake_engine::client_complete()`
+    /// requires as `consensus_hash`. Reads the shared tip (`live_consensus_tip()`
+    /// singleton, F-029) — `None` until some `DirectoryClient` anywhere in
+    /// the process has completed a verified fetch.
+    pub fn consensus_hash(&self) -> Option<[u8; 32]> {
+        self.tip
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .map(|(_period, hash)| hash)
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl DirectoryClient {
+    /// Record a peer keepalive hash into the observation store (fail closed on conflict).
+    pub fn observe_keepalive(
+        &self,
+        period: u64,
+        hash: [u8; 32],
+    ) -> Result<(), crate::dirauth::EquivocationDetected> {
+        let mut g = self
+            .observations
+            .lock()
+            .map_err(|_| crate::dirauth::EquivocationDetected {
+                period,
+                hashes: vec![hash],
+                sources: vec!["lock-poisoned".into()],
+            })?;
+        g.observe(
+            period,
+            hash,
+            crate::dirauth::ObservationSource::KeepalivePeer,
+        )
+    }
+}
 
 #[cfg(test)]
 mod f031_revocation_wiring_tests {
@@ -2084,7 +1723,7 @@ mod c3_2_relay_publish_to_consensus_tests {
         assert_eq!(listing.fingerprint, desc.fingerprint);
 
         // 4. The authoritative distribution channel: a consensus document
-        //    carrying that listing (Decision 2 — consensus, not DHT).
+        //    carrying that listing.
         let doc = doc_with(vec![listing]);
 
         // 5. Client-side fetch/parse — Layer A (RemoteNode).
@@ -3074,9 +2713,8 @@ mod p0_4_p0_5_consensus_binding_tests {
         }
     }
 
-    /// A node as DHT NodeAds / gossip / seeds produce it: V3 key present,
-    /// but no consensus identity.
-    fn dht_node(i: u8, role: &str) -> RemoteNode {
+    /// A node with a V3 key but no consensus identity.
+    fn unlisted_node(i: u8, role: &str) -> RemoteNode {
         RemoteNode {
             fingerprint: String::new(),
             x25519_pk: String::new(),
@@ -3127,7 +2765,7 @@ mod p0_4_p0_5_consensus_binding_tests {
     #[test]
     fn consensus_identity_is_required_and_dht_records_never_have_it() {
         assert!(consensus_node(1, "guard").has_consensus_identity());
-        assert!(!dht_node(1, "guard").has_consensus_identity());
+        assert!(!unlisted_node(1, "guard").has_consensus_identity());
         assert!(!is_consensus_fingerprint("b2:abcd"));
         assert!(!is_consensus_fingerprint(&hex::encode([1u8; 32])));
     }
@@ -3135,10 +2773,10 @@ mod p0_4_p0_5_consensus_binding_tests {
     #[test]
     fn dht_seed_or_gossip_nodes_are_never_selected_for_v3() {
         let nl = list(vec![
-            dht_node(1, "guard"),
-            dht_node(2, "mix"),
-            dht_node(3, "mix"),
-            dht_node(4, "exit"),
+            unlisted_node(1, "guard"),
+            unlisted_node(2, "mix"),
+            unlisted_node(3, "mix"),
+            unlisted_node(4, "exit"),
         ]);
         let err = select_path_require_v3_with_guard_set(&nl, 3, None, None, NOW).unwrap_err();
         assert!(

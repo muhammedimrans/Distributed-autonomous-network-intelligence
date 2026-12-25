@@ -21,16 +21,7 @@ pub(crate) async fn forward(
     policy: &MixPolicy,
     data: Vec<u8>,
     dest: SocketAddr,
-    bind: &str,
-    morph: bool,
 ) {
-    // Wrap in TLS AppData record framing when morphing is active
-    let data = if morph {
-        crate::morphing::record_wrap(&data)
-    } else {
-        data
-    };
-
     if policy.mixing_enabled {
         // Exponential (Poisson) delay — memoryless property prevents
         // timing correlation attacks. Mean delay = 1/lambda ms.
@@ -45,9 +36,10 @@ pub(crate) async fn forward(
         };
         let delay_ms = if let Some(exp) = exp {
             let sample_ms = exp.sample(&mut rand::thread_rng());
-            // Cap at 5x mean to prevent extremely long outliers
-            // Cap at 1.5x mean — keeps max latency bounded for ping timeouts
-            let cap_ms = (1.5 / policy.lambda_ms) as u64;
+            // The cap only bounds the far tail (P ≈ 5e-5 at 10x the mean). A
+            // tight cap would release a large share of cells at exactly the
+            // cap and lose the memoryless property mixing depends on.
+            let cap_ms = (10.0 / policy.lambda_ms) as u64;
             (sample_ms as u64).min(cap_ms)
         } else {
             // Fallback to uniform if lambda not set
@@ -59,12 +51,6 @@ pub(crate) async fn forward(
             dest,
             release_at,
         });
-        println!(
-            "[{}] ⏱  Queued (exp_delay={}ms, depth={})",
-            bind,
-            delay_ms,
-            mix_queue.len()
-        );
         if mix_queue.len() >= policy.batch_min {
             flush_mix_queue(mix_queue, socket).await;
         }
@@ -86,8 +72,6 @@ mod tests {
             max_delay: Duration::from_millis(5),
             batch_min: usize::MAX,
             lambda_ms,
-            constant_cover: false,
-            cover_interval_ms: 0,
         }
     }
 
@@ -99,16 +83,7 @@ mod tests {
         let dest = socket.local_addr().unwrap();
         for lambda in [f64::INFINITY, f64::NAN, 0.0, -1.0] {
             let mut q = VecDeque::new();
-            forward(
-                &socket,
-                &mut q,
-                &policy(lambda),
-                vec![1, 2, 3],
-                dest,
-                "t",
-                false,
-            )
-            .await;
+            forward(&socket, &mut q, &policy(lambda), vec![1, 2, 3], dest).await;
             assert_eq!(q.len(), 1, "packet must be queued for lambda={lambda}");
         }
     }

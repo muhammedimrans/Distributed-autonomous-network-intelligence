@@ -4,8 +4,8 @@
 //! channel set/get, encrypted backup round-trip, recovery workflow, extended doctor.
 
 use zero_protocol::node_ops::{
-    compute_readiness_score, decrypt_backup_json, encrypt_backup_json, run_doctor, run_recovery,
-    CheckStatus, DoctorCheck, RecoveryReport, RecoveryStatus, RecoveryStep,
+    decrypt_backup_json, encrypt_backup_json, run_doctor, run_recovery, CheckStatus,
+    RecoveryReport, RecoveryStatus, RecoveryStep,
 };
 use zero_protocol::release_manager::{
     get_channel, set_channel, verify_binary_sha256, ChannelManifest, ReleaseChannel,
@@ -52,10 +52,7 @@ fn r15_channel_manifest_canonical_bytes_deterministic() {
 
 #[test]
 fn r15_channel_manifest_sign_and_verify() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 
     let mut m = sample_manifest();
@@ -66,11 +63,8 @@ fn r15_channel_manifest_sign_and_verify() {
 
 #[test]
 fn r15_channel_manifest_wrong_key_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-
-    let sk = SigningKey::generate(&mut OsRng);
-    let wrong_sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
+    let wrong_sk = zero_protocol::crypto::ed25519_signing_key();
     let wrong_vk = wrong_sk.verifying_key();
 
     let mut m = sample_manifest();
@@ -84,10 +78,7 @@ fn r15_channel_manifest_wrong_key_rejects() {
 
 #[test]
 fn r15_channel_manifest_tampered_version_fails() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 
     let mut m = sample_manifest();
@@ -316,12 +307,6 @@ fn r15_recovery_report_passed_warn_only() {
 // ── Extended doctor tests ─────────────────────────────────────────────────────
 
 #[test]
-fn r15_doctor_returns_fourteen_checks() {
-    let checks = run_doctor();
-    assert_eq!(checks.len(), 17, "doctor must return exactly 17 checks");
-}
-
-#[test]
 fn r15_doctor_has_pq_routing_check() {
     let checks = run_doctor();
     let pq = checks
@@ -336,23 +321,3 @@ fn r15_doctor_has_pq_routing_check() {
 }
 
 // ── Readiness score tests ─────────────────────────────────────────────────────
-
-#[test]
-fn r15_compute_readiness_score_all_pass() {
-    let checks: Vec<DoctorCheck> = (0..14)
-        .map(|i| DoctorCheck::pass(format!("Check{}", i), "ok"))
-        .collect();
-    let score = compute_readiness_score(&checks);
-    assert_eq!(score, 100, "14 PASS checks must score 100");
-}
-
-#[test]
-fn r15_compute_readiness_score_with_fails() {
-    // 7 PASS = 70 points, 7 FAIL = 0 points → total 70 / 140 max = 50%
-    let mut checks: Vec<DoctorCheck> = (0..7)
-        .map(|i| DoctorCheck::pass(format!("Pass{}", i), "ok"))
-        .collect();
-    checks.extend((0..7).map(|i| DoctorCheck::fail(format!("Fail{}", i), "broken")));
-    let score = compute_readiness_score(&checks);
-    assert_eq!(score, 50, "half pass half fail must score 50");
-}

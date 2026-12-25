@@ -1,13 +1,6 @@
-//! Hostname resolution for the SOCKS5 V3 CONNECT path, routed through the daemon's own DoH proxy
-//! (`client_runtime::dns`, UDP 127.0.0.1:5354) instead of the host's system resolver.
-//!
-//! Why: `handle_connect_v3` used `tokio::net::lookup_host`, i.e. the system resolver. Under containment that
-//! resolver is blocked, so every hostname CONNECT fails with SOCKS reply 4; without containment it is a DNS leak
-//! outside the tunnel. The DoH proxy sends its upstream queries through the tunnel, caches, and also routes
-//! `.zero` names to the DHT, so this removes both problems with no new dependency.
-//!
-//! Declared in main.rs as `#[path = "client_runtime/socks5_resolve.rs"] mod socks5_resolve;`. No `unwrap`/`expect`/indexing on
-//! network input outside tests (hot-path rule).
+//! Host names for the SOCKS5 proxy, resolved through the daemon's own DoH proxy
+//! (127.0.0.1:5354), whose queries leave through the tunnel. The system resolver
+//! would be a leak, and containment blocks it.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;

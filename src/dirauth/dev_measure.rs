@@ -137,6 +137,7 @@ impl MeasurementRecord {
     /// the only intended callers are `DevAdminDaState::record_measurement`
     /// (production-shaped path) and this module's own tests (which need
     /// to construct forged/tampered records deliberately).
+    #[allow(clippy::too_many_arguments)] // one per signed field
     pub(crate) fn new_signed(
         target_fingerprint: String,
         period: u64,
@@ -227,7 +228,6 @@ pub enum MeasurementError {
     Stale { age_secs: u64, max_age_secs: u64 },
     Malformed { detail: String },
     InvalidSignature,
-    UnauthorizedMeasurer { measurer: String },
     ImplausibleValue { measured_mbps: u64 },
 }
 
@@ -254,9 +254,6 @@ impl std::fmt::Display for MeasurementError {
             }
             Self::Malformed { detail } => write!(f, "malformed measurement: {detail}"),
             Self::InvalidSignature => write!(f, "measurement signature invalid"),
-            Self::UnauthorizedMeasurer { measurer } => {
-                write!(f, "measurer '{measurer}' is not an authorized admin DA")
-            }
             Self::ImplausibleValue { measured_mbps } => {
                 write!(
                     f,
@@ -433,6 +430,7 @@ pub async fn probe_capacity_dev_test_only(
     }
 }
 
+#[cfg(any(test, feature = "internals"))]
 /// A trivial TCP echo server standing in for "a relay's network path"
 /// during a DEV_TEST_ONLY probe — deliberately NOT the real V3 relay
 /// wire protocol (see `probe_capacity_dev_test_only`'s doc comment).
@@ -462,7 +460,7 @@ pub async fn start_dev_probe_echo_server(
                         }
                     });
                 }
-                Err(_) => break,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
             }
         }
     });

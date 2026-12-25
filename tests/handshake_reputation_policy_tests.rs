@@ -123,7 +123,7 @@ async fn malformed_wire_response_classifies_as_transient() {
 // tests/runtime2_transcript_binding_tests.rs already exercises for a
 // different purpose; this test additionally asserts the failure class).
 #[tokio::test]
-async fn cryptographic_verification_failure_classifies_as_verified() {
+async fn auth_tag_mismatch_is_flagged_for_the_retry_and_scored_softly() {
     let (relay_pk, relay_sk) = zero_protocol::crypto::generate_keypair();
     let relay_pq = zero_protocol::crypto::pq_generate_keypair();
     let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
@@ -187,11 +187,27 @@ async fn cryptographic_verification_failure_classifies_as_verified() {
     relay_task.await.unwrap();
 
     let err = result.expect_err("a consensus_hash mismatch MUST fail the handshake");
-    assert_eq!(
-        err.class,
-        HandshakeFailureClass::Verified,
-        "an auth-tag verification failure cannot occur from ordinary network loss (relay static keys come from the verified consensus, never the wire) and MUST classify as a proven cryptographic failure"
-    );
+    // ADR 0050: the relay may simply hold the previous hour's consensus.
+    assert_eq!(err.class, HandshakeFailureClass::Transient);
+    assert!(err.auth_tag_mismatch);
+}
+
+/// Everything else `client_complete` refuses is the relay's own doing.
+#[test]
+fn every_other_refusal_is_a_verified_failure() {
+    use zero_protocol::handshake_engine::HandshakeError as E;
+    for e in [
+        E::EncapsulationFailed,
+        E::LowOrderPoint,
+        E::DecapsulationFailed,
+        E::EchoMismatch,
+        E::CapabilityViolation,
+    ] {
+        assert_eq!(
+            HandshakeFailureClass::of(&e),
+            HandshakeFailureClass::Verified
+        );
+    }
 }
 
 // ── Item 4 & 5: correct reputation effect + counter updates ───────────────
@@ -374,7 +390,9 @@ fn daemon_call_sites_pass_only_the_pre_existing_hop_identifier_and_a_class_tag()
     for args in &calls {
         let (ident, class) = args.split_once(',').expect("two arguments");
         assert!(
-            ident == "&hop_addr_str" || ident == "&guard_addr.to_string()",
+            ident == "&hop_addr_str"
+                || ident == "&guard_addr.to_string()"
+                || ident == "&path.hops[hop].address.to_string()",
             "unexpected node identifier argument: {ident}"
         );
         assert!(

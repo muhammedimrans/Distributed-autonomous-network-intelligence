@@ -10,11 +10,12 @@ path = "src/main.rs"
 [[bin]]
 name = "sign_descriptor_vector"
 path = "tools/sign_descriptor_vector.rs"
+required-features = ["internals"]
 
 [[bin]]
 name = "gen_consensus_verify_vectors"
 path = "tools/gen_consensus_verify_vectors.rs"
-required-features = ["dev-fixtures"]
+required-features = ["dev-fixtures", "internals"]
 
 [lib]
 name = "zero_protocol"
@@ -25,13 +26,6 @@ default = []
 # Enables TrustedAuthoritySet::dev_fixture and ZERO_DEV_DIRAUTH=1 opt-in.
 # Must NEVER be a default feature — F-019.
 dev-fixtures = []
-# Enables the B′ Payments (PAY-001 Rev 2) prototype module tree
-# (src/payments_bprime/). Non-revenue-bearing prototype only — see
-# docs/migration/PAYMENTS_FINAL_ADR.md §17. Must NEVER be a default
-# feature: production payment/settlement implementation is NOT
-# AUTHORIZED, and this feature's absence from `default` is part of how
-# that is enforced at build time, not just at runtime.
-payments_bprime = []
 # Enables the production-capable PG-5 authority stack (Admin DA + Trust
 # Anchor processes, relay `submit-descriptor` client, relay-admission
 # roster CLI) WITHOUT dev-fixtures' fixture-seed key derivation,
@@ -52,39 +46,20 @@ authority-live = []
 # feature, and must never be enabled in a production build.
 testnet-unsafe-diversity = []
 
+# Makes the crate's modules public for the integration tests in tests/ (see src/lib.rs). Enabled only
+# through the dev-dependency below. Must NEVER be a default feature or used in a release build.
+internals = []
+
 [dependencies]
 argon2 = "0.5"
-ml-kem           = "=0.3.0-pre"
-# ml-kem 0.3.0-pre (published) itself declares `kem = "0.3.0-pre.0"`. That
-# requirement's caret range also matches the later, API-incompatible stable
-# `kem 0.3.0` release, and since nothing else in this graph pins `kem`
-# directly, an unlocked resolve picks the newer, incompatible one (trait
-# shape changed: 0 vs 2 generic params, different Error/Decapsulate bounds).
-# Pin the exact pre-release `kem` version ml-kem-0.3.0-pre was actually
-# written against so the resolver can't drift onto the incompatible one.
-kem              = "=0.3.0-pre.0"
+ml-kem           = { version = "0.3.7", features = ["getrandom", "zeroize"] }
 ml-dsa           = { version = "0.1.1", features = ["zeroize"] }
 tokio            = { version = "1", features = ["full"] }
 rand             = "0.8"
 rand_distr       = "0.4"
-# Direct dep: several source files (hs_v3.rs, onion_bwd.rs, traffic_shaping.rs,
-# credentials.rs) `use rand_core::{OsRng, RngCore}` directly but it was never
-# declared, so those `use`s failed to resolve. Pinned to the 0.6 line to match
-# what `rand = "0.8"` itself already pulls in transitively (confirmed via
-# `cargo tree -i rand_core`) and the OsRng/fill_bytes call pattern already
-# used at each call site — not the newer, API-incompatible 0.10 line that
-# also appears transitively via the kem/crypto-common 0.2 chain.
-rand_core        = "0.6"
-# Direct dep: transport.rs/tls_transport.rs/quic_transport.rs already apply
-# `#[async_trait::async_trait]` at both trait definitions and impls (that's
-# what makes the traits object-safe / `dyn`-compatible), but the crate
-# itself was never added.
-async-trait      = "0.1"
-# Direct dep: hs_v3.rs uses `data_encoding::BASE32_NOPAD` for its onion
-# address encoding; the crate was never added.
-data-encoding    = "2"
+socket2          = "0.6"
 hex              = "0.4"
-ed25519-dalek    = { version = "2", features = ["rand_core"] }
+ed25519-dalek    = { version = "3", features = ["zeroize"] }
 dirs-next        = "2.0"
 serde            = { version = "1", features = ["derive"] }
 serde_json       = "1"
@@ -97,7 +72,7 @@ subtle              = "2"
 zeroize             = { version = "1", features = ["zeroize_derive"] }
 chacha20            = { version = "0.10", features = ["xchacha"] }
 chacha20poly1305    = "0.11"
-x25519-dalek        = { version = "2", features = ["static_secrets"] }
+x25519-dalek        = { version = "3", features = ["static_secrets", "zeroize"] }
 tokio-util       = "0.7"
 toml             = { version = "0.8", features = ["parse"] }
 # TLS transport — cross-platform (TLS 1.3 morphing, TOFU guard connection)
@@ -106,6 +81,7 @@ rustls        = { version = "0.23", default-features = false, features = ["ring"
 rcgen         = "0.13"
 adiantum = "0.2.0"
 aes = "0.9.2"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "assembler-max-segment-count-32"] }
 
 # TUN interface — Linux/macOS only
 [target.'cfg(not(target_os = "windows"))'.dependencies]
@@ -129,6 +105,7 @@ default-features = false
 features = ["rustls-tls", "json"]
 
 [dev-dependencies]
+zero_protocol = { path = ".", features = ["internals"] }
 hex      = "0.4"
 rand     = "0.8"
 tempfile = "3"

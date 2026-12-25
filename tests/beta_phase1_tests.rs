@@ -4,8 +4,6 @@
 //!   M-01  — multipath select_path now receives Some(&rep) everywhere
 //!   BETA-2 — ReleaseServerConfig::load() requires both URL and pubkey
 //!   BETA-3 — check_for_update() aborts when signing key is absent
-
-use zero_protocol::directory::{select_path, NodeList, RemoteNode};
 use zero_protocol::release_manager::{
     trusted_verifying_key, verify_binary_sha256, ChannelManifest, ReleaseChannel,
     ReleaseServerConfig, ZERO_RELEASE_PUBKEY_HEX,
@@ -18,100 +16,6 @@ static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // ─────────────────────────────────────────────────────────────────────────────
 // M-01: Reputation enforcement helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-fn make_remote_node(address: &str, weight: u32) -> RemoteNode {
-    RemoteNode {
-        address: address.to_string(),
-        public_key: String::new(),
-        node_type: "guard".to_string(),
-        bandwidth: 100,
-        uptime: 1.0,
-        weight,
-        online: true,
-        ed25519_pk: String::new(),
-        ml_dsa65_pk: String::new(),
-        x25519_pk: String::new(),
-        ml_kem_768: String::new(),
-        fingerprint: String::new(),
-        family: Vec::new(),
-        stake: zero_protocol::descriptor::Stake::default(),
-        revoked: false,
-        network_attribution: None,
-    }
-}
-
-fn four_node_list() -> NodeList {
-    NodeList {
-        guards: vec![
-            make_remote_node("1.2.3.4:9001", 50),
-            make_remote_node("1.2.3.5:9001", 50),
-        ],
-        relays: vec![],
-        // Distinct /16 between the two mixes (F-034/Phase 3 Part 1 subnet
-        // check): relays is empty above, so L3/L4 draw both the relay-role
-        // and mix-role hop from this same pool — they must be mutually
-        // diverse for that to succeed.
-        mix_nodes: vec![
-            make_remote_node("2.2.3.4:9002", 50),
-            make_remote_node("2.5.3.5:9002", 50),
-        ],
-        exits: vec![
-            make_remote_node("3.2.3.4:9004", 50),
-            make_remote_node("3.2.3.5:9004", 50),
-        ],
-        online_nodes: 6,
-        total_nodes: 6,
-    }
-}
-
-#[test]
-fn m01_select_path_some_rep_does_not_panic() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    // Must not panic — previously circuits 1+ passed None; now they pass Some(&rep).
-    let result = select_path(&nodes, 3, true, Some(&rep));
-    assert!(
-        result.is_some(),
-        "select_path with Some(rep) must return a path for L3"
-    );
-}
-
-#[test]
-fn m01_select_path_none_and_some_rep_yield_valid_paths() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path_with_rep = select_path(&nodes, 3, true, Some(&rep));
-    let path_no_rep = select_path(&nodes, 3, true, None);
-    // Both must produce a valid path (structure invariant).
-    assert!(path_with_rep.is_some());
-    assert!(path_no_rep.is_some());
-}
-
-#[test]
-fn m01_reputation_weighted_path_excludes_blacklisted_node() {
-    use zero_protocol::reputation::SCORE_BLACKLIST;
-    let mut rep = ReputationStore::default();
-    // Push 1.2.3.4:9001 below blacklist threshold.
-    let key = "1.2.3.4:9001";
-    for _ in 0..5 {
-        rep.record_circuit_failure(key);
-    }
-    assert!(
-        rep.score(key) < SCORE_BLACKLIST,
-        "score should be below blacklist after 5 failures"
-    );
-    let nodes = four_node_list();
-    // Run 20 selections — blacklisted node must never be chosen as guard.
-    for _ in 0..20 {
-        if let Some(path) = select_path(&nodes, 3, true, Some(&rep)) {
-            let hop_addr = path.hops[0].address.to_string();
-            assert_ne!(
-                hop_addr, "1.2.3.4:9001",
-                "blacklisted node must not appear in path"
-            );
-        }
-    }
-}
 
 #[test]
 fn m01_initial_score_is_score_initial() {
@@ -154,30 +58,6 @@ fn m01_circuit_failure_lowers_score() {
         before,
         after
     );
-}
-
-#[test]
-fn m01_select_path_l1_with_rep() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path = select_path(&nodes, 1, true, Some(&rep));
-    assert!(path.is_some(), "L1 path with reputation must succeed");
-}
-
-#[test]
-fn m01_select_path_l2_with_rep() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path = select_path(&nodes, 2, true, Some(&rep));
-    assert!(path.is_some(), "L2 path with reputation must succeed");
-}
-
-#[test]
-fn m01_select_path_l4_with_rep() {
-    let nodes = four_node_list();
-    let rep = ReputationStore::default();
-    let path = select_path(&nodes, 4, true, Some(&rep));
-    assert!(path.is_some(), "L4 path with reputation must succeed");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -242,9 +122,8 @@ fn beta2_release_server_config_fails_with_placeholder_pubkey() {
 #[test]
 fn beta2_release_server_config_succeeds_with_valid_key_and_url() {
     let _guard = ENV_MUTEX.lock().unwrap();
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_URL", "https://releases.example.com");
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
@@ -263,9 +142,8 @@ fn beta2_release_server_config_succeeds_with_valid_key_and_url() {
 #[test]
 fn beta2_release_server_config_manifest_url_format() {
     let _guard = ENV_MUTEX.lock().unwrap();
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_URL", "https://releases.example.com/");
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
@@ -310,9 +188,8 @@ fn beta3_trusted_verifying_key_returns_none_for_placeholder() {
 #[test]
 fn beta3_trusted_verifying_key_returns_some_for_real_key() {
     let _guard = ENV_MUTEX.lock().unwrap();
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
     let key = trusted_verifying_key();
@@ -325,9 +202,7 @@ fn beta3_trusted_verifying_key_returns_some_for_real_key() {
 
 #[test]
 fn beta3_manifest_signature_valid_accepts() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let mut manifest = ChannelManifest {
         version: "0.2.0-beta.1".to_string(),
@@ -345,10 +220,8 @@ fn beta3_manifest_signature_valid_accepts() {
 
 #[test]
 fn beta3_manifest_signature_wrong_key_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk1 = SigningKey::generate(&mut OsRng);
-    let sk2 = SigningKey::generate(&mut OsRng);
+    let sk1 = zero_protocol::crypto::ed25519_signing_key();
+    let sk2 = zero_protocol::crypto::ed25519_signing_key();
     let vk2 = sk2.verifying_key();
     let mut manifest = ChannelManifest {
         version: "0.2.0-beta.1".to_string(),
@@ -367,9 +240,7 @@ fn beta3_manifest_signature_wrong_key_rejects() {
 
 #[test]
 fn beta3_manifest_signature_tampered_payload_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let mut manifest = ChannelManifest {
         version: "0.2.0-beta.1".to_string(),
@@ -389,9 +260,7 @@ fn beta3_manifest_signature_tampered_payload_rejects() {
 
 #[test]
 fn beta3_manifest_signature_bad_hex_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let manifest = ChannelManifest {
         version: "0.2.0".to_string(),
@@ -485,9 +354,8 @@ fn beta_upgrade_gate_requires_both_url_and_key() {
     std::env::remove_var("ZERO_RELEASE_URL");
 
     // Key only → still blocked (no URL).
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
     assert!(

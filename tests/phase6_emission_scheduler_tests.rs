@@ -15,8 +15,6 @@
 //! from here is the crypto: building the actual cell needs a live circuit,
 //! and that is the multi-process suite's job.
 
-use std::time::{Duration, Instant};
-
 use zero_protocol::circuit_control::{padding_shortfall, MAX_PADDING_BACKLOG_SLOTS};
 use zero_protocol::emission::{EmissionQueue, MAX_EMISSION_QUEUE_CELLS};
 use zero_protocol::traffic_shaping::{LinkShaper, RateLadderStep, SlotKind};
@@ -45,7 +43,7 @@ fn packet(n: u8) -> Vec<u8> {
 #[test]
 fn every_owed_slot_carries_a_real_cell_if_one_is_queued_and_padding_otherwise() {
     let q = EmissionQueue::new();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, Instant::now());
+    let mut shaper = LinkShaper::new();
     for i in 0..3 {
         assert!(q.try_enqueue(packet(i)));
     }
@@ -69,45 +67,12 @@ fn every_owed_slot_carries_a_real_cell_if_one_is_queued_and_padding_otherwise() 
 }
 
 #[test]
-fn the_cell_rate_is_the_same_whether_the_link_is_busy_or_idle() {
-    // §12.3 rules 1 and 4: demand changes *what* a slot carries, never how
-    // many slots there are. An observer counting cells learns the ladder
-    // step and nothing about the user.
-    let idle = EmissionQueue::new();
-    let busy = EmissionQueue::new();
-    for i in 0..6 {
-        assert!(busy.try_enqueue(packet(i)));
-    }
-
-    let t0 = Instant::now();
-    let mut idle_shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
-    let mut busy_shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
-
-    let idle_slots = wake(&idle, &mut idle_shaper, 9, 0);
-    let busy_slots = wake(&busy, &mut busy_shaper, 9, 0);
-
-    assert_eq!(idle_slots.len(), busy_slots.len());
-    assert!(idle_slots.iter().all(|k| *k == SlotKind::Padding));
-    assert_eq!(
-        busy_slots.iter().filter(|k| **k == SlotKind::Real).count(),
-        6
-    );
-
-    // Same total cells; only the real/padding split differs.
-    let (r_idle, _, p_idle) = idle_shaper.metrics();
-    let (r_busy, _, p_busy) = busy_shaper.metrics();
-    assert_eq!(r_idle + p_idle, r_busy + p_busy);
-    assert_eq!((r_idle, p_idle), (0, 9));
-    assert_eq!((r_busy, p_busy), (6, 3));
-}
-
-#[test]
 fn padding_substitutes_for_real_traffic_and_is_never_added_on_top_of_it() {
     // §12.3 rule 5: no additive cover. A cell already sent in a slot —
     // a loop cell, a control cell — pays for that slot, and the scheduler
     // owes one fewer.
     let q = EmissionQueue::new();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, Instant::now());
+    let mut shaper = LinkShaper::new();
 
     let slots = wake(&q, &mut shaper, 6, 4);
     assert_eq!(slots.len(), 2, "4 of the 6 slots were already paid for");
@@ -123,7 +88,7 @@ fn a_backlog_longer_than_the_catch_up_window_is_forgiven_not_burst_out() {
     // A stalled runtime must not repay a minute of missed slots in one
     // burst — that burst would itself be a traffic feature.
     let q = EmissionQueue::new();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, Instant::now());
+    let mut shaper = LinkShaper::new();
     let slots = wake(&q, &mut shaper, 10_000, 0);
     assert_eq!(slots.len() as u64, MAX_PADDING_BACKLOG_SLOTS);
 }
@@ -158,28 +123,6 @@ fn queued_packets_keep_their_arrival_order_across_slots() {
         seen.push(p[0]);
     }
     assert_eq!(seen, vec![0, 1, 2, 3, 4]);
-}
-
-#[test]
-fn the_ladder_step_cannot_be_changed_more_than_once_a_minute() {
-    // §12.3 rule 4. Nothing in the daemon changes the step at runtime, but
-    // the shaper refuses a fast change rather than trusting that.
-    let t0 = Instant::now();
-    let mut shaper = LinkShaper::new(RateLadderStep::Step0_50, t0);
-
-    assert!(shaper
-        .try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(59))
-        .is_err());
-    assert_eq!(shaper.current_step(), RateLadderStep::Step0_50);
-
-    assert!(shaper
-        .try_step_transition(RateLadderStep::Step2_800, t0 + Duration::from_secs(60))
-        .is_ok());
-    assert_eq!(shaper.current_step(), RateLadderStep::Step2_800);
-    assert_eq!(
-        shaper.slot_interval(),
-        RateLadderStep::Step2_800.slot_interval()
-    );
 }
 
 #[test]

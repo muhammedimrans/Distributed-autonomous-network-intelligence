@@ -743,6 +743,7 @@ async fn run_suite() {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         _ta_children.push(KillOnDrop(spawn_logged(
@@ -783,6 +784,7 @@ async fn run_suite() {
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     let _merge_child = KillOnDrop(spawn_logged(
@@ -865,12 +867,7 @@ async fn run_suite() {
     for (name, addr) in [("guard", &guard_addr), ("mix1", &mix1_addr)] {
         let _ = addr;
         assert!(
-            wait_for_log_line(
-                &logs.join(format!("{name}.log")),
-                "Registered with directory",
-                60
-            )
-            .await,
+            wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await,
             "{name} did not register"
         );
     }
@@ -1298,7 +1295,7 @@ async fn run_suite() {
             Some(&ghost_guard_home),
         ));
         assert!(
-            wait_for_log_line(&logs.join("guard2.log"), "Registered with directory", 60).await,
+            wait_for_log_line(&logs.join("guard2.log"), "Relay ready", 60).await,
             "guard2 did not register"
         );
 
@@ -1709,7 +1706,7 @@ async fn run_suite() {
             &logs.join("guard3.log"),
             Some(&revoked_home),
         ));
-        let up = wait_for_log_line(&logs.join("guard3.log"), "Registered with directory", 40).await;
+        let up = wait_for_log_line(&logs.join("guard3.log"), "Relay ready", 40).await;
 
         if up {
             let (keys, cid) =
@@ -1752,8 +1749,8 @@ async fn run_suite() {
     // here with a real, previously-published, valid relay identity that is
     // simply not part of THIS round, rather than a never-published one.
     {
-        let doc =
-            build_signed_document(&[guard_desc_path.clone()]).expect("build guard-only document");
+        let doc = build_signed_document(std::slice::from_ref(&guard_desc_path))
+            .expect("build guard-only document");
         // True by construction: this document's relay list is built from
         // ONLY guard_desc_path above, so Mix1 is not part of this round —
         // asserted directly on the object rather than assumed.
@@ -1806,7 +1803,7 @@ async fn run_suite() {
             &logs.join("guard4.log"),
             Some(&stale_home),
         ));
-        let up = wait_for_log_line(&logs.join("guard4.log"), "Registered with directory", 40).await;
+        let up = wait_for_log_line(&logs.join("guard4.log"), "Relay ready", 40).await;
 
         if up {
             let (keys, cid) =

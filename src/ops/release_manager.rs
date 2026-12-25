@@ -3,17 +3,15 @@
 //! Provides:
 //!   - Release channel management (stable/beta/dev)
 //!   - Signed channel manifests (Ed25519 over canonical bytes)
-#![allow(dead_code)]
 #![allow(clippy::should_implement_trait)]
 //!   - Binary SHA-256 verification
 //!   - Integrated upgrade flow: check → download → verify → rollback point → install
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const RELEASE_CONFIG_FILE: &str = "release.toml";
-pub const DEFAULT_RELEASE_BASE_URL: &str = "https://releases.zero.network";
 /// Placeholder all-zeros key — `trusted_verifying_key()` returns None for this.
 pub const ZERO_RELEASE_PUBKEY_HEX: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
@@ -122,12 +120,6 @@ impl ChannelManifest {
         let sig = Signature::from_bytes(&sig_arr);
         vk.verify(&self.canonical_bytes(), &sig).is_ok()
     }
-
-    /// Sign the manifest with the given signing key; returns hex signature.
-    pub fn sign(&self, sk: &SigningKey) -> String {
-        use ed25519_dalek::Signer;
-        hex::encode(sk.sign(&self.canonical_bytes()).to_bytes())
-    }
 }
 
 // ── Config path helpers ───────────────────────────────────────────────────────
@@ -211,15 +203,15 @@ pub fn get_configured_release_url() -> Option<String> {
 /// Generate a fresh Ed25519 signing key, persist it to ~/.zero_protocol/release_signing.key,
 /// and return the (signing_key_bytes, pubkey_hex) pair.
 pub fn generate_and_save_signing_key() -> Result<(Vec<u8>, String), String> {
-    use rand::rngs::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk = crate::crypto::ed25519_signing_key();
     let seed = sk.to_bytes();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     let path = signing_key_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {}", e))?;
     }
-    std::fs::write(&path, seed).map_err(|e| format!("cannot write signing key: {}", e))?;
+    crate::enrollment::write_atomic(&path, &seed, 0o600)
+        .map_err(|e| format!("cannot write signing key: {}", e))?;
     Ok((seed.to_vec(), pubkey_hex))
 }
 
@@ -321,15 +313,6 @@ impl ReleaseServerConfig {
             verifying_key,
             channel,
         })
-    }
-
-    /// Manifest URL for this configuration.
-    pub fn manifest_url(&self) -> String {
-        format!(
-            "{}/{}/manifest.json",
-            self.base_url.trim_end_matches('/'),
-            self.channel.as_str()
-        )
     }
 }
 
@@ -586,6 +569,27 @@ pub fn print_release_status(s: &ReleaseStatus) {
     println!("+--------------------------------------------------------------+");
     println!("+--------------------------------------------------------------+");
     println!();
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl ChannelManifest {
+    /// Sign the manifest with the given signing key; returns hex signature.
+    pub fn sign(&self, sk: &ed25519_dalek::SigningKey) -> String {
+        use ed25519_dalek::Signer;
+        hex::encode(sk.sign(&self.canonical_bytes()).to_bytes())
+    }
+}
+
+#[cfg(any(test, feature = "internals"))]
+impl ReleaseServerConfig {
+    /// Manifest URL for this configuration.
+    pub fn manifest_url(&self) -> String {
+        format!(
+            "{}/{}/manifest.json",
+            self.base_url.trim_end_matches('/'),
+            self.channel.as_str()
+        )
+    }
 }
 
 #[cfg(test)]

@@ -15,10 +15,10 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::daemon::{build_one_circuit_v3, CircuitCore};
-use crate::hidden_service::{HiddenService, HiddenServiceConfig, HsIdentity};
+use crate::hidden_service::{HiddenService, HsIdentity};
+use crate::hs_client::RendezvousCookie;
 use crate::hs_control::{IntroControl, RendezvousControl};
 use crate::onion_fwd::{FLAG_INTRO, FLAG_RENDEZVOUS};
-use crate::zero_dns::RendezvousCookie;
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -57,14 +57,7 @@ pub async fn serve(
     intro_addr: SocketAddr,
     identity: HsIdentity,
 ) -> Result<(), String> {
-    let svc = HiddenService::new(
-        HiddenServiceConfig {
-            domain: "live.zero".into(),
-            local_port: 0,
-            max_sessions: 64,
-        },
-        identity.clone(),
-    );
+    let svc = HiddenService::new(identity.clone());
     println!(
         "[hs-serve] service dh_pubkey={}",
         hex::encode(identity.dh_pubkey)
@@ -116,7 +109,7 @@ pub async fn serve(
             continue;
         };
         println!("[hs-serve] introduced; joining rendezvous {rp_addr}");
-        let svc_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_eph_sk = crate::crypto::x25519_secret();
         let svc_eph_pk = x25519_dalek::PublicKey::from(&svc_eph_sk).to_bytes();
         let auth_tag =
             HiddenService::compute_rendezvous1_auth(&svc_eph_sk, &dec.client_eph_pk, &dec.cookie);

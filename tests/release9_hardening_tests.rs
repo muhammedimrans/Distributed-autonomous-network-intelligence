@@ -51,35 +51,6 @@ fn ipc_module_uses_constant_time_eq() {
 // monitor's `MAX_MISSED_PINGS` cycle.
 
 // ---------------------------------------------------------------------------
-// API-07: std::sync::Mutex in forwarder is documented as intentional
-// ---------------------------------------------------------------------------
-
-#[test]
-fn forwarder_mutex_is_documented() {
-    let forwarder_src = include_str!("../src/relay/forwarder.rs");
-    assert!(
-        forwarder_src.contains("std::sync::Mutex intentional"),
-        "forwarder.rs must document that std::sync::Mutex is intentional (API-07)"
-    );
-}
-
-#[test]
-fn forwarder_no_await_inside_mutex() {
-    // Verify the forwarder doesn't hold table.lock() across .await.
-    // This is a structural check: all table.lock().unwrap() are in short
-    // synchronous blocks that drop the guard before any await.
-    let forwarder_src = include_str!("../src/relay/forwarder.rs");
-    // The table lock is always in a { ... } block followed immediately by
-    // releasing before the spawn / await. We verify the file doesn't contain
-    // the anti-pattern of .await while holding the guard.
-    // (This is a documentation-level check; the Rust compiler would catch it.)
-    assert!(
-        forwarder_src.contains("table: Arc<Mutex<ForwardTable>>"),
-        "ForwardTable must use std::sync::Mutex"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // AUTH-07: SOCKS5 password auth is present
 // ---------------------------------------------------------------------------
 

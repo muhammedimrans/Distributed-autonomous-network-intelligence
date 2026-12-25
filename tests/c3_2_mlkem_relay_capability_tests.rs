@@ -16,9 +16,10 @@
 //! the test-runner flag instead since these tests live in a separate
 //! binary from that mutex.
 
-use zero_protocol::crypto::{MLKEM768_DK_SIZE, MLKEM768_EK_SIZE};
+use zero_protocol::crypto::MLKEM768_DK_SIZE;
+use zero_protocol::crypto::MLKEM768_EK_SIZE;
 use zero_protocol::descriptor::RelayDescriptor;
-use zero_protocol::dirauth::{ingest_relay_descriptor, IntakeError};
+use zero_protocol::dirauth::intake::{ingest_relay_descriptor, IntakeError};
 use zero_protocol::node_install::{
     decode_node_secret_bytes_hex, decode_node_secret_key_hex, generate_identity, write_node_config,
     NodeConfig, NodeIdentity, NodeRole,
@@ -30,7 +31,7 @@ use zero_protocol::relay_publish::{
 fn sample_config(identity: NodeIdentity) -> NodeConfig {
     NodeConfig {
         identity,
-        admission_token: None,
+
         dir_url: "https://dir.zero.network".to_string(),
         log_level: "info".to_string(),
         announce_addr: String::new(),
@@ -377,7 +378,7 @@ fn independent_verification_full_lifecycle_byte_exact() {
     //    `build_self_descriptor`/`generate_identity` — the raw primitive.
     let pq = pq_generate_keypair();
     assert_eq!(pq.ek.len(), MLKEM768_EK_SIZE);
-    let independent_ek_hex = hex::encode(&pq.ek);
+    let independent_ek_hex = hex::encode(pq.ek);
 
     // Hand-assemble a NodeIdentity around that independently-generated key,
     // reusing `generate_identity()` only for the classical Ed25519/ML-DSA-65/

@@ -66,6 +66,59 @@ fn is_loopback(host: &str) -> bool {
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
+/// Validate an address string for use as a relay's public address.
+///
+/// Returns `Ok(())` if the address is routable and well-formed, or
+/// `Err(reason)` if it should be rejected.
+pub fn validate_announce_addr(addr: &str) -> Result<(), &'static str> {
+    let sa: std::net::SocketAddr = addr.parse().map_err(|_| "malformed address")?;
+
+    if sa.port() == 0 {
+        return Err("port 0 is not valid");
+    }
+
+    match sa.ip() {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                return Err("unspecified address (0.0.0.0)");
+            }
+            if v4.is_loopback() {
+                return Err("loopback address (127.x.x.x)");
+            }
+            if v4.is_broadcast() {
+                return Err("broadcast address");
+            }
+            if v4.is_multicast() {
+                return Err("multicast address");
+            }
+            if v4.is_link_local() {
+                return Err("link-local address (169.254.x.x)");
+            }
+            // Manual private-range check (no stable std API).
+            let o = v4.octets();
+            if o[0] == 10
+                || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+                || (o[0] == 192 && o[1] == 168)
+            {
+                return Err("private address range");
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return Err("unspecified address (::)");
+            }
+            if v6.is_loopback() {
+                return Err("loopback address (::1)");
+            }
+            if v6.is_multicast() {
+                return Err("multicast address");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_directory_url;

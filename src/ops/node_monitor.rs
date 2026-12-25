@@ -6,11 +6,10 @@
 //! Endpoints (newline-terminated request line):
 //!   GET /metrics   → Prometheus text exposition format
 //!   GET /health    → JSON {"status":"ok","version":"<ver>"}
-#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -22,24 +21,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct MetricsSnapshot {
     // Protocol
     pub reputation_entries: u64,
-    pub accounting_earned_units: u64,
-    pub dht_peer_count: u64,
     pub hs_key_count: u64,
-    pub bootstrap_healthy_peers: u64,
     // System (Linux /proc, 0 on other platforms)
     pub memory_rss_kb: u64,
     pub uptime_secs: u64,
-    // Process
-    pub process_start_unix: u64,
 }
 
 /// Atomic counters updated by the daemon hot path.
 pub struct NodeMetrics {
     pub relay_cells_forwarded: AtomicU64,
-    pub sphinx_packets_built: AtomicU64,
     pub circuits_active: AtomicU64,
-    pub bytes_relayed: AtomicU64,
-    pub replay_window_hits: AtomicU64,
     /// ADR 0038 §4: link padding cells received from clients (aggregate).
     pub link_padding_cells: AtomicU64,
     /// Architecture §12.3: EVERY V3 forward cell this node received as a
@@ -53,34 +44,24 @@ pub struct NodeMetrics {
     /// calling a dip a fault asserts something the protocol never
     /// promised. This counter is the quantity the rule is actually about.
     pub v3_forward_cells: AtomicU64,
-    /// P3-3: classical-plane messages dropped by a V3-only relay (aggregate).
-    pub classical_refused: AtomicU64,
 }
 
 impl NodeMetrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             relay_cells_forwarded: AtomicU64::new(0),
-            sphinx_packets_built: AtomicU64::new(0),
             circuits_active: AtomicU64::new(0),
-            bytes_relayed: AtomicU64::new(0),
-            replay_window_hits: AtomicU64::new(0),
             link_padding_cells: AtomicU64::new(0),
             v3_forward_cells: AtomicU64::new(0),
-            classical_refused: AtomicU64::new(0),
         })
     }
 
     pub fn snapshot(&self) -> HotPathSnapshot {
         HotPathSnapshot {
             relay_cells_forwarded: self.relay_cells_forwarded.load(Ordering::Relaxed),
-            sphinx_packets_built: self.sphinx_packets_built.load(Ordering::Relaxed),
             circuits_active: self.circuits_active.load(Ordering::Relaxed),
-            bytes_relayed: self.bytes_relayed.load(Ordering::Relaxed),
-            replay_window_hits: self.replay_window_hits.load(Ordering::Relaxed),
             link_padding_cells: self.link_padding_cells.load(Ordering::Relaxed),
             v3_forward_cells: self.v3_forward_cells.load(Ordering::Relaxed),
-            classical_refused: self.classical_refused.load(Ordering::Relaxed),
         }
     }
 }
@@ -88,13 +69,9 @@ impl NodeMetrics {
 #[derive(Debug, Default, Clone)]
 pub struct HotPathSnapshot {
     pub relay_cells_forwarded: u64,
-    pub sphinx_packets_built: u64,
     pub circuits_active: u64,
-    pub bytes_relayed: u64,
-    pub replay_window_hits: u64,
     pub link_padding_cells: u64,
     pub v3_forward_cells: u64,
-    pub classical_refused: u64,
 }
 
 /// Collect system-level metrics from /proc on Linux; zeros elsewhere.
@@ -132,12 +109,6 @@ fn read_proc_uptime() -> Option<u64> {
 pub fn collect_protocol_metrics() -> MetricsSnapshot {
     let (memory_rss_kb, uptime_secs) = collect_system_metrics();
 
-    let process_start_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(uptime_secs);
-
     let config_dir = crate::node_install::config_dir();
 
     // Reputation entries
@@ -148,28 +119,6 @@ pub fn collect_protocol_metrics() -> MetricsSnapshot {
             v.get("nodes")
                 .and_then(|n| n.as_object())
                 .map(|m| m.len() as u64)
-        })
-        .unwrap_or(0);
-
-    // Accounting earned units
-    let accounting_earned_units = std::fs::read_to_string(config_dir.join("accounting.db"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("earnings")
-                .and_then(|e| e.get("earned_units"))
-                .and_then(|u| u.as_u64())
-        })
-        .unwrap_or(0);
-
-    // DHT peer count from bootstrap cache
-    let dht_peer_count = std::fs::read_to_string(config_dir.join("bootstrap.cache"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("peers")
-                .and_then(|p| p.as_array())
-                .map(|a| a.len() as u64)
         })
         .unwrap_or(0);
 
@@ -184,28 +133,11 @@ pub fn collect_protocol_metrics() -> MetricsSnapshot {
         })
         .unwrap_or(0);
 
-    // Healthy bootstrap peers from peer_health.json
-    let bootstrap_healthy_peers = std::fs::read_to_string(config_dir.join("peer_health.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("peers").and_then(|p| p.as_object()).map(|m| {
-                m.values()
-                    .filter(|v| v.get("healthy").and_then(|h| h.as_bool()).unwrap_or(false))
-                    .count() as u64
-            })
-        })
-        .unwrap_or(0);
-
     MetricsSnapshot {
         reputation_entries,
-        accounting_earned_units,
-        dht_peer_count,
         hs_key_count,
-        bootstrap_healthy_peers,
         memory_rss_kb,
         uptime_secs,
-        process_start_unix,
     }
 }
 
@@ -236,24 +168,9 @@ pub fn render_prometheus(snap: &MetricsSnapshot, hot: &HotPathSnapshot) -> Strin
         snap.reputation_entries
     );
     gauge!(
-        "zero_accounting_earned_units",
-        "Total units earned by this node",
-        snap.accounting_earned_units
-    );
-    gauge!(
-        "zero_dht_peer_count",
-        "Number of DHT peers in bootstrap cache",
-        snap.dht_peer_count
-    );
-    gauge!(
         "zero_hs_key_count",
         "Number of hidden service keys on disk",
         snap.hs_key_count
-    );
-    gauge!(
-        "zero_bootstrap_healthy_peers",
-        "Number of healthy bootstrap peers",
-        snap.bootstrap_healthy_peers
     );
     gauge!(
         "zero_memory_rss_kilobytes",
@@ -281,31 +198,12 @@ pub fn render_prometheus(snap: &MetricsSnapshot, hot: &HotPathSnapshot) -> Strin
         hot.v3_forward_cells
     );
     counter!(
-        "zero_classical_refused",
-        "Classical (pre-V3) messages dropped by a V3-only relay",
-        hot.classical_refused
-    );
-    counter!(
         "zero_relay_cells_forwarded",
         "Total Sphinx relay cells forwarded",
         hot.relay_cells_forwarded
     );
-    counter!(
-        "zero_sphinx_packets_built",
-        "Total Sphinx packets built",
-        hot.sphinx_packets_built
-    );
-    counter!(
-        "zero_bytes_relayed",
-        "Total bytes relayed through this node",
-        hot.bytes_relayed
-    );
-    counter!(
-        "zero_replay_window_hits",
-        "Total replay window cache hits (rejected replays)",
-        hot.replay_window_hits
-    );
 
+    out.push_str(&crate::obs::render_prometheus());
     out
 }
 
@@ -387,25 +285,16 @@ mod tests {
     fn prometheus_output_has_required_metrics() {
         let snap = MetricsSnapshot {
             reputation_entries: 5,
-            accounting_earned_units: 100,
-            dht_peer_count: 3,
             hs_key_count: 2,
-            bootstrap_healthy_peers: 4,
             memory_rss_kb: 15000,
             uptime_secs: 3600,
-            process_start_unix: 0,
         };
         let hot = HotPathSnapshot {
             relay_cells_forwarded: 1000,
-            sphinx_packets_built: 200,
             circuits_active: 3,
-            bytes_relayed: 1024 * 1024,
-            replay_window_hits: 0,
             link_padding_cells: 7,
             v3_forward_cells: 91,
-            classical_refused: 2,
         };
-        assert!(render_prometheus(&snap, &hot).contains("zero_classical_refused_total 2"));
         let output = render_prometheus(&snap, &hot);
         assert!(output.contains("zero_link_padding_cells_total 7"));
         // §12.3's constant-cell-rate guarantee is about the total, of
@@ -413,8 +302,6 @@ mod tests {
         // exported separately and is always the larger of the two.
         assert!(output.contains("zero_v3_forward_cells_total 91"));
         assert!(output.contains("zero_reputation_entries 5"));
-        assert!(output.contains("zero_accounting_earned_units 100"));
-        assert!(output.contains("zero_dht_peer_count 3"));
         assert!(output.contains("zero_circuits_active 3"));
         assert!(output.contains("zero_relay_cells_forwarded_total 1000"));
         assert!(output.contains("# TYPE zero_reputation_entries gauge"));
@@ -439,15 +326,5 @@ mod tests {
         assert_eq!(parse_path("GET /metrics HTTP/1.1"), Some("/metrics"));
         assert_eq!(parse_path("GET /health HTTP/1.1"), Some("/health"));
         assert_eq!(parse_path(""), None);
-    }
-
-    #[test]
-    fn node_metrics_atomic_increments() {
-        let m = NodeMetrics::new();
-        m.relay_cells_forwarded.fetch_add(42, Ordering::Relaxed);
-        m.bytes_relayed.fetch_add(1024, Ordering::Relaxed);
-        let snap = m.snapshot();
-        assert_eq!(snap.relay_cells_forwarded, 42);
-        assert_eq!(snap.bytes_relayed, 1024);
     }
 }

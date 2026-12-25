@@ -247,28 +247,6 @@ fn nonce_size_is_24_bytes() {
 
 // ── D-5: Replay window ────────────────────────────────────────────────────────
 
-/// ReplayWindow::check_and_insert accepts a fresh [u8; 24] nonce.
-#[test]
-fn replay_window_accepts_fresh_nonce() {
-    use zero_protocol::replay::ReplayWindow;
-    let mut rw = ReplayWindow::new();
-    let nonce: [u8; 24] = rand::random();
-    assert!(rw.check_and_insert(&nonce), "fresh nonce must be accepted");
-}
-
-/// ReplayWindow::check_and_insert rejects a repeated nonce.
-#[test]
-fn replay_window_rejects_replayed_nonce() {
-    use zero_protocol::replay::ReplayWindow;
-    let mut rw = ReplayWindow::new();
-    let nonce: [u8; 24] = rand::random();
-    assert!(rw.check_and_insert(&nonce));
-    assert!(
-        !rw.check_and_insert(&nonce),
-        "replayed nonce must be rejected"
-    );
-}
-
 // ── D-6: Sphinx payload AEAD ──────────────────────────────────────────────────
 
 /// Simulates the Sphinx payload onion: 4 layers of XChaCha20Poly1305 applied

@@ -29,7 +29,9 @@ pub const SUPPORTED_CAPS: u32 = 0x0000_0003;
 /// the circuit, zeroize partial key material, emit no distinguishable response
 /// (no error cell, no ICMP, no timing difference).  These variants are for
 /// internal diagnostics only; never branch on them in network-facing code.
-#[derive(Debug)]
+/// One exception, on the client: `AuthTagMismatch` may lead to one new circuit
+/// bound to the previous period (spec §5.1, ADR 0050).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeError {
     /// ML-KEM-768 encapsulation against client_mlkem_ek returned None
     /// (malformed or adversarial encapsulation key). Relay side only.
@@ -149,7 +151,7 @@ pub struct ClientPendingHandshake {
     pub(crate) client_eph_x25519_sk: Zeroizing<[u8; 32]>,
     pub(crate) client_x25519_pk: [u8; 32],
     pub(crate) client_mlkem_ek: [u8; 1184],
-    pub(crate) client_mlkem_dk: Zeroizing<[u8; 2400]>,
+    pub(crate) client_mlkem_dk: Zeroizing<[u8; crate::crypto::MLKEM768_DK_SIZE]>,
     pub(crate) network_id: u32,
     pub(crate) protocol_version: u16,
     pub(crate) suite_id: u16,
@@ -180,20 +182,10 @@ pub fn client_initiate(
     let (client_x25519_pk, client_eph_x25519_sk_bytes) = generate_keypair();
     let client_eph_x25519_sk = Zeroizing::new(client_eph_x25519_sk_bytes);
 
-    // Fresh ML-KEM-768 keypair.  Copy dk into a fixed-size Zeroizing wrapper
-    // so the size invariant is type-level (2400 is the ML-KEM-768 constant).
-    // PqKeyPair does not implement ZeroizeOnDrop, so the source Vec must be
-    // explicitly zeroized before drop to avoid leaving the dk in freed heap.
-    let mut pq_kp = pq_generate_keypair();
-    let client_mlkem_ek: [u8; 1184] = pq_kp
-        .ek
-        .as_slice()
-        .try_into()
-        .expect("pq_generate_keypair always produces 1184-byte ek");
-    let mut client_mlkem_dk = Zeroizing::new([0u8; 2400]);
-    client_mlkem_dk.copy_from_slice(&pq_kp.dk);
-    pq_kp.dk.zeroize(); // zero source heap bytes before drop — PqKeyPair has no ZeroizeOnDrop
-    drop(pq_kp);
+    let crate::crypto::PqKeyPair {
+        ek: client_mlkem_ek,
+        dk: client_mlkem_dk,
+    } = pq_generate_keypair();
 
     let create = CreatePayload {
         protocol_version,
@@ -662,6 +654,160 @@ mod tests {
         assert_key!(ratchet, "ratchet");
     }
 
+    /// ADR 0050 / spec/handshake.md §5.1 — `spec/vectors/handshake_consensus_skew.json`.
+    ///
+    /// Every handshake input comes from `handshake_full.json`; only the
+    /// consensus hash changes per case. For each case the relay-side path is
+    /// run once under the relay's hash and once under the client's hash (the
+    /// construction is symmetric — the client side is covered by the round-trip
+    /// tests), and the two tags must agree exactly when the vector says they do.
+    /// Also pins the chain relation the fallback relies on: a document's
+    /// `prev_hash` is `"b2:" + hex(BLAKE2b-256 of the previous document's body)`.
+    #[test]
+    fn test_consensus_skew_vectors() {
+        use blake2::{
+            digest::{Update, VariableOutput},
+            Blake2bVar,
+        };
+        let root = env!("CARGO_MANIFEST_DIR");
+        let read = |name: &str| -> serde_json::Value {
+            let p = format!("{root}/spec/vectors/{name}");
+            serde_json::from_str(
+                &std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {p}: {e}")),
+            )
+            .unwrap_or_else(|e| panic!("{p} is not valid JSON: {e}"))
+        };
+        let hf = read("handshake_full.json");
+        let skew = read("handshake_consensus_skew.json");
+
+        // The stand-in documents: chain hash and prev_hash relation.
+        let blake2b_256 = |data: &[u8]| -> [u8; 32] {
+            let mut h = Blake2bVar::new(32).expect("32 is a valid blake2b output length");
+            h.update(data);
+            let mut out = [0u8; 32];
+            h.finalize_variable(&mut out)
+                .expect("output buffer has the requested length");
+            out
+        };
+        let docs = skew["documents"].as_array().expect("documents array");
+        let chain: Vec<[u8; 32]> = docs
+            .iter()
+            .map(|d| {
+                let h = blake2b_256(d["body"].as_str().expect("body").as_bytes());
+                assert_eq!(
+                    hex::encode(h),
+                    d["chain_hash"].as_str().expect("chain_hash"),
+                    "chain_hash of period {} does not match its body",
+                    d["period"]
+                );
+                h
+            })
+            .collect();
+        for i in 1..docs.len() {
+            let prev = format!("b2:{}", hex::encode(chain[i - 1]));
+            assert!(
+                docs[i]["body"]
+                    .as_str()
+                    .expect("body")
+                    .contains(&format!("\"prev_hash\":\"{prev}\"")),
+                "document {i} must carry the previous document's chain hash as prev_hash"
+            );
+        }
+        let newest_prev = docs[2]["prev_hash"].as_str().expect("prev_hash");
+        let fallback: [u8; 32] = to_array(hex_decode(
+            newest_prev
+                .strip_prefix("b2:")
+                .expect("prev_hash starts with b2:"),
+        ));
+        assert_eq!(
+            fallback, chain[1],
+            "fallback hash is the previous chain hash"
+        );
+        assert_eq!(
+            hex::encode(fallback),
+            skew["fallback_hash_of_period_499235"]
+                .as_str()
+                .expect("fallback")
+        );
+
+        // The handshake inputs, unchanged from handshake_full.json.
+        let network_id = hf["network_id"].as_u64().expect("network_id") as u32;
+        let hop_index = hf["hop_index"].as_u64().expect("hop_index") as u8;
+        let epoch = hf["epoch"].as_u64().expect("epoch") as u16;
+        let relay_fingerprint: [u8; 32] =
+            to_array(hex_decode(hf["relay_fingerprint"].as_str().unwrap()));
+        let relay_static_sk: [u8; 32] =
+            to_array(hex_decode(hf["relay_static_x25519_sk"].as_str().unwrap()));
+        let relay_static_pk: [u8; 32] =
+            to_array(hex_decode(hf["relay_static_x25519_pk"].as_str().unwrap()));
+        let relay_static_ek: [u8; 1184] =
+            to_array(hex_decode(hf["relay_static_mlkem_ek"].as_str().unwrap()));
+        let create = CreatePayload {
+            protocol_version: hf["protocol_version"].as_u64().unwrap() as u16,
+            suite_id: hf["suite_id"].as_u64().unwrap() as u16,
+            capability_bitmap: hf["caps_requested"].as_u64().unwrap() as u32,
+            client_x25519_pk: to_array(hex_decode(hf["client_x25519_pk"].as_str().unwrap())),
+            client_mlkem_ek: to_array(hex_decode(hf["client_mlkem_ek"].as_str().unwrap())),
+            retry_cookie: [0u8; 16],
+            next_hop_fingerprint: [0u8; 32],
+        };
+        let relay_eph_sk: [u8; 32] =
+            to_array(hex_decode(hf["relay_eph_x25519_sk"].as_str().unwrap()));
+        let relay_eph_pk: [u8; 32] = to_array(hex_decode(hf["relay_x25519_pk"].as_str().unwrap()));
+        let relay_mlkem_ct: [u8; 1088] =
+            to_array(hex_decode(hf["relay_mlkem_ct"].as_str().unwrap()));
+        let ss_pq: [u8; 32] = to_array(hex_decode(hf["ss_pq"].as_str().unwrap()));
+
+        let tag_under = |hash: &[u8; 32]| -> [u8; 32] {
+            relay_process_create_inner(
+                &create,
+                &relay_static_sk,
+                &relay_static_pk,
+                &relay_static_ek,
+                &relay_fingerprint,
+                network_id,
+                hash,
+                hop_index,
+                epoch,
+                &relay_eph_sk,
+                relay_eph_pk,
+                relay_mlkem_ct,
+                &ss_pq,
+            )
+            .expect("relay_process_create_inner failed on valid vector inputs")
+            .0
+            .auth_tag
+        };
+
+        let cases = skew["cases"].as_array().expect("cases array");
+        assert_eq!(cases.len(), 5, "expected the five ADR 0050 cases");
+        for c in cases {
+            let id = c["id"].as_str().expect("id");
+            let client_hash: [u8; 32] =
+                to_array(hex_decode(c["client_consensus_hash"].as_str().unwrap()));
+            let relay_hash: [u8; 32] =
+                to_array(hex_decode(c["relay_consensus_hash"].as_str().unwrap()));
+            let tag_c = tag_under(&client_hash);
+            let tag_r = tag_under(&relay_hash);
+            assert_eq!(
+                hex::encode(tag_c),
+                c["auth_tag_client"].as_str().unwrap(),
+                "{id}: client tag"
+            );
+            assert_eq!(
+                hex::encode(tag_r),
+                c["auth_tag_relay"].as_str().unwrap(),
+                "{id}: relay tag"
+            );
+            let agree: bool = tag_c.ct_eq(&tag_r).into();
+            assert_eq!(
+                agree,
+                c["auth_tag_matches"].as_bool().expect("auth_tag_matches"),
+                "{id}: agreement"
+            );
+        }
+    }
+
     /// Smoke test for the public relay_process_create entry point.
     ///
     /// Calls relay_process_create twice with identical static inputs and asserts:
@@ -686,10 +832,7 @@ mod tests {
 
         // Valid client ML-KEM-768 encapsulation key for successful pq_encapsulate.
         let pq_kp = crate::crypto::pq_generate_keypair();
-        let client_mlkem_ek: [u8; 1184] = pq_kp
-            .ek
-            .try_into()
-            .expect("ML-KEM-768 ek must be 1184 bytes");
+        let client_mlkem_ek: [u8; 1184] = pq_kp.ek;
 
         // relay_static_mlkem_ek is only a TH input, not an encapsulation target;
         // any 1184-byte value is sufficient for this smoke test.
@@ -792,11 +935,7 @@ mod tests {
     fn test_client_relay_round_trip() {
         let (relay_static_x25519_pk, relay_static_x25519_sk) = crate::crypto::generate_keypair();
         let relay_pq_kp = crate::crypto::pq_generate_keypair();
-        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp
-            .ek
-            .as_slice()
-            .try_into()
-            .expect("pq_generate_keypair always produces 1184-byte ek");
+        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp.ek;
         let relay_fingerprint = [0x42u8; 32];
         let consensus_hash = [0u8; 32];
         let network_id = 1u32;
@@ -849,11 +988,7 @@ mod tests {
     fn test_client_rejects_bad_auth_tag() {
         let (relay_static_x25519_pk, relay_static_x25519_sk) = crate::crypto::generate_keypair();
         let relay_pq_kp = crate::crypto::pq_generate_keypair();
-        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp
-            .ek
-            .as_slice()
-            .try_into()
-            .expect("pq_generate_keypair always produces 1184-byte ek");
+        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp.ek;
         let relay_fingerprint = [0x42u8; 32];
         let consensus_hash = [0u8; 32];
 
@@ -973,7 +1108,7 @@ mod ratchet_tests {
         );
         let (pk, sk) = crate::crypto::generate_keypair();
         let kp = crate::crypto::pq_generate_keypair();
-        let ek: [u8; 1184] = kp.ek.clone().try_into().unwrap();
+        let ek: [u8; 1184] = kp.ek;
         let (created, relay) =
             relay_process_create(&create, &sk, &pk, &ek, &[7u8; 32], 1, &[9u8; 32], 1, 0).unwrap();
         let client = client_complete(pending, &created, &[7u8; 32], &pk, &ek, &[9u8; 32]).unwrap();

@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 // Hot-swappable circuit core (used for soft handover during rotation)
 // ---------------------------------------------------------------------------
 
-pub(crate) struct CircuitCore {
+pub struct CircuitCore {
     /// Per-hop V3 keys, epoch and forward sequence (ADR 0038): allocated
     /// together per cell by `ClientEpochs::next_send`, which also rekeys.
     pub(crate) v3_epochs: Option<Arc<crate::v3_epoch::ClientEpochs>>,
@@ -422,8 +422,7 @@ impl MultiCircuit {
 // already-built V3 circuits a TCP packet is sealed under. It does not
 // touch UDP/ICMP (unaffected — those protocols have no flow/stream
 // identity for a mismatched CID to break), the wire format, onion_fwd/
-// onion_bwd, cryptography, the Exit's per-CID flow scoping, DiversityValidator,
-// or the DHT.
+// onion_bwd, cryptography, the Exit's per-CID flow scoping, or DiversityValidator.
 
 /// Identifies one TCP flow by its 5-tuple (protocol is always TCP here —
 /// this key is only ever constructed by `tcp_flow_key`, which already
@@ -634,6 +633,8 @@ enum VpnState {
         circuit_rotations: Arc<std::sync::atomic::AtomicU32>,
         /// Physical adapter DNS state captured on connect; restored on disconnect.
         dns_snapshot: std::collections::HashMap<String, Vec<String>>,
+        /// Guards with a host route around the tunnel; removed on disconnect.
+        bypass_ips: Vec<String>,
     },
     Error(String),
 }
@@ -642,27 +643,6 @@ struct DaemonState {
     vpn: VpnState,
     /// Timestamp of daemon start — used to reject stale queued IPC commands
     started_at: std::time::Instant,
-    /// DHT client for DNS operations. Some when VPN is connected, None otherwise.
-    pub(crate) dht: Option<std::sync::Arc<crate::dht::DhtNode>>,
-    /// Shared rendezvous point state — swept by background task every 30s.
-    pub(crate) rendezvous_table: std::sync::Arc<crate::rendezvous::RendezvousTable>,
-    /// Shared introduction point registry — swept by background task every 60s.
-    pub(crate) intro_registry: std::sync::Arc<crate::intro_point::IntroRegistry>,
-    /// Live accounting counters — shared between VPN session and HS listener.
-    pub(crate) acct_metrics: std::sync::Arc<crate::accounting::AccountingMetrics>,
-    /// R12: Shared vanguard manager — pre-selected L2/L3 relay sets for HS circuit anonymity.
-    pub(crate) vanguard_manager: std::sync::Arc<crate::hs_vanguard::HsVanguardManager>,
-    /// B′ Payments prototype client-side bridge — see `bprime_bridge.rs`'s
-    /// module doc. `None` whenever B′ is disabled (the default), whenever
-    /// no VPN session is active, or whenever B′-enabled but the session
-    /// was established without it (durable state lock contention, no
-    /// `$HOME`, etc. — never a reason to fail VPN connect). `Mutex`-guarded
-    /// rather than living inside `VpnState::Connected` so
-    /// `spawn_health_monitor`'s rebuild callback can reach it without
-    /// threading a new parameter through every `VpnState` match arm.
-    #[cfg(feature = "payments_bprime")]
-    pub(crate) bprime:
-        std::sync::Arc<tokio::sync::Mutex<Option<crate::bprime_bridge::ClientBridge>>>,
 }
 
 impl DaemonState {
@@ -670,15 +650,6 @@ impl DaemonState {
         Self {
             vpn: VpnState::Disconnected,
             started_at: std::time::Instant::now(),
-            dht: None,
-            rendezvous_table: std::sync::Arc::new(crate::rendezvous::RendezvousTable::new()),
-            intro_registry: std::sync::Arc::new(crate::intro_point::IntroRegistry::new()),
-            acct_metrics: std::sync::Arc::new(crate::accounting::AccountingMetrics::new()),
-            vanguard_manager: std::sync::Arc::new(
-                crate::hs_vanguard::HsVanguardManager::load_or_new(),
-            ),
-            #[cfg(feature = "payments_bprime")]
-            bprime: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -784,8 +755,7 @@ fn kill_stale_daemon() {
 // Circuit health monitor — detects dead circuits and triggers self-repair
 // ---------------------------------------------------------------------------
 
-/// How often to send a health-check ping on each circuit (seconds)
-/// Hard ceiling on one packet's ZDIL mixing hold (ADR 0024).
+/// Hard ceiling on one packet's Poisson hold.
 ///
 /// `sample_from_os` draws from an exponential distribution, whose tail is
 /// unbounded: with a 75 ms mean, roughly one packet in 22 000 would
@@ -793,8 +763,9 @@ fn kill_stale_daemon() {
 /// looking to the user like a hung connection. 250 ms is >3x the largest
 /// permitted mean, so it truncates only the far tail and does not move the
 /// distribution the mixing depends on.
-const ZDIL_MIXING_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
+const POISSON_MAX_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How often to send a health-check ping on each circuit (seconds)
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 
 /// How many consecutive missed pings before a circuit is declared dead
@@ -819,7 +790,7 @@ const MAX_MISSED_PINGS: u32 = 3;
 /// site that uses it today) specifically so this fragile match is
 /// unit-testable on its own: no test harness in this codebase can reach
 /// the `tokio::spawn`'d closure that calls it — that requires a real TUN
-/// device and real DHT bootstrap via `start_vpn`, the same blocker as
+/// device and a directory via `start_vpn`, the same blocker as
 /// F-033 sites 3-6 — so this function's own tests are the only
 /// meaningful coverage this stopgap can honestly get.
 fn is_verification_rejection_stopgap(start_vpn_err: &str) -> bool {
@@ -929,7 +900,7 @@ fn spawn_emission_scheduler(
 ) {
     let slot = step.slot_interval();
     tokio::spawn(async move {
-        let mut shaper = crate::traffic_shaping::LinkShaper::new(step, std::time::Instant::now());
+        let mut shaper = crate::traffic_shaping::LinkShaper::new();
         let mut tick = tokio::time::interval(slot);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Per circuit: forward-cell total at the last accounted slot, and
@@ -1038,6 +1009,7 @@ fn spawn_loop_cells(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken, 
 /// Sends RELAY_PING on each circuit every HEALTH_CHECK_INTERVAL_SECS.
 /// If a circuit misses MAX_MISSED_PINGS consecutive pings it is rebuilt
 /// immediately using a fresh path that excludes the failed nodes.
+#[allow(clippy::too_many_arguments)]
 fn spawn_health_monitor(
     core: Arc<RwLock<MultiCircuit>>,
     cancel: CancellationToken,
@@ -1321,24 +1293,6 @@ fn spawn_health_monitor(
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
                             }
-                            // B′ Section 6 — P10 rebuild notification. Only
-                            // this success arm ever reaches here; the `Err`
-                            // arm below never does, so a failed/retried
-                            // rebuild never double-counts `R`.
-                            #[cfg(feature = "payments_bprime")]
-                            if let Some(guard_hop) = new_core.path.hops.first() {
-                                if let Some(guard_id) =
-                                    crate::bprime_bridge::guard_id_from_hop(guard_hop)
-                                {
-                                    let s = state.lock().await;
-                                    let bprime = s.bprime.clone();
-                                    drop(s);
-                                    let mut guard = bprime.lock().await;
-                                    if let Some(bridge) = guard.as_mut() {
-                                        bridge.on_circuit_rebuilt(guard_id, new_core.v3_cid);
-                                    }
-                                }
-                            }
                             let mut mc = core.write().await;
                             let old = std::mem::replace(&mut mc.circuits[idx], new_core);
                             drop(mc);
@@ -1353,65 +1307,6 @@ fn spawn_health_monitor(
                                 "[health] Circuit[{}] rebuild failed: {} — will retry",
                                 idx, e
                             );
-                        }
-                    }
-                }
-            }
-
-            // ── ADR 0027 §9 — B′ CLOSE retry sweep ──────────────────────────
-            // Once per health-check tick (not per-circuit): resend any
-            // still-unacknowledged CLOSE past its retry window, verbatim
-            // (same nonce, same signature — `ClientBridge::retry_due_closes`
-            // never re-signs, matching Phase 8's explicit "never generate a
-            // new signature merely because ACK was lost"). A no-op whenever
-            // B′ is disabled or not compiled in.
-            #[cfg(feature = "payments_bprime")]
-            {
-                let bprime = state.lock().await.bprime.clone();
-                let due = {
-                    let mut g = bprime.lock().await;
-                    g.as_mut()
-                        .map(|b| {
-                            b.retry_due_closes(std::time::Duration::from_secs(
-                                HEALTH_CHECK_INTERVAL_SECS,
-                            ))
-                        })
-                        .unwrap_or_default()
-                };
-                if !due.is_empty() {
-                    let c = core.read().await;
-                    for (retry_cid, cells) in due {
-                        if let Some(circ) = c
-                            .circuits
-                            .iter()
-                            .find(|circ| circ.is_v3_ready() && circ.v3_cid == retry_cid)
-                        {
-                            {
-                                let first_addr = circ.path.hops[0].address;
-                                for raw in cells {
-                                    let Some(slot) = circ.v3_next_send() else {
-                                        break;
-                                    };
-                                    if let Ok(mut cc) = crate::wire_cell::WireCell::parse(&raw) {
-                                        cc.routing.cid = retry_cid;
-                                        cc.routing.epoch = slot.epoch;
-                                        cc.routing.sequence = slot.sequence;
-                                        cc.transport.header_mac =
-                                            crate::wire_cell::compute_header_mac(
-                                                &slot.keys[0].hdr,
-                                                &cc.transport,
-                                                &cc.routing,
-                                            );
-                                        // Via the circuit's own transport:
-                                        // on a TLS circuit these must not
-                                        // fall out onto raw UDP, which
-                                        // would both defeat the
-                                        // obfuscation and single these
-                                        // cells out as different.
-                                        circ.send_to_guard(&cc.serialize()).await;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1450,7 +1345,6 @@ fn spawn_health_monitor(
 }
 
 pub async fn run_daemon(dir_url: &str) {
-    crate::crypto::init();
     // Load config
     let zero_cfg = crate::config::ZeroConfig::load();
     // Save default config if not exists
@@ -1519,63 +1413,6 @@ pub async fn run_daemon(dir_url: &str) {
 
     let state = Arc::new(Mutex::new(DaemonState::new()));
     let dir_url = dir_url.to_string();
-
-    // Background task A2: sweep expired rendezvous entries every 30 seconds.
-    {
-        let state2 = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                let s = state2.lock().await;
-                s.rendezvous_table.sweep_expired();
-            }
-        });
-    }
-
-    // Background task A2: sweep stale intro-point registrations every 60 seconds.
-    {
-        let state2 = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                let s = state2.lock().await;
-                s.intro_registry.sweep_stale();
-            }
-        });
-    }
-
-    // R12: Background task — rotate expired vanguard nodes every 600 seconds.
-    {
-        let state2 = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(
-                    crate::hs_vanguard::VANGUARD_ROTATION_CHECK_SECS,
-                ))
-                .await;
-                let vanguard_mgr = {
-                    let s = state2.lock().await;
-                    s.vanguard_manager.clone()
-                };
-                if vanguard_mgr.has_expired() {
-                    // Re-discover relay candidates for replacement.
-                    let dht = {
-                        let s = state2.lock().await;
-                        s.dht.clone()
-                    };
-                    if let Some(dht) = dht {
-                        let guards = crate::node_ads::discover_guards(&dht).await;
-                        let mixes = crate::node_ads::discover_mixes(&dht).await;
-                        let mut all_nodes = guards;
-                        all_nodes.extend(mixes);
-                        let candidates =
-                            crate::hs_vanguard::NodeCandidate::from_node_ads(&all_nodes, None);
-                        vanguard_mgr.rotate_expired(&candidates);
-                    }
-                }
-            }
-        });
-    }
 
     // Write initial status
     write_status(&state).await;
@@ -1829,171 +1666,23 @@ async fn handle_command(
                 Err(e) => DaemonResponse::err(&e),
             }
         }
-
-        DaemonCommand::DnsPublish { signed_record } => {
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            let dht = match dht {
-                Some(d) => d,
-                None => return DaemonResponse::err("DHT not available — connect VPN first"),
-            };
-            let record = match crate::zero_dns::ZeroDnsRecord::deserialize(&signed_record) {
-                Some((r, _)) => r,
-                None => return DaemonResponse::err("invalid record format"),
-            };
-            if !record.verify() {
-                return DaemonResponse::err("invalid signature or stale record");
-            }
-            if crate::zero_dns::is_reserved_domain(&record.domain) {
-                return DaemonResponse::err("domain is reserved");
-            }
-            dht.replicate_value(&record).await;
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: None,
-                services: None,
-            }
-        }
-
-        DaemonCommand::DnsRemove { signed_tombstone } => {
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            let dht = match dht {
-                Some(d) => d,
-                None => return DaemonResponse::err("DHT not available — connect VPN first"),
-            };
-            let record = match crate::zero_dns::ZeroDnsRecord::deserialize(&signed_tombstone) {
-                Some((r, _)) => r,
-                None => return DaemonResponse::err("invalid tombstone format"),
-            };
-            if !record.verify() {
-                return DaemonResponse::err("invalid signature");
-            }
-            if !record.is_tombstone() {
-                return DaemonResponse::err("not a tombstone (value must be empty, ttl must be 0)");
-            }
-            dht.replicate_value(&record).await;
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: None,
-                services: None,
-            }
-        }
-
-        DaemonCommand::DnsLookup {
-            domain,
-            record_type,
-        } => {
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            let dht = match dht {
-                Some(d) => d,
-                None => return DaemonResponse::err("DHT not available — connect VPN first"),
-            };
-            let key = crate::zero_dns::dht_key_for_domain(&domain);
-            let records = dht.iterative_find_value(key).await;
-
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-
-            let filtered: Vec<crate::ipc::ZeroDnsRecordInfo> = records
-                .into_iter()
-                .filter(|r| {
-                    if let Some(ref rt) = record_type {
-                        crate::zero_dns::ZeroDnsType::from_str(rt) == Some(r.record_type)
-                    } else {
-                        true
-                    }
-                })
-                .map(|r| {
-                    let expires_at = r.timestamp + r.ttl as u64;
-                    let expires_in = expires_at as i64 - now as i64;
-                    crate::ipc::ZeroDnsRecordInfo {
-                        domain: r.domain.clone(),
-                        record_type: r.record_type.as_str().to_string(),
-                        value: r.value.clone(),
-                        ttl: r.ttl,
-                        owner: hex::encode(r.owner_pubkey),
-                        version: r.version,
-                        timestamp: r.timestamp,
-                        expires_in,
-                    }
-                })
-                .collect();
-
-            DaemonResponse {
-                ok: true,
-                error: None,
-                status: None,
-                records: Some(filtered),
-                services: None,
-            }
-        }
-
-        // P4-6 (ADR 0039): classical hidden-service hosting — the
-        // intro/rendezvous/listener transport built on `crypto::onion_*`,
-        // `RelayCell` and the classical circuit builder — was removed. The
-        // V3-native service is `zero hs-serve` (`hs_v3_conn`). These IPC
-        // commands are refused rather than silently running a removed path.
-        DaemonCommand::ServiceStart { domain, local_port } => {
-            let _ = (domain, local_port);
-            DaemonResponse::err(
-                "classical `zero service start` was removed (P4-6); host with `zero hs-serve` (ADR 0039)",
-            )
-        }
-
-        DaemonCommand::ServiceStop { domain } => {
-            let _ = domain;
-            DaemonResponse::err(
-                "classical hidden-service hosting was removed (P4-6); use `zero hs-serve`",
-            )
-        }
-
-        DaemonCommand::ServiceList => DaemonResponse {
-            ok: true,
-            error: None,
-            status: None,
-            records: None,
-            services: Some(Vec::new()),
-        },
-
-        DaemonCommand::DirectoryPublish => {
-            // Re-trigger NodeAd publication if DHT is available.
-            // The daemon is a VPN client, so there may not be a relay identity to publish.
-            // We still honour the command and return ok=true so the CLI doesn't error.
-            let dht = {
-                let s = state.lock().await;
-                s.dht.clone()
-            };
-            match dht {
-                None => DaemonResponse::err("DHT not available — connect VPN first"),
-                Some(_) => DaemonResponse {
-                    ok: true,
-                    error: None,
-                    status: None,
-                    records: None,
-                    services: None,
-                },
-            }
-        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // VPN lifecycle
 // ---------------------------------------------------------------------------
+
+/// Destroys the TUN device unless the connection was completed.
+struct RemoveTunOnFailure(Option<String>);
+
+impl Drop for RemoveTunOnFailure {
+    fn drop(&mut self) {
+        if let Some(name) = self.0.take() {
+            crate::tun::destroy_tun(&name);
+        }
+    }
+}
 
 async fn start_vpn(
     level_u8: u8,
@@ -2009,7 +1698,6 @@ async fn start_vpn(
     let level = crate::privacy::PrivacyLevel::from_u8(level_u8)
         .ok_or_else(|| format!("Invalid level: {}", level_u8))?;
     let mut rep = crate::reputation::ReputationStore::load();
-    let mut acct = crate::accounting::AccountingStore::load("client");
 
     // Create TUN
     eprintln!(
@@ -2034,93 +1722,14 @@ async fn start_vpn(
         t_vpn.elapsed().as_millis()
     );
     let interface = tun.interface_name.clone();
+    // Every failure below must remove the device again, or no later connect
+    // can create it.
+    let mut unfinished = RemoveTunOnFailure(Some(interface.clone()));
 
-    // ── DHT peer discovery + NodeList (shared across all circuits) ─────────────
     let dir = crate::directory::DirectoryClient::new(dir_url);
-    let dht_tmp_ssk = ed25519_dalek::SigningKey::generate(&mut rand::thread_rng());
-    let (dht_xpk_b, _) = crate::crypto::generate_keypair();
-    let dht_spk_b: [u8; 32] = dht_tmp_ssk.verifying_key().to_bytes();
-    let dht_desc = crate::dht::NodeDescriptor::create(
-        "127.0.0.1:0".into(),
-        dht_spk_b,
-        dht_xpk_b,
-        crate::dht::NodeRole::Mix,
-        &dht_tmp_ssk,
-    );
-    let dht_client = std::sync::Arc::new(
-        crate::dht::DhtNode::new_client(dht_desc)
-            .await
-            .expect("dht client socket"),
-    );
-    {
-        let dc = dht_client.clone();
-        tokio::spawn(dc.run());
-    }
-    // L1/L2 skip DHT bootstrap — they connect directly to seed nodes and
-    // don't need peer discovery. Avoids 200ms initial sleep + bootstrap latency.
-    let dir_metrics = std::sync::Arc::new(crate::bootstrap::DirectoryMetrics::new());
-    eprintln!(
-        "[TIMING][vpn] +{}ms DHT bootstrap start (L{})",
-        t_vpn.elapsed().as_millis(),
-        level_u8
-    );
-    // The bootstrap pings the DHT seed addresses from the client's own
-    // address, before containment: those hosts are not the Guard and are not
-    // in the verified consensus, so by default the client does not contact
-    // them (`dht_direct_bootstrap`, ZERO_DHT_DIRECT_BOOTSTRAP=1 to opt in).
-    if level_u8 >= 3 && zero_cfg.dht_direct_bootstrap {
-        eprintln!(
-            "[TIMING][vpn] +{}ms DHT pre-sleep 200ms",
-            t_vpn.elapsed().as_millis()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let t_boot = std::time::Instant::now();
-        let br = crate::bootstrap::bootstrap_network(&dht_client, &zero_cfg, &dir_metrics).await;
-        eprintln!(
-            "[TIMING][vpn] +{}ms DHT bootstrap finish {}ms peers={} via {}",
-            t_vpn.elapsed().as_millis(),
-            t_boot.elapsed().as_millis(),
-            br.peer_count,
-            br.source
-        );
-    } else {
-        eprintln!(
-            "[TIMING][vpn] +{}ms DHT: no direct bootstrap (L{}, dht_direct_bootstrap={})",
-            t_vpn.elapsed().as_millis(),
-            level_u8,
-            zero_cfg.dht_direct_bootstrap
-        );
-    }
-    // Store DHT reference in state for DNS IPC commands
-    {
-        let mut s = state.lock().await;
-        s.dht = Some(dht_client.clone());
-    }
-    // Spawn periodic sweep for expired DNS records
-    dht_client.clone().spawn_sweep_task();
-
-    // P3-10: the DHT/gossip/seed-node candidate list that used to feed path
-    // selection is gone. A relay's keys and address now come only from the
-    // verified consensus (`dir.fetch_nodes()` below) — CLAUDE.md, "Relay
-    // public keys come from the verified consensus". The DHT client above
-    // stays: it still serves `.zero` name resolution and peer discovery,
-    // neither of which decides who a circuit is built through.
-
-    // ADR 0006 Part A: load consensus tip for 0x04 advertise even when path
-    // selection used DHT/seeds (non-fatal if directory unreachable).
-    //
-    // Deliberately NOT a hard failure on a verification-class error, unlike
-    // the circuit_nodes fetch above: this call doesn't feed circuit_nodes at
-    // all (it only populates dir's tip/last_hash for NAT advertise), and
-    // fetch_nodes() verifies before writing that state — a rejected
-    // consensus here never reaches self.tip, so there is nothing to
-    // silently trust. Failing the whole connection over this supplementary,
-    // best-effort fetch would abort an already-resolved circuit (built via
-    // DHT or seeds above) over unrelated tip bookkeeping. What WAS wrong
-    // (F-033) is that `let _ = ...` discarded the distinction entirely —
-    // a verification failure and a plain unreachable directory logged
-    // identically (i.e. not at all). Network-class failures stay exactly as
-    // silent as before, matching this call's original intent.
+    // ADR 0006 part A: the tip that keepalives advertise. Best effort, because
+    // paths come from the fetch below, which must succeed; but a document that
+    // fails verification is worth a warning.
     if dir.consensus_tip().read().ok().and_then(|g| *g).is_none() {
         if let Err(e) = dir.fetch_nodes().await {
             if e.is_verification_failure() {
@@ -2176,17 +1785,9 @@ async fn start_vpn(
     // the initial build and the health monitor's rebuild so the two cannot
     // drift into rebuilding a TLS circuit as a UDP one.
     //
-    // Explicit operator opt-in ONLY — deliberately not `|| level_u8 >= 3`.
-    // A client's own privacy level says nothing about whether its guard is
-    // listening on `tls_guard_port`: the relay binds that listener from its
-    // OWN config (`use_real_tls || its own level == L3`, node_loop.rs), and
-    // the two are independent. Nothing in the consensus advertises a relay's
-    // TLS port either, so the client cannot discover it. Inferring TLS from
-    // the client's level made an L3 client dial a port an L2 relay had never
-    // opened and fail the whole circuit build — which is exactly what the
-    // testnet does, since its relays run at L2 and its loop-cell test runs
-    // the client at L3. Until a relay advertises TLS in its descriptor, this
-    // stays a both-sides configuration choice.
+    // Opt-in only. Every guard listens on its TLS port, but nothing in the
+    // consensus says so or which port it is, so a client cannot know whether
+    // the port is reachable; assuming it would fail the whole circuit.
     let guard_leg_uses_tls = zero_cfg.use_real_tls;
     let (tls_in_tx, tls_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     let tls_in_rx = Arc::new(tokio::sync::Mutex::new(tls_in_rx));
@@ -2292,21 +1893,11 @@ async fn start_vpn(
                         idx,
                         c.path.hops.len()
                     );
-                    // Record success for every hop in this circuit.
-                    // Use Ed25519 pubkey as the reputation key (Release 9) so
-                    // reputation is node-identity-bound, not address-bound.
+                    // Credit every hop under the same key (its address) that
+                    // penalties and blacklist checks use.
                     for hop in &c.path.hops {
-                        if let Ok(pk_bytes) = hex::decode(&hop.ed25519_pk) {
-                            if let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes.as_slice()) {
-                                rep.record_circuit_success_by_pk(&pk_arr);
-                            } else {
-                                rep.record_circuit_success(&hop.address.to_string());
-                            }
-                        } else {
-                            rep.record_circuit_success(&hop.address.to_string());
-                        }
+                        rep.record_circuit_success(&hop.address.to_string());
                     }
-                    acct.record_circuit_built();
                     circuit_cores.push(c);
                 }
                 Err(e) => {
@@ -2335,9 +1926,6 @@ async fn start_vpn(
         t_vpn.elapsed().as_millis()
     );
     rep.save();
-    acct.update_uptime();
-    acct.refresh_earnings();
-    acct.save();
 
     // ── Fix 2: Snapshot and redirect physical adapter DNS before routing ──────
     // Must happen before routes go in so no plaintext DNS can leak even during
@@ -2441,24 +2029,11 @@ async fn start_vpn(
     }
 
     // ── Fix 1: Install split-default routes with interface pinning + verify ──
-    // Bypass routes must cover ALL circuit hop IPs — not just the 4 hardcoded
-    // seed IPs — so that circuits[1,2] can send Sphinx packets directly to their
-    // guards without being re-routed through the TUN (which would loop).
-    let _tun_ifindex: u32 = {
+    let (_tun_ifindex, bypass_ips): (u32, Vec<String>) = {
         let mut bypass_set: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-        // Always include the 4 hardcoded node IPs from config
-        for ip in zero_cfg.node_ips() {
-            if !ip.is_empty() {
-                bypass_set.insert(ip);
-            }
-        }
-        // Also add the first-hop (guard) IP from every built circuit so that
-        // each circuit's outbound Sphinx packets route directly to the guard
-        // rather than through the TUN.
-        // Also add the last-hop (exit) IP so that connect_exit() in tun_stack
-        // reaches the ZERO_PROXY TCP listener directly and does not recurse
-        // back through the TUN.
+        // Only each circuit's Guard is reached directly; everything else goes
+        // through the TUN (ADR 0028: the Guard is the client's only peer).
         for core in &circuit_cores {
             if let Some(first_hop) = core.path.hops.first() {
                 let guard_ip = first_hop.address.ip().to_string();
@@ -2477,18 +2052,14 @@ async fn start_vpn(
 
         let bypass_strings: Vec<String> = bypass_set.into_iter().collect();
         let node_ips: Vec<&str> = bypass_strings.iter().map(|s| s.as_str()).collect();
-        eprintln!(
-            "[daemon] Bypass routes for {} IPs: {:?}",
-            node_ips.len(),
-            node_ips
-        );
+        eprintln!("[daemon] bypass routes for {} guard(s)", node_ips.len());
 
         eprintln!(
             "[TIMING][vpn] +{}ms add_full_tunnel_routes start",
             t_vpn.elapsed().as_millis()
         );
         #[cfg(target_os = "windows")]
-        let _route_result = match tun::add_full_tunnel_routes(&tun.interface_name, &node_ips) {
+        let ifindex = match tun::add_full_tunnel_routes(&tun.interface_name, &node_ips) {
             Ok(idx) => {
                 eprintln!(
                     "[TIMING][vpn] +{}ms add_full_tunnel_routes finish",
@@ -2499,7 +2070,7 @@ async fn start_vpn(
                     "[TIMING][vpn] +{}ms enable_kill_switch start",
                     t_vpn.elapsed().as_millis()
                 );
-                tun::enable_kill_switch(&tun.interface_name, &node_ips);
+                tun::enable_kill_switch();
                 eprintln!(
                     "[TIMING][vpn] +{}ms enable_kill_switch finish",
                     t_vpn.elapsed().as_millis()
@@ -2522,12 +2093,15 @@ async fn start_vpn(
             }
         };
         #[cfg(not(target_os = "windows"))]
-        tun::add_full_tunnel_routes(&tun.interface_name, &node_ips);
+        let ifindex = {
+            tun::add_full_tunnel_routes(&tun.interface_name, &node_ips);
+            0
+        };
         eprintln!(
             "[TIMING][vpn] +{}ms routes+killswitch done",
             t_vpn.elapsed().as_millis()
         );
-        0u32
+        (ifindex, bypass_strings)
     };
 
     // P3-10: the STUN-derived return address is gone with the classical
@@ -2575,49 +2149,6 @@ async fn start_vpn(
         });
     }
 
-    // ── Periodic accounting flush (every 300s) ────────────────────────────────
-    {
-        let bytes_sent_bg = bytes_sent.clone();
-        let bytes_recv_bg = bytes_recv.clone();
-        let acct_metrics_bg = {
-            let s = state.lock().await;
-            s.acct_metrics.clone()
-        };
-        let cancel_acct = cancel.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-            interval.tick().await;
-            let mut last_sent: u64 = 0;
-            let mut last_recv: u64 = 0;
-            let mut last_hs: u64 = 0;
-            loop {
-                tokio::select! {
-                    _ = cancel_acct.cancelled() => break,
-                    _ = interval.tick() => {
-                        let cur_sent = bytes_sent_bg.load(std::sync::atomic::Ordering::Relaxed);
-                        let cur_recv = bytes_recv_bg.load(std::sync::atomic::Ordering::Relaxed);
-                        let cur_hs  = acct_metrics_bg.total_hidden_service_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                        let delta_sent = cur_sent.saturating_sub(last_sent);
-                        let delta_recv = cur_recv.saturating_sub(last_recv);
-                        let delta_hs   = cur_hs.saturating_sub(last_hs);
-                        last_sent = cur_sent;
-                        last_recv = cur_recv;
-                        last_hs   = cur_hs;
-                        let mut a = crate::accounting::AccountingStore::load("client");
-                        if delta_recv > 0 || delta_sent > 0 {
-                            a.record_guard_bytes(delta_recv, delta_sent);
-                        }
-                        if delta_hs > 0 {
-                            a.record_hs_bytes("_session", delta_hs, delta_hs);
-                        }
-                        a.update_uptime();
-                        a.refresh_earnings();
-                        a.save();
-                    }
-                }
-            }
-        });
-    }
     // ── Periodic reputation decay (every 3600s) ───────────────────────────────
     {
         let cancel_rep = cancel.clone();
@@ -2635,77 +2166,6 @@ async fn start_vpn(
                 }
             }
         });
-    }
-
-    // ── B′ Payments prototype: client-side session establishment ───────────
-    // Section 3/6 of the B′↔V3 integration — one `ConcurrencyState` for
-    // this daemon connection's B′ credential, opened with one stream per
-    // already-built circuit's actual entry Guard (`circ.path.hops[0]`,
-    // sourced from verified consensus — never a handshake message). A
-    // no-op unless `payments_bprime` is compiled in AND
-    // `BPrimeConfig::enabled` (defaults `false`) — see `bprime_bridge.rs`'s
-    // module doc for the full production-safety posture.
-    #[cfg(feature = "payments_bprime")]
-    {
-        // DEV/TEST ONLY — see `BPrimeConfig::dev_test_from_env`'s own doc:
-        // stays disabled (byte-for-byte the prior `dev_test_only()`
-        // behavior) unless `ZERO_BPRIME_DEV_TEST` is explicitly set.
-        let bprime_config = crate::payments_bprime::config::BPrimeConfig::dev_test_from_env();
-        if bprime_config.enabled && zero_cfg.emission_scheduler {
-            // Known gap, recorded in ADR 0042 §4: B′'s forward-cell
-            // observation hangs off the TUN arrival path, which the slot
-            // scheduler bypasses (arrival enqueues, the scheduler
-            // transmits). With both on, B′ would silently stop counting
-            // forward cells. Said out loud rather than left to be
-            // discovered — "never downgrade silently" — and it must be
-            // resolved before the scheduler's default can flip.
-            eprintln!(
-                "[security] ERROR: B\u{2032} accounting and the slot emission scheduler are both \
-                 enabled. B\u{2032} forward-cell observation runs on the arrival path, which the \
-                 scheduler bypasses, so forward cells will not be counted (ADR 0042 \u{a7}4). Turn \
-                 one of them off."
-            );
-        }
-        if bprime_config.enabled {
-            // Paired with the circuit's real `v3_cid` (not just the bare
-            // `GuardId` list) so `set_stream_cid` below can give every
-            // ADR-0027 CLOSE stream a real cid before any wire traffic
-            // — `establish`/`establish_in` run before that pairing would
-            // otherwise be available.
-            let guard_cids: Vec<(crate::payments_bprime::guard_binding::GuardId, [u8; 8])> =
-                circuit_cores
-                    .iter()
-                    .filter_map(|c| {
-                        let hop = c.path.hops.first()?;
-                        let guard_id = crate::bprime_bridge::guard_id_from_hop(hop)?;
-                        Some((guard_id, c.v3_cid))
-                    })
-                    .collect();
-            let guards: Vec<crate::payments_bprime::guard_binding::GuardId> =
-                guard_cids.iter().map(|(g, _)| g.clone()).collect();
-            // Prototype-only client credential — see `bprime_bridge.rs`'s
-            // module doc "named gap: real bilateral increment signing" for
-            // why this is not a real issued credential: no credential-
-            // issuance system exists to integrate with yet, and fabricating
-            // one here would misrepresent this prototype as production-
-            // ready. Generated fresh per connect; never persisted as an
-            // identity a Guard could recognize across daemon restarts.
-            let credential = crate::payments_bprime::guard_binding::ClientCredentialId(
-                crate::payments_bprime::identity::DualKeyPair::generate_dev_test_only().public,
-            );
-            let mut bridge = crate::bprime_bridge::ClientBridge::establish(
-                &bprime_config,
-                credential,
-                level,
-                &guards,
-            );
-            if let Some(b) = bridge.as_mut() {
-                for (guard_id, cid) in &guard_cids {
-                    b.set_stream_cid(guard_id, *cid);
-                }
-            }
-            *state.lock().await.bprime.lock().await = bridge;
-        }
     }
 
     let circuit_rotations = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2769,15 +2229,12 @@ async fn start_vpn(
     let emission_step = crate::traffic_shaping::RateLadderStep::from_step(zero_cfg.emission_step)
         .unwrap_or(crate::traffic_shaping::RateLadderStep::Step0_50);
     let slot_scheduled_emission = zero_cfg.emission_scheduler;
-    let zdil_poisson_mixing = zero_cfg.zdil_poisson_mixing;
-    if zdil_poisson_mixing {
+    let poisson_mixing = zero_cfg.poisson_mixing;
+    if poisson_mixing {
         eprintln!(
-            "[zdil] Poisson mixing: on — outbound packets are held for a memoryless delay \
-             (mean {} ms now, bounded [{}, {}] by ADR 0024 §3.1; ZERO_ZDIL_POISSON_MIXING=0 \
-             turns it off)",
-            crate::zdil::active_zdil_params().poisson_mean_delay_ms(),
-            crate::zdil::types::POISSON_LAMBDA_INV_MIN_MS,
-            crate::zdil::types::POISSON_LAMBDA_INV_MAX_MS
+            "[mixing] Poisson hold: on — outbound packets wait a memoryless delay (mean {} ms; \
+             ZERO_POISSON_MIXING=0 turns it off)",
+            crate::traffic_shaping::POISSON_HOLD_MEAN_MS
         );
     }
     if zero_cfg.link_padding || slot_scheduled_emission {
@@ -2827,18 +2284,16 @@ async fn start_vpn(
     // `TcpStream::connect(exit_addr)` that bypassed Guard/Mix1/Mix2 for every
     // TCP flow) is deleted; every protocol now goes through the real V3
     // pipeline, whose exit-side `forward_packet_v3` handles TCP end to end.
-    let (sphinx_pkt_tx, sphinx_pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-    // V3 SOCKS5 bridge: shared between the inbound backward-cell consumer
-    // (delivery) and the SOCKS5 proxy (registration/forward).
-    let socks5_v3_flows: Arc<crate::socks5::V3SocksFlowTable> =
-        Arc::new(crate::socks5::V3SocksFlowTable::new());
-    crate::socks5::warn_if_reserved_range_overlaps_ephemeral();
+    // Each packet comes with the time it may leave.
+    let (sphinx_pkt_tx, sphinx_pkt_rx) =
+        tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(1024);
     let capture_rx_orig = tun.capture_rx;
     {
         let sp_tx = sphinx_pkt_tx.clone();
         let mtu_inject = tun.inject_tx.clone();
         tokio::spawn(async move {
             let mut rx = capture_rx_orig;
+            let mut last_departure = tokio::time::Instant::now();
             while let Some(pkt) = rx.recv().await {
                 if !crate::ip_pkt::is_ip_packet(&pkt) {
                     continue;
@@ -2878,7 +2333,22 @@ async fn start_vpn(
                 // P3-4: V3-only — every protocol (TCP included) goes to the
                 // real V3 onion-forward path; the direct-to-exit tun_stack
                 // shortcut is gone.
-                let _ = sp_tx.send(pkt).await;
+                //
+                // Hold every packet for a moment, so that its arrival here
+                // does not show on the wire: up to 5 ms, or with
+                // `poisson_mixing` an exponential time of 40 ms on average.
+                // The times overlap, so holding costs delay but no speed, and
+                // no packet overtakes another.
+                let hold = if poisson_mixing {
+                    crate::traffic_shaping::PoissonDelay::sample_from_os(
+                        crate::traffic_shaping::POISSON_HOLD_MEAN_MS as f64,
+                        POISSON_MAX_HOLD,
+                    )
+                } else {
+                    std::time::Duration::from_micros(rand::random::<u64>() % 5000)
+                };
+                last_departure = last_departure.max(tokio::time::Instant::now() + hold);
+                let _ = sp_tx.send((last_departure, pkt)).await;
             }
         });
     }
@@ -2888,47 +2358,17 @@ async fn start_vpn(
         let bs = bytes_sent.clone();
         let ct = cancel.clone();
         let mut capture_rx = sphinx_pkt_rx;
-        // B′ forward-cell observation (below) needs `state` inside this
-        // `'static` task; `state` itself is only `&Arc<...>` in this
-        // function, so an owned clone of the Arc is captured here, same as
-        // `core`/`bs`/`ct` just above.
-        #[cfg(feature = "payments_bprime")]
-        let state = state.clone();
 
         tokio::spawn(async move {
             let mut tcp_flow_affinity = TcpFlowAffinity::new();
             loop {
                 tokio::select! {
                     _ = ct.cancelled() => break,
-                    Some(ip_pkt) = capture_rx.recv() => {
+                    Some((departs, ip_pkt)) = capture_rx.recv() => {
                         if ip_pkt.len() > TUN_MTU { continue; }
                         bs.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
-                        crate::tun::log_ip_packet("[daemon→circuit]", &ip_pkt);
 
-                        // Hold this packet briefly before it is onion-wrapped.
-                        //
-                        // Off by default this is the historical fixed 0–5 ms
-                        // uniform jitter. With ZDIL mixing on (ADR 0024,
-                        // P5-6) it is instead a memoryless Poisson hold whose
-                        // mean comes from the verified consensus, clamped to
-                        // [25, 75] ms — uniform jitter blurs the arrival
-                        // process, an exponential hold is what actually
-                        // breaks the correlation, and the cost is the
-                        // difference between a ~2.5 ms and a ~40 ms mean.
-                        // `active_zdil_params()` is the fallback snapshot
-                        // unless a verified knowledge state has been adopted.
-                        let hold = if zdil_poisson_mixing {
-                            let params = crate::zdil::active_zdil_params();
-                            crate::traffic_shaping::PoissonDelay::sample_with_zdil_params(
-                                &params,
-                                ZDIL_MIXING_MAX_HOLD,
-                            )
-                        } else {
-                            std::time::Duration::from_millis(rand::random::<u64>() % 6)
-                        };
-                        if !hold.is_zero() {
-                            tokio::time::sleep(hold).await;
-                        }
+                        tokio::time::sleep_until(departs).await;
 
                         let c = core.read().await;
                         // Round-robin across ALL circuits including circuit[0].
@@ -2999,7 +2439,6 @@ async fn start_vpn(
                                 match crate::onion_fwd::build_client_forward_cell(&slot.keys, cid, slot.epoch, slot.sequence, &ip_pkt) {
                                     Ok(cell) => {
                                         let cell_bytes = cell.serialize();
-                                        crate::tun::log_ip_packet("[daemon→v3]", &ip_pkt);
                                         if let Some(ref tw) = circ.tls_write {
                                             let data_clone = cell_bytes.to_vec();
                                             let tw_clone = tw.clone();
@@ -3014,39 +2453,6 @@ async fn start_vpn(
                                             let _ = circ.socket.send_to(&cell_bytes, first_addr).await;
                                         }
 
-                                        // ADR 0027 §5/§9 — B′ forward-cell
-                                        // observation. Strictly after the
-                                        // real packet is already sent above,
-                                        // so this can never gate or delay
-                                        // packet forwarding itself (Phase 8's
-                                        // explicit requirement) — a no-op
-                                        // unless `bprime_config.enabled`
-                                        // (checked once, at session
-                                        // establishment, by whether
-                                        // `state.bprime` holds `Some`).
-                                        #[cfg(feature = "payments_bprime")]
-                                        if let Some(guard_hop) = circ.path.hops.first() {
-                                            if let Some(guard_id) = crate::bprime_bridge::guard_id_from_hop(guard_hop) {
-                                                let bprime = state.lock().await.bprime.clone();
-                                                let mut g = bprime.lock().await;
-                                                if let Some(bridge) = g.as_mut() {
-                                                    if let Some(close_cells) = bridge.observe_forward_cell(&guard_id) {
-                                                        drop(g);
-                                                        for raw in close_cells {
-                                                            let Some(close_slot) = circ.v3_next_send() else { break };
-                                                            if let Ok(mut c) = crate::wire_cell::WireCell::parse(&raw) {
-                                                                c.routing.cid = cid;
-                                                                c.routing.epoch = close_slot.epoch;
-                                                                c.routing.sequence = close_slot.sequence;
-                                                                c.transport.header_mac = crate::wire_cell::compute_header_mac(&close_slot.keys[0].hdr, &c.transport, &c.routing);
-                                                                // Same transport as the rest of the circuit — see the retry path above.
-                                                                circ.send_to_guard(&c.serialize()).await;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
 
                                         continue;
                                     }
@@ -3067,13 +2473,9 @@ async fn start_vpn(
 
     // ── DNS over HTTPS proxy ─────────────────────────────────────────────────
     {
-        let dht_for_dns = {
-            let s = state.lock().await;
-            s.dht.clone()
-        };
         let dns_cancel = cancel.clone();
         tokio::spawn(async move {
-            crate::dns::run_dns_proxy(dns_cancel, dht_for_dns).await;
+            crate::dns::run_dns_proxy(dns_cancel).await;
         });
         eprintln!(
             "[daemon] DNS proxy started on {}",
@@ -3090,36 +2492,11 @@ async fn start_vpn(
     }
     // SOCKS5 proxy — TCP tunnel through exit node
     {
-        let exit_addr: std::net::SocketAddr = {
-            let c = core.read().await;
-            let circ = c.get(0);
-            circ.path
-                .hops
-                .last()
-                .map(|h| {
-                    let a = h.address;
-                    // Exit node ZERO_PROXY port = node_port + 1000
-                    std::net::SocketAddr::new(a.ip(), a.port() + 1000)
-                })
-                .unwrap_or_else(|| "204.168.195.49:10004".parse().unwrap())
-        };
         let s5_cancel = cancel.clone();
-        let s5_dht = {
-            let s = state.lock().await;
-            s.dht.clone()
-        };
-        // V3 bridge context — SOCKS5 is V3-only (P3-5).
-        let s5_v3 = crate::socks5::Socks5V3Context {
-            sphinx_tx: sphinx_pkt_tx.clone(),
-            flows: socks5_v3_flows.clone(),
-        };
+        let interface = tun.interface_name.clone();
         tokio::spawn(async move {
-            crate::socks5::start_socks5_proxy(exit_addr, s5_dht, s5_cancel, s5_v3).await;
+            crate::socks5::start_socks5_proxy(s5_cancel, interface).await;
         });
-        eprintln!(
-            "[daemon] SOCKS5 proxy started on 127.0.0.1:1080 -> {}",
-            exit_addr
-        );
     }
 
     // Inbound task — grabs current socket each iteration for soft handover
@@ -3131,11 +2508,6 @@ async fn start_vpn(
         let last_pong_ms_inbound = last_pong_ms.clone();
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
-        let socks5_v3_flows = socks5_v3_flows.clone();
-        // ADR 0027 §5.6 ACK delivery (below) needs `state` inside this
-        // `'static` task — see the outbound task's identical clone above.
-        #[cfg(feature = "payments_bprime")]
-        let state = state.clone();
 
         tokio::spawn(async move {
             // Runtime-4: one reassembly state machine for the general V3
@@ -3145,34 +2517,40 @@ async fn start_vpn(
             // already keyed. Persists across packets, reset only if this
             // whole inbound task restarts.
             let mut bwd_reassembler = crate::bwd_reassembly::BackwardReassembler::new();
+            // One per circuit; the mixes change the order of cells on the way.
+            let mut in_order: std::collections::HashMap<[u8; 8], crate::in_order::InOrder> =
+                std::collections::HashMap::new();
+            let mut datagram = [0u8; 2048];
+            let mut turn = 0usize;
             loop {
-                // Collect all circuit sockets and reply-key windows so inbound
-                // MSG_SPHINX_REPLY can be MAC-verified against the per-circuit window.
-                let sockets: Vec<_> = {
+                let now = std::time::Instant::now();
+                for packet in in_order.values_mut().flat_map(|q| q.due(now)) {
+                    br.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                    let _ = inject_tx.send(packet).await;
+                }
+                // Read again each time: circuits are replaced while running.
+                let (sockets, uses_tls): (Vec<_>, bool) = {
                     let c = core.read().await;
-                    (0..c.circuits.len())
-                        .map(|i| c.get(i).socket.clone())
-                        .collect()
+                    in_order.retain(|cid, _| c.circuits.iter().any(|x| x.v3_cid == *cid));
+                    (
+                        (0..c.circuits.len())
+                            .map(|i| c.get(i).socket.clone())
+                            .collect(),
+                        c.circuits.iter().any(|x| x.tls_write.is_some()),
+                    )
                 };
-                // buf0/buf1/buf2 removed — dynamic fan-out uses try_recv_from instead
-                // Dynamic fan-out: poll every circuit socket with a short timeout.
-                // This works for any circuit_count — no hardcoded arity.
-                // We try each socket once per iteration; the outer loop keeps us
-                // from busy-spinning when all sockets are idle.
                 let mut recv_result: Option<(Vec<u8>, usize)> = None;
                 // Sender of a UDP-received cell (None for the TLS channel).
                 let mut recv_from_addr: Option<std::net::SocketAddr> = None;
-                'poll: for (cidx, sock) in sockets.iter().enumerate() {
-                    let mut tmp = [0u8; 65536];
-                    match sock.try_recv_from(&mut tmp) {
-                        Ok((n, from_addr)) => {
-                            crate::obs::event_inbound_poll_received();
-                            recv_from_addr = Some(from_addr);
-                            recv_result = Some((tmp[..n].to_vec(), cidx));
-                            break 'poll;
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(_) => continue,
+                // A different circuit goes first each time, or a busy one
+                // would keep the others waiting.
+                turn = turn.wrapping_add(1);
+                for k in 0..sockets.len() {
+                    let cidx = turn.wrapping_add(k) % sockets.len();
+                    if let Ok((n, from_addr)) = sockets[cidx].try_recv_from(&mut datagram) {
+                        recv_from_addr = Some(from_addr);
+                        recv_result = Some((datagram[..n].to_vec(), cidx));
+                        break;
                     }
                 }
                 // Also drain the TLS inbound channel (circuit[0] when use_real_tls)
@@ -3186,13 +2564,30 @@ async fn start_vpn(
                         }
                     }
                 }
-                // If no socket had data, yield briefly then retry (avoids busy-spin)
                 let (raw_owned, recv_cidx): (Vec<u8>, usize) = match recv_result {
                     Some(d) => d,
                     None => {
+                        // Wait for a datagram, a packet whose wait is over, a
+                        // TLS cell or a replaced circuit.
+                        let longest =
+                            std::time::Duration::from_millis(if uses_tls { 2 } else { 25 });
+                        let wait = in_order
+                            .values()
+                            .filter_map(|q| q.deadline())
+                            .map(|at| at.saturating_duration_since(now))
+                            .min()
+                            .map_or(longest, |d| d.min(longest));
+                        let any_readable = std::future::poll_fn(|cx| {
+                            if sockets.iter().any(|s| s.poll_recv_ready(cx).is_ready()) {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        });
                         tokio::select! {
                             _ = ct.cancelled() => break,
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+                            _ = any_readable => {}
+                            _ = tokio::time::sleep(wait) => {}
                         }
                         continue;
                     }
@@ -3201,55 +2596,20 @@ async fn start_vpn(
                     continue;
                 }
 
-                // ── Transport unwrap ─────────────────────────────────────────
-                // Nodes running L3 may wrap replies in TLS-Cover
-                // (first byte = 0x17, version = 0x03 0x03).  L1/L2 nodes send
-                // raw bytes with no transport wrapper — MSG_SPHINX_REPLY = 0x08 or
-                // MSG_CELL/MSG_RELAY = 0x02/0x03 as the first byte.
-                // (Unauthenticated inbound MSG_SPHINX = 0x05 deleted — F-012; falls through and drops.)
-                // Detect and strip TLS-Cover before checking message type;
-                // other transport types (obfs4, raw) are left unchanged.
-                let tls_first = raw_owned.first().copied().unwrap_or(0);
-                // Accept TLS Application Data records with either 0x0301 (morphing::record_wrap,
-                // RFC 8446 §5.1 legacy version) or 0x0303 (transport::tls_wrap).
-                let is_tls = tls_first == 0x17
-                    && raw_owned.len() >= 3
-                    && raw_owned[1] == 0x03
-                    && (raw_owned[2] == 0x01 || raw_owned[2] == 0x03);
-                let unwrapped_buf: Vec<u8> = if is_tls {
-                    // Try strict 0x0303 unwrap first, then fall back to morphing unwrap (0x0301).
-                    let inner = crate::transport::tls_unwrap(&raw_owned)
-                        .or_else(|| crate::morphing::record_unwrap(&raw_owned));
-                    match inner {
-                        Some(inner) => inner,
-                        None => {
-                            // Don't drop — treat as raw (belt-and-suspenders for future formats)
-                            eprintln!("[DIAG][inbound] TLS unwrap FAILED — using raw bytes");
-                            raw_owned.clone()
-                        }
-                    }
-                } else {
-                    raw_owned.clone()
-                };
-                let raw: &[u8] = &unwrapped_buf;
+                let raw: &[u8] = &raw_owned;
 
                 // ADR 0006 Part A — §2.5 KEEPALIVE (period, consensus_hash) from a hop.
                 if let Some((period, hash)) = crate::wire_cell::try_parse_consensus_keepalive(raw) {
-                    match observations.lock() {
-                        Ok(mut g) => {
-                            if let Err(e) = g.observe(
-                                period,
-                                hash,
-                                crate::dirauth::ObservationSource::KeepalivePeer,
-                            ) {
-                                eprintln!(
-                                    "[daemon] EQUIVOCATION fail-closed: {e} — tearing down VPN"
-                                );
-                                ct.cancel();
-                                break;
-                            }
+                    if let Ok(mut g) = observations.lock() {
+                        if let Err(e) = g.observe(
+                            period,
+                            hash,
+                            crate::dirauth::ObservationSource::KeepalivePeer,
+                        ) {
+                            eprintln!("[daemon] EQUIVOCATION fail-closed: {e} — tearing down VPN");
+                            ct.cancel();
+                            break;
                         }
-                        Err(_) => {}
                     }
                     continue;
                 }
@@ -3371,7 +2731,7 @@ async fn start_vpn(
                                     match crate::onion_bwd::client_peel_and_open_return_cell(
                                         v3_sess, &cell,
                                     ) {
-                                        Ok((hdr, chunk)) => {
+                                        Ok((hdr, mut chunk)) => {
                                             // ADR 0038 §4 / §5.10: an echoed L3 loop
                                             // cell is bookkeeping only — matched,
                                             // never reassembled or written to TUN.
@@ -3379,53 +2739,44 @@ async fn start_vpn(
                                                 if let Some(e) = &circ.v3_epochs {
                                                     let _ = e.loop_returned(&chunk);
                                                 }
-                                                continue;
+                                                chunk = Vec::new();
                                             }
-                                            // Runtime-4: architecture §10.3 — a response too large
-                                            // for one backward cell arrives as multiple segments
-                                            // (RedundancyHeader.segment_id/flags, already parsed
-                                            // above). Reassemble before treating the bytes as an
-                                            // IP packet; an unsegmented reply (segment_id=0, no
-                                            // continues flag) completes on the first chunk exactly
-                                            // as before Runtime-4.
-                                            let assembled = match crate::bwd_reassembly::BackwardReassembler::feed(
-                                                &mut bwd_reassembler,
-                                                recv_cidx as u64,
-                                                &hdr,
-                                                chunk,
-                                                std::time::Instant::now(),
-                                            ) {
-                                                crate::bwd_reassembly::Fed::Complete(bytes) => Some(bytes),
-                                                crate::bwd_reassembly::Fed::Pending => None,
-                                                crate::bwd_reassembly::Fed::Discarded => {
-                                                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                                                    None
+                                            // A reply too large for one cell arrives in segments.
+                                            let packet = if chunk.is_empty() {
+                                                chunk
+                                            } else {
+                                                match bwd_reassembler.feed(
+                                                    recv_cidx as u64,
+                                                    &hdr,
+                                                    chunk,
+                                                    now,
+                                                ) {
+                                                    crate::bwd_reassembly::Fed::Complete(bytes)
+                                                        if crate::ip_pkt::is_ip_packet(&bytes) =>
+                                                    {
+                                                        bytes
+                                                    }
+                                                    crate::bwd_reassembly::Fed::Pending => {
+                                                        Vec::new()
+                                                    }
+                                                    _ => {
+                                                        crate::obs::event_discard(
+                                                            crate::obs::DiscardReason::Malformed,
+                                                        );
+                                                        Vec::new()
+                                                    }
                                                 }
                                             };
-                                            if let Some(ip_pkt) = assembled {
-                                                if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                                    // V3 SOCKS5 bridge: a backward packet addressed to
-                                                    // one of the reserved synthetic SOCKS5-V3 ports
-                                                    // belongs to a local SOCKS5 flow, not the real TUN
-                                                    // device — no real kernel socket owns that port.
-                                                    // See CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
-                                                    let delivered_to_socks5 = socks5_v3_flows
-                                                        .try_deliver_backward_packet(&ip_pkt);
-                                                    if !delivered_to_socks5 {
-                                                        br.fetch_add(
-                                                            ip_pkt.len() as u64,
-                                                            Ordering::Relaxed,
-                                                        );
-                                                        crate::ip_pkt::log_ip_packet(
-                                                            "[v3→tun]",
-                                                            &ip_pkt,
-                                                        );
-                                                        if inject_tx.send(ip_pkt).await.is_err() {
-                                                            eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
-                                                        }
-                                                    }
-                                                } else {
-                                                    eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
+                                            let queue = in_order.entry(circ.v3_cid).or_default();
+                                            for packet in
+                                                queue.push(cell.routing.sequence, packet, now)
+                                            {
+                                                br.fetch_add(
+                                                    packet.len() as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                                if inject_tx.send(packet).await.is_err() {
+                                                    eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
                                                 }
                                             }
                                         }
@@ -3447,7 +2798,6 @@ async fn start_vpn(
                                                 as u64,
                                             std::sync::atomic::Ordering::Relaxed,
                                         );
-                                        eprintln!("[health] circuit[{}] V3 return liveness timestamp updated", recv_cidx);
                                     }
                                     continue;
                                 } else {
@@ -3456,62 +2806,6 @@ async fn start_vpn(
                                     continue;
                                 }
                             }
-                        }
-
-                        // ── ADR 0027 §5.6 — BPRIME_INCREMENT_ACK ────────────
-                        // Same authentication tier as the Data return path
-                        // above (header_mac + client-side backward replay
-                        // window), then delivered to `ClientBridge` — never
-                        // treated as authorization on its own, matching
-                        // Phase 8's explicit "must not create accounting
-                        // from ACK alone" (that only ever happens
-                        // Guard-side, in `node_loop.rs`).
-                        #[cfg(feature = "payments_bprime")]
-                        if cell.transport.packet_type
-                            == crate::wire_cell::WirePacketType::BPrimeIncrementAck
-                        {
-                            let ack_info: Option<(
-                                crate::payments_bprime::guard_binding::GuardId,
-                                [u8; 16],
-                            )> = {
-                                let c = core.read().await;
-                                let matching_circ = c.circuits.iter().find(|circ| {
-                                    circ.is_v3_ready() && circ.v3_cid == cell.routing.cid
-                                });
-                                matching_circ.and_then(|circ| {
-                                    let v3_sess = circ.v3_keys_for_epoch(cell.routing.epoch)?;
-                                    let guard_hdr_key = &v3_sess[0].hdr;
-                                    if !crate::wire_cell::verify_header_mac(
-                                        guard_hdr_key,
-                                        &cell.transport,
-                                        &cell.routing,
-                                    ) {
-                                        return None;
-                                    }
-                                    if !circ.check_v3_bwd_replay(cell.routing.sequence) {
-                                        return None;
-                                    }
-                                    let (nonce, _epoch_id, _status) =
-                                        crate::wire_cell::decode_bprime_increment_ack_payload(
-                                            &cell.payload,
-                                        )
-                                        .ok()?;
-                                    let guard_hop = circ.path.hops.first()?;
-                                    let guard_id =
-                                        crate::bprime_bridge::guard_id_from_hop(guard_hop)?;
-                                    Some((guard_id, nonce))
-                                })
-                            };
-                            if let Some((guard_id, nonce)) = ack_info {
-                                let bprime = state.lock().await.bprime.clone();
-                                let mut g = bprime.lock().await;
-                                if let Some(bridge) = g.as_mut() {
-                                    bridge.on_ack_received(&guard_id, nonce);
-                                }
-                            } else {
-                                crate::obs::event_discard(crate::obs::DiscardReason::Auth);
-                            }
-                            continue;
                         }
                     }
                 }
@@ -3621,8 +2915,10 @@ async fn start_vpn(
             circuit_rotations,
             cancel,
             dns_snapshot,
+            bypass_ips,
         };
     }
+    unfinished.0 = None;
     eprintln!(
         "[TIMING][vpn] +{}ms Connected event emitted — start_vpn complete",
         t_vpn.elapsed().as_millis()
@@ -3692,6 +2988,7 @@ fn nat_punch_targets_v3(path: &crate::directory::CircuitPath) -> Vec<std::net::S
 /// built: TLS reads are owned by one pump task per circuit (the read half
 /// cannot be shared the way a `UdpSocket` can), so the daemon's inbound
 /// loop consumes them from this channel rather than from the socket.
+#[derive(Clone)]
 pub(crate) struct GuardTlsParams {
     pub(crate) port: u16,
     /// Pinned Guard certificate, or empty for `TofuVerifier`'s
@@ -3727,34 +3024,102 @@ pub(crate) async fn build_one_circuit_v3_over(
     needs_stun: bool,
     tls: Option<GuardTlsParams>,
 ) -> Result<CircuitCore, String> {
+    let now_unix = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+    // Every hop's transcript is bound to one verified, unexpired consensus,
+    // read once for the whole circuit. Without one there is no handshake:
+    // never a zero or default hash.
+    let Some(loaded) = crate::dirauth::fresh_consensus_hash(now_unix()) else {
+        return Err("V3 handshake fail-closed: no verified, unexpired consensus available".into());
+    };
+    build_circuit(path, rep, needs_stun, tls, loaded, |tried| {
+        crate::dirauth::previous_period_fallback(tried, now_unix())
+    })
+    .await
+}
+
+/// Build a circuit bound to the consensus hash `loaded`. `previous` gives the
+/// hash to retry a hop with after an `auth_tag` mismatch, if there is one.
+async fn build_circuit(
+    path: crate::directory::CircuitPath,
+    rep: &mut crate::reputation::ReputationStore,
+    needs_stun: bool,
+    tls: Option<GuardTlsParams>,
+    loaded: [u8; 32],
+    previous: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
+) -> Result<CircuitCore, String> {
+    let mut bound = vec![loaded; path.hops.len()];
+    loop {
+        let failed = match build_circuit_attempt(&path, rep, needs_stun, tls.clone(), &bound).await
+        {
+            Ok(core) => return Ok(core),
+            Err(BuildError::Other(message)) => return Err(message),
+            Err(BuildError::AuthTagMismatch { hop, message }) => (hop, message),
+        };
+        // ADR 0050: just after an hourly boundary the relay may still hold the
+        // previous document. Try the hop once more bound to that one, whose
+        // hash our own signed document names. The relay has already joined
+        // the failed hop to the circuit, so the retry is a new circuit from
+        // the Guard: new CID, new ephemeral keys, new sessions.
+        let (hop, message) = failed;
+        // `None` once the hop is on the previous hash: at most one retry each.
+        match previous(&bound[hop]) {
+            Some(previous) => {
+                eprintln!(
+                    "[v3] hop {}: no match with the current directory period; \
+                     rebuilding once against the previous period",
+                    hop + 1
+                );
+                bound[hop] = previous;
+            }
+            None => {
+                rep.record_handshake_err(
+                    &path.hops[hop].address.to_string(),
+                    crate::reputation::HandshakeFailureClass::Transient,
+                );
+                return Err(message);
+            }
+        }
+    }
+}
+
+/// Why one attempt at a circuit ended.
+enum BuildError {
+    /// Hop `hop` (from 0) answered under different transcript inputs. Not
+    /// scored yet: the caller decides whether this was the last attempt.
+    AuthTagMismatch {
+        hop: usize,
+        message: String,
+    },
+    Other(String),
+}
+
+impl From<String> for BuildError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+/// One attempt at a circuit; `bound[i]` is the consensus hash hop `i`'s
+/// transcript is bound to.
+async fn build_circuit_attempt(
+    path: &crate::directory::CircuitPath,
+    rep: &mut crate::reputation::ReputationStore,
+    needs_stun: bool,
+    tls: Option<GuardTlsParams>,
+    bound: &[[u8; 32]],
+) -> Result<CircuitCore, BuildError> {
     let socket = Arc::new(
         tokio::net::UdpSocket::bind("0.0.0.0:0")
             .await
             .map_err(|e| format!("bind: {}", e))?,
     );
+    crate::udp_buffer::enlarge(&socket);
     let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
-
-    // Runtime-2: bind every hop's transcript to the same verified consensus
-    // state the relay reads (node_loop.rs's freshness-checked read), fetched
-    // once so all hops in this circuit share one network-state snapshot.
-    // Fail closed if no verified, unexpired consensus is held — no
-    // zero/default substitution, no silent fallback. Consensus freshness
-    // fix: fresh_consensus_hash() enforces the document's own authorized
-    // validity window on every read, not just at fetch time.
-    let consensus_hash: [u8; 32] = {
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        match crate::dirauth::fresh_consensus_hash(now_unix) {
-            Some(hash) => hash,
-            None => {
-                return Err(
-                    "V3 handshake fail-closed: no verified, unexpired consensus available (live_consensus_tip is empty or its validity window has passed) — refusing to bind transcript to a placeholder hash".to_string(),
-                );
-            }
-        }
-    };
 
     if needs_stun {
         // NAT-punch remediation: only the Guard is a direct peer of the
@@ -3772,12 +3137,12 @@ pub(crate) async fn build_one_circuit_v3_over(
         // stun.l.google.com for the external address from the client's real
         // address — a contact with a host that is neither the Guard nor in
         // the consensus — and this builder throws the answer away.
-        let hop_addrs = nat_punch_targets_v3(&path);
+        let hop_addrs = nat_punch_targets_v3(path);
         crate::nat::punch_hops(&socket, &hop_addrs).await;
     }
 
     if path.hops.is_empty() {
-        return Err("V3 circuit build: empty path".to_string());
+        return Err("V3 circuit build: empty path".to_string().into());
     }
 
     // ADR 0028: the client dials ONLY the Guard directly (spec/handshake.md
@@ -3829,7 +3194,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         &guard_fp,
         &guard_x25519,
         &guard_mlkem,
-        &consensus_hash,
+        &bound[0],
         std::time::Duration::from_secs(5),
     )
     .await
@@ -3839,16 +3204,19 @@ pub(crate) async fn build_one_circuit_v3_over(
             v3_sessions_vec.push(v3_keys);
         }
         Err(e) => {
+            let message = format!("V3 handshake failed for hop 1: {}", e);
+            if e.auth_tag_mismatch {
+                return Err(BuildError::AuthTagMismatch { hop: 0, message });
+            }
             rep.record_handshake_err(&guard_addr.to_string(), e.class);
-            return Err(format!("V3 handshake failed for hop 1: {}", e));
+            return Err(message.into());
         }
     }
     let guard_v3_cid = guard_cid;
 
     let v3_sequence = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
-    for i in 1..path.hops.len() {
-        let hop = &path.hops[i];
+    for (i, hop) in path.hops.iter().enumerate().skip(1) {
         let hop_addr_str = hop.address.to_string();
         let (static_x25519, static_mlkem, fp) =
             crate::handshake_runtime::extract_hop_v3_keys_strict(hop)
@@ -3915,7 +3283,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         // Always sent over the circuit's own Guard link — the client has
         // exactly one network peer whichever transport carries it.
         if link.send_cell(&extend_cell.serialize()).await.is_err() {
-            return Err(format!("V3 EXTEND send failed for hop {}", i + 1));
+            return Err(format!("V3 EXTEND send failed for hop {}", i + 1).into());
         }
 
         let mut recv_buf = [0u8; 65536];
@@ -3927,9 +3295,11 @@ pub(crate) async fn build_one_circuit_v3_over(
             let n = match link.recv_cell(&mut recv_buf, deadline).await {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    return Err(format!("V3 EXTEND timeout for hop {}", i + 1));
+                    return Err(format!("V3 EXTEND timeout for hop {}", i + 1).into());
                 }
-                Err(e) => return Err(format!("V3 EXTEND recv error for hop {}: {}", i + 1, e)),
+                Err(e) => {
+                    return Err(format!("V3 EXTEND recv error for hop {}: {}", i + 1, e).into())
+                }
             };
             if n != crate::wire_cell::CELL_TOTAL_LEN
                 || recv_buf[0] != crate::wire_cell::PROTOCOL_VERSION
@@ -3953,11 +3323,9 @@ pub(crate) async fn build_one_circuit_v3_over(
         let created_payload = match crate::handshake_codec::parse(&peeled) {
             Ok(crate::handshake_codec::HandshakeMessage::Extended(p)) => p,
             other => {
-                return Err(format!(
-                    "V3 EXTENDED parse failed for hop {}: {:?}",
-                    i + 1,
-                    other
-                ))
+                return Err(
+                    format!("V3 EXTENDED parse failed for hop {}: {:?}", i + 1, other).into(),
+                )
             }
         };
 
@@ -3967,31 +3335,30 @@ pub(crate) async fn build_one_circuit_v3_over(
             &fp,
             &static_x25519,
             &static_mlkem,
-            &consensus_hash,
+            &bound[i],
         ) {
             Ok(v3_keys) => {
                 rep.record_handshake_ok(&hop_addr_str);
                 v3_sessions_vec.push(v3_keys);
             }
             Err(e) => {
+                let message = format!("V3 EXTENDED handshake failed for hop {}: {:?}", i + 1, e);
+                if e == crate::handshake_engine::HandshakeError::AuthTagMismatch {
+                    return Err(BuildError::AuthTagMismatch { hop: i, message });
+                }
                 rep.record_handshake_err(
                     &hop_addr_str,
-                    crate::reputation::HandshakeFailureClass::Verified,
+                    crate::reputation::HandshakeFailureClass::of(&e),
                 );
-                return Err(format!(
-                    "V3 EXTENDED handshake failed for hop {}: {:?}",
-                    i + 1,
-                    e
-                ));
+                return Err(message.into());
             }
         }
     }
 
-    // The build is done, so release the link's borrow and take the halves
+    // The build is done, so the link's borrow ends here and the halves come
     // back. Nothing is lost in the handover: TLS runs over TCP, so any cell
     // the Guard sends between the last EXTENDED and the pump's first read
     // sits in the stream until the pump reads it.
-    drop(link);
     let tls_write = match (tls, tls_halves) {
         (Some(t), Some((mut read, write))) => {
             let inbound_tx = t.inbound_tx;
@@ -4012,7 +3379,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         _ => None,
     };
 
-    let path_arc = Arc::new(path);
+    let path_arc = Arc::new(path.clone());
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         v3_epochs: Some(Arc::new(
@@ -4046,46 +3413,29 @@ pub(crate) async fn build_one_circuit_v3_over(
 async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
     let t_disc = std::time::Instant::now();
     eprintln!("[TIMING][disc] +0ms disconnect_vpn start");
-    let (token, iface, dns_snap) = {
+    let (token, iface, dns_snap, bypass_ips) = {
         let mut s = state.lock().await;
         match &s.vpn {
             VpnState::Connected {
                 cancel,
                 interface,
                 dns_snapshot,
+                bypass_ips,
                 ..
             } => {
                 let t = cancel.clone();
+                let bypass = bypass_ips.clone();
                 let iface = interface.clone();
                 let snap = dns_snapshot.clone();
                 s.vpn = VpnState::Disconnected;
-                (Some(t), Some(iface), Some(snap))
+                (Some(t), Some(iface), Some(snap), bypass)
             }
             _ => {
                 s.vpn = VpnState::Disconnected;
-                (None, None, None)
+                (None, None, None, Vec::new())
             }
         }
     };
-    // Clear DHT reference on disconnect
-    {
-        let mut s = state.lock().await;
-        s.dht = None;
-    }
-    // B′ Section 3 — session-end window boundary. `session_ended = true`
-    // unconditionally clears the credential's active-stream/rebuild-count
-    // state (the earlier of session end or epoch boundary, per
-    // `ConcurrencyState::maybe_reset`'s doc) and persists it, then drops
-    // the bridge — the next connect calls `ClientBridge::establish` fresh.
-    #[cfg(feature = "payments_bprime")]
-    {
-        let bprime = state.lock().await.bprime.clone();
-        let mut guard = bprime.lock().await;
-        if let Some(bridge) = guard.as_mut() {
-            bridge.on_window_boundary(true, 0, 0);
-        }
-        *guard = None;
-    }
     if let Some(t) = token {
         // Disconnect ordering per spec:
         //   1. Stop watchdog (via cancel below)
@@ -4095,18 +3445,8 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
         //   5. Flush DNS cache
         //   6. Tear down TUN
         {
-            let node_ips: Vec<&str> = vec![
-                "89.167.84.13",
-                "204.168.177.167",
-                "204.168.174.147",
-                "204.168.195.49",
-            ];
-            // Restore firewall + re-enable IPv6 on physical adapters
-            eprintln!(
-                "[TIMING][disc] +{}ms disable_kill_switch start",
-                t_disc.elapsed().as_millis()
-            );
-            crate::tun::disable_kill_switch("zp0", &node_ips);
+            #[cfg(target_os = "windows")]
+            crate::tun::disable_kill_switch();
             // P2-13: an explicit disconnect is the ONLY thing that takes
             // containment down. Idempotent, so a disconnect with nothing
             // installed (or after a crash-and-restart) is not an error.
@@ -4128,6 +3468,7 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
                 "[TIMING][disc] +{}ms remove_full_tunnel_routes start",
                 t_disc.elapsed().as_millis()
             );
+            let node_ips: Vec<&str> = bypass_ips.iter().map(String::as_str).collect();
             crate::tun::remove_full_tunnel_routes(&node_ips);
             eprintln!(
                 "[TIMING][disc] +{}ms remove_full_tunnel_routes finish",
@@ -4334,7 +3675,7 @@ pub async fn print_status() {
                 );
 
                 // Kill switch status
-                let ks = if std::path::Path::new("/tmp/zero_gw_backup").exists() {
+                let ks = if crate::containment::is_active() {
                     "armed"
                 } else {
                     "off"
@@ -4360,7 +3701,7 @@ fn fmt_bytes(b: u64) -> String {
 // F-036 — is_verification_rejection_stopgap()'s fragile string match, tested
 // on its own. Honest scope note: no test harness anywhere in this codebase
 // reaches spawn_health_monitor's auto-reconnect closure (daemon.rs ~668-681)
-// — it requires a real TUN device and real DHT bootstrap via start_vpn, same
+// — it requires a real TUN device and a directory via start_vpn, same
 // blocker documented at F-033 sites 3-6. This tests the actual fragile part
 // (does the substring match correctly track start_vpn's real error text)
 // rather than fabricating integration coverage that doesn't exist.
@@ -4986,5 +4327,198 @@ mod tun_mtu_tests {
         assert_eq!(crate::tun::TUN_MTU, 1220);
         assert_eq!(crate::tun::TUN_MTU, crate::mtu::INNER_MTU_BYTES);
         assert!(crate::tun::TUN_MTU <= crate::onion_fwd::MAX_IP_PACKET_LEN);
+    }
+}
+
+/// ADR 0050: a hop still on the previous period's consensus.
+#[cfg(test)]
+mod previous_period_retry_tests {
+    use super::*;
+    use crate::handshake_codec::{parse, serialize, HandshakeMessage};
+    use crate::handshake_runtime::relay_handle_v3_create;
+    use crate::wire_cell::{WireCell, WirePacketType};
+    use std::sync::Mutex as StdMutex;
+
+    const CURRENT: [u8; 32] = [0x46; 32];
+    const PREVIOUS: [u8; 32] = [0x33; 32];
+
+    struct Relay {
+        pk: [u8; 32],
+        sk: [u8; 32],
+        ek: [u8; 1184],
+        fp: [u8; 32],
+        holds: [u8; 32],
+    }
+
+    impl Relay {
+        fn new(fp: u8, holds: [u8; 32]) -> Self {
+            let (pk, sk) = crate::crypto::generate_keypair();
+            Self {
+                pk,
+                sk,
+                ek: crate::crypto::pq_generate_keypair().ek,
+                fp: [fp; 32],
+                holds,
+            }
+        }
+        fn hop(&self, address: std::net::SocketAddr) -> crate::directory::HopInfo {
+            crate::directory::HopInfo {
+                address,
+                public_key: String::new(),
+                node_type: "mix".into(),
+                ed25519_pk: String::new(),
+                ml_dsa65_pk: String::new(),
+                x25519_pk: hex::encode(self.pk),
+                ml_kem_768: hex::encode(self.ek),
+                fingerprint: format!("b2:{}", hex::encode(self.fp)),
+            }
+        }
+        fn create(&self, cell: &WireCell) -> (WireCell, crate::handshake_engine::V3SessionKeys) {
+            relay_handle_v3_create(cell, &self.sk, &self.pk, &self.ek, &self.fp, 1, &self.holds)
+                .unwrap()
+        }
+    }
+
+    /// CID and client ephemeral key of every CREATE a relay has seen.
+    type Seen = Arc<StdMutex<Vec<([u8; 8], [u8; 32])>>>;
+
+    fn record(seen: &Seen, cell: &WireCell) {
+        let Ok(HandshakeMessage::Create(p)) = parse(&cell.payload) else {
+            panic!("expected CREATE");
+        };
+        seen.lock()
+            .unwrap()
+            .push((cell.routing.cid, p.client_x25519_pk));
+    }
+
+    /// A guard, and a second hop reached through its EXTEND, on one socket.
+    /// As on a real relay, a circuit extends once: after that the guard only
+    /// passes cells on.
+    async fn network(guard: Relay, second: Relay) -> (crate::directory::CircuitPath, Seen, Seen) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let guard_addr = sock.local_addr().unwrap();
+        let path = crate::directory::CircuitPath {
+            hops: vec![
+                guard.hop(guard_addr),
+                second.hop("127.0.0.1:9".parse().unwrap()),
+            ],
+        };
+        let (at_guard, at_second) = (Seen::default(), Seen::default());
+        let (g, s) = (at_guard.clone(), at_second.clone());
+        tokio::spawn(async move {
+            let mut circuits = std::collections::HashMap::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                let mut cell = WireCell::parse(&buf[..n]).unwrap();
+                let cid = cell.routing.cid;
+                if cell.transport.packet_type == WirePacketType::Create {
+                    record(&g, &cell);
+                    let (reply, keys) = guard.create(&cell);
+                    circuits.insert(cid, (keys, false));
+                    sock.send_to(&reply.serialize(), from).await.unwrap();
+                    continue;
+                }
+                let (keys, extended) = circuits.get_mut(&cid).unwrap();
+                if std::mem::replace(extended, true) {
+                    continue;
+                }
+                crate::onion_fwd::peel_forward_layer(keys, 0, &mut cell).unwrap();
+                let Ok(HandshakeMessage::Extend(mut p)) = parse(&cell.payload) else {
+                    panic!("expected EXTEND");
+                };
+                p.next_hop_fingerprint = [0; 32];
+                let epoch = cell.routing.epoch;
+                cell.transport.packet_type = WirePacketType::Create;
+                cell.routing.cid = rand::random();
+                cell.routing.sequence = 1;
+                cell.payload = serialize(&HandshakeMessage::Create(p));
+                record(&s, &cell);
+                let (created, _) = second.create(&cell);
+                let Ok(HandshakeMessage::Created(c)) = parse(&created.payload) else {
+                    panic!("expected CREATED");
+                };
+                let mut reply = crate::onion_bwd::build_extended_return_cell(
+                    &keys.hdr,
+                    cid,
+                    epoch,
+                    1,
+                    &serialize(&HandshakeMessage::Extended(c)),
+                );
+                crate::onion_bwd::apply_relay_backward_layer(keys, 0, &mut reply).unwrap();
+                sock.send_to(&reply.serialize(), from).await.unwrap();
+            }
+        });
+        (path, at_guard, at_second)
+    }
+
+    fn assert_fresh(seen: &Seen, count: usize) {
+        let v = seen.lock().unwrap();
+        let cids: std::collections::HashSet<_> = v.iter().map(|x| x.0).collect();
+        let keys: std::collections::HashSet<_> = v.iter().map(|x| x.1).collect();
+        assert_eq!(
+            (v.len(), cids.len(), keys.len()),
+            (count, count, count),
+            "every attempt needs its own circuit ID and ephemeral key"
+        );
+    }
+
+    fn one_period_back(tried: &[u8; 32]) -> Option<[u8; 32]> {
+        (*tried == CURRENT).then_some(PREVIOUS)
+    }
+
+    #[tokio::test]
+    async fn a_second_hop_one_period_behind_is_reached_on_a_fresh_circuit() {
+        let (path, guard, second) = network(Relay::new(1, CURRENT), Relay::new(2, PREVIOUS)).await;
+        let addr = path.hops[1].address.to_string();
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        let before = rep.score(&addr);
+        build_circuit(path, &mut rep, false, None, CURRENT, one_period_back)
+            .await
+            .map(|_| ())
+            .unwrap();
+        assert_fresh(&guard, 2);
+        assert_fresh(&second, 2);
+        assert!(rep.score(&addr) >= before, "a retried hop is not penalised");
+    }
+
+    #[tokio::test]
+    async fn guard_and_second_hop_may_both_be_behind() {
+        let (path, guard, second) = network(Relay::new(1, PREVIOUS), Relay::new(2, PREVIOUS)).await;
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        build_circuit(path, &mut rep, false, None, CURRENT, one_period_back)
+            .await
+            .map(|_| ())
+            .unwrap();
+        assert_fresh(&guard, 3);
+        assert_fresh(&second, 2);
+    }
+
+    #[tokio::test]
+    async fn a_hop_on_any_other_document_fails_after_one_retry_with_a_soft_penalty() {
+        let (path, _, second) = network(Relay::new(1, CURRENT), Relay::new(2, [9; 32])).await;
+        let addr = path.hops[1].address.to_string();
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        let mut once = crate::reputation::ReputationStore::new_in_memory();
+        once.record_timeout(&addr);
+        assert!(
+            build_circuit(path, &mut rep, false, None, CURRENT, one_period_back)
+                .await
+                .is_err()
+        );
+        assert_fresh(&second, 2);
+        assert_eq!(rep.score(&addr), once.score(&addr));
+    }
+
+    #[tokio::test]
+    async fn outside_the_window_there_is_no_retry() {
+        let (path, _, second) = network(Relay::new(1, CURRENT), Relay::new(2, PREVIOUS)).await;
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        assert!(
+            build_circuit(path, &mut rep, false, None, CURRENT, |_| None)
+                .await
+                .is_err()
+        );
+        assert_fresh(&second, 1);
     }
 }

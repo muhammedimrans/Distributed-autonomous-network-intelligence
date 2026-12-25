@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use zero_protocol::descriptor::RelayDescriptor;
+use zero_protocol::dirauth::consensus::{aggregate, AggregateContext};
 use zero_protocol::dirauth::dev_admin_da::{DevAdminDaIdentity, DevAdminDaState};
 use zero_protocol::dirauth::dev_pg5_config::AuthorityPoolConfig;
 use zero_protocol::dirauth::dev_pg5_service::{start_publication_server, AdminDaSubmissionServer};
@@ -21,7 +22,7 @@ use zero_protocol::dirauth::dev_trust_anchor::{
 };
 use zero_protocol::dirauth::relay_admission::RelayAdmissionRoster;
 use zero_protocol::dirauth::trust::{TrustedAuthority, TrustedAuthoritySet};
-use zero_protocol::dirauth::{aggregate, AggregateContext, ConsensusDocument};
+use zero_protocol::dirauth::ConsensusDocument;
 use zero_protocol::enrollment::{roots_fingerprint, EnrollmentRequest, NetworkProfile};
 
 const PASSPHRASE: &str = "correct-horse-battery-staple-test-only";

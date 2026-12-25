@@ -1,15 +1,27 @@
 //! Client-side hidden service connection for Release 4.
-#![allow(dead_code)]
 #![allow(clippy::needless_borrows_for_generic_args)]
 
-use crate::zero_dns::RendezvousCookie;
 use subtle::ConstantTimeEq;
+
+/// Names one pending rendezvous. Random, single use.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RendezvousCookie(pub [u8; 32]);
+
+impl RendezvousCookie {
+    pub fn generate() -> Self {
+        use rand::RngCore;
+        let mut b = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut b);
+        Self(b)
+    }
+}
 
 /// Session keys for an established rendezvous connection.
 #[derive(Clone)]
 pub struct HsSession {
     pub k_cs: [u8; 32], // client → service encryption key
     pub k_sc: [u8; 32], // service → client encryption key
+    #[allow(dead_code)] // read by tests only
     pub cookie: RendezvousCookie,
 }
 
@@ -35,7 +47,7 @@ pub fn build_introduce2_payload(
     use std::io::Write;
     type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
 
-    let client_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+    let client_eph_sk = crate::crypto::x25519_secret();
     let client_eph_pk = x25519_dalek::PublicKey::from(&client_eph_sk).to_bytes();
 
     // Derive encryption key
@@ -201,7 +213,7 @@ mod tests {
 
     #[test]
     fn build_introduce2_roundtrip_with_handle() {
-        let svc_dh_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_dh_sk = crate::crypto::x25519_secret();
         let svc_dh_pk = x25519_dalek::PublicKey::from(&svc_dh_sk).to_bytes();
         let cookie = RendezvousCookie::generate();
         let rp_node_id = [0xCCu8; 32];
@@ -212,11 +224,11 @@ mod tests {
 
     #[test]
     fn verify_rendezvous2_derives_matching_keys() {
-        let client_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let client_eph_sk = crate::crypto::x25519_secret();
         let client_eph_pk = x25519_dalek::PublicKey::from(&client_eph_sk).to_bytes();
-        let svc_static_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_static_sk = crate::crypto::x25519_secret();
         let svc_static_pk = x25519_dalek::PublicKey::from(&svc_static_sk).to_bytes();
-        let svc_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_eph_sk = crate::crypto::x25519_secret();
         let svc_eph_pk = x25519_dalek::PublicKey::from(&svc_eph_sk).to_bytes();
         let cookie = RendezvousCookie::generate();
 
@@ -260,7 +272,7 @@ mod tests {
 
     #[test]
     fn bad_auth_tag_rejected() {
-        let client_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let client_sk = crate::crypto::x25519_secret();
         let svc_pk = [0xAAu8; 32];
         let svc_eph = [0xBBu8; 32];
         let bad_tag = [0xFFu8; 32];

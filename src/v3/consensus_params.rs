@@ -67,14 +67,6 @@ pub fn loop_rate_l3() -> u64 {
     read_or("loop_rate_l3", 4)
 }
 
-pub fn path_len_l2() -> u64 {
-    read_or("path_len_l2", 3)
-}
-
-pub fn path_len_l3() -> u64 {
-    read_or("path_len_l3", 4)
-}
-
 pub fn guard_lifetime_days() -> u64 {
     read_or("guard_lifetime_days", 60)
 }
@@ -124,27 +116,5 @@ mod tests {
         let out = defaulted(&incoming);
         assert!(!out.contains_key("not_a_real_param"));
         assert_eq!(out.len(), crate::dirauth::PARAM_DEFAULTS.len());
-    }
-
-    // `live()` backs a process-wide OnceLock: cargo test runs #[test] fns
-    // concurrently by default, so any test that mutates it via
-    // apply_verified_params() must serialize against other such tests in
-    // this module (this lock cannot protect against unrelated tests
-    // elsewhere in the crate touching the same global).
-    static GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn apply_verified_params_updates_the_live_singleton() {
-        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut incoming = BTreeMap::new();
-        incoming.insert("rekey_interval_s".to_string(), 1234);
-        apply_verified_params(&incoming);
-        assert_eq!(rekey_interval_s(), 1234);
-        // Reset so this mutation doesn't leak into other tests in the binary
-        // that read these accessors.
-        apply_verified_params(&BTreeMap::new());
-        assert_eq!(rekey_interval_s(), 600);
-        assert_eq!(path_len_l2(), 3);
-        assert_eq!(path_len_l3(), 4);
     }
 }

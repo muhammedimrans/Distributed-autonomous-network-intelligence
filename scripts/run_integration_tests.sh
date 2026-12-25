@@ -11,13 +11,13 @@
 # device (root / CAP_NET_ADMIN) and binds relays to the RFC 5737 / RFC 2544
 # addresses set up by scripts/setup_test_ip_aliases.sh.
 #
-# Both modes use --features dev-fixtures,payments_bprime (the multi-process
+# Both modes use --features dev-fixtures (the multi-process
 # tests and several others are gated on dev-fixtures).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 MODE="${1:-unprivileged}"
-FEATURES="dev-fixtures,payments_bprime"
+FEATURES="dev-fixtures"
 
 MULTIPROCESS=(
   adr0028_extend_fail_closed_tests
@@ -48,7 +48,29 @@ case "$MODE" in
     done
     ;;
   multiprocess)
+    [ "$#" -gt 1 ] && MULTIPROCESS=("${@:2}")
+    # These tests run the real client, whose containment firewall blocks this
+    # machine's outgoing traffic and outlives the client on purpose. In the
+    # host's own network that cuts off the CI runner (or your SSH session), so
+    # they get a private network namespace with an uplink that leads nowhere.
+    if [ -z "${ZP_TEST_NETNS:-}" ]; then
+      exec unshare --net env ZP_TEST_NETNS=1 "$0" "$@"
+    fi
+    export CARGO_NET_OFFLINE=true
+    ip link set lo up
+    ip link add zpup0 type veth peer name zpup1
+    ip link set zpup1 up
+    ip addr add 10.99.0.2/24 dev zpup0
+    ip link set zpup0 up
+    ip route add default via 10.99.0.1
     scripts/setup_test_ip_aliases.sh add lo
+    # The client's tunnelled connections go to addresses of this same machine.
+    # Look those up as routes, not as local addresses, or they never enter the
+    # tunnel; and let answers from them come back in through it.
+    sysctl -qw net.ipv4.conf.all.accept_local=1 net.ipv4.conf.default.accept_local=1
+    ip rule add pref 1 oif zp0 lookup main
+    ip rule add pref 2 lookup local
+    ip rule del pref 0
     for t in "${MULTIPROCESS[@]}"; do args+=(--test "$t"); done
     ;;
   *)
@@ -65,7 +87,9 @@ if [ "$MODE" = multiprocess ]; then
   # so run each test binary in its own invocation, serially.
   for t in "${MULTIPROCESS[@]}"; do
     echo "── multiprocess: $t ──"
-    cargo test --no-fail-fast --features "$FEATURES" --test "$t" -- --test-threads=1 || status=$?
+    # A hung network test must name itself, not stall the whole run.
+    timeout --kill-after=10 600 cargo test --no-fail-fast --features "$FEATURES" --test "$t" -- --test-threads=1 \
+      || { code=$?; echo "── $t: exit $code (124 = timed out)"; status=$code; }
   done
 else
   cargo test --no-fail-fast --features "$FEATURES" "${args[@]}" || status=$?

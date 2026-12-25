@@ -282,6 +282,7 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         children.push(KillOnDrop(spawn_logged(
@@ -323,6 +324,7 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     children.push(KillOnDrop(spawn_logged(
@@ -377,7 +379,6 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
             &[
                 "node",
                 addr,
-                "2",
                 "--type",
                 role,
                 "--dir",
@@ -398,12 +399,7 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
     }
     for (_, _, name) in ROLES {
         assert!(
-            wait_for_log_line(
-                &logs.join(format!("{name}.log")),
-                "Registered with directory",
-                60
-            )
-            .await,
+            wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await,
             "[{run_label}] relay {name} did not register"
         );
     }

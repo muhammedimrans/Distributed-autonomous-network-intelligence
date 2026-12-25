@@ -388,6 +388,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         ta_children.push(KillOnDrop(spawn_logged(
@@ -430,6 +431,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     let _merge_child = KillOnDrop(spawn_logged(
@@ -477,7 +479,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         let home = homes.join(name);
         let child = spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &["node", addr, "--type", role, "--dir", &dir_url],
             &logs.join(format!("{name}.log")),
             Some(&home),
             &[],
@@ -485,12 +487,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         node_children.push(KillOnDrop(child));
     }
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(
-            &logs.join(format!("{name}.log")),
-            "Registered with directory",
-            60,
-        )
-        .await;
+        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await;
         assert!(
             ok,
             "[{run_label}] {name} process log must show a successful directory registration"

@@ -3,7 +3,6 @@
 //! Transport: Unix domain socket at /var/run/zero/daemon.sock
 //! Format:    newline-delimited JSON  (one JSON object per line)
 //!
-#![allow(dead_code)]
 //! Client → Daemon commands:
 //!   {"cmd":"connect","level":2}
 //!   {"cmd":"disconnect"}
@@ -36,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum age (seconds) a persisted token will be accepted.
 /// Mirrors a normal workday and bounds the replay window for leaked tokens.
+#[cfg(target_os = "windows")]
 pub const TOKEN_EXPIRY_SECS: u64 = 8 * 3600;
 
 /// AUTH-03: socket mode applied to the Unix domain socket in `src/daemon.rs`.
@@ -151,7 +151,7 @@ pub fn write_ipc_token(token: &str) {
             payload.into_bytes()
         }
     };
-    let _ = std::fs::write(&path, to_write);
+    let _ = crate::enrollment::write_atomic(&path, to_write.as_ref(), 0o600);
 }
 
 /// Read the token. Tries DPAPI first, then plaintext-with-timestamp, then
@@ -223,55 +223,11 @@ pub enum DaemonCommand {
     Status,
     /// Change privacy level while connected (reconnects the circuit).
     SetLevel { level: u8 },
-    /// Publish a signed DNS record. The record is already signed by the CLI —
-    /// the daemon only verifies and stores. Private key never crosses IPC.
-    DnsPublish { signed_record: Vec<u8> },
-    /// Remove a DNS record (publish a tombstone signed by the owner).
-    DnsRemove { signed_tombstone: Vec<u8> },
-    /// Look up .zero DNS records from the DHT.
-    DnsLookup {
-        domain: String,
-        record_type: Option<String>,
-    },
-    /// Start a hidden service. Associates `domain` with `local_port` on this node.
-    /// Returns the service's onion address in the response.
-    ServiceStart { domain: String, local_port: u16 },
-    /// Stop a running hidden service.
-    ServiceStop { domain: String },
-    /// List all running hidden services on this daemon.
-    ServiceList,
-    /// Re-publish this node's NodeAd to the DHT immediately (relay nodes only).
-    DirectoryPublish,
 }
 
 // ---------------------------------------------------------------------------
 // Responses (daemon → client)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ZeroDnsRecordInfo {
-    pub domain: String,
-    pub record_type: String,
-    pub value: String,
-    pub ttl: u32,
-    pub owner: String,
-    pub version: u64,
-    pub timestamp: u64,
-    pub expires_in: i64,
-}
-
-/// Status snapshot of a single running hidden service.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HiddenServiceInfo {
-    /// Human-readable domain, e.g. "blog.zero".
-    pub domain: String,
-    /// Onion address derived from the service's Ed25519 verifying key.
-    pub onion_address: String,
-    /// Local port the actual service is listening on.
-    pub local_port: u16,
-    /// "starting" | "active" | "stopping"
-    pub status: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonResponse {
@@ -280,10 +236,6 @@ pub struct DaemonResponse {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<DaemonStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub records: Option<Vec<ZeroDnsRecordInfo>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub services: Option<Vec<HiddenServiceInfo>>,
 }
 
 impl DaemonResponse {
@@ -292,8 +244,6 @@ impl DaemonResponse {
             ok: true,
             error: None,
             status: Some(status),
-            records: None,
-            services: None,
         }
     }
     pub fn err(msg: &str) -> Self {
@@ -301,8 +251,6 @@ impl DaemonResponse {
             ok: false,
             error: Some(msg.to_string()),
             status: None,
-            records: None,
-            services: None,
         }
     }
 }

@@ -1,5 +1,4 @@
 //! Shared IPv4/IPv6 packet helpers and circuit return-address encoding.
-#![allow(dead_code)]
 //!
 //! Return prefix (prepended before IP payload on the circuit):
 //!   `[0xF4][ipv4 4B][port 2B]`  — 7 bytes (tagged IPv4)
@@ -12,11 +11,7 @@
 //! accepted. All relay/exit nodes must run Phase-1 or later before this decoder
 //! is deployed.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-
-/// Unambiguous return-prefix tags (outside unicast IPv4 first-octet range 1–223).
-pub const RETURN_TAG_V4: u8 = 0xF4;
-pub const RETURN_TAG_V6: u8 = 0xF6;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const CLIENT_TUN_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
 pub const EXIT_TUN_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
@@ -95,43 +90,6 @@ pub fn dst_ip(pkt: &[u8]) -> Option<IpAddr> {
     } else {
         None
     }
-}
-
-pub fn encode_return_prefix(addr: SocketAddr) -> Vec<u8> {
-    match addr {
-        SocketAddr::V4(v4) => {
-            let mut b = Vec::with_capacity(7);
-            b.push(RETURN_TAG_V4);
-            b.extend_from_slice(&v4.ip().octets());
-            b.extend_from_slice(&v4.port().to_be_bytes());
-            b
-        }
-        SocketAddr::V6(v6) => {
-            let mut b = Vec::with_capacity(19);
-            b.push(RETURN_TAG_V6);
-            b.extend_from_slice(&v6.ip().octets());
-            b.extend_from_slice(&v6.port().to_be_bytes());
-            b
-        }
-    }
-}
-
-pub fn decode_return_prefix(payload: &[u8]) -> Option<(SocketAddr, usize)> {
-    if payload.len() >= 7 && payload[0] == RETURN_TAG_V4 {
-        let ip = Ipv4Addr::new(payload[1], payload[2], payload[3], payload[4]);
-        let port = u16::from_be_bytes([payload[5], payload[6]]);
-        return Some((SocketAddr::V4(SocketAddrV4::new(ip, port)), 7));
-    }
-    if payload.len() >= 19 && payload[0] == RETURN_TAG_V6 {
-        let mut o = [0u8; 16];
-        o.copy_from_slice(&payload[1..17]);
-        let port = u16::from_be_bytes([payload[17], payload[18]]);
-        return Some((
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(o), port, 0, 0)),
-            19,
-        ));
-    }
-    None
 }
 
 pub fn is_icmp_echo_request(pkt: &[u8]) -> bool {
@@ -411,21 +369,4 @@ fn tcp_checksum_v6(pkt: &[u8], off: usize) -> u16 {
     pseudo.push(6);
     pseudo.extend_from_slice(&pkt[off..]);
     internet_checksum(&pseudo)
-}
-
-/// Record that an IP packet crossed a TUN/circuit hop, by transport protocol
-/// only. `label` (direction) is accepted for call-site readability but is
-/// deliberately unused: the previous implementation printed source IP,
-/// destination IP and byte count in one record (SEC-DOWNGRADE-02 finding —
-/// this is the internet-facing traffic's real endpoint addresses, the most
-/// sensitive case of "source+destination correlation leakage"). It now only
-/// increments a closed-enum counter; see `crate::obs::event_ip_hop_packet`.
-pub fn log_ip_packet(_label: &str, pkt: &[u8]) {
-    let kind = match ip_protocol(pkt) {
-        1 | 58 => crate::obs::IpHopTrafficKind::Icmp,
-        6 => crate::obs::IpHopTrafficKind::Tcp,
-        17 => crate::obs::IpHopTrafficKind::Udp,
-        _ => return,
-    };
-    crate::obs::event_ip_hop_packet(kind);
 }

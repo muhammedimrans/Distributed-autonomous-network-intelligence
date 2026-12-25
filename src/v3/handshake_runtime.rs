@@ -16,8 +16,10 @@
 //!     ↓
 //!   Circuit marked V3-ready
 
+#[cfg(any(test, feature = "internals"))]
 use std::net::SocketAddr;
 use std::time::Duration;
+#[cfg(any(test, feature = "internals"))]
 use tokio::net::UdpSocket;
 
 use crate::handshake_codec::{
@@ -34,6 +36,7 @@ use crate::wire_cell::{
 
 /// Derive a deterministic 32-byte relay fingerprint from the node's signing public key
 /// and X25519 public key if not explicitly configured from descriptor.
+#[cfg(any(test, feature = "internals"))]
 pub fn derive_relay_fingerprint(signing_pub_hex: &str, node_pk: &[u8; 32]) -> [u8; 32] {
     use blake2::{
         digest::{Update, VariableOutput},
@@ -49,57 +52,6 @@ pub fn derive_relay_fingerprint(signing_pub_hex: &str, node_pk: &[u8; 32]) -> [u
     } else {
         *node_pk
     }
-}
-
-/// Extract V3 cryptographic public parameters from a directory HopInfo.
-/// Returns (relay_static_x25519_pk, relay_static_mlkem_ek, relay_fingerprint).
-pub fn extract_hop_v3_keys(hop: &crate::directory::HopInfo) -> ([u8; 32], [u8; 1184], [u8; 32]) {
-    // 1. Static X25519 public key
-    let mut static_x25519 = [0u8; 32];
-    if !hop.x25519_pk.is_empty() {
-        if let Ok(bytes) = hex::decode(&hop.x25519_pk) {
-            if bytes.len() == 32 {
-                static_x25519.copy_from_slice(&bytes);
-            }
-        }
-    }
-    if static_x25519 == [0u8; 32] && !hop.public_key.is_empty() {
-        if let Ok(bytes) = hex::decode(&hop.public_key) {
-            if bytes.len() == 32 {
-                static_x25519.copy_from_slice(&bytes);
-            }
-        }
-    }
-
-    // 2. Static ML-KEM-768 encapsulation key
-    let mut static_mlkem = [0u8; 1184];
-    if !hop.ml_kem_768.is_empty() {
-        if let Ok(bytes) = hex::decode(&hop.ml_kem_768) {
-            if bytes.len() == 1184 {
-                static_mlkem.copy_from_slice(&bytes);
-            }
-        }
-    }
-
-    // 3. Relay fingerprint
-    let mut fingerprint = [0u8; 32];
-    if !hop.fingerprint.is_empty() {
-        let hex_str = if hop.fingerprint.starts_with("b2:") {
-            &hop.fingerprint[3..]
-        } else {
-            &hop.fingerprint
-        };
-        if let Ok(bytes) = hex::decode(hex_str) {
-            if bytes.len() == 32 {
-                fingerprint.copy_from_slice(&bytes);
-            }
-        }
-    }
-    if fingerprint == [0u8; 32] && !hop.ed25519_pk.is_empty() {
-        fingerprint = derive_relay_fingerprint(&hop.ed25519_pk, &static_x25519);
-    }
-
-    (static_x25519, static_mlkem, fingerprint)
 }
 
 /// Why a hop's V3 keys could not be taken from its consensus record.
@@ -219,6 +171,9 @@ pub fn derive_link_hdr_key(
 #[derive(Debug)]
 pub struct V3HandshakeError {
     pub class: crate::reputation::HandshakeFailureClass,
+    /// The relay answered, but under different transcript inputs: the one
+    /// failure that may be retried against the previous period (ADR 0050).
+    pub auth_tag_mismatch: bool,
     pub message: String,
 }
 
@@ -231,63 +186,18 @@ impl std::fmt::Display for V3HandshakeError {
 fn transient_err(message: String) -> V3HandshakeError {
     V3HandshakeError {
         class: crate::reputation::HandshakeFailureClass::Transient,
+        auth_tag_mismatch: false,
         message,
     }
 }
 
-fn verified_err(message: String) -> V3HandshakeError {
+/// `client_complete` refused the relay's answer.
+pub(crate) fn completion_err(e: HandshakeError, message: String) -> V3HandshakeError {
     V3HandshakeError {
-        class: crate::reputation::HandshakeFailureClass::Verified,
+        class: crate::reputation::HandshakeFailureClass::of(&e),
+        auth_tag_mismatch: e == HandshakeError::AuthTagMismatch,
         message,
     }
-}
-
-/// Perform a V3 CREATE / CREATED handshake from the client side over a UDP socket.
-///
-/// Sends a 1320-byte `WireCell` containing a `CreatePayload`, waits for a 1320-byte
-/// `WireCell` containing a `CreatedPayload`, verifies the transcript and auth tag,
-/// and derives the 9 `V3SessionKeys`.
-///
-/// Under spec §9.7 and migration requirements:
-/// Any failure (timeout, network error, echo mismatch, capability violation,
-/// decapsulation failure, auth tag mismatch) returns an `Err(V3HandshakeError)` and
-/// NEVER performs an automatic downgrade to V2. The error's `class` distinguishes
-/// transport/IO/malformed-wire failures (externally inducible, not proof of
-/// malicious behavior) from cryptographic verification failures (relay static
-/// keys come from the verified consensus, never the wire, so these cannot occur
-/// from ordinary network loss) — see
-/// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`.
-#[allow(clippy::too_many_arguments)] // each param is a distinct handshake-runtime input; restructuring the protocol hot path is out of scope for a lint-only pass
-pub async fn client_handshake_v3(
-    socket: &UdpSocket,
-    hop_addr: SocketAddr,
-    hop_index: u8,
-    cid: [u8; 8],
-    epoch: u16,
-    network_id: u32,
-    relay_fingerprint: &[u8; 32],
-    relay_static_x25519_pk: &[u8; 32],
-    relay_static_mlkem_ek: &[u8; 1184],
-    consensus_hash: &[u8; 32],
-    timeout: Duration,
-) -> Result<V3SessionKeys, V3HandshakeError> {
-    let mut link = crate::guard_link::GuardLink::Udp {
-        socket,
-        peer: hop_addr,
-    };
-    client_handshake_v3_over(
-        &mut link,
-        hop_index,
-        cid,
-        epoch,
-        network_id,
-        relay_fingerprint,
-        relay_static_x25519_pk,
-        relay_static_mlkem_ek,
-        consensus_hash,
-        timeout,
-    )
-    .await
 }
 
 /// [`client_handshake_v3`] over an already-established [`GuardLink`], so the
@@ -447,10 +357,11 @@ pub async fn client_handshake_v3_over(
         consensus_hash,
     )
     .map_err(|e| {
-        verified_err(format!(
+        let message = format!(
             "V3 handshake client_complete failed with {}: {:?}",
             hop_addr, e
-        ))
+        );
+        completion_err(e, message)
     })?;
 
     Ok(session_keys)
@@ -516,6 +427,107 @@ pub fn relay_handle_v3_create(
     Ok((resp_cell, session_keys))
 }
 
+#[cfg(any(test, feature = "internals"))]
+/// Extract V3 cryptographic public parameters from a directory HopInfo.
+/// Returns (relay_static_x25519_pk, relay_static_mlkem_ek, relay_fingerprint).
+pub fn extract_hop_v3_keys(hop: &crate::directory::HopInfo) -> ([u8; 32], [u8; 1184], [u8; 32]) {
+    // 1. Static X25519 public key
+    let mut static_x25519 = [0u8; 32];
+    if !hop.x25519_pk.is_empty() {
+        if let Ok(bytes) = hex::decode(&hop.x25519_pk) {
+            if bytes.len() == 32 {
+                static_x25519.copy_from_slice(&bytes);
+            }
+        }
+    }
+    if static_x25519 == [0u8; 32] && !hop.public_key.is_empty() {
+        if let Ok(bytes) = hex::decode(&hop.public_key) {
+            if bytes.len() == 32 {
+                static_x25519.copy_from_slice(&bytes);
+            }
+        }
+    }
+
+    // 2. Static ML-KEM-768 encapsulation key
+    let mut static_mlkem = [0u8; 1184];
+    if !hop.ml_kem_768.is_empty() {
+        if let Ok(bytes) = hex::decode(&hop.ml_kem_768) {
+            if bytes.len() == 1184 {
+                static_mlkem.copy_from_slice(&bytes);
+            }
+        }
+    }
+
+    // 3. Relay fingerprint
+    let mut fingerprint = [0u8; 32];
+    if !hop.fingerprint.is_empty() {
+        let hex_str = if hop.fingerprint.starts_with("b2:") {
+            &hop.fingerprint[3..]
+        } else {
+            &hop.fingerprint
+        };
+        if let Ok(bytes) = hex::decode(hex_str) {
+            if bytes.len() == 32 {
+                fingerprint.copy_from_slice(&bytes);
+            }
+        }
+    }
+    if fingerprint == [0u8; 32] && !hop.ed25519_pk.is_empty() {
+        fingerprint = derive_relay_fingerprint(&hop.ed25519_pk, &static_x25519);
+    }
+
+    (static_x25519, static_mlkem, fingerprint)
+}
+
+#[cfg(any(test, feature = "internals"))]
+/// Perform a V3 CREATE / CREATED handshake from the client side over a UDP socket.
+///
+/// Sends a 1320-byte `WireCell` containing a `CreatePayload`, waits for a 1320-byte
+/// `WireCell` containing a `CreatedPayload`, verifies the transcript and auth tag,
+/// and derives the 9 `V3SessionKeys`.
+///
+/// Under spec §9.7 and migration requirements:
+/// Any failure (timeout, network error, echo mismatch, capability violation,
+/// decapsulation failure, auth tag mismatch) returns an `Err(V3HandshakeError)` and
+/// NEVER performs an automatic downgrade to V2. The error's `class` distinguishes
+/// transport/IO/malformed-wire failures (externally inducible, not proof of
+/// malicious behavior) from cryptographic verification failures (relay static
+/// keys come from the verified consensus, never the wire, so these cannot occur
+/// from ordinary network loss) — see
+/// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`.
+#[allow(clippy::too_many_arguments)] // each param is a distinct handshake-runtime input; restructuring the protocol hot path is out of scope for a lint-only pass
+pub async fn client_handshake_v3(
+    socket: &UdpSocket,
+    hop_addr: SocketAddr,
+    hop_index: u8,
+    cid: [u8; 8],
+    epoch: u16,
+    network_id: u32,
+    relay_fingerprint: &[u8; 32],
+    relay_static_x25519_pk: &[u8; 32],
+    relay_static_mlkem_ek: &[u8; 1184],
+    consensus_hash: &[u8; 32],
+    timeout: Duration,
+) -> Result<V3SessionKeys, V3HandshakeError> {
+    let mut link = crate::guard_link::GuardLink::Udp {
+        socket,
+        peer: hop_addr,
+    };
+    client_handshake_v3_over(
+        &mut link,
+        hop_index,
+        cid,
+        epoch,
+        network_id,
+        relay_fingerprint,
+        relay_static_x25519_pk,
+        relay_static_mlkem_ek,
+        consensus_hash,
+        timeout,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,7 +578,7 @@ mod tests {
         // Setup Relay Keys
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_pq = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek;
         let relay_fingerprint = [0x55u8; 32];
         let consensus_hash = [0xAAu8; 32];
         let network_id = 1u32;
@@ -663,7 +675,7 @@ mod tests {
 
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_pq = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek;
         let relay_fingerprint = [0x55u8; 32];
         let consensus_hash = [0xAAu8; 32];
         let network_id = 1u32;
@@ -700,13 +712,13 @@ mod tests {
 
         // The Guard's real TLS listener, bridged to that UDP port.
         let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(0);
-        let mut listener =
+        let listener =
             crate::tls_transport::GuardTlsListener::bind("127.0.0.1:0", cert_der.clone(), key_der)
                 .await
                 .expect("bind guard TLS listener");
         let tls_addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            if let Ok(session) = listener.accept().await {
+            if let Some(session) = listener.accept().await.unwrap().handshake().await {
                 crate::tls_transport::run_tls_udp_bridge(session, relay_addr).await;
             }
         });
@@ -819,7 +831,7 @@ mod tests {
     fn test_v3_handshake_transcript_mismatch_fails() {
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_pq = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek;
         let relay_fingerprint = [0x55u8; 32];
         let consensus_hash = [0xAAu8; 32];
         let network_id = 1u32;
@@ -881,9 +893,6 @@ mod tests {
         );
 
         // Must fail with AuthTagMismatch — never establish session with forged/mismatched TH.
-        // `HandshakeError` intentionally derives only `Debug` (spec §9.7: these variants are
-        // internal-diagnostics-only and must never be branched on in network-facing code), so
-        // this asserts the specific variant via `matches!` rather than requiring `PartialEq`.
         assert!(matches!(res.err(), Some(HandshakeError::AuthTagMismatch)));
     }
 
@@ -898,7 +907,7 @@ mod tests {
 
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_kp = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek.try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek;
         let relay_ed25519 = hex::encode([0x33u8; 32]);
         let relay_fingerprint = derive_relay_fingerprint(&relay_ed25519, &relay_pk);
 
@@ -1025,7 +1034,7 @@ mod retry_handshake_tests {
 
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_kp = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek.try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek;
         let relay_fingerprint = [0x44u8; 32];
         let consensus_hash = [0x55u8; 32];
         let cid = [9u8; 8];

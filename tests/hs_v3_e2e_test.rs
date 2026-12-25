@@ -22,10 +22,10 @@
 #![cfg(feature = "dev-fixtures")]
 
 use zero_protocol::handshake_engine::V3SessionKeys;
-use zero_protocol::hidden_service::{HiddenService, HiddenServiceConfig, HsIdentity};
+use zero_protocol::hidden_service::{HiddenService, HsIdentity};
+use zero_protocol::hs_client::RendezvousCookie;
 use zero_protocol::hs_control::{IntroControl, RendezvousControl};
 use zero_protocol::hs_relay_v3::{build_backward, HsRelayState};
-use zero_protocol::zero_dns::RendezvousCookie;
 use zero_protocol::{hs_client, onion_bwd, onion_fwd};
 
 /// One-hop circuit: the client's exit-layer keys are also the terminal
@@ -75,14 +75,7 @@ fn relay_to_client(
 #[tokio::test]
 async fn v3_hidden_service_full_flow_end_to_end() {
     // ── Actors ────────────────────────────────────────────────────────────
-    let service = HiddenService::new(
-        HiddenServiceConfig {
-            domain: "secret.zero".into(),
-            local_port: 8080,
-            max_sessions: 16,
-        },
-        HsIdentity::generate(),
-    );
+    let service = HiddenService::new(HsIdentity::generate());
     let svc_dh_pubkey = service.identity.dh_pubkey;
 
     // One-hop circuits: client↔IP, service↔IP, client↔RP, service↔RP.
@@ -164,7 +157,7 @@ async fn v3_hidden_service_full_flow_end_to_end() {
     let decrypted = service.handle_introduce2(&payload).await.unwrap();
     assert_eq!(decrypted.cookie.0, cookie.0);
     assert_eq!(decrypted.rp_addr, rp_addr);
-    let svc_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+    let svc_eph_sk = zero_protocol::crypto::x25519_secret();
     let svc_eph_pk = x25519_dalek::PublicKey::from(&svc_eph_sk).to_bytes();
     let auth_tag = HiddenService::compute_rendezvous1_auth(
         &svc_eph_sk,

@@ -1,9 +1,7 @@
 //! Reputation system — tracks per-node trust scores.
-#![allow(dead_code)]
 #![allow(clippy::unwrap_or_default)]
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
 
 pub const SCORE_INITIAL: f32 = 25.0;
 pub const SCORE_MAX: f32 = 100.0;
@@ -12,28 +10,15 @@ pub const SCORE_BLACKLIST: f32 = 10.0;
 pub const DELTA_HANDSHAKE_OK: f32 = 2.0;
 pub const DELTA_CIRCUIT_OK: f32 = 1.0;
 pub const DELTA_CIRCUIT_FAIL: f32 = -10.0;
-pub const DELTA_REPLY_OK: f32 = 1.0;
 pub const DELTA_TIMEOUT: f32 = -5.0;
-pub const DELTA_LOW_LATENCY: f32 = 1.0;
-pub const DELTA_HIGH_LATENCY: f32 = -2.0;
-pub const LATENCY_LOW_MS: f32 = 50.0;
-pub const LATENCY_HIGH_MS: f32 = 300.0;
 pub const DECAY_TARGET: f32 = 50.0;
 pub const DECAY_RATE: f32 = 0.02;
 
 const REP_FILE: &str = "reputation.db";
-const REP_LEGACY_FILE: &str = ".zero/reputation.json";
 
 // ---------------------------------------------------------------------------
 // CircuitOutcome
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CircuitOutcome {
-    Success,
-    Failure,
-    Timeout,
-}
 
 // ---------------------------------------------------------------------------
 // HandshakeFailureClass
@@ -42,23 +27,27 @@ pub enum CircuitOutcome {
 /// Classification of a V3 handshake failure, per
 /// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`.
 ///
-/// Transport/IO failures and timeouts can be externally induced (packet
-/// loss, path congestion, an on-path adversary) without any relay
-/// compromise, so they MUST NOT be scored as proof of malicious behavior.
-/// Cryptographic verification failures cannot occur from ordinary network
-/// loss — relay static keys are read from the verified consensus, never the
-/// wire — so they are scored as a hard failure.
+/// `Transient` is anything the relay may not be to blame for: loss, delay, a
+/// broken cell, and (ADR 0050) an `auth_tag` mismatch, which also happens when
+/// the relay still holds the previous hour's consensus. `Verified` is what
+/// only a wrong or misbehaving relay produces: relay keys come from the
+/// verified consensus, never the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeFailureClass {
-    /// Socket I/O error, timeout, or a malformed/unparseable wire response
-    /// (bad `WireCell`, unexpected packet type, undecodable handshake
-    /// payload). Scored identically to `record_timeout`.
+    /// Scored like `record_timeout`.
     Transient,
-    /// `client_complete` cryptographic verification failure (auth tag
-    /// mismatch, ML-KEM decapsulation failure, low-order DH point, echo
-    /// mismatch, capability violation). Scored identically to
-    /// `record_circuit_failure`.
+    /// Scored like `record_circuit_failure`.
     Verified,
+}
+
+impl HandshakeFailureClass {
+    /// Class of a `client_complete` refusal.
+    pub fn of(e: &crate::handshake_engine::HandshakeError) -> Self {
+        match e {
+            crate::handshake_engine::HandshakeError::AuthTagMismatch => Self::Transient,
+            _ => Self::Verified,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -78,23 +67,6 @@ pub struct NodeMetrics {
 // ---------------------------------------------------------------------------
 // ReputationMetrics — global counters
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Default)]
-pub struct ReputationMetrics {
-    pub circuits_evaluated: AtomicU64,
-    pub nodes_promoted: AtomicU64,
-    pub nodes_demoted: AtomicU64,
-    pub nodes_blacklisted: AtomicU64,
-    pub nodes_recovered: AtomicU64,
-    pub path_selections: AtomicU64,
-    pub decay_sweeps: AtomicU64,
-}
-
-impl ReputationMetrics {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
 
 // ---------------------------------------------------------------------------
 // ReputationEntry
@@ -146,27 +118,6 @@ pub fn rep_weight(score: f32) -> u32 {
 // Key helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a 32-byte Ed25519 pubkey to the reputation store key format.
-///
-/// Using the hex-encoded pubkey as the key means the reputation store is
-/// Sybil-resistant: a node cannot change its identity without losing its
-/// reputation history.
-pub fn pubkey_to_rep_key(pk: &[u8; 32]) -> String {
-    hex::encode(pk)
-}
-
-/// Detect whether a reputation key looks like an old-style `ip:port` key
-/// (not a 64-character hex string).
-fn is_legacy_ip_port_key(key: &str) -> bool {
-    // Already-migrated keys start with "legacy_" — never re-prefix them.
-    if key.starts_with("legacy_") {
-        return false;
-    }
-    // Hex pubkeys are exactly 64 lowercase hex chars.
-    // IP:port keys contain a '.' or ':' in the first few characters.
-    key.len() != 64 || key.chars().any(|c| !c.is_ascii_hexdigit())
-}
-
 // ---------------------------------------------------------------------------
 // ReputationStore
 // ---------------------------------------------------------------------------
@@ -178,60 +129,16 @@ pub struct ReputationStore {
 }
 
 impl ReputationStore {
-    /// Create an empty in-memory store not backed by disk — for tests and CLI validation.
-    pub fn new_in_memory() -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            path: std::path::PathBuf::from("/dev/null"),
-        }
-    }
-
     pub fn load() -> Self {
         Self::load_from_path(Self::db_path())
     }
 
     /// Load from an explicit path.  Used by `load()` and by tests.
     pub fn load_from_path(path: std::path::PathBuf) -> Self {
-        // Try the given path first, then the legacy dot-file path (one-time migration).
-        let raw_entries: HashMap<String, ReputationEntry> = if path.exists() {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            // Try legacy path
-            let legacy = std::env::var("HOME")
-                .ok()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default()
-                .join(REP_LEGACY_FILE);
-            if legacy.exists() {
-                std::fs::read_to_string(&legacy)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            }
-        };
-
-        // Migrate legacy IP:port keys to `legacy_<ip_port>` format so they
-        // don't collide with hex pubkey entries (Release 9 key convention).
-        let entries: HashMap<String, ReputationEntry> = raw_entries
-            .into_iter()
-            .map(|(k, v)| {
-                if is_legacy_ip_port_key(&k) {
-                    // Prefix legacy keys so they're recognisable but don't
-                    // overlap with the 64-char hex pubkey namespace.
-                    let migrated = format!("legacy_{}", k);
-                    eprintln!("[reputation] migrated legacy key '{}' -> '{}'", k, migrated);
-                    (migrated, v)
-                } else {
-                    (k, v)
-                }
-            })
-            .collect();
-
+        let entries: HashMap<String, ReputationEntry> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         eprintln!(
             "[reputation] Loaded {} entries from {}",
             entries.len(),
@@ -252,7 +159,7 @@ impl ReputationStore {
             let _ = std::fs::create_dir_all(p);
         }
         if let Ok(s) = serde_json::to_string_pretty(&self.entries) {
-            let _ = std::fs::write(&self.path, s);
+            let _ = crate::enrollment::write_atomic(&self.path, s.as_bytes(), 0o600);
         }
     }
 
@@ -272,13 +179,6 @@ impl ReputationStore {
             .get(node_id)
             .map(|e| e.blacklisted)
             .unwrap_or(false)
-    }
-
-    pub fn weight(&self, node_id: &str) -> u32 {
-        if self.is_blacklisted(node_id) {
-            return 0;
-        }
-        rep_weight(self.score(node_id))
     }
 
     pub fn entry(&self, node_id: &str) -> Option<&ReputationEntry> {
@@ -364,53 +264,11 @@ impl ReputationStore {
         );
     }
 
-    pub fn record_reply_ok(&mut self, node_id: &str, latency_ms: f32) {
-        self.adjust(node_id, DELTA_REPLY_OK);
-        self.update_latency(node_id, latency_ms);
-        self.touch(node_id);
-        let delta = if latency_ms < LATENCY_LOW_MS {
-            DELTA_LOW_LATENCY
-        } else if latency_ms > LATENCY_HIGH_MS {
-            DELTA_HIGH_LATENCY
-        } else {
-            0.0
-        };
-        if delta != 0.0 {
-            self.adjust(node_id, delta);
-        }
-    }
-
-    /// Record a V3 handshake failure, classified per
-    /// `HandshakeFailureClass` (policy:
-    /// `docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md`).
-    ///
-    /// Deliberately delegates to the two existing sibling events rather than
-    /// introducing a new delta constant or counter: `Transient` failures
-    /// (transport/IO/timeout/malformed-wire) are scored exactly like
-    /// `record_timeout`, since they can be externally induced and must not
-    /// be treated as proof of malicious relay behavior. `Verified` failures
-    /// (cryptographic verification) are scored exactly like
-    /// `record_circuit_failure`, the existing hard-failure severity, since
-    /// they cannot occur from ordinary network loss.
+    /// Record a failed V3 handshake with the severity of its class.
     pub fn record_handshake_err(&mut self, node_id: &str, class: HandshakeFailureClass) {
         match class {
             HandshakeFailureClass::Transient => self.record_timeout(node_id),
             HandshakeFailureClass::Verified => self.record_circuit_failure(node_id),
-        }
-    }
-
-    pub fn record_circuit_outcome(&mut self, node_id: &str, outcome: CircuitOutcome, role: &str) {
-        // Set role if not yet known
-        {
-            let e = self.get_or_create(node_id);
-            if e.metrics.role.is_empty() && !role.is_empty() {
-                e.metrics.role = role.to_string();
-            }
-        }
-        match outcome {
-            CircuitOutcome::Success => self.record_circuit_success(node_id),
-            CircuitOutcome::Failure => self.record_circuit_failure(node_id),
-            CircuitOutcome::Timeout => self.record_timeout(node_id),
         }
     }
 
@@ -443,15 +301,6 @@ impl ReputationStore {
         }
     }
 
-    fn update_latency(&mut self, node_id: &str, latency_ms: f32) {
-        let e = self.get_or_create(node_id);
-        e.avg_latency = if e.avg_latency == 0.0 {
-            latency_ms
-        } else {
-            0.8 * e.avg_latency + 0.2 * latency_ms
-        };
-    }
-
     fn touch(&mut self, node_id: &str) {
         let e = self.get_or_create(node_id);
         e.last_seen = chrono::Utc::now().timestamp();
@@ -468,34 +317,15 @@ impl ReputationStore {
     // ------------------------------------------------------------------
     // Ed25519-pubkey-keyed accessors (Release 9)
     // ------------------------------------------------------------------
+}
 
-    /// Look up reputation score by a 32-byte Ed25519 pubkey.
-    pub fn score_by_pk(&self, pk: &[u8; 32]) -> f32 {
-        self.score(&pubkey_to_rep_key(pk))
-    }
-
-    /// Check blacklist status by a 32-byte Ed25519 pubkey.
-    pub fn is_blacklisted_by_pk(&self, pk: &[u8; 32]) -> bool {
-        self.is_blacklisted(&pubkey_to_rep_key(pk))
-    }
-
-    /// Record a successful circuit build using an Ed25519 pubkey as the node ID.
-    pub fn record_circuit_success_by_pk(&mut self, pk: &[u8; 32]) {
-        self.record_circuit_success(&pubkey_to_rep_key(pk))
-    }
-
-    /// Record a failed circuit build using an Ed25519 pubkey as the node ID.
-    pub fn record_circuit_failure_by_pk(&mut self, pk: &[u8; 32]) {
-        self.record_circuit_failure(&pubkey_to_rep_key(pk))
-    }
-
-    /// Record a timeout using an Ed25519 pubkey as the node ID.
-    pub fn record_timeout_by_pk(&mut self, pk: &[u8; 32]) {
-        self.record_timeout(&pubkey_to_rep_key(pk))
-    }
-
-    /// Return selection weight for an Ed25519 pubkey.
-    pub fn weight_by_pk(&self, pk: &[u8; 32]) -> u32 {
-        self.weight(&pubkey_to_rep_key(pk))
+#[cfg(any(test, feature = "internals"))]
+impl ReputationStore {
+    /// Create an empty in-memory store not backed by disk — for tests and CLI validation.
+    pub fn new_in_memory() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            path: std::path::PathBuf::from("/dev/null"),
+        }
     }
 }

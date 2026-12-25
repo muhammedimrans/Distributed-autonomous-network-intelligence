@@ -2,13 +2,10 @@
 //!
 //! On Linux/macOS: uses tun2 crate with raw fd splitting.
 //! On Windows:     uses wintun via tun_windows.rs.
-#![allow(dead_code)]
 
 // ---------------------------------------------------------------------------
 // Platform routing — re-export the right implementation
 // ---------------------------------------------------------------------------
-
-pub use crate::ip_pkt::log_ip_packet;
 
 #[cfg(not(target_os = "windows"))]
 #[allow(unused_imports)]
@@ -16,10 +13,10 @@ pub use crate::ip_pkt::{CLIENT_TUN_IPV6, EXIT_TUN_IPV6};
 
 #[cfg(target_os = "windows")]
 pub use crate::tun_windows::{
-    add_full_tunnel_routes, add_route, check_route, clear_adapter_dns, create_tun, destroy_tun,
-    disable_kill_switch, enable_kill_switch, print_setup_instructions, remove_full_tunnel_routes,
-    restore_physical_dns, set_adapter_dns, snapshot_and_redirect_physical_dns,
-    verify_split_routes_installed, CLIENT_TUN_IP, TUN_MTU,
+    add_full_tunnel_routes, add_route, clear_adapter_dns, create_tun, destroy_tun,
+    disable_kill_switch, enable_kill_switch, remove_full_tunnel_routes, restore_physical_dns,
+    set_adapter_dns, snapshot_and_redirect_physical_dns, verify_split_routes_installed,
+    CLIENT_TUN_IP, TUN_MTU,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -108,7 +105,6 @@ mod unix_tun {
                                 raw.to_vec()
                             };
                             if crate::ip_pkt::is_ip_packet(&pkt) {
-                                crate::ip_pkt::log_ip_packet(&format!("capture#{}", count), &pkt);
                                 if tx.blocking_send(pkt).is_err() {
                                     break;
                                 }
@@ -162,56 +158,12 @@ mod unix_tun {
         })
     }
 
-    pub fn is_ipv4(pkt: &[u8]) -> bool {
-        crate::ip_pkt::is_ipv4(pkt)
-    }
-
-    pub fn ip_protocol(pkt: &[u8]) -> u8 {
-        crate::ip_pkt::ip_protocol(pkt)
-    }
-
-    pub fn src_ip(pkt: &[u8]) -> Option<Ipv4Addr> {
-        match crate::ip_pkt::src_ip(pkt)? {
-            std::net::IpAddr::V4(v4) => Some(v4),
-            _ => None,
-        }
-    }
-
-    pub fn dst_ip(pkt: &[u8]) -> Option<Ipv4Addr> {
-        match crate::ip_pkt::dst_ip(pkt)? {
-            std::net::IpAddr::V4(v4) => Some(v4),
-            _ => None,
-        }
-    }
-
-    pub fn log_ip_packet(label: &str, pkt: &[u8]) {
-        crate::ip_pkt::log_ip_packet(label, pkt);
-    }
-
     pub fn set_adapter_dns(_iface: &str) {
         eprintln!(
             "[dns] Point the system resolver at 127.0.0.1 (proxy on {}). \
              Example: nameserver 127.0.0.1 in /etc/resolv.conf",
             crate::dns::DNS_PROXY_ADDR
         );
-    }
-
-    pub fn clear_adapter_dns(_iface: &str) {}
-
-    pub fn snapshot_and_redirect_physical_dns(
-    ) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
-        Ok(std::collections::HashMap::new())
-    }
-
-    pub fn restore_physical_dns(
-        _snapshot: &std::collections::HashMap<String, Vec<String>>,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    pub fn verify_split_routes_installed(_tun_ifindex: u32) -> bool {
-        true
     }
 
     fn assign_unix_ipv6(iface: &str) {
@@ -367,67 +319,6 @@ mod unix_tun {
         }
     }
 
-    pub fn enable_kill_switch(_iface: &str, _node_ips: &[&str]) {
-        #[cfg(target_os = "linux")]
-        {
-            let gw_out = std::process::Command::new("ip")
-                .args(["route", "show", "default"])
-                .output()
-                .unwrap_or_else(|_| std::process::Output {
-                    status: std::process::ExitStatus::default(),
-                    stdout: vec![],
-                    stderr: vec![],
-                });
-            let _ = std::fs::write(
-                "/tmp/zero_gw_backup",
-                String::from_utf8_lossy(&gw_out.stdout).as_bytes(),
-            );
-            println!("[killswitch] enabled");
-        }
-    }
-
-    pub fn disable_kill_switch(_iface: &str, _node_ips: &[&str]) {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(gw_str) = std::fs::read_to_string("/tmp/zero_gw_backup") {
-                let parts: Vec<&str> = gw_str.split_whitespace().collect();
-                if parts.len() >= 5 && parts[1] == "via" {
-                    let _ = std::process::Command::new("ip")
-                        .args(["route", "add", "default", "via", parts[2], "dev", parts[4]])
-                        .output();
-                }
-                let _ = std::fs::remove_file("/tmp/zero_gw_backup");
-            }
-            println!("[killswitch] disabled");
-        }
-    }
-
-    pub fn check_route(iface: &str) {
-        println!("\n-- TUN diagnostics --");
-        #[cfg(target_os = "linux")]
-        {
-            let _ = std::process::Command::new("ip")
-                .args(["addr", "show", iface])
-                .status();
-            let _ = std::process::Command::new("ip")
-                .args(["route", "get", "10.7.0.1"])
-                .status();
-        }
-        println!("---------------------\n");
-    }
-
-    pub fn print_setup_instructions(iface: &str, client_ip: Ipv4Addr) {
-        println!();
-        println!("╔══════════════════════════════════════════════════════╗");
-        println!("║  Zero Protocol VPN — Interface Ready                 ║");
-        println!("╠══════════════════════════════════════════════════════╣");
-        println!("║  Interface : {:<44} ║", iface);
-        println!("║  Client IP : {:<44} ║", client_ip); // privacy-ok: fixed local TUN interface address, not a real client IP
-        println!("║  Exit IP   : {:<44} ║", EXIT_TUN_IP);
-        println!("╚══════════════════════════════════════════════════════╝");
-        println!();
-    }
-
     fn detect_default_gateway() -> (String, String) {
         #[cfg(target_os = "linux")]
         {
@@ -457,8 +348,6 @@ mod unix_tun {
 #[cfg(not(target_os = "windows"))]
 #[allow(unused_imports)]
 pub use unix_tun::{
-    add_full_tunnel_routes, add_route, check_route, clear_adapter_dns, create_tun, destroy_tun,
-    disable_kill_switch, enable_kill_switch, print_setup_instructions, remove_full_tunnel_routes,
-    restore_physical_dns, set_adapter_dns, snapshot_and_redirect_physical_dns, TunHandle,
-    CLIENT_TUN_IP, EXIT_TUN_IP, TUN_MTU,
+    add_full_tunnel_routes, add_route, create_tun, destroy_tun, remove_full_tunnel_routes,
+    set_adapter_dns, TunHandle, CLIENT_TUN_IP, EXIT_TUN_IP, TUN_MTU,
 };

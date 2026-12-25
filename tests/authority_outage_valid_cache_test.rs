@@ -263,6 +263,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         ta_children.push(KillOnDrop(spawn_logged(
@@ -304,6 +305,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     // Owned (not wrapped in KillOnDrop) so this test can kill it explicitly
@@ -351,19 +353,14 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
         let home = homes.join(name);
         node_children.push(KillOnDrop(spawn_logged(
             &bin,
-            &["node", addr, "2", "--type", role, "--dir", &dir_url],
+            &["node", addr, "--type", role, "--dir", &dir_url],
             &logs.join(format!("{name}.log")),
             Some(&home),
         )));
     }
     for (_, _, name) in ROLES {
         assert!(
-            wait_for_log_line(
-                &logs.join(format!("{name}.log")),
-                "Registered with directory",
-                60
-            )
-            .await,
+            wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await,
             "{name} did not register"
         );
     }
