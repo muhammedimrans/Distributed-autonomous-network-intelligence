@@ -41,7 +41,8 @@ pub mod enrollment_review;
 pub use consensus::{ConsensusDocument, PARAM_DEFAULTS};
 pub use observation::{
     fresh_consensus_hash, fresh_consensus_tip, live_consensus_freshness, live_consensus_tip,
-    ConsensusTip, EquivocationDetected, ObservationSource, ObservedConsensusHashes,
+    previous_period_fallback, ConsensusTip, EquivocationDetected, ObservationSource,
+    ObservedConsensusHashes,
 };
 #[cfg(any(test, feature = "dev-fixtures", feature = "internals"))]
 pub use trust::DEV_DIRAUTH_ENV;

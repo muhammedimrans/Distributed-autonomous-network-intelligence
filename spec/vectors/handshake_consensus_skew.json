@@ -1,0 +1,82 @@
+{
+  "_spec": "spec/handshake.md section 5.1 (ADR 0050)",
+  "_base_vector": "spec/vectors/handshake_full.json: every handshake input except consensus_hash is read from it unchanged",
+  "_note": "The documents below are stand-ins. They only fix the relation 'prev_hash of period N+1 == \"b2:\" + hex(chain hash of period N)' and 'a relay holding period N binds that chain hash into TH'.",
+  "documents": [
+    {
+      "period": 499233,
+      "body": "{\"period\":499233,\"stand_in\":\"zero/vector/handshake-skew\"}",
+      "chain_hash": "996de3469b2f8e9d8361801ef7a935a4b46f7c62ea17cf40ea7d81f73475ad4a"
+    },
+    {
+      "period": 499234,
+      "body": "{\"period\":499234,\"prev_hash\":\"b2:996de3469b2f8e9d8361801ef7a935a4b46f7c62ea17cf40ea7d81f73475ad4a\"}",
+      "chain_hash": "33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67"
+    },
+    {
+      "period": 499235,
+      "body": "{\"period\":499235,\"prev_hash\":\"b2:33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67\"}",
+      "chain_hash": "46e75a0903989e8a895dd17c6fccb8c5cd562ecff177366f7300ef7a2a1dc3cd",
+      "prev_hash": "b2:33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67"
+    }
+  ],
+  "fallback_hash_of_period_499235": "33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67",
+  "cases": [
+    {
+      "id": "both_on_the_new_period",
+      "client_consensus_hash": "46e75a0903989e8a895dd17c6fccb8c5cd562ecff177366f7300ef7a2a1dc3cd",
+      "relay_consensus_hash": "46e75a0903989e8a895dd17c6fccb8c5cd562ecff177366f7300ef7a2a1dc3cd",
+      "th_client": "06c4d93a6ae04b698902798fc16ff15850d45f9f74d0b749d4bf78ae8a113d32",
+      "th_relay": "06c4d93a6ae04b698902798fc16ff15850d45f9f74d0b749d4bf78ae8a113d32",
+      "auth_tag_client": "77bfd51a00e4377674f5f5ecd0238e75c6a8df9b32de19397005a2dee292b714",
+      "auth_tag_relay": "77bfd51a00e4377674f5f5ecd0238e75c6a8df9b32de19397005a2dee292b714",
+      "auth_tag_matches": true,
+      "comment": "Steady state: client and relay both hold period 499235."
+    },
+    {
+      "id": "relay_one_period_behind",
+      "client_consensus_hash": "46e75a0903989e8a895dd17c6fccb8c5cd562ecff177366f7300ef7a2a1dc3cd",
+      "relay_consensus_hash": "33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67",
+      "th_client": "06c4d93a6ae04b698902798fc16ff15850d45f9f74d0b749d4bf78ae8a113d32",
+      "th_relay": "dbd61b4538a9822473b39d2981add383042862485981d1ced68d7a2962b25c25",
+      "auth_tag_client": "77bfd51a00e4377674f5f5ecd0238e75c6a8df9b32de19397005a2dee292b714",
+      "auth_tag_relay": "dfaa2a4fea45b995f8aad441c66f35f506e6717ff1d2f1822d0db3e33c4dd652",
+      "auth_tag_matches": false,
+      "comment": "The failure seen live on 2026-12-14 at 11:00 UTC: the client holds the new document, the relay still holds the previous one. TH differs, so the client's check of auth_tag fails closed."
+    },
+    {
+      "id": "client_falls_back_to_previous_hash",
+      "client_consensus_hash": "33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67",
+      "relay_consensus_hash": "33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67",
+      "th_client": "dbd61b4538a9822473b39d2981add383042862485981d1ced68d7a2962b25c25",
+      "th_relay": "dbd61b4538a9822473b39d2981add383042862485981d1ced68d7a2962b25c25",
+      "auth_tag_client": "dfaa2a4fea45b995f8aad441c66f35f506e6717ff1d2f1822d0db3e33c4dd652",
+      "auth_tag_relay": "dfaa2a4fea45b995f8aad441c66f35f506e6717ff1d2f1822d0db3e33c4dd652",
+      "auth_tag_matches": true,
+      "comment": "ADR 0050: after that failure the client retries the hop binding the hash named by the prev_hash field of the document it holds. It equals the relay's hash, so auth_tag verifies."
+    },
+    {
+      "id": "fallback_against_a_caught_up_relay",
+      "client_consensus_hash": "33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67",
+      "relay_consensus_hash": "46e75a0903989e8a895dd17c6fccb8c5cd562ecff177366f7300ef7a2a1dc3cd",
+      "th_client": "dbd61b4538a9822473b39d2981add383042862485981d1ced68d7a2962b25c25",
+      "th_relay": "06c4d93a6ae04b698902798fc16ff15850d45f9f74d0b749d4bf78ae8a113d32",
+      "auth_tag_client": "dfaa2a4fea45b995f8aad441c66f35f506e6717ff1d2f1822d0db3e33c4dd652",
+      "auth_tag_relay": "77bfd51a00e4377674f5f5ecd0238e75c6a8df9b32de19397005a2dee292b714",
+      "auth_tag_matches": false,
+      "comment": "The fallback buys nothing against a relay that already holds the new period: the hashes differ and the handshake fails closed."
+    },
+    {
+      "id": "relay_two_periods_behind",
+      "client_consensus_hash": "33caa985961971ee8a3568fafa274b1de05fbd720108719299d78392451fab67",
+      "relay_consensus_hash": "996de3469b2f8e9d8361801ef7a935a4b46f7c62ea17cf40ea7d81f73475ad4a",
+      "th_client": "dbd61b4538a9822473b39d2981add383042862485981d1ced68d7a2962b25c25",
+      "th_relay": "53f4f2ca9e70a1f8b3c37d31213908817c7aef6d3eb4c65d3e1d2bf1dfc90cba",
+      "auth_tag_client": "dfaa2a4fea45b995f8aad441c66f35f506e6717ff1d2f1822d0db3e33c4dd652",
+      "auth_tag_relay": "5fe104e341230cc36f013764369fce93b97560126be00802987510fcc3d77e05",
+      "auth_tag_matches": false,
+      "comment": "The fallback reaches exactly one period back. A relay two periods behind still fails closed, so a stuck relay is not masked."
+    }
+  ],
+  "hand_check": "case relay_one_period_behind, th_relay: build the TH message of section 5 from handshake_full.json with consensus_hash = chain_hash of period 499234, pipe it through `b2sum -l 256`, compare with th_relay (done during review of ADR 0050; see the ADR)."
+}

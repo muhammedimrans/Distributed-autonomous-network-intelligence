@@ -2999,6 +2999,7 @@ fn nat_punch_targets_v3(path: &crate::directory::CircuitPath) -> Vec<std::net::S
 /// built: TLS reads are owned by one pump task per circuit (the read half
 /// cannot be shared the way a `UdpSocket` can), so the daemon's inbound
 /// loop consumes them from this channel rather than from the socket.
+#[derive(Clone)]
 pub(crate) struct GuardTlsParams {
     pub(crate) port: u16,
     /// Pinned Guard certificate, or empty for `TofuVerifier`'s
@@ -3034,34 +3035,101 @@ pub(crate) async fn build_one_circuit_v3_over(
     needs_stun: bool,
     tls: Option<GuardTlsParams>,
 ) -> Result<CircuitCore, String> {
+    let now_unix = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+    // Every hop's transcript is bound to one verified, unexpired consensus,
+    // read once for the whole circuit. Without one there is no handshake:
+    // never a zero or default hash.
+    let Some(loaded) = crate::dirauth::fresh_consensus_hash(now_unix()) else {
+        return Err("V3 handshake fail-closed: no verified, unexpired consensus available".into());
+    };
+    build_circuit(path, rep, needs_stun, tls, loaded, |tried| {
+        crate::dirauth::previous_period_fallback(tried, now_unix())
+    })
+    .await
+}
+
+/// Build a circuit bound to the consensus hash `loaded`. `previous` gives the
+/// hash to retry a hop with after an `auth_tag` mismatch, if there is one.
+async fn build_circuit(
+    path: crate::directory::CircuitPath,
+    rep: &mut crate::reputation::ReputationStore,
+    needs_stun: bool,
+    tls: Option<GuardTlsParams>,
+    loaded: [u8; 32],
+    previous: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
+) -> Result<CircuitCore, String> {
+    let mut bound = vec![loaded; path.hops.len()];
+    loop {
+        let failed = match build_circuit_attempt(&path, rep, needs_stun, tls.clone(), &bound).await
+        {
+            Ok(core) => return Ok(core),
+            Err(BuildError::Other(message)) => return Err(message),
+            Err(BuildError::AuthTagMismatch { hop, message }) => (hop, message),
+        };
+        // ADR 0050: just after an hourly boundary the relay may still hold the
+        // previous document. Try the hop once more bound to that one, whose
+        // hash our own signed document names. The relay has already joined
+        // the failed hop to the circuit, so the retry is a new circuit from
+        // the Guard: new CID, new ephemeral keys, new sessions.
+        let (hop, message) = failed;
+        // `None` once the hop is on the previous hash: at most one retry each.
+        match previous(&bound[hop]) {
+            Some(previous) => {
+                eprintln!(
+                    "[v3] hop {}: no match with the current directory period; \
+                     rebuilding once against the previous period",
+                    hop + 1
+                );
+                bound[hop] = previous;
+            }
+            None => {
+                rep.record_handshake_err(
+                    &path.hops[hop].address.to_string(),
+                    crate::reputation::HandshakeFailureClass::Transient,
+                );
+                return Err(message);
+            }
+        }
+    }
+}
+
+/// Why one attempt at a circuit ended.
+enum BuildError {
+    /// Hop `hop` (from 0) answered under different transcript inputs. Not
+    /// scored yet: the caller decides whether this was the last attempt.
+    AuthTagMismatch {
+        hop: usize,
+        message: String,
+    },
+    Other(String),
+}
+
+impl From<String> for BuildError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+/// One attempt at a circuit; `bound[i]` is the consensus hash hop `i`'s
+/// transcript is bound to.
+async fn build_circuit_attempt(
+    path: &crate::directory::CircuitPath,
+    rep: &mut crate::reputation::ReputationStore,
+    needs_stun: bool,
+    tls: Option<GuardTlsParams>,
+    bound: &[[u8; 32]],
+) -> Result<CircuitCore, BuildError> {
     let socket = Arc::new(
         tokio::net::UdpSocket::bind("0.0.0.0:0")
             .await
             .map_err(|e| format!("bind: {}", e))?,
     );
     let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
-
-    // Runtime-2: bind every hop's transcript to the same verified consensus
-    // state the relay reads (node_loop.rs's freshness-checked read), fetched
-    // once so all hops in this circuit share one network-state snapshot.
-    // Fail closed if no verified, unexpired consensus is held — no
-    // zero/default substitution, no silent fallback. Consensus freshness
-    // fix: fresh_consensus_hash() enforces the document's own authorized
-    // validity window on every read, not just at fetch time.
-    let consensus_hash: [u8; 32] = {
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        match crate::dirauth::fresh_consensus_hash(now_unix) {
-            Some(hash) => hash,
-            None => {
-                return Err(
-                    "V3 handshake fail-closed: no verified, unexpired consensus available (live_consensus_tip is empty or its validity window has passed) — refusing to bind transcript to a placeholder hash".to_string(),
-                );
-            }
-        }
-    };
 
     if needs_stun {
         // NAT-punch remediation: only the Guard is a direct peer of the
@@ -3079,12 +3147,12 @@ pub(crate) async fn build_one_circuit_v3_over(
         // stun.l.google.com for the external address from the client's real
         // address — a contact with a host that is neither the Guard nor in
         // the consensus — and this builder throws the answer away.
-        let hop_addrs = nat_punch_targets_v3(&path);
+        let hop_addrs = nat_punch_targets_v3(path);
         crate::nat::punch_hops(&socket, &hop_addrs).await;
     }
 
     if path.hops.is_empty() {
-        return Err("V3 circuit build: empty path".to_string());
+        return Err("V3 circuit build: empty path".to_string().into());
     }
 
     // ADR 0028: the client dials ONLY the Guard directly (spec/handshake.md
@@ -3136,7 +3204,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         &guard_fp,
         &guard_x25519,
         &guard_mlkem,
-        &consensus_hash,
+        &bound[0],
         std::time::Duration::from_secs(5),
     )
     .await
@@ -3146,8 +3214,12 @@ pub(crate) async fn build_one_circuit_v3_over(
             v3_sessions_vec.push(v3_keys);
         }
         Err(e) => {
+            let message = format!("V3 handshake failed for hop 1: {}", e);
+            if e.auth_tag_mismatch {
+                return Err(BuildError::AuthTagMismatch { hop: 0, message });
+            }
             rep.record_handshake_err(&guard_addr.to_string(), e.class);
-            return Err(format!("V3 handshake failed for hop 1: {}", e));
+            return Err(message.into());
         }
     }
     let guard_v3_cid = guard_cid;
@@ -3222,7 +3294,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         // Always sent over the circuit's own Guard link — the client has
         // exactly one network peer whichever transport carries it.
         if link.send_cell(&extend_cell.serialize()).await.is_err() {
-            return Err(format!("V3 EXTEND send failed for hop {}", i + 1));
+            return Err(format!("V3 EXTEND send failed for hop {}", i + 1).into());
         }
 
         let mut recv_buf = [0u8; 65536];
@@ -3234,9 +3306,11 @@ pub(crate) async fn build_one_circuit_v3_over(
             let n = match link.recv_cell(&mut recv_buf, deadline).await {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    return Err(format!("V3 EXTEND timeout for hop {}", i + 1));
+                    return Err(format!("V3 EXTEND timeout for hop {}", i + 1).into());
                 }
-                Err(e) => return Err(format!("V3 EXTEND recv error for hop {}: {}", i + 1, e)),
+                Err(e) => {
+                    return Err(format!("V3 EXTEND recv error for hop {}: {}", i + 1, e).into())
+                }
             };
             if n != crate::wire_cell::CELL_TOTAL_LEN
                 || recv_buf[0] != crate::wire_cell::PROTOCOL_VERSION
@@ -3260,11 +3334,9 @@ pub(crate) async fn build_one_circuit_v3_over(
         let created_payload = match crate::handshake_codec::parse(&peeled) {
             Ok(crate::handshake_codec::HandshakeMessage::Extended(p)) => p,
             other => {
-                return Err(format!(
-                    "V3 EXTENDED parse failed for hop {}: {:?}",
-                    i + 1,
-                    other
-                ))
+                return Err(
+                    format!("V3 EXTENDED parse failed for hop {}: {:?}", i + 1, other).into(),
+                )
             }
         };
 
@@ -3274,22 +3346,22 @@ pub(crate) async fn build_one_circuit_v3_over(
             &fp,
             &static_x25519,
             &static_mlkem,
-            &consensus_hash,
+            &bound[i],
         ) {
             Ok(v3_keys) => {
                 rep.record_handshake_ok(&hop_addr_str);
                 v3_sessions_vec.push(v3_keys);
             }
             Err(e) => {
+                let message = format!("V3 EXTENDED handshake failed for hop {}: {:?}", i + 1, e);
+                if e == crate::handshake_engine::HandshakeError::AuthTagMismatch {
+                    return Err(BuildError::AuthTagMismatch { hop: i, message });
+                }
                 rep.record_handshake_err(
                     &hop_addr_str,
-                    crate::reputation::HandshakeFailureClass::Verified,
+                    crate::reputation::HandshakeFailureClass::of(&e),
                 );
-                return Err(format!(
-                    "V3 EXTENDED handshake failed for hop {}: {:?}",
-                    i + 1,
-                    e
-                ));
+                return Err(message.into());
             }
         }
     }
@@ -3318,7 +3390,7 @@ pub(crate) async fn build_one_circuit_v3_over(
         _ => None,
     };
 
-    let path_arc = Arc::new(path);
+    let path_arc = Arc::new(path.clone());
     let cid: u32 = rand::random();
     Ok(CircuitCore {
         v3_epochs: Some(Arc::new(
@@ -4273,5 +4345,198 @@ mod tun_mtu_tests {
         assert_eq!(crate::tun::TUN_MTU, 1220);
         assert_eq!(crate::tun::TUN_MTU, crate::mtu::INNER_MTU_BYTES);
         assert!(crate::tun::TUN_MTU <= crate::onion_fwd::MAX_IP_PACKET_LEN);
+    }
+}
+
+/// ADR 0050: a hop still on the previous period's consensus.
+#[cfg(test)]
+mod previous_period_retry_tests {
+    use super::*;
+    use crate::handshake_codec::{parse, serialize, HandshakeMessage};
+    use crate::handshake_runtime::relay_handle_v3_create;
+    use crate::wire_cell::{WireCell, WirePacketType};
+    use std::sync::Mutex as StdMutex;
+
+    const CURRENT: [u8; 32] = [0x46; 32];
+    const PREVIOUS: [u8; 32] = [0x33; 32];
+
+    struct Relay {
+        pk: [u8; 32],
+        sk: [u8; 32],
+        ek: [u8; 1184],
+        fp: [u8; 32],
+        holds: [u8; 32],
+    }
+
+    impl Relay {
+        fn new(fp: u8, holds: [u8; 32]) -> Self {
+            let (pk, sk) = crate::crypto::generate_keypair();
+            Self {
+                pk,
+                sk,
+                ek: crate::crypto::pq_generate_keypair().ek,
+                fp: [fp; 32],
+                holds,
+            }
+        }
+        fn hop(&self, address: std::net::SocketAddr) -> crate::directory::HopInfo {
+            crate::directory::HopInfo {
+                address,
+                public_key: String::new(),
+                node_type: "mix".into(),
+                ed25519_pk: String::new(),
+                ml_dsa65_pk: String::new(),
+                x25519_pk: hex::encode(self.pk),
+                ml_kem_768: hex::encode(self.ek),
+                fingerprint: format!("b2:{}", hex::encode(self.fp)),
+            }
+        }
+        fn create(&self, cell: &WireCell) -> (WireCell, crate::handshake_engine::V3SessionKeys) {
+            relay_handle_v3_create(cell, &self.sk, &self.pk, &self.ek, &self.fp, 1, &self.holds)
+                .unwrap()
+        }
+    }
+
+    /// CID and client ephemeral key of every CREATE a relay has seen.
+    type Seen = Arc<StdMutex<Vec<([u8; 8], [u8; 32])>>>;
+
+    fn record(seen: &Seen, cell: &WireCell) {
+        let Ok(HandshakeMessage::Create(p)) = parse(&cell.payload) else {
+            panic!("expected CREATE");
+        };
+        seen.lock()
+            .unwrap()
+            .push((cell.routing.cid, p.client_x25519_pk));
+    }
+
+    /// A guard, and a second hop reached through its EXTEND, on one socket.
+    /// As on a real relay, a circuit extends once: after that the guard only
+    /// passes cells on.
+    async fn network(guard: Relay, second: Relay) -> (crate::directory::CircuitPath, Seen, Seen) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let guard_addr = sock.local_addr().unwrap();
+        let path = crate::directory::CircuitPath {
+            hops: vec![
+                guard.hop(guard_addr),
+                second.hop("127.0.0.1:9".parse().unwrap()),
+            ],
+        };
+        let (at_guard, at_second) = (Seen::default(), Seen::default());
+        let (g, s) = (at_guard.clone(), at_second.clone());
+        tokio::spawn(async move {
+            let mut circuits = std::collections::HashMap::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                let mut cell = WireCell::parse(&buf[..n]).unwrap();
+                let cid = cell.routing.cid;
+                if cell.transport.packet_type == WirePacketType::Create {
+                    record(&g, &cell);
+                    let (reply, keys) = guard.create(&cell);
+                    circuits.insert(cid, (keys, false));
+                    sock.send_to(&reply.serialize(), from).await.unwrap();
+                    continue;
+                }
+                let (keys, extended) = circuits.get_mut(&cid).unwrap();
+                if std::mem::replace(extended, true) {
+                    continue;
+                }
+                crate::onion_fwd::peel_forward_layer(keys, 0, &mut cell).unwrap();
+                let Ok(HandshakeMessage::Extend(mut p)) = parse(&cell.payload) else {
+                    panic!("expected EXTEND");
+                };
+                p.next_hop_fingerprint = [0; 32];
+                let epoch = cell.routing.epoch;
+                cell.transport.packet_type = WirePacketType::Create;
+                cell.routing.cid = rand::random();
+                cell.routing.sequence = 1;
+                cell.payload = serialize(&HandshakeMessage::Create(p));
+                record(&s, &cell);
+                let (created, _) = second.create(&cell);
+                let Ok(HandshakeMessage::Created(c)) = parse(&created.payload) else {
+                    panic!("expected CREATED");
+                };
+                let mut reply = crate::onion_bwd::build_extended_return_cell(
+                    &keys.hdr,
+                    cid,
+                    epoch,
+                    1,
+                    &serialize(&HandshakeMessage::Extended(c)),
+                );
+                crate::onion_bwd::apply_relay_backward_layer(keys, 0, &mut reply).unwrap();
+                sock.send_to(&reply.serialize(), from).await.unwrap();
+            }
+        });
+        (path, at_guard, at_second)
+    }
+
+    fn assert_fresh(seen: &Seen, count: usize) {
+        let v = seen.lock().unwrap();
+        let cids: std::collections::HashSet<_> = v.iter().map(|x| x.0).collect();
+        let keys: std::collections::HashSet<_> = v.iter().map(|x| x.1).collect();
+        assert_eq!(
+            (v.len(), cids.len(), keys.len()),
+            (count, count, count),
+            "every attempt needs its own circuit ID and ephemeral key"
+        );
+    }
+
+    fn one_period_back(tried: &[u8; 32]) -> Option<[u8; 32]> {
+        (*tried == CURRENT).then_some(PREVIOUS)
+    }
+
+    #[tokio::test]
+    async fn a_second_hop_one_period_behind_is_reached_on_a_fresh_circuit() {
+        let (path, guard, second) = network(Relay::new(1, CURRENT), Relay::new(2, PREVIOUS)).await;
+        let addr = path.hops[1].address.to_string();
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        let before = rep.score(&addr);
+        build_circuit(path, &mut rep, false, None, CURRENT, one_period_back)
+            .await
+            .map(|_| ())
+            .unwrap();
+        assert_fresh(&guard, 2);
+        assert_fresh(&second, 2);
+        assert!(rep.score(&addr) >= before, "a retried hop is not penalised");
+    }
+
+    #[tokio::test]
+    async fn guard_and_second_hop_may_both_be_behind() {
+        let (path, guard, second) = network(Relay::new(1, PREVIOUS), Relay::new(2, PREVIOUS)).await;
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        build_circuit(path, &mut rep, false, None, CURRENT, one_period_back)
+            .await
+            .map(|_| ())
+            .unwrap();
+        assert_fresh(&guard, 3);
+        assert_fresh(&second, 2);
+    }
+
+    #[tokio::test]
+    async fn a_hop_on_any_other_document_fails_after_one_retry_with_a_soft_penalty() {
+        let (path, _, second) = network(Relay::new(1, CURRENT), Relay::new(2, [9; 32])).await;
+        let addr = path.hops[1].address.to_string();
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        let mut once = crate::reputation::ReputationStore::new_in_memory();
+        once.record_timeout(&addr);
+        assert!(
+            build_circuit(path, &mut rep, false, None, CURRENT, one_period_back)
+                .await
+                .is_err()
+        );
+        assert_fresh(&second, 2);
+        assert_eq!(rep.score(&addr), once.score(&addr));
+    }
+
+    #[tokio::test]
+    async fn outside_the_window_there_is_no_retry() {
+        let (path, _, second) = network(Relay::new(1, CURRENT), Relay::new(2, PREVIOUS)).await;
+        let mut rep = crate::reputation::ReputationStore::new_in_memory();
+        assert!(
+            build_circuit(path, &mut rep, false, None, CURRENT, |_| None)
+                .await
+                .is_err()
+        );
+        assert_fresh(&second, 1);
     }
 }

@@ -467,6 +467,18 @@ impl DirectoryClient {
                 if let Ok(mut fresh) = crate::dirauth::live_consensus_freshness().write() {
                     *fresh = Some((doc.period, out, latest_unix));
                 }
+                // ADR 0050: what a retry may bind to just after a boundary.
+                crate::dirauth::observation::set_previous_period(
+                    crate::dirauth::verify::parse_rfc3339_z(&doc.valid_from)
+                        .ok()
+                        .and_then(|from| {
+                            crate::dirauth::observation::PreviousPeriod::new(
+                                out,
+                                &doc.prev_hash,
+                                from,
+                            )
+                        }),
+                );
             }
             if let Ok(mut obs) = self.observations.lock() {
                 if let Err(e) = obs.observe(doc.period, out, source.clone()) {

@@ -171,6 +171,9 @@ pub fn derive_link_hdr_key(
 #[derive(Debug)]
 pub struct V3HandshakeError {
     pub class: crate::reputation::HandshakeFailureClass,
+    /// The relay answered, but under different transcript inputs: the one
+    /// failure that may be retried against the previous period (ADR 0050).
+    pub auth_tag_mismatch: bool,
     pub message: String,
 }
 
@@ -183,13 +186,16 @@ impl std::fmt::Display for V3HandshakeError {
 fn transient_err(message: String) -> V3HandshakeError {
     V3HandshakeError {
         class: crate::reputation::HandshakeFailureClass::Transient,
+        auth_tag_mismatch: false,
         message,
     }
 }
 
-fn verified_err(message: String) -> V3HandshakeError {
+/// `client_complete` refused the relay's answer.
+pub(crate) fn completion_err(e: HandshakeError, message: String) -> V3HandshakeError {
     V3HandshakeError {
-        class: crate::reputation::HandshakeFailureClass::Verified,
+        class: crate::reputation::HandshakeFailureClass::of(&e),
+        auth_tag_mismatch: e == HandshakeError::AuthTagMismatch,
         message,
     }
 }
@@ -351,10 +357,11 @@ pub async fn client_handshake_v3_over(
         consensus_hash,
     )
     .map_err(|e| {
-        verified_err(format!(
+        let message = format!(
             "V3 handshake client_complete failed with {}: {:?}",
             hop_addr, e
-        ))
+        );
+        completion_err(e, message)
     })?;
 
     Ok(session_keys)
@@ -886,9 +893,6 @@ mod tests {
         );
 
         // Must fail with AuthTagMismatch — never establish session with forged/mismatched TH.
-        // `HandshakeError` intentionally derives only `Debug` (spec §9.7: these variants are
-        // internal-diagnostics-only and must never be branched on in network-facing code), so
-        // this asserts the specific variant via `matches!` rather than requiring `PartialEq`.
         assert!(matches!(res.err(), Some(HandshakeError::AuthTagMismatch)));
     }
 

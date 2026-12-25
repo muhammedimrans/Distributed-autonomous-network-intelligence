@@ -138,6 +138,59 @@ pub fn fresh_consensus_tip(now_unix: u64) -> Option<(u64, [u8; 32])> {
     (now_unix <= valid_until_unix).then_some((period, hash))
 }
 
+/// How long after a period begins a client may bind a retry to the previous
+/// period's document (ADR 0050, spec/handshake.md §5.1).
+pub const PREVIOUS_PERIOD_GRACE_SECS: u64 = 300;
+
+/// What the loaded document says about its predecessor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviousPeriod {
+    /// Chain hash of the loaded document this record belongs to.
+    loaded: [u8; 32],
+    /// Chain hash the loaded document names as its predecessor.
+    previous: [u8; 32],
+    valid_from_unix: u64,
+}
+
+impl PreviousPeriod {
+    /// `None` unless `prev_hash` is `"b2:"` and 64 lowercase hex digits naming
+    /// some other, non-zero document.
+    pub fn new(loaded: [u8; 32], prev_hash: &str, valid_from_unix: u64) -> Option<Self> {
+        let digits = prev_hash.strip_prefix("b2:")?;
+        if digits.bytes().any(|c| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let previous: [u8; 32] = hex::decode(digits).ok()?.try_into().ok()?;
+        (previous != loaded && previous != [0u8; 32]).then_some(Self {
+            loaded,
+            previous,
+            valid_from_unix,
+        })
+    }
+
+    /// The hash to retry with, if `tried` is the loaded document's and its
+    /// period began less than [`PREVIOUS_PERIOD_GRACE_SECS`] ago.
+    pub fn fallback_for(&self, tried: &[u8; 32], now_unix: u64) -> Option<[u8; 32]> {
+        let age = now_unix.checked_sub(self.valid_from_unix)?;
+        (*tried == self.loaded && age < PREVIOUS_PERIOD_GRACE_SECS).then_some(self.previous)
+    }
+}
+
+static LIVE_PREVIOUS: std::sync::RwLock<Option<PreviousPeriod>> = std::sync::RwLock::new(None);
+
+/// Record the loaded document's predecessor; called where the tip is stored.
+pub fn set_previous_period(p: Option<PreviousPeriod>) {
+    if let Ok(mut g) = LIVE_PREVIOUS.write() {
+        *g = p;
+    }
+}
+
+/// See [`PreviousPeriod::fallback_for`].
+pub fn previous_period_fallback(tried: &[u8; 32], now_unix: u64) -> Option<[u8; 32]> {
+    let held = *LIVE_PREVIOUS.read().ok()?;
+    held?.fallback_for(tried, now_unix)
+}
+
 /// Bounded per-period hash set. Oldest periods are dropped when over capacity.
 #[derive(Debug, Default, Clone)]
 pub struct ObservedConsensusHashes {
@@ -230,6 +283,42 @@ impl ObservedConsensusHashes {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod previous_period_tests {
+    use super::*;
+
+    const NOW: [u8; 32] = [0x46; 32];
+    const PREV: [u8; 32] = [0x33; 32];
+
+    fn named(prev: [u8; 32]) -> String {
+        format!("b2:{}", hex::encode(prev))
+    }
+
+    #[test]
+    fn falls_back_only_from_the_loaded_document_and_only_early_in_its_period() {
+        let p = PreviousPeriod::new(NOW, &named(PREV), 1_000).unwrap();
+        assert_eq!(p.fallback_for(&NOW, 1_000), Some(PREV));
+        assert_eq!(p.fallback_for(&NOW, 1_299), Some(PREV));
+        assert_eq!(p.fallback_for(&NOW, 1_300), None, "window over");
+        assert_eq!(p.fallback_for(&NOW, 999), None, "period not begun");
+        assert_eq!(p.fallback_for(&PREV, 1_000), None, "never two periods back");
+    }
+
+    #[test]
+    fn a_malformed_or_useless_predecessor_gives_no_fallback() {
+        for bad in [
+            String::new(),
+            hex::encode(PREV),
+            "b2:33".to_string(),
+            named([0xAB; 32]).to_uppercase().replace("B2:", "b2:"),
+            named([0; 32]),
+            named(NOW),
+        ] {
+            assert_eq!(PreviousPeriod::new(NOW, &bad, 0), None, "{bad}");
+        }
     }
 }
 
