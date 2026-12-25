@@ -12,8 +12,6 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Before calling it private against a strong observer
 
-- [ ] **Decide the default of `steady_rate`** (ADR 0055). It stops the timing attack that link padding does not, and costs
-      0.7 to 20 GB an hour. Confirm it on real servers first.
 - [ ] **A cheaper second mode** for people who cannot pay that, with padding that follows the traffic in part (Maybenot).
       Weaker by design, and it must say so.
 - [ ] **Independent security review.**

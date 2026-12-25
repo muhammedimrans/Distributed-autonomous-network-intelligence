@@ -2040,8 +2040,12 @@ async fn start_vpn(
     let (tcp_in, tcp_out): (Vec<_>, Vec<_>) = (0..n_circuits_built)
         .map(|_| tokio::sync::mpsc::channel(1024))
         .unzip();
-    let tunnel_tcp =
-        crate::tunnel_tcp::TunnelTcp::new(tcp_in, tun.inject_tx.clone(), zero_cfg.instant_connect);
+    let tunnel_tcp = crate::tunnel_tcp::TunnelTcp::new(
+        tcp_in,
+        tun.inject_tx.clone(),
+        zero_cfg.instant_connect,
+        steady.map(|rate| rate.tick(n_circuits_built)),
+    );
 
     // ── Circuit health monitor ─────────────────────────────────────────────
     eprintln!(

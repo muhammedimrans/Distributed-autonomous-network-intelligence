@@ -78,15 +78,18 @@ struct Way {
     to_exit: Packets,
     /// What is known about the way to its exit.
     path: Arc<Path>,
+    /// See [`Path::new`].
+    clock: Option<Duration>,
     /// Cancelled when the circuit is gone, and its connections with it.
     gone: CancellationToken,
 }
 
 impl Way {
-    fn new(to_exit: Packets) -> Self {
+    fn new(to_exit: Packets, clock: Option<Duration>) -> Self {
         Self {
             to_exit,
-            path: Arc::default(),
+            path: Arc::new(Path::new(clock)),
+            clock,
             gone: CancellationToken::new(),
         }
     }
@@ -111,11 +114,17 @@ pub struct Opening {
 }
 
 impl TunnelTcp {
-    /// `circuits` take packets to the exit, one sender for each circuit.
-    pub fn new(circuits: Vec<Packets>, to_programs: Packets, instant: bool) -> Arc<Self> {
+    /// `circuits` take packets to the exit, one sender for each circuit. `clock`:
+    /// see [`Path::new`].
+    pub fn new(
+        circuits: Vec<Packets>,
+        to_programs: Packets,
+        instant: bool,
+        clock: Option<Duration>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             connections: Mutex::new(Connections {
-                circuits: circuits.into_iter().map(Way::new).collect(),
+                circuits: (circuits.into_iter()).map(|c| Way::new(c, clock)).collect(),
                 ..Default::default()
             }),
             to_programs,
@@ -129,7 +138,7 @@ impl TunnelTcp {
     pub fn circuit_replaced(&self, circuit: usize) {
         if let Some(way) = self.connections().circuits.get_mut(circuit) {
             way.gone.cancel();
-            *way = Way::new(way.to_exit.clone());
+            *way = Way::new(way.to_exit.clone(), way.clock);
         }
     }
 
@@ -321,7 +330,11 @@ mod tests {
     fn tunnel(circuits: usize) -> (Arc<TunnelTcp>, Vec<Out>, Out) {
         let (to_exit, out) = (0..circuits).map(|_| mpsc::channel(256)).unzip();
         let (to_programs, programs) = mpsc::channel(256);
-        (TunnelTcp::new(to_exit, to_programs, true), out, programs)
+        (
+            TunnelTcp::new(to_exit, to_programs, true, None),
+            out,
+            programs,
+        )
     }
 
     /// The circuits' numbers of the next `n` connections, which stay open.

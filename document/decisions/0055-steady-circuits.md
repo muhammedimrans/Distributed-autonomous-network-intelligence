@@ -1,6 +1,6 @@
 # ADR 0055: Steady circuits: constant rate in both directions, driven by the client's clock
 
-**Status:** Accepted, 2026-12-25. Off by default (`steady_rate = 0`).
+**Status:** Accepted, 2026-12-25. Rate 2 is the default at level 3; levels 1 and 2 are not steady unless `steady_rate` is set.
 **Affects:** `src/v3/steady.rs` (new), the client's sending path, the exit's replies, when a relay passes on a
 `DESTROY`. Specified in `spec/wire.md` §5.9a and §5.7. Cells look as before.
 **Replaces:** ADR 0042 (slot-scheduled emission, client to guard only, never on by default) and the rate ladder of
@@ -28,7 +28,10 @@ from data, and it left the replies alone. Most traffic is replies.
    10 s, the client does not connect; a circuit that replaces another later is given up in the same way.
 5. **The rate is chosen by the user and never by the traffic.** It is divided among the circuits, so level 3 costs as much
    as level 1.
-6. **A relay waits up to 5 s, at random, before it passes a `DESTROY` on**, on every circuit. At once, the two showed which
+6. **Level 3 is steady by default, at rate 2.** People choose it for privacy, and without this it does not stop the attack
+   below. Levels 1 and 2 stay as they were. A `steady_rate` in the configuration holds for every level, `0` turns it off. The
+   client says what it costs when it connects and in `--status`.
+7. **A relay waits up to 5 s, at random, before it passes a `DESTROY` on**, on every circuit. At once, the two showed which
    circuit on one link belongs to which on the next.
 
 ## Cost and speed

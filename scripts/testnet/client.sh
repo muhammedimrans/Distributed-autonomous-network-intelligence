@@ -189,6 +189,13 @@ S "SOCKS https IP-literal (egress): $(curl -sS -m 40 --socks5 127.0.0.1:1080 htt
 S "SOCKS http  hostname (remote DNS): $(curl -sS -m 40 --socks5-hostname 127.0.0.1:1080 -o /dev/null -w 'http=%{http_code} t=%{time_total}s' http://example.com/ 2>&1 | head -c 200)"
 S "SOCKS https hostname (remote DNS): $(curl -sS -m 40 --socks5-hostname 127.0.0.1:1080 -o /dev/null -w 'http=%{http_code} t=%{time_total}s' https://example.com/ 2>&1 | head -c 200)"
 
+# --- uploads: the time must grow evenly with the size, and the last one must finish ---
+SPIP=$(dig +short +time=8 +tries=2 @127.0.0.1 -p 5354 speed.cloudflare.com 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
+for B in 100000 300000 900000; do
+  head -c $B /dev/urandom > /tmp/up.part
+  S "upload of $((B/1000)) KB: $(curl -sS -m 150 --resolve speed.cloudflare.com:443:$SPIP -o /dev/null -w 'http=%{http_code} t=%{time_total}s' --data-binary @/tmp/up.part https://speed.cloudflare.com/__up 2>&1 | head -c 200)"
+done
+
 # --- sustained real traffic so the guard-side capture sees data cells on both links ---
 S "sustained traffic: 30s of ping + SOCKS fetches"
 ping -q -c 150 -i 0.2 1.1.1.1 >/tmp/ping-sustained.txt 2>&1 & PP=$!

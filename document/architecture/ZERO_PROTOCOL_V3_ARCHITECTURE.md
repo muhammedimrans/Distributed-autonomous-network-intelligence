@@ -21,7 +21,7 @@ what is left to do is in `progress.md`.
 | 6 Anonymous credentials | Retired, not built |
 | 10 MTU | Built. TCP ends at the client and at the exit, which run their own stacks (ADRs 0053, 0054) |
 | 11 Transports | `RAW_UDP`, and `TLS13` on the client-guard link, port 8443. No `OBFS`, `QUIC` or bridges |
-| 12 Profiles, padding, loop cells | Built. Constant rate in both directions, up to the exit, is a setting (`steady_rate`, ADR 0055) and off by default |
+| 12 Profiles, padding, loop cells | Built. Constant rate in both directions, up to the exit, is the default at level 3 and a setting (`steady_rate`, ADR 0055) at the others |
 | 12.5 Mix delay | **Differs:** on at every mix, in both directions; see the note there |
 | 13 Hidden services | Echo demonstration only. No vanguards |
 | 14 DHT and names | Removed (ADR 0051) |
@@ -951,8 +951,8 @@ Rules:
 | 3 | 3200 | 32 Mbit/s | 15.5 GB/h |
 
 > **As built (ADR 0055).** The costs above were given 30 times too low before 25 December 2026. The ladder is not used. By
-> default the link has padding at 50 cells/s, which fills silence but does not hide bursts. With `steady_rate` the rule
-> is met in full, in both directions, and up to the exit instead of only the guard.
+> default the link has padding at 50 cells/s at levels 1 and 2, which fills silence but does not hide bursts. At level 3, and
+> everywhere with `steady_rate`, the rule is met in full, in both directions, and up to the exit instead of only the guard.
 
 Idle cost is real and MUST be surfaced in the UI. Mobile and metered users SHOULD default to step 0 or disable padding, and the client MUST tell them what that costs in privacy terms rather than silently choosing for them.
 
