@@ -435,12 +435,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
     // Each relay process must independently fetch/verify that SAME
     // consensus via its own directory loop (Parts F/H/I/J/K).
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(
-            &logs.join(format!("{name}.log")),
-            "Relay ready",
-            60,
-        )
-        .await;
+        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await;
         assert!(ok, "{name} process log must show a successful directory registration against the real authority consensus");
     }
 

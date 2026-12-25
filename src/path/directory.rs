@@ -358,8 +358,6 @@ impl DirectoryClient {
         self.observations.clone()
     }
 
-
-
     /// Fetch consensus, verify §2.3 steps 1–6, map relays → NodeList.
     pub async fn fetch_nodes(&self) -> Result<NodeList, DirectoryFetchError> {
         let resp = self
@@ -1212,8 +1210,6 @@ pub(crate) fn pick_weighted<'a>(nodes: &[&'a RemoteNode]) -> Option<&'a RemoteNo
 // ---------------------------------------------------------------------------
 // Signing helpers (simplified for v1 — production uses proper Ed25519)
 // ---------------------------------------------------------------------------
-
-
 
 /// Sign a message with an Ed25519 private key.
 /// Returns the signature as a hex string (128 chars), or an error if the key is malformed.

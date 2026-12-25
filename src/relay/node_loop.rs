@@ -252,9 +252,6 @@ impl PendingExtends {
     }
 }
 
-
-
-
 /// The key material of this relay, as `zero node install` wrote it to
 /// `~/.zero_protocol/node.toml` and `zero node submit-descriptor` published it.
 struct InstalledV3Identity {
@@ -508,8 +505,6 @@ pub async fn run_node_typed_with_monitor(
         });
         eprintln!("[monitor] in-process monitor started on port {}", port);
     }
-
-    crate::crypto::init();
 
     let policy = MixPolicy::for_level(level);
     let is_exit = node_type == "exit";

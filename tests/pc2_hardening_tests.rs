@@ -111,22 +111,6 @@ fn cargo_pkg_name_is_correct() {
 
 // ── PC2-2: Dependency Validation ─────────────────────────────────────────────
 
-/// Verify that the ml-kem dependency is the pinned pre-release version.
-/// Unpinning this could silently introduce a wire-format change.
-#[test]
-fn ml_kem_version_is_pinned_prerelease() {
-    // The version is baked into the build via Cargo.lock.
-    // This test documents the intended pinning; CI cargo-audit verifies it.
-    // The pinned version "=0.3.0-pre" is in Cargo.toml.
-    // pq_sphinx.rs is retired; ML-KEM is now exercised via client_initiate.
-    // The ek size (1184 B) is a property of ml_kem =0.3.0-pre; a different
-    // version would produce a compile error or a different field size.
-    use zero_protocol::handshake_engine;
-    let (create, _pending) =
-        handshake_engine::client_initiate(0, 0x0300, 0x0001, 0x0000_0003, 0, 0);
-    assert_eq!(create.client_mlkem_ek.len(), 1184);
-}
-
 // ── PC2-4: Dead Code Classification ─────────────────────────────────────────
 
 // ── PC2-6: Security — Unsafe Code Baseline ──────────────────────────────────

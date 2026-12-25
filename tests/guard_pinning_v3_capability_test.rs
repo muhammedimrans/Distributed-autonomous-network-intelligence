@@ -389,12 +389,7 @@ async fn test_guard_pinning_alone_builds_v3_circuit_without_require_v3_workaroun
         node_children.push(KillOnDrop(child));
     }
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(
-            &logs.join(format!("{name}.log")),
-            "Relay ready",
-            60,
-        )
-        .await;
+        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await;
         assert!(
             ok,
             "{name} process log must show a successful directory registration"

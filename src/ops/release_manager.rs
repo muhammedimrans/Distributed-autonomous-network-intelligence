@@ -203,7 +203,6 @@ pub fn get_configured_release_url() -> Option<String> {
 /// Generate a fresh Ed25519 signing key, persist it to ~/.zero_protocol/release_signing.key,
 /// and return the (signing_key_bytes, pubkey_hex) pair.
 pub fn generate_and_save_signing_key() -> Result<(Vec<u8>, String), String> {
-    use rand::rngs::OsRng;
     let sk = crate::crypto::ed25519_signing_key();
     let seed = sk.to_bytes();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());

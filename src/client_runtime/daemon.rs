@@ -1343,7 +1343,6 @@ fn spawn_health_monitor(
 }
 
 pub async fn run_daemon(dir_url: &str) {
-    crate::crypto::init();
     // Load config
     let zero_cfg = crate::config::ZeroConfig::load();
     // Save default config if not exists

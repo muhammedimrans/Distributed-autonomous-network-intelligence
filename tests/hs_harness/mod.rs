@@ -398,12 +398,7 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
     }
     for (_, _, name) in ROLES {
         assert!(
-            wait_for_log_line(
-                &logs.join(format!("{name}.log")),
-                "Relay ready",
-                60
-            )
-            .await,
+            wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await,
             "[{run_label}] relay {name} did not register"
         );
     }

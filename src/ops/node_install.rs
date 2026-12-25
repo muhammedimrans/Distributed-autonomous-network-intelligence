@@ -119,8 +119,8 @@ pub fn decode_node_secret_key_hex(hex_str: &str) -> Option<[u8; 32]> {
 }
 
 /// Variable-length sibling of `decode_node_secret_key_hex`, for secrets that
-/// are not a fixed 32-byte seed (e.g. the 2400 B ML-KEM-768 decapsulation
-/// key). Same dual-accept (protected-or-plaintext) decode behavior.
+/// are not a fixed 32-byte seed (e.g. the 64 B ML-KEM-768
+/// seed). Same dual-accept (protected-or-plaintext) decode behavior.
 pub fn decode_node_secret_bytes_hex(hex_str: &str) -> Option<Vec<u8>> {
     let bytes = hex::decode(hex_str).ok()?;
     if let Some(raw) = crate::key_protect::unprotect(&bytes) {
@@ -132,7 +132,6 @@ pub fn decode_node_secret_bytes_hex(hex_str: &str) -> Option<Vec<u8>> {
 /// Generate a fresh node identity (Ed25519 + ML-DSA-65 + X25519 + ML-KEM-768
 /// keypairs — architecture §3.3's admission pipeline names all four).
 pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
-    use rand::rngs::OsRng;
     let signing_key = crate::crypto::ed25519_signing_key();
     let signing_pk = signing_key.verifying_key().to_bytes();
     let signing_sk = signing_key.to_bytes();
@@ -148,7 +147,7 @@ pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
     // Ed25519/X25519 pair generated above). See crypto::pq_generate_keypair.
     let pq = crate::crypto::pq_generate_keypair();
     let ml_kem_768_pk = hex::encode(&pq.ek);
-    let ml_kem_768_sk = hex::encode(protect_or_plaintext_bytes(&pq.dk));
+    let ml_kem_768_sk = hex::encode(protect_or_plaintext_bytes(&pq.dk[..]));
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

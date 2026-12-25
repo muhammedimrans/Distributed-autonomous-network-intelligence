@@ -21,7 +21,7 @@ mod crypto_tests {
     fn mlkem768_encap_decap_same_secret() {
         let kp = pq_generate_keypair();
         let (ct, ss_enc) = pq_encapsulate(&kp.ek).expect("encapsulate failed");
-        let ss_dec = pq_decapsulate(&kp.dk, &ct).expect("decapsulate failed");
+        let ss_dec = pq_decapsulate(&kp.dk[..], &ct).expect("decapsulate failed");
         assert_eq!(
             ss_enc, ss_dec,
             "ML-KEM-768: encapsulator and decapsulator must share same secret"
@@ -39,7 +39,7 @@ mod crypto_tests {
             "different keypairs must produce different secrets"
         );
         // Wrong dk should fail or produce wrong secret
-        let wrong = pq_decapsulate(&kp2.dk, &ct1);
+        let wrong = pq_decapsulate(&kp2.dk[..], &ct1);
         // May return None or wrong bytes — either is safe; must not equal ss1
         if let Some(s) = wrong {
             assert_ne!(s, ss1);

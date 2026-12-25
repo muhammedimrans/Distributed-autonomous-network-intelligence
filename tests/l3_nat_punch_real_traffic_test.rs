@@ -485,12 +485,7 @@ async fn run_l3_traffic_pass(run_label: &str) -> (bool, bool, bool, bool) {
         node_children.push(KillOnDrop(child));
     }
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(
-            &logs.join(format!("{name}.log")),
-            "Relay ready",
-            60,
-        )
-        .await;
+        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await;
         assert!(
             ok,
             "[{run_label}] {name} process log must show a successful directory registration"

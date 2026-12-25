@@ -906,7 +906,6 @@ pub async fn run() {
                         k
                     }
                     None => {
-                        use rand::rngs::OsRng;
                         let k = crate::crypto::ed25519_signing_key();
                         println!(
                             "Signing with ephemeral key (run 'zero release keygen' to persist): {}",

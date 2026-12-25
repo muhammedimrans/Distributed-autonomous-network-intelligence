@@ -358,12 +358,7 @@ async fn test_valid_cached_consensus_survives_authority_going_down() {
     }
     for (_, _, name) in ROLES {
         assert!(
-            wait_for_log_line(
-                &logs.join(format!("{name}.log")),
-                "Relay ready",
-                60
-            )
-            .await,
+            wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await,
             "{name} did not register"
         );
     }

@@ -244,7 +244,6 @@ pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
 /// replace call sites that use `ed25519_dalek` directly.
 pub fn ed25519_generate_keypair() -> ([u8; 32], [u8; 32]) {
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     let sk = crate::crypto::ed25519_signing_key();
     (sk.verifying_key().to_bytes(), sk.to_bytes())
 }
@@ -253,25 +252,55 @@ pub fn ed25519_generate_keypair() -> ([u8; 32], [u8; 32]) {
 mod tests {
     use super::*;
 
-    fn init() {}
-
     // ── Key exchange (X25519) ────────────────────────────────────────────────
 
     #[test]
     fn pq_encapsulate_decapsulate_roundtrip() {
-        init();
         let kp = pq_generate_keypair();
         let (ct, ss_client) = pq_encapsulate(&kp.ek).expect("encapsulate failed");
-        let ss_server = pq_decapsulate(&kp.dk, &ct).expect("decapsulate failed");
+        let ss_server = pq_decapsulate(&kp.dk[..], &ct).expect("decapsulate failed");
         assert_eq!(
             ss_client, ss_server,
             "ML-KEM-768: client and server shared secrets must match"
         );
     }
 
+    /// The frozen handshake vector was produced by an independent ML-KEM
+    /// implementation: our library must recover the same shared secret from it.
+    #[test]
+    fn pq_matches_the_frozen_handshake_vector() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/spec/vectors/handshake_full.json"
+        )))
+        .unwrap();
+        let get = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        #[allow(deprecated)] // the vector stores the expanded key form
+        let dk = {
+            use ml_kem::ExpandedKeyEncoding;
+            DecapsulationKey::from_expanded_bytes(&get("client_mlkem_dk")[..].try_into().unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            dk.encapsulation_key().to_bytes()[..],
+            get("client_mlkem_ek")[..]
+        );
+        let ct = Ciphertext::try_from(&get("relay_mlkem_ct")[..]).unwrap();
+        assert_eq!(dk.decapsulate(&ct)[..], get("ss_pq")[..]);
+    }
+
+    /// Wrong lengths and non-canonical keys are refused, never a panic.
+    #[test]
+    fn pq_refuses_malformed_input() {
+        let kp = pq_generate_keypair();
+        assert!(pq_encapsulate(&kp.ek[1..]).is_none());
+        assert!(pq_encapsulate(&[0xFF; MLKEM768_EK_SIZE]).is_none());
+        assert!(pq_decapsulate(&kp.dk[1..], &[0; 1088]).is_none());
+        assert!(pq_decapsulate(&kp.dk[..], &[0; 1087]).is_none());
+    }
+
     #[test]
     fn pq_different_sessions_different_secrets() {
-        init();
         let kp = pq_generate_keypair();
         let (_, ss1) = pq_encapsulate(&kp.ek).expect("encapsulate 1 failed");
         let (_, ss2) = pq_encapsulate(&kp.ek).expect("encapsulate 2 failed");

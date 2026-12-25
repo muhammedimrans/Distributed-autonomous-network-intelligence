@@ -774,12 +774,7 @@ async fn run_traffic_pass_with(
         node_children.push(KillOnDrop(child));
     }
     for (_, _, name) in ROLES {
-        let ok = wait_for_log_line(
-            &logs.join(format!("{name}.log")),
-            "Relay ready",
-            60,
-        )
-        .await;
+        let ok = wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await;
         assert!(
             ok,
             "[{run_label}] {name} process log must show a successful directory registration"

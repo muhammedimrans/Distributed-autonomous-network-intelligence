@@ -455,7 +455,6 @@ fn item15_require_v3_reuses_only_v3_consensus_guards_from_the_persisted_set() {
     assert!(body.contains("let v3_guards = v3_pool(&nodes.guards);"));
 }
 
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Step 10 — no-downgrade audit: no path from require_v3=true to legacy
 // circuit establishment. Grep the exact terms the task lists, restricted to

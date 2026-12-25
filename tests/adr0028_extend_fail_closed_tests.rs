@@ -865,12 +865,7 @@ async fn run_suite() {
     for (name, addr) in [("guard", &guard_addr), ("mix1", &mix1_addr)] {
         let _ = addr;
         assert!(
-            wait_for_log_line(
-                &logs.join(format!("{name}.log")),
-                "Relay ready",
-                60
-            )
-            .await,
+            wait_for_log_line(&logs.join(format!("{name}.log")), "Relay ready", 60).await,
             "{name} did not register"
         );
     }
