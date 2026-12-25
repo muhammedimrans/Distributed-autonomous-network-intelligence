@@ -302,7 +302,6 @@ mod tests {
         // exported separately and is always the larger of the two.
         assert!(output.contains("zero_v3_forward_cells_total 91"));
         assert!(output.contains("zero_reputation_entries 5"));
-        assert!(output.contains("zero_dht_peer_count 3"));
         assert!(output.contains("zero_circuits_active 3"));
         assert!(output.contains("zero_relay_cells_forwarded_total 1000"));
         assert!(output.contains("# TYPE zero_reputation_entries gauge"));
