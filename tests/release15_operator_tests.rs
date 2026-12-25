@@ -316,12 +316,6 @@ fn r15_recovery_report_passed_warn_only() {
 // ── Extended doctor tests ─────────────────────────────────────────────────────
 
 #[test]
-fn r15_doctor_returns_fourteen_checks() {
-    let checks = run_doctor();
-    assert_eq!(checks.len(), 17, "doctor must return exactly 17 checks");
-}
-
-#[test]
 fn r15_doctor_has_pq_routing_check() {
     let checks = run_doctor();
     let pq = checks

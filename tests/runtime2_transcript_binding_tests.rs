@@ -395,7 +395,9 @@ fn node_loop_rs_relay_no_longer_substitutes_a_zero_consensus_hash() {
          falling through with a default value"
     );
     assert!(
-        handler_body.contains("crate::obs::event_handshake_failed(crate::obs::HandshakeKind::V3);\n                        continue;\n                    };"),
+        handler_body.contains(
+            "crate::obs::event_handshake_failed();\n                        continue;\n                    };"
+        ),
         "the relay's fail-closed path must emit no response and continue the loop \
          (spec §9.7: no error cell, no observable difference from any other handshake failure)"
     );

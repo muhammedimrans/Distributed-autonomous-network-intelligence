@@ -252,326 +252,63 @@ impl PendingExtends {
     }
 }
 
-// ---------------------------------------------------------------------------
-// run_node
-// ---------------------------------------------------------------------------
-/// Load or create persistent Ed25519 signing keypair for this node.
-/// On first load of a plaintext file, automatically migrates to protected format.
-fn load_or_create_keypair(port: u16) -> (String, String) {
-    use ed25519_dalek::SigningKey;
 
-    let mut key_dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    key_dir.push(".zero_protocol");
-    let _ = std::fs::create_dir_all(&key_dir);
-    let key_path = key_dir.join(format!("node_{}.key", port));
 
-    if key_path.exists() {
-        if let Ok(raw) = std::fs::read(&key_path) {
-            // Decrypt if protected; otherwise treat bytes as UTF-8 plaintext (legacy).
-            let plaintext_bytes = if crate::key_protect::is_protected(&raw) {
-                match crate::key_protect::unprotect(&raw) {
-                    Some(pt) => pt,
-                    None => {
-                        eprintln!(
-                            "[node:{}] FATAL: Ed25519 key decryption failed — \
-                             is ZERO_KEY_PASSPHRASE correct?",
-                            port
-                        );
-                        #[cfg(not(test))]
-                        std::process::exit(1);
-                        #[cfg(test)]
-                        panic!("Ed25519 key decryption failed — wrong passphrase in test");
-                    }
-                }
-            } else {
-                raw.clone()
-            };
 
-            let hex_str = String::from_utf8_lossy(&plaintext_bytes);
-            let hex_str = hex_str.trim();
-            if let Ok(bytes) = hex::decode(hex_str) {
-                if bytes.len() == 32 {
-                    let arr: [u8; 32] = bytes.try_into().unwrap();
-                    let key = SigningKey::from_bytes(&arr);
-                    let pub_hex = hex::encode(key.verifying_key().as_bytes());
-                    let sec_hex = hex::encode(key.to_bytes());
-
-                    // Migrate plaintext → protected on first load.
-                    if !crate::key_protect::is_protected(&raw) {
-                        if let Some(protected) = crate::key_protect::protect(sec_hex.as_bytes()) {
-                            if std::fs::write(&key_path, &protected).is_ok() {
-                                eprintln!(
-                                    "[node:{}] ✓ Migrated Ed25519 key to protected format",
-                                    port
-                                );
-                            }
-                        }
-                    }
-
-                    println!(
-                        "[node:{}] ✓ Loaded persistent signing key: {}...",
-                        port,
-                        &pub_hex[..16]
-                    );
-                    return (pub_hex, sec_hex);
-                }
-            }
-            eprintln!("[node:{}] ⚠ Key file corrupted — regenerating", port);
-        }
-    }
-
-    let key = SigningKey::generate(&mut rand::thread_rng());
-    let pub_hex = hex::encode(key.verifying_key().as_bytes());
-    let sec_hex = hex::encode(key.to_bytes());
-
-    // Prefer protected format; fall back to plaintext when no protection available.
-    let to_write = crate::key_protect::protect(sec_hex.as_bytes())
-        .unwrap_or_else(|| sec_hex.as_bytes().to_vec());
-
-    if std::fs::write(&key_path, &to_write).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
-        println!(
-            "[node:{}] ✓ Generated and saved new signing key: {}...",
-            port,
-            &pub_hex[..16]
-        );
-    } else {
-        eprintln!(
-            "[node:{}] ⚠ Could not save key — ephemeral this session",
-            port
-        );
-    }
-
-    (pub_hex, sec_hex)
-}
-
-/// Load or create a persistent X25519 (kx) keypair for this node.
-/// Stored as "pk_hex:sk_hex" (plaintext) or a ZKP-wrapped blob.
-/// On first load of a plaintext file, automatically migrates to protected format.
-fn load_or_create_x25519_keypair(port: u16) -> ([u8; 32], [u8; 32]) {
-    let mut key_dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    key_dir.push(".zero_protocol");
-    let _ = std::fs::create_dir_all(&key_dir);
-    let key_path = key_dir.join(format!("node_{}_x25519.key", port));
-
-    if key_path.exists() {
-        if let Ok(raw) = std::fs::read(&key_path) {
-            let plaintext_bytes = if crate::key_protect::is_protected(&raw) {
-                match crate::key_protect::unprotect(&raw) {
-                    Some(pt) => pt,
-                    None => {
-                        eprintln!(
-                            "[node:{}] FATAL: X25519 key decryption failed — \
-                             is ZERO_KEY_PASSPHRASE correct?",
-                            port
-                        );
-                        #[cfg(not(test))]
-                        std::process::exit(1);
-                        #[cfg(test)]
-                        panic!("X25519 key decryption failed — wrong passphrase in test");
-                    }
-                }
-            } else {
-                raw.clone()
-            };
-
-            let content = String::from_utf8_lossy(&plaintext_bytes);
-            let parts: Vec<&str> = content.trim().splitn(2, ':').collect();
-            if parts.len() == 2 {
-                if let (Ok(pk_b), Ok(sk_b)) = (hex::decode(parts[0]), hex::decode(parts[1])) {
-                    if let (Ok(pk), Ok(sk)) = (
-                        <[u8; 32]>::try_from(pk_b.as_slice()),
-                        <[u8; 32]>::try_from(sk_b.as_slice()),
-                    ) {
-                        // Migrate plaintext → protected on first load.
-                        if !crate::key_protect::is_protected(&raw) {
-                            let pair_str = content.trim().to_string();
-                            if let Some(protected) =
-                                crate::key_protect::protect(pair_str.as_bytes())
-                            {
-                                if std::fs::write(&key_path, &protected).is_ok() {
-                                    eprintln!(
-                                        "[node:{}] ✓ Migrated X25519 key to protected format",
-                                        port
-                                    );
-                                }
-                            }
-                        }
-
-                        println!(
-                            "[node:{}] ✓ Loaded persistent X25519 key: {}...",
-                            port,
-                            &parts[0][..16]
-                        );
-                        return (pk, sk);
-                    }
-                }
-            }
-            eprintln!("[node:{}] ⚠ X25519 key file corrupted — regenerating", port);
-        }
-    }
-
-    let (pk, sk) = crate::crypto::generate_keypair();
-    let content = format!("{}:{}", hex::encode(pk), hex::encode(sk));
-    let to_write = crate::key_protect::protect(content.as_bytes())
-        .unwrap_or_else(|| content.as_bytes().to_vec());
-
-    if std::fs::write(&key_path, &to_write).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
-        println!(
-            "[node:{}] ✓ Generated and saved new X25519 key: {}...",
-            port,
-            &hex::encode(pk)[..16]
-        );
-    } else {
-        eprintln!(
-            "[node:{}] ⚠ Could not save X25519 key — ephemeral this session",
-            port
-        );
-    }
-    (pk, sk)
-}
-
-/// Load or create a persistent ML-KEM-768 keypair for this node.
-/// Stored as "ek_hex:dk_hex" (plaintext) or a ZKP-wrapped blob.
-fn load_or_create_mlkem_keypair(port: u16) -> (Vec<u8>, Vec<u8>) {
-    let mut key_dir = dirs_next::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    key_dir.push(".zero_protocol");
-    let _ = std::fs::create_dir_all(&key_dir);
-    let key_path = key_dir.join(format!("node_{}_mlkem.key", port));
-
-    if key_path.exists() {
-        if let Ok(raw) = std::fs::read(&key_path) {
-            let plaintext_bytes = if crate::key_protect::is_protected(&raw) {
-                crate::key_protect::unprotect(&raw).unwrap_or(raw.clone())
-            } else {
-                raw.clone()
-            };
-
-            let content = String::from_utf8_lossy(&plaintext_bytes);
-            let parts: Vec<&str> = content.trim().splitn(2, ':').collect();
-            if parts.len() == 2 {
-                if let (Ok(ek), Ok(dk)) = (hex::decode(parts[0]), hex::decode(parts[1])) {
-                    if ek.len() == crate::crypto::MLKEM768_EK_SIZE && dk.len() == 2400 {
-                        println!(
-                            "[node:{}] ✓ Loaded persistent ML-KEM key: {}...",
-                            port,
-                            &parts[0][..16]
-                        );
-                        return (ek, dk);
-                    }
-                }
-            }
-        }
-    }
-
-    let kp = crate::crypto::pq_generate_keypair();
-    let content = format!("{}:{}", hex::encode(&kp.ek), hex::encode(&kp.dk));
-    let to_write = crate::key_protect::protect(content.as_bytes())
-        .unwrap_or_else(|| content.as_bytes().to_vec());
-
-    if std::fs::write(&key_path, &to_write).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
-        println!(
-            "[node:{}] ✓ Generated and saved new ML-KEM key: {}...",
-            port,
-            &hex::encode(&kp.ek)[..16]
-        );
-    }
-    (kp.ek, kp.dk)
-}
-
-/// Full V3 identity loaded from `~/.zero_protocol/node.toml`, shaped to
-/// drop straight into the same `(pub_hex, sec_hex)` / `([u8;32], [u8;32])` /
-/// `(Vec<u8>, Vec<u8>)` contracts `load_or_create_keypair`,
-/// `load_or_create_x25519_keypair`, and `load_or_create_mlkem_keypair`
-/// already return, so the caller needs no second code path downstream.
+/// The key material of this relay, as `zero node install` wrote it to
+/// `~/.zero_protocol/node.toml` and `zero node submit-descriptor` published it.
 struct InstalledV3Identity {
-    signing_pub_hex: String,
-    signing_sec_hex: String,
     x25519_pk: [u8; 32],
     x25519_sk: [u8; 32],
-    mlkem_ek: Vec<u8>,
-    mlkem_dk: Vec<u8>,
-    /// Raw ML-DSA-65 verifying key bytes — the same key
-    /// `descriptor::fingerprint_from_ml_dsa65_pk` hashes into the
-    /// `fingerprint` this relay's descriptor publishes (and the consensus
-    /// carries as `RelayListing.fingerprint`). Kept alongside the other V3
-    /// key material so the caller can derive the *same* `relay_fingerprint`
-    /// the client reads back off the directory, instead of the
-    /// unpublishable `derive_relay_fingerprint(signing_pub, x25519_pk)`
-    /// value `run_node_typed_with_monitor` used unconditionally before.
-    ml_dsa65_pk: Vec<u8>,
+    mlkem_ek: [u8; crate::crypto::MLKEM768_EK_SIZE],
+    /// `descriptor::fingerprint_from_ml_dsa65_pk` — the value clients read back
+    /// from the consensus and bind into the handshake transcript.
+    fingerprint: [u8; 32],
 }
 
-/// Prefer the identity `zero node install` already generated (and that
-/// `zero node submit-descriptor` publishes) over inventing a brand-new one.
-/// Without this, `run_node_typed_with_monitor` unconditionally called
-/// `load_or_create_{keypair,x25519_keypair,mlkem_keypair}`, which — keyed
-/// only by port, under files distinct from `node.toml` — silently generate a
-/// fresh, unrelated identity on first run. The relay then authenticates its
-/// V3 handshake with a key the directory never published, so every client's
-/// `validate_server_key` fails with "server key mismatch at hop 1" against
-/// the descriptor's `onion_keys.x25519` (confirmed reproducible 3/3 via the
-/// real multi-process node-environment testnet). Returns `None` — never a
-/// partial identity — when `node.toml` is absent, unparseable, records a
-/// different `bind_addr`, predates ML-KEM (C3-2) fields, or any secret fails
-/// to decode (wrong/missing `ZERO_KEY_PASSPHRASE`); the caller then falls
-/// back to the pre-existing per-port generate/persist behavior unchanged, so
-/// demo-mode / test invocations that never ran `node install` keep working
-/// exactly as before.
-fn load_installed_v3_identity(bind: &str) -> Option<InstalledV3Identity> {
+/// Load the installed identity, or say exactly what is wrong with it. Never a
+/// partial identity.
+fn load_installed_v3_identity(bind: &str) -> Result<InstalledV3Identity, String> {
     let path = crate::node_install::config_dir().join("node.toml");
-    let content = std::fs::read_to_string(path).ok()?;
-    let cfg: crate::node_install::NodeConfig = toml::from_str(&content).ok()?;
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "{} unreadable ({e}) — run `zero node install` first",
+            path.display()
+        )
+    })?;
+    // Not `{e}`: a toml error quotes the offending line, which can be a key.
+    let cfg: crate::node_install::NodeConfig = toml::from_str(&content)
+        .map_err(|_| format!("{} is not a valid node.toml", path.display()))?;
     let id = cfg.identity;
     if id.bind_addr != bind {
-        return None;
+        return Err(format!(
+            "node.toml was installed for {}, not {bind}",
+            id.bind_addr
+        ));
     }
-    if id.x25519_pk.is_empty() || id.x25519_sk.is_empty() {
-        return None;
-    }
-    if id.ml_kem_768_pk.is_empty() || id.ml_kem_768_sk.is_empty() {
-        return None;
-    }
-    if id.ml_dsa65_pk.is_empty() {
-        return None;
-    }
-    let ml_dsa65_pk = hex::decode(&id.ml_dsa65_pk).ok()?;
-
-    let signing_seed = crate::node_install::decode_node_secret_key_hex(&id.signing_sk)?;
-    let signing_pub_hex = id.signing_pk.clone();
-    let signing_sec_hex = hex::encode(signing_seed);
-
-    let x25519_pk: [u8; 32] = hex::decode(&id.x25519_pk).ok()?.try_into().ok()?;
-    let x25519_sk: [u8; 32] = crate::node_install::decode_node_secret_key_hex(&id.x25519_sk)?;
-
-    let mlkem_ek = hex::decode(&id.ml_kem_768_pk).ok()?;
-    let mlkem_dk = crate::node_install::decode_node_secret_bytes_hex(&id.ml_kem_768_sk)?;
-    if mlkem_ek.len() != crate::crypto::MLKEM768_EK_SIZE || mlkem_dk.len() != 2400 {
-        return None;
-    }
-
-    Some(InstalledV3Identity {
-        signing_pub_hex,
-        signing_sec_hex,
-        x25519_pk,
-        x25519_sk,
-        mlkem_ek,
-        mlkem_dk,
-        ml_dsa65_pk,
+    let public = |name: &str, v: &str| match hex::decode(v) {
+        Ok(b) if !b.is_empty() => Ok(b),
+        _ => Err(format!(
+            "node.toml has no valid {name} — run `zero node install` again"
+        )),
+    };
+    let size = |name: &str| format!("node.toml: {name} has the wrong length");
+    let fp =
+        crate::descriptor::fingerprint_from_ml_dsa65_pk(&public("ml_dsa65_pk", &id.ml_dsa65_pk)?);
+    Ok(InstalledV3Identity {
+        x25519_pk: public("x25519_pk", &id.x25519_pk)?
+            .try_into()
+            .map_err(|_| size("x25519_pk"))?,
+        x25519_sk: crate::node_install::decode_node_secret_key_hex(&id.x25519_sk).ok_or(
+            "the secret key could not be decrypted (wrong or missing ZERO_KEY_PASSPHRASE?)",
+        )?,
+        mlkem_ek: public("ml_kem_768_pk", &id.ml_kem_768_pk)?
+            .try_into()
+            .map_err(|_| size("ml_kem_768_pk"))?,
+        fingerprint: hex::decode(fp.strip_prefix("b2:").unwrap_or(&fp))
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| size("fingerprint"))?,
     })
 }
 
@@ -796,72 +533,32 @@ pub async fn run_node_typed_with_monitor(
     );
     println!("╚══════════════════════════════════════════════════");
 
-    // Load or create persistent Ed25519 signing keypair
-    let bind_port: u16 = bind
-        .parse::<std::net::SocketAddr>()
-        .map(|a| a.port())
-        .unwrap_or(9000);
-    let bind_ip: std::net::IpAddr = bind
-        .parse::<std::net::SocketAddr>()
-        .map(|a| a.ip())
-        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-    let installed_identity = load_installed_v3_identity(bind);
-    let (signing_pub, signing_sec) = match &installed_identity {
-        Some(id) => {
-            println!(
-                "[{}] ✓ Using installed identity from node.toml: {}...",
-                bind,
-                &id.signing_pub_hex[..16.min(id.signing_pub_hex.len())]
-            );
-            (id.signing_pub_hex.clone(), id.signing_sec_hex.clone())
+    let sockaddr: std::net::SocketAddr = match bind.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[{bind}] cannot start relay: invalid bind address: {e}");
+            std::process::exit(1);
         }
-        None => load_or_create_keypair(bind_port),
     };
+    let (bind_ip, bind_port) = (sockaddr.ip(), sockaddr.port());
 
-    // Load or create persistent X25519 keypair (used for Sphinx + handshakes).
-    // Must be stable across restarts — clients build Sphinx using the public key
-    // from the directory; a new key on every restart causes MAC failures.
-    let (node_pk, node_sk) = match &installed_identity {
-        Some(id) => (id.x25519_pk, id.x25519_sk),
-        None => load_or_create_x25519_keypair(bind_port),
-    };
-    let node_pk_hex = hex::encode(node_pk);
-    println!("[{}] Ed25519 signing key: {}…", bind, &signing_pub[..16]);
-
-    // Load or create persistent ML-KEM-768 keypair for V3 handshake
-    let (relay_static_mlkem_ek_vec, _relay_static_mlkem_dk_vec) = match &installed_identity {
-        Some(id) => (id.mlkem_ek.clone(), id.mlkem_dk.clone()),
-        None => load_or_create_mlkem_keypair(bind_port),
-    };
-    let mut relay_static_mlkem_ek = [0u8; 1184];
-    if relay_static_mlkem_ek_vec.len() == 1184 {
-        relay_static_mlkem_ek.copy_from_slice(&relay_static_mlkem_ek_vec);
-    }
-    // The V3 handshake transcript must bind to the SAME relay_fingerprint
-    // value a client reads back from the consensus (`hop.fingerprint`,
-    // `directory::HopInfo::fingerprint` → `handshake_runtime::extract_hop_v3_keys`),
-    // which is `descriptor::fingerprint_from_ml_dsa65_pk(ml_dsa65_pk)` — the
-    // same formula `relay_publish::build_self_descriptor` used to compute
-    // what got published. `derive_relay_fingerprint(signing_pub, node_pk)`
-    // is a different, never-published value that no client can ever
-    // reproduce, so using it here made every real V3 handshake fail with
-    // AuthTagMismatch (confirmed via the real multi-process node-environment
-    // testnet — the two sides were binding to two different fingerprints).
-    let relay_fingerprint: [u8; 32] = match &installed_identity {
-        Some(id) => {
-            let fp_str = crate::descriptor::fingerprint_from_ml_dsa65_pk(&id.ml_dsa65_pk);
-            let hex_part = fp_str.strip_prefix("b2:").unwrap_or(&fp_str);
-            hex::decode(hex_part)
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .unwrap_or_else(|| {
-                    crate::handshake_runtime::derive_relay_fingerprint(&signing_pub, &node_pk)
-                })
+    // The identity `zero node install` created is the one the consensus lists,
+    // and the only one a client will accept (relay keys come from the verified
+    // consensus). Without it this relay could never carry traffic, so refuse
+    // to start rather than invent another identity.
+    let identity = match load_installed_v3_identity(bind) {
+        Ok(id) => id,
+        Err(why) => {
+            eprintln!("[{bind}] cannot start relay: {why}");
+            std::process::exit(1);
         }
-        None => crate::handshake_runtime::derive_relay_fingerprint(&signing_pub, &node_pk),
     };
+    let (node_pk, node_sk) = (identity.x25519_pk, identity.x25519_sk);
+    let relay_static_mlkem_ek = identity.mlkem_ek;
+    let relay_fingerprint = identity.fingerprint;
+    println!("[{bind}] ✓ Using the installed identity from node.toml");
 
-    // ── Register with directory (non-fatal) ───────────────────────────────
+    // ── Consensus ─────────────────────────────────────────────────────────
     let dir = DirectoryClient::new(dir_url);
     // ADR 0006: load consensus tip when directory is reachable (non-fatal).
     // ADR 0028: retain the fetched NodeList (previously discarded — `let _

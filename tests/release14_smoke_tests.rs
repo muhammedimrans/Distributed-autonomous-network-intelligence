@@ -90,31 +90,24 @@ fn r14_rollback_available_false_in_test_context() {
 // ── R14-4: Production Configuration Validation (zero doctor) ─────────────────
 
 #[test]
-fn r14_run_doctor_returns_exactly_nine_checks() {
-    let checks = run_doctor();
-    // R15 extended doctor from 9 to 14 checks; R16 extended from 14 to 17 (Bootstrap, Peer Discovery, Network Validation).
-    assert_eq!(
-        checks.len(),
-        17,
-        "doctor must produce exactly 17 checks (R16 extended from 14)"
-    );
-}
-
-#[test]
 fn r14_doctor_check_names_cover_all_subsystems() {
     let checks = run_doctor();
     let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
-    for expected in &[
+    let expected_names = [
         "Keys",
         "Config",
         "Ports",
         "DNS",
-        "DHT",
         "Hidden Services",
         "Directory",
         "Reputation",
-        "Accounting",
-    ] {
+        "Release",
+        "Backup",
+        "Signatures",
+        "PQ Routing",
+    ];
+    assert_eq!(names.len(), expected_names.len(), "got: {names:?}");
+    for expected in &expected_names {
         assert!(
             names.contains(expected),
             "doctor must include check named '{}', got: {:?}",

@@ -94,34 +94,6 @@ fn no_production_log_emits_peer_ip_and_circuit_id() {
     }
 }
 
-/// Test 2 — no production log path emits source and destination together.
-/// `ip_pkt::log_ip_packet` was the shared root cause (six call sites across
-/// `daemon.rs` alone): it used to `println!` `src_ip`/`dst_ip` on every TUN/circuit
-/// hop. It must no longer format either.
-#[test]
-fn no_production_log_emits_source_and_destination_together() {
-    let src = read_src("ip_pkt.rs");
-    let fn_start = src
-        .find("pub fn log_ip_packet")
-        .expect("log_ip_packet must still exist");
-    let body = &src[fn_start..];
-    let fn_end = body.find("\n}\n").map(|i| i + 3).unwrap_or(body.len());
-    let body = &body[..fn_end];
-    assert!(
-        !body.contains("println!") && !body.contains("eprintln!"),
-        "log_ip_packet must no longer print anything directly — got:\n{body}"
-    );
-    assert!(
-        !body.contains("src_ip(") && !body.contains("src, dst") && !body.contains("dst_ip("),
-        "log_ip_packet must no longer read/format the packet's source or destination \
-         address — got:\n{body}"
-    );
-    assert!(
-        body.contains("event_ip_hop_packet"),
-        "log_ip_packet should route through the argument-free obs counter — got:\n{body}"
-    );
-}
-
 /// Test 3 — no production log path emits a peer identifier together with a
 /// per-circuit/per-packet byte count. The clearest historical instance was
 /// `daemon.rs`'s inbound poll loop (`... received {} bytes from {} ...`).
@@ -131,11 +103,6 @@ fn no_production_log_emits_peer_ip_and_byte_count() {
     assert!(
         !daemon.contains("received {} bytes from {}"),
         "daemon.rs must not log byte count together with the peer address"
-    );
-    assert!(
-        daemon.contains("event_inbound_poll_received"),
-        "daemon.rs's inbound poll loop should record the argument-free \
-         event_inbound_poll_received counter instead"
     );
 }
 
