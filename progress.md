@@ -15,6 +15,12 @@ One list, in order. Everything not on it is either done or deliberately out of s
       no cover of its own beyond the guard link. Published attacks on mixnets use it. Needs a design and an ADR.
 - [ ] **Independent security review.**
 
+## Speed (ADR 0054)
+
+- [ ] Confirm the lab's figures on real servers.
+- [ ] A limit for the memory of all TCP connections together, at the exit. Each uses up to 4 MB.
+- [ ] Study relays chosen by delay: the only thing that shortens the round trip itself, and a clue about the client.
+
 ## Later
 
 - [ ] Decide whether the ADR 0050 retry earns its place. On 25 December relays took the new consensus 5 to 9 s after the

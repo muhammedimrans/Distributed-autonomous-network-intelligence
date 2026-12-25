@@ -11,14 +11,23 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Faster at every level (ADR 0054).** Connections open at once and send data behind the SYN; all connections over a
+  circuit share what is known about it; order is told apart from loss; uploads no longer depend on the operating
+  system's TCP. Relays must be updated before clients. `instant_connect = false` turns the first part off.
+- **At level 3 a connection stays on its circuit to the end**, and takes the quickest one. Before, a program that
+  finished sending before it read the answer usually lost the connection.
+- **DNS** over one warm HTTP/2 connection; names in regular use are renewed before they run out.
+- The client copies the machine's real way to the internet for the Guard, also where the default route is `onlink`, and
+  does not connect when it cannot. On macOS connecting now fails with a clear message.
+- `scripts/lab` measures the real binaries over the delays of a real network, on one Linux machine.
 - **Consolidation (ADR 0051).** One module tree, no unreachable code, and the documentation cut to what is true
   now. The table of removed parts and the 16 defects found on the way are in the ADR.
 - Crypto libraries: ml-kem 0.3.8 (was a pre-release), curve25519-dalek 5.1.0 (RUSTSEC-2026-0620), rustls 0.23.49.
   Relays must run `zero node install` again: the ML-KEM secret is now stored as its 64-byte seed.
 - A client retries a hop once, on a new circuit, when the relay still holds the previous hour's consensus
   (ADR 0050).
-- **TCP that survives mixing (ADR 0053).** The exit runs a real TCP stack (smoltcp); SOCKS5 uses the kernel's,
-  bound to the tunnel, and accepts IPv6 addresses. Returning packets are put back in order.
+- **TCP that survives mixing (ADR 0053).** The exit runs a real TCP stack (smoltcp). SOCKS5 accepts IPv6
+  addresses.
 - **Mixes delay replies too (ADR 0053).**
 - **Each consensus chains to the published one (ADR 0052).** A relay joining during an hour no longer makes the
   next hour's document unacceptable. Trust Anchors need `reconstruct_from_url`; a published period is final.

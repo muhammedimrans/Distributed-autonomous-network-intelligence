@@ -19,6 +19,9 @@ client but not the destination, the Exit sees the destination but not the client
 A mix holds every cell for a random time (20 ms on average) and sends them out in a different order. That costs
 speed; use level 1 when speed matters more.
 
+Every round trip crosses the relays, 0.5 to 0.8 s when they are on three continents, so the client saves them where it
+can: connections open at once, and their data follows without waiting (ADR 0054).
+
 - **Handshake with each hop:** X25519 + ML-KEM-768, both required. There is no classical fallback.
 - **Relay keys** come only from a consensus signed by a threshold of authorities with ML-DSA-65 and Ed25519.
 - **Every cell is 1320 bytes** and is re-encrypted at every hop with Adiantum (forward) or ChaCha20

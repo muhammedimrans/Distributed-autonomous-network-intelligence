@@ -1269,4 +1269,50 @@ mod tests {
         assert_eq!(acknowledged_by(&out[0]), Some(90));
         assert_eq!(data_range(&out[0]), None);
     }
+
+    /// spec/wire.md 5.10a.
+    #[tokio::test]
+    async fn the_exit_answers_an_instant_syn_as_specified() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../spec/vectors/instant_syn.json")).unwrap();
+        let packet = |name: &str| hex::decode(v[name].as_str().unwrap()).unwrap();
+        let number = |name: &str| v[name].as_u64().unwrap() as u32;
+        assert_eq!(chosen_sequence(&packet("syn")), Some(number("chosen")));
+        assert_eq!(chosen_sequence(&packet("plain_syn")), None);
+        assert_eq!(chosen_sequence(&packet("early_data")), None);
+
+        let (ours, mut destination) = tokio::io::duplex(1000);
+        let (to_exit, arriving) = mpsc::channel(9);
+        let (leaving, mut back) = mpsc::channel(9);
+        let server = v["server"].as_str().unwrap();
+        tokio::spawn(carry(
+            end(server, Start::Answer, &Arc::default()),
+            arriving,
+            leaving,
+            ours,
+        ));
+        to_exit.send(packet("syn")).await.unwrap();
+        to_exit.send(packet("early_data")).await.unwrap();
+        let mut hello = [0; 5];
+        destination.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello, b"hello");
+        destination.write_all(b"answer").await.unwrap();
+        loop {
+            let packet = back.recv().await.unwrap();
+            assert_eq!(
+                sequence_number(&packet),
+                Some(number("first_data_sequence"))
+            );
+            if data_range(&packet).is_some() {
+                break;
+            }
+        }
+
+        let refused = crate::forwarder::reset_for(&packet("syn")).unwrap();
+        assert_eq!(sequence_number(&refused), Some(number("refused_sequence")));
+        assert_eq!(
+            acknowledged_by(&refused),
+            Some(number("refused_acknowledgement"))
+        );
+    }
 }

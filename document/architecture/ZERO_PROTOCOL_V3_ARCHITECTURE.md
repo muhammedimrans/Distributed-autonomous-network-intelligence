@@ -19,7 +19,7 @@ what is left to do is in `progress.md`.
 | 4 Path selection and diversity | Built. AS, provider and country need a dataset at the Admin DA |
 | 5, 7, 8, 9 Cryptography, handshake, cells, onion layers | Built |
 | 6 Anonymous credentials | Retired, not built |
-| 10 MTU | Built. TCP ends at the exit, which runs its own stack (ADR 0053) |
+| 10 MTU | Built. TCP ends at the client and at the exit, which run their own stacks (ADRs 0053, 0054) |
 | 11 Transports | `RAW_UDP`, and `TLS13` on the client-guard link, port 8443. No `OBFS`, `QUIC` or bridges |
 | 12 Profiles, padding, loop cells | Built. The constant-rate sender exists but is off by default |
 | 12.5 Mix delay | **Differs:** on at every mix, in both directions; see the note there |

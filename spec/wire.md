@@ -318,6 +318,28 @@ L3 loop cells are also sent as `packet_type = 0x03`; `0x07` is never sent.
 The exit MUST NOT inject a loop cell into its TUN or the internet. The
 client matches `loop_id`; a loop not returned within 10 s is counted as lost.
 
+### 5.10a TCP inside `DATA` cells — versioned (ADR 0054)
+
+The client and the exit each run a TCP stack, and the packets between them are ordinary IPv4 or IPv6 TCP packets
+(RFC 9293) in `DATA` cells. Three things go beyond that RFC or narrow it:
+
+1. **Instant SYN.** In a SYN without ACK the acknowledgement field is unused and zero. A client that does not want
+   to wait puts a random non-zero number `S` there. The exit MUST then use `S` as its initial sequence number: its
+   first byte of data has number `S + 1`. It MAY leave out the SYN-ACK, which would tell the client nothing new.
+   The client MAY send data at once, with `S + 1` as the acknowledgement number, and repeats the SYN until it hears
+   anything. With zero in the field the exit chooses its own number.
+2. **What is not negotiated.** With an instant SYN both ends use a window scale of 6, a maximum segment size of the
+   inner MTU less the headers, and selective acknowledgements (RFC 2018).
+3. **One connection, one circuit.** All packets of a connection, from the SYN to the last acknowledgement or reset,
+   MUST travel over the circuit of its SYN. The exit MUST NOT accept them over another one, and a client MUST NOT
+   accept packets of a connection from another circuit than its own.
+
+An exit keeps packets of an unknown connection for 2.5 s, because they may have overtaken their SYN, and answers
+them with a reset after that. Selective acknowledgements MUST name only data that the sender of the
+acknowledgement keeps: the other side will not send it again.
+
+`S` travels inside all onion layers, so only the exit sees it. Vector: `spec/vectors/instant_syn.json`.
+
 ### 5.11 `INTRO` control — FROZEN (ADR 0039)
 
 Hidden-service introduction rides V3 DATA cells, not the registered `0x0D`
@@ -437,6 +459,7 @@ This pipeline, applied uniformly, is what makes onion routing real rather than n
 | `spec/vectors/consensus_keepalive.json` | §5.1 KEEPALIVE payload / cell encode (ADR 0006). |
 | `spec/vectors/consensus_fetch.json` | §5.2 / §5.3 `CONSENSUS_REQ` / `CONSENSUS_RESP` including `UNCHANGED`, fragmented `FULL_DOCUMENT`, and silent discard on no cache (ADR 0008). |
 | `spec/vectors/circuit_control.json` | §5.7 DESTROY header MAC, §5.9 padding check (both directions), §5.10 loop id (ADR 0038). |
+| `spec/vectors/instant_syn.json` | §5.10a: an instant SYN, the number the exit must start with, and the reset for a failed connection (ADR 0054). |
 
 `fragmentation.json` is still outstanding as a standalone §6 vector file;
 `consensus_fetch.json` exercises §6 reassembly on the `FULL_DOCUMENT` path.
