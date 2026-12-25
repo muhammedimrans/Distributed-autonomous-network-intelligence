@@ -347,6 +347,22 @@ fn build_tcp_segment_v6(
     pkt
 }
 
+/// Change the TCP header of `pkt` and make its checksum right again. The closure
+/// gets the TCP part of the packet, which is at least a full header.
+pub fn rewrite_tcp(pkt: &mut [u8], change: impl FnOnce(&mut [u8])) {
+    let Some(off) = l4_offset(pkt).filter(|off| pkt.len() >= off + 20) else {
+        return;
+    };
+    change(&mut pkt[off..]);
+    pkt[off + 16..off + 18].fill(0);
+    let sum = if is_ipv4(pkt) {
+        tcp_checksum_v4(pkt, off)
+    } else {
+        tcp_checksum_v6(pkt, off)
+    };
+    pkt[off + 16..off + 18].copy_from_slice(&sum.to_be_bytes());
+}
+
 fn tcp_checksum_v4(pkt: &[u8], ihl: usize) -> u16 {
     let tcp_len = (pkt.len() - ihl) as u16;
     let mut pseudo = Vec::with_capacity(12 + pkt.len() - ihl);

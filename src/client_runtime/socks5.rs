@@ -2,43 +2,24 @@
 //! carried through the V3 circuit. `.zero` names are refused; hidden services
 //! are reached with `zero hs-connect`.
 //!
-//! The proxy opens an ordinary TCP connection that can only leave through the
-//! tunnel device, so the kernel's TCP does the work and the packets take the
-//! same path as every other program's (ADR 0053).
+//! The connections are the ones that carry every program's TCP
+//! (`tunnel_tcp`), so nothing here can leave outside the tunnel.
 
+use crate::tunnel_tcp::TunnelTcp;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 pub const SOCKS5_PORT: u16 = 1080;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Open a TCP connection that leaves through the tunnel device `interface`,
-/// or fail. It is bound to the tunnel's own address, and on Linux to the device
-/// itself, so without the tunnel there is no connection rather than a direct one.
-async fn connect_through_tunnel(interface: &str, to: SocketAddr) -> std::io::Result<TcpStream> {
-    let (socket, from) = match to {
-        SocketAddr::V4(_) => (TcpSocket::new_v4()?, IpAddr::V4(crate::tun::CLIENT_TUN_IP)),
-        SocketAddr::V6(_) => (
-            TcpSocket::new_v6()?,
-            IpAddr::V6(crate::ip_pkt::CLIENT_TUN_IPV6),
-        ),
-    };
-    #[cfg(target_os = "linux")]
-    socket.bind_device(Some(interface.as_bytes()))?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = interface;
-    socket.bind(SocketAddr::new(from, 0))?;
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(to))
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    stream.set_nodelay(true)?;
-    Ok(stream)
-}
-
-pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, interface: String) {
+pub async fn start_socks5_proxy(
+    cancel: tokio_util::sync::CancellationToken,
+    tunnel: Arc<TunnelTcp>,
+) {
     let bind = format!("127.0.0.1:{}", SOCKS5_PORT);
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
@@ -56,9 +37,9 @@ pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, int
             result = listener.accept() => {
                 match result {
                     Ok((stream, _from)) => {
-                        let interface = interface.clone();
+                        let tunnel = tunnel.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_socks5(stream, &interface).await {
+                            if let Err(e) = handle_socks5(stream, &tunnel).await {
                                 eprintln!("[socks5] connection failed: {}", e);
                             }
                         });
@@ -70,7 +51,7 @@ pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, int
     }
 }
 
-async fn handle_socks5(mut client: TcpStream, interface: &str) -> Result<(), String> {
+async fn handle_socks5(mut client: TcpStream, tunnel: &TunnelTcp) -> Result<(), String> {
     let mut buf = [0u8; 256];
     let n = client.read(&mut buf).await.map_err(|e| e.to_string())?;
     if n < 2 || buf[0] != 5 {
@@ -215,18 +196,34 @@ async fn handle_socks5(mut client: TcpStream, interface: &str) -> Result<(), Str
             }
         }
     };
-    let mut remote = match connect_through_tunnel(interface, SocketAddr::new(ip, port)).await {
-        Ok(stream) => stream,
-        Err(e) => {
-            let refused = e.kind() == std::io::ErrorKind::ConnectionRefused;
-            reply(&mut client, if refused { 5 } else { 4 }).await;
-            // The kind only, never the destination.
-            return Err(format!("no connection through the tunnel: {:?}", e.kind()));
-        }
+    let to = SocketAddr::new(ip, port);
+    let Some(opening) = tunnel.open(to) else {
+        reply(&mut client, 1).await;
+        return Err("too many connections".into());
     };
-    reply(&mut client, 0).await;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
-    Ok(())
+    let _ = client.set_nodelay(true);
+    let broken = CancellationToken::new();
+    if tunnel.is_instant(to) {
+        // The program's first data then travels right behind the request. If the
+        // exit cannot connect, the connection breaks off.
+        reply(&mut client, 0).await;
+        tunnel.carry(opening, client, broken, None).await;
+        return Ok(());
+    }
+    // Hold the program's data back until the exit has connected.
+    let (near, mut far) = tokio::io::duplex(64 * 1024);
+    let (answered, answer) = oneshot::channel();
+    let relay = async {
+        if answer.await.is_err() {
+            reply(&mut client, 5).await;
+            return Err("the exit could not connect".to_string());
+        }
+        reply(&mut client, 0).await;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut far).await;
+        Ok(())
+    };
+    let (_, result) = tokio::join!(tunnel.carry(opening, near, broken, Some(answered)), relay);
+    result
 }
 
 /// Send the SOCKS5 reply `code` (RFC 1928 section 6).
@@ -239,19 +236,4 @@ async fn reply(client: &mut TcpStream, code: u8) {
 async fn refuse_zero_domain(client: &mut TcpStream) -> Result<(), String> {
     reply(client, 4).await; // host unreachable
     Err(".zero is not available over SOCKS5; use `zero hs-connect`".into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A listener on this machine is reachable without the tunnel, so the only
-    /// thing that can stop the connection is the binding.
-    #[tokio::test]
-    async fn without_the_tunnel_there_is_no_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let to = listener.local_addr().unwrap();
-        assert!(TcpStream::connect(to).await.is_ok());
-        assert!(connect_through_tunnel("zp-absent0", to).await.is_err());
-    }
 }

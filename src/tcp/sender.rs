@@ -1,13 +1,15 @@
-//! What the exit does on top of smoltcp when it sends to a client (ADR 0053):
-//! how much may be under way, how fast it leaves, and what is sent again.
+//! How the client and the exit send TCP data to each other, on top of smoltcp
+//! (ADR 0053): how much may be under way, how fast it leaves, and what is sent
+//! again.
 //!
-//! smoltcp repairs one lost packet per round trip and ignores the client's
+//! smoltcp repairs one lost packet per round trip and ignores the other side's
 //! selective acknowledgements. On a path of most of a second that means long
 //! silences, so lost packets are found here, from those acknowledgements and
 //! the times of sending (the idea of RACK, RFC 8985). smoltcp's own timer stays
 //! as the last resort.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A new connection may send this much before the first answer: about a web
@@ -15,24 +17,55 @@ use std::time::{Duration, Instant};
 /// round trips of three quarters of a second.
 const FIRST_WINDOW: usize = 64 * 1024;
 const SMALLEST_WINDOW: usize = 16 * 1024;
+/// What a remembered path may start with at most.
+const LARGEST_FIRST_WINDOW: usize = 768 * 1024;
 /// Until the round trip has been measured.
-const ASSUMED_ROUND_TRIP: Duration = Duration::from_millis(250);
+const ASSUMED_ROUND_TRIP: Duration = Duration::from_millis(500);
 /// Variation that the mixes cause by themselves, in the round trip and in the
 /// order of arrival.
 const QUEUEING: Duration = Duration::from_millis(60);
 /// How far the sender may catch up after a late timer.
 const CATCH_UP: Duration = Duration::from_millis(4);
 
-/// A data packet on its way to the client.
+/// What the connections over one circuit have learned about it (RFC 9040). A new
+/// one starts with that instead of finding out again, which takes several round
+/// trips.
+#[derive(Default)]
+pub struct Path(Mutex<Learned>);
+
+#[derive(Default, Clone, Copy)]
+struct Learned {
+    round_trip: Option<Duration>,
+    /// The window of the connection that last filled its own, and whether the
+    /// path has shown its limit.
+    window: Option<(usize, bool)>,
+    /// Connections that are sending now.
+    senders: usize,
+}
+
+impl Path {
+    fn with<T>(&self, change: impl FnOnce(&mut Learned) -> T) -> T {
+        change(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The shortest round trip seen on this path.
+    pub fn round_trip(&self) -> Option<Duration> {
+        self.with(|l| l.round_trip)
+    }
+}
+
+/// A data packet on its way.
 struct Sent {
     sequence: u32,
     length: u32,
     packet: Vec<u8>,
     at: Instant,
-    /// The client has it, though something before it is missing.
+    /// The other side has it, though something before it is missing.
     arrived: bool,
     /// Found lost and waiting to be sent again.
     lost: bool,
+    /// Sent more than once, so its acknowledgement says nothing about time.
+    repeated: bool,
 }
 
 /// The window grows with every acknowledgement, doubling each round trip until
@@ -47,11 +80,13 @@ pub struct Sender {
     calm_above: usize,
     /// Bytes given to the socket and not yet acknowledged in order.
     unacknowledged: usize,
-    acknowledged_total: u64,
-    /// The shortest round trip seen, and the measurement under way: when that
-    /// many bytes are acknowledged, one round trip has passed since then.
+    path: Arc<Path>,
+    /// Whether this connection has added itself to the path's senders.
+    counted: bool,
+    /// The shortest round trip seen.
     round_trip: Option<Duration>,
-    measuring: Option<(u64, Instant)>,
+    /// The next measurement counts once this is acknowledged: one per round trip.
+    measure_from: Option<u32>,
     /// When the next data packet may leave.
     next_departure: Instant,
     /// Ordered by sequence number.
@@ -72,20 +107,45 @@ fn before(a: u32, b: u32) -> bool {
 
 impl Sender {
     /// `largest` is the size of the socket's send buffer.
-    pub fn new(largest: usize) -> Self {
+    pub fn new(largest: usize, path: Arc<Path>) -> Self {
         Self {
             largest,
             window: FIRST_WINDOW,
             calm_above: usize::MAX,
             unacknowledged: 0,
-            acknowledged_total: 0,
+            path,
+            counted: false,
             round_trip: None,
-            measuring: None,
+            measure_from: None,
             next_departure: Instant::now(),
             sent: VecDeque::new(),
             sent_to: None,
             answered_to: None,
         }
+    }
+
+    /// Begin with what the path is known to carry, shared with the connections
+    /// that are using it now.
+    fn begin(&mut self) {
+        self.counted = true;
+        let learned = self.path.with(|l| {
+            l.senders += 1;
+            *l
+        });
+        self.round_trip = learned.round_trip;
+        if let Some((window, limited)) = learned.window {
+            let share = window / learned.senders.max(1);
+            self.window = share.clamp(FIRST_WINDOW, LARGEST_FIRST_WINDOW.min(self.largest));
+            if limited {
+                self.calm_above = share.max(FIRST_WINDOW);
+            }
+        }
+    }
+
+    /// Tell the path what this connection found out.
+    fn learned(&self) {
+        let (window, limited) = (self.window, self.calm_above != usize::MAX);
+        self.path.with(|l| l.window = Some((window, limited)));
     }
 
     /// Bytes that may be handed to the socket now.
@@ -101,11 +161,10 @@ impl Sender {
 
     /// `bytes` were handed to the socket.
     pub fn given(&mut self, bytes: usize) {
-        self.unacknowledged += bytes;
-        if self.measuring.is_none() {
-            let target = self.acknowledged_total + self.unacknowledged as u64;
-            self.measuring = Some((target, Instant::now()));
+        if !self.counted {
+            self.begin();
         }
+        self.unacknowledged += bytes;
     }
 
     /// The socket still holds `waiting` bytes.
@@ -116,15 +175,9 @@ impl Sender {
             let doubling = self.window < self.calm_above;
             self.window += if doubling { bytes } else { bytes / 8 };
             self.window = self.window.min(self.largest);
+            self.learned();
         }
         self.unacknowledged = waiting;
-        self.acknowledged_total += bytes as u64;
-        if let Some((target, since)) = self.measuring {
-            if self.acknowledged_total >= target {
-                self.measuring = None;
-                self.round_trip_took(since.elapsed());
-            }
-        }
     }
 
     /// A round trip that takes clearly longer than the shortest one means that
@@ -133,11 +186,14 @@ impl Sender {
     fn round_trip_took(&mut self, took: Duration) {
         let shortest = self.round_trip.map_or(took, |r| r.min(took));
         self.round_trip = Some(shortest);
+        self.path
+            .with(|l| l.round_trip = Some(l.round_trip.map_or(shortest, |r| r.min(shortest))));
         if took > shortest.mul_f64(1.25) + QUEUEING {
             let carried = self.window as f64 * shortest.as_secs_f64() / took.as_secs_f64();
             self.window = ((carried * 1.25) as usize)
                 .clamp(SMALLEST_WINDOW, self.window.max(SMALLEST_WINDOW));
             self.calm_above = self.window;
+            self.learned();
         }
     }
 
@@ -154,8 +210,7 @@ impl Sender {
     /// The next packet to send again. Call it only when a data packet may leave.
     pub fn repair(&mut self, now: Instant) -> Option<Vec<u8>> {
         let s = self.sent.iter_mut().find(|s| s.lost)?;
-        s.lost = false;
-        s.at = now;
+        (s.lost, s.repeated, s.at) = (false, true, now);
         let (packet, length) = (s.packet.clone(), s.length);
         self.pace(length, now);
         Some(packet)
@@ -178,6 +233,7 @@ impl Sender {
                 at: now,
                 arrived: false,
                 lost: false,
+                repeated: false,
             });
         } else {
             let round_trip = self.round_trip.unwrap_or(ASSUMED_ROUND_TRIP);
@@ -185,8 +241,7 @@ impl Sender {
                 if s.arrived || now.duration_since(s.at) < round_trip {
                     return false;
                 }
-                s.at = now;
-                s.lost = false;
+                (s.lost, s.repeated, s.at) = (false, true, now);
             }
             self.answer_loss(sequence);
         }
@@ -210,27 +265,34 @@ impl Sender {
     }
 
     fn answer_loss(&mut self, sequence: u32) {
-        // The repeat makes the measurement under way meaningless.
-        self.measuring = None;
         if self.answered_to.is_none_or(|a| !before(sequence, a)) {
             self.window = (self.window / 10 * 7).max(SMALLEST_WINDOW);
             self.calm_above = self.window;
             self.answered_to = self.sent_to;
+            self.learned();
         }
     }
 
-    /// A packet came from the client: learn what arrived and what did not.
-    pub fn heard(&mut self, packet: &[u8]) {
+    /// A packet came from the other side: learn what arrived and what did not.
+    pub fn heard(&mut self, packet: &[u8], now: Instant) {
         let Some((acknowledged, ranges)) = acknowledgements(packet) else {
             return;
         };
         let mut latest: Option<Instant> = None;
+        let mut measured = None;
         while let Some(s) = self.sent.front() {
             if before(acknowledged, s.sequence.wrapping_add(s.length)) {
                 break;
             }
             latest = latest.max(Some(s.at));
+            if !s.repeated && self.measure_from.is_none_or(|m| !before(s.sequence, m)) {
+                measured = Some(now.saturating_duration_since(s.at));
+            }
             self.sent.pop_front();
+        }
+        if let Some(took) = measured {
+            self.measure_from = self.sent_to;
+            self.round_trip_took(took);
         }
         for s in self.sent.iter_mut().filter(|s| !s.arrived) {
             let end = s.sequence.wrapping_add(s.length);
@@ -252,6 +314,14 @@ impl Sender {
         }
         if let Some(sequence) = first_lost {
             self.answer_loss(sequence);
+        }
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        if self.counted {
+            self.path.with(|l| l.senders = l.senders.saturating_sub(1));
         }
     }
 }
@@ -330,7 +400,7 @@ mod tests {
     fn ten_sent() -> (Sender, Instant, impl Fn(u32) -> u32) {
         let start = u32::MAX - 3500;
         let at = move |n: u32| start.wrapping_add(n * MSS as u32);
-        let mut s = Sender::new(1 << 20);
+        let mut s = Sender::new(1 << 20, Arc::default());
         let t = Instant::now();
         s.given(10 * MSS);
         for n in 0..10 {
@@ -342,7 +412,10 @@ mod tests {
     #[test]
     fn every_hole_is_repaired_at_once_and_nothing_else() {
         let (mut s, t, at) = ten_sent();
-        s.heard(&ack(at(1), &[(at(2), at(4)), (at(5), at(10))]));
+        s.heard(
+            &ack(at(1), &[(at(2), at(4)), (at(5), at(10))]),
+            t + Duration::from_secs(1),
+        );
         let now = t + Duration::from_secs(1);
         assert_eq!(s.repair(now), Some(data(at(1))));
         assert_eq!(s.repair(now), Some(data(at(4))));
@@ -351,41 +424,67 @@ mod tests {
 
     #[test]
     fn recent_packets_are_given_time() {
-        let (mut s, _, at) = ten_sent();
+        let (mut s, t, at) = ten_sent();
         // 8 arrived; 7 left only 20 ms before it and may still be on its way.
-        s.heard(&ack(at(7), &[(at(8), at(9))]));
+        s.heard(&ack(at(7), &[(at(8), at(9))]), t + Duration::from_secs(1));
         assert!(!s.has_repairs());
     }
 
     #[test]
     fn a_lost_repair_is_repaired_again() {
         let (mut s, t, at) = ten_sent();
-        s.heard(&ack(at(1), &[(at(2), at(10))]));
+        s.heard(&ack(at(1), &[(at(2), at(10))]), t + Duration::from_secs(1));
         assert!(s.repair(t + Duration::from_millis(500)).is_some());
         s.given(MSS);
         s.sending(&data(at(10)), t + Duration::from_millis(700));
-        s.heard(&ack(at(1), &[(at(2), at(11))]));
+        s.heard(&ack(at(1), &[(at(2), at(11))]), t + Duration::from_secs(1));
         assert_eq!(s.repair(t + Duration::from_secs(1)), Some(data(at(1))));
     }
 
     #[test]
     fn the_window_shrinks_once_per_loss_event() {
         let (mut s, t, at) = ten_sent();
-        s.heard(&ack(at(1), &[(at(2), at(4)), (at(5), at(10))]));
+        s.heard(
+            &ack(at(1), &[(at(2), at(4)), (at(5), at(10))]),
+            t + Duration::from_secs(1),
+        );
         let once = s.window;
         assert_eq!(once, FIRST_WINDOW / 10 * 7);
         s.repair(t + Duration::from_secs(1));
-        s.heard(&ack(at(4), &[(at(5), at(10))]));
+        s.heard(&ack(at(4), &[(at(5), at(10))]), t + Duration::from_secs(1));
         assert_eq!(s.window, once);
     }
 
     #[test]
     fn the_sockets_own_repeats_pass_only_where_needed() {
         let (mut s, t, at) = ten_sent();
-        s.heard(&ack(at(9), &[]));
+        s.heard(&ack(at(9), &[]), t + Duration::from_secs(1));
         let later = t + Duration::from_secs(2);
         assert!(s.sending(&data(at(9)), later), "the last one is lost");
         assert!(!s.sending(&data(at(9)), later), "but once is enough");
+    }
+
+    #[test]
+    fn a_new_connection_starts_with_what_the_last_one_learned() {
+        let path: Arc<Path> = Arc::default();
+        let t = Instant::now();
+        {
+            let mut first = Sender::new(1 << 20, path.clone());
+            first.given(1);
+            assert_eq!(first.window, FIRST_WINDOW);
+            first.window = 400_000;
+            first.learned();
+            first.round_trip_took(Duration::from_millis(700));
+            // A second one at the same time gets half.
+            let mut second = Sender::new(1 << 20, path.clone());
+            second.given(1);
+            assert_eq!(second.window, 200_000);
+            assert_eq!(second.round_trip, Some(Duration::from_millis(700)));
+        }
+        let mut later = Sender::new(1 << 20, path);
+        later.given(1);
+        assert_eq!(later.window, 400_000);
+        later.pace(1000, t);
     }
 
     #[test]

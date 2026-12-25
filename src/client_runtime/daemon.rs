@@ -2291,12 +2291,20 @@ async fn start_vpn(
     let (sphinx_pkt_tx, sphinx_pkt_rx) =
         tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(1024);
     let capture_rx_orig = tun.capture_rx;
+    let tunnel_tcp;
     {
         let sp_tx = sphinx_pkt_tx.clone();
         let mtu_inject = tun.inject_tx.clone();
+        // What goes into the circuits: our own TCP and everybody's other packets.
+        let (to_circuits, mut out) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+        tunnel_tcp = crate::tunnel_tcp::TunnelTcp::new(
+            to_circuits.clone(),
+            tun.inject_tx.clone(),
+            zero_cfg.instant_connect,
+        );
+        let programs = tunnel_tcp.clone();
         tokio::spawn(async move {
             let mut rx = capture_rx_orig;
-            let mut last_departure = tokio::time::Instant::now();
             while let Some(pkt) = rx.recv().await {
                 if !crate::ip_pkt::is_ip_packet(&pkt) {
                     continue;
@@ -2333,10 +2341,16 @@ async fn start_vpn(
                         _ => {}
                     }
                 }
-                // P3-4: V3-only — every protocol (TCP included) goes to the
-                // real V3 onion-forward path; the direct-to-exit tun_stack
-                // shortcut is gone.
-                //
+                if crate::ip_pkt::ip_protocol(&pkt) == 6 {
+                    programs.from_program(pkt);
+                } else {
+                    let _ = to_circuits.send(pkt).await;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut last_departure = tokio::time::Instant::now();
+            while let Some(pkt) = out.recv().await {
                 // Hold every packet for a moment, so that its arrival here
                 // does not show on the wire: up to 5 ms, or with
                 // `poisson_mixing` an exponential time of 40 ms on average.
@@ -2496,9 +2510,9 @@ async fn start_vpn(
     // SOCKS5 proxy — TCP tunnel through exit node
     {
         let s5_cancel = cancel.clone();
-        let interface = tun.interface_name.clone();
+        let tcp = tunnel_tcp.clone();
         tokio::spawn(async move {
-            crate::socks5::start_socks5_proxy(s5_cancel, interface).await;
+            crate::socks5::start_socks5_proxy(s5_cancel, tcp).await;
         });
     }
 
@@ -2511,6 +2525,7 @@ async fn start_vpn(
         let last_pong_ms_inbound = last_pong_ms.clone();
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
+        let tcp = tunnel_tcp.clone();
 
         tokio::spawn(async move {
             // Runtime-4: one reassembly state machine for the general V3
@@ -2520,21 +2535,13 @@ async fn start_vpn(
             // already keyed. Persists across packets, reset only if this
             // whole inbound task restarts.
             let mut bwd_reassembler = crate::bwd_reassembly::BackwardReassembler::new();
-            // One per circuit; the mixes change the order of cells on the way.
-            let mut in_order: std::collections::HashMap<[u8; 8], crate::in_order::InOrder> =
-                std::collections::HashMap::new();
             let mut datagram = [0u8; 2048];
             let mut turn = 0usize;
             loop {
                 let now = std::time::Instant::now();
-                for packet in in_order.values_mut().flat_map(|q| q.due(now)) {
-                    br.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                    let _ = inject_tx.send(packet).await;
-                }
                 // Read again each time: circuits are replaced while running.
                 let (sockets, uses_tls): (Vec<_>, bool) = {
                     let c = core.read().await;
-                    in_order.retain(|cid, _| c.circuits.iter().any(|x| x.v3_cid == *cid));
                     (
                         (0..c.circuits.len())
                             .map(|i| c.get(i).socket.clone())
@@ -2570,16 +2577,8 @@ async fn start_vpn(
                 let (raw_owned, recv_cidx): (Vec<u8>, usize) = match recv_result {
                     Some(d) => d,
                     None => {
-                        // Wait for a datagram, a packet whose wait is over, a
-                        // TLS cell or a replaced circuit.
-                        let longest =
-                            std::time::Duration::from_millis(if uses_tls { 2 } else { 25 });
-                        let wait = in_order
-                            .values()
-                            .filter_map(|q| q.deadline())
-                            .map(|at| at.saturating_duration_since(now))
-                            .min()
-                            .map_or(longest, |d| d.min(longest));
+                        // Wait for a datagram, a TLS cell or a replaced circuit.
+                        let wait = std::time::Duration::from_millis(if uses_tls { 2 } else { 25 });
                         let any_readable = std::future::poll_fn(|cx| {
                             if sockets.iter().any(|s| s.poll_recv_ready(cx).is_ready()) {
                                 std::task::Poll::Ready(())
@@ -2734,7 +2733,7 @@ async fn start_vpn(
                                     match crate::onion_bwd::client_peel_and_open_return_cell(
                                         v3_sess, &cell,
                                     ) {
-                                        Ok((hdr, mut chunk)) => {
+                                        Ok((hdr, chunk)) => {
                                             // ADR 0038 §4 / §5.10: an echoed L3 loop
                                             // cell is bookkeeping only — matched,
                                             // never reassembled or written to TUN.
@@ -2742,7 +2741,7 @@ async fn start_vpn(
                                                 if let Some(e) = &circ.v3_epochs {
                                                     let _ = e.loop_returned(&chunk);
                                                 }
-                                                chunk = Vec::new();
+                                                continue;
                                             }
                                             // A reply too large for one cell arrives in segments.
                                             let packet = if chunk.is_empty() {
@@ -2770,17 +2769,13 @@ async fn start_vpn(
                                                     }
                                                 }
                                             };
-                                            let queue = in_order.entry(circ.v3_cid).or_default();
-                                            for packet in
-                                                queue.push(cell.routing.sequence, packet, now)
+                                            br.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                                            if crate::ip_pkt::ip_protocol(&packet) == 6 {
+                                                tcp.from_exit(packet);
+                                            } else if !packet.is_empty()
+                                                && inject_tx.send(packet).await.is_err()
                                             {
-                                                br.fetch_add(
-                                                    packet.len() as u64,
-                                                    Ordering::Relaxed,
-                                                );
-                                                if inject_tx.send(packet).await.is_err() {
-                                                    eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
-                                                }
+                                                eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
                                             }
                                         }
                                         Err(e) => {

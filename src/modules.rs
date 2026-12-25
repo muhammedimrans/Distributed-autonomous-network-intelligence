@@ -21,6 +21,8 @@ pub mod tun;
 #[cfg(target_os = "windows")]
 #[path = "client_runtime/tun_windows.rs"]
 pub mod tun_windows;
+#[path = "client_runtime/tunnel_tcp.rs"]
+pub mod tunnel_tcp;
 
 #[path = "cli.rs"]
 pub mod cli;
@@ -110,9 +112,11 @@ pub mod mix_local;
 pub mod node_loop;
 #[path = "relay/reply.rs"]
 pub mod reply;
-#[path = "relay/tcp_endpoint.rs"]
+
+// ── tcp ────────────────────────────────────────────────────────
+#[path = "tcp/endpoint.rs"]
 pub mod tcp_endpoint;
-#[path = "relay/tcp_sender.rs"]
+#[path = "tcp/sender.rs"]
 pub mod tcp_sender;
 
 // ── transports ──────────────────────────────────────────────────
@@ -142,8 +146,6 @@ pub mod handshake_codec;
 pub mod handshake_engine;
 #[path = "v3/handshake_runtime.rs"]
 pub mod handshake_runtime;
-#[path = "v3/in_order.rs"]
-pub mod in_order;
 #[path = "v3/kdf.rs"]
 pub mod kdf;
 #[path = "v3/mtu.rs"]

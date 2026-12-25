@@ -102,6 +102,13 @@ pub struct ZeroConfig {
     /// Env override `ZERO_POISSON_MIXING=0|1` (session-only).
     #[serde(default)]
     pub poisson_mixing: bool,
+
+    /// Answer a program's connection request at once and send its data right
+    /// behind the request to the exit (ADR 0054). Saves one round trip per
+    /// connection. A connection that the exit cannot make then breaks off after
+    /// it seemed to be open; turn this off for programs that mind.
+    #[serde(default = "default_true")]
+    pub instant_connect: bool,
 }
 
 impl Default for ZeroConfig {
@@ -120,6 +127,7 @@ impl Default for ZeroConfig {
             emission_scheduler: false,
             emission_step: 0,
             poisson_mixing: false,
+            instant_connect: true,
         }
     }
 }

@@ -1,34 +1,62 @@
-//! The exit's half of a client's TCP connection (ADR 0053).
+//! One end of a TCP connection in this process, on smoltcp (ADRs 0053, 0054).
 //!
-//! The exit ends the client's TCP connection and opens its own to the
-//! destination, so the destination never sees the client's TCP fingerprint.
-//! Cells arrive reordered by the mixes and some are lost; ordering, repeats,
-//! windows and congestion are smoltcp's work, one small stack per connection.
+//! The client ends the connections of its programs here and opens new ones
+//! through the circuit; the exit ends those and opens its own to the
+//! destination. So a destination never sees the client's TCP fingerprint, and the
+//! long way between client and exit is crossed by two ends that know it.
+//! smoltcp does ordering, repeats and flow control, one small stack per
+//! connection; [`Sender`] decides what is under way.
+//!
+//! # Instant connections
+//!
+//! The client does not wait for the exit's answer to its SYN. It chooses the
+//! exit's first sequence number itself, puts it into the acknowledgement field
+//! of the SYN, which TCP leaves unused there, and starts to send. The exit moves
+//! its own numbers to match. That saves one round trip per connection.
 
-use crate::in_order::HOLD;
-use crate::tcp_sender::{data_range, Sender};
+use crate::ip_pkt::rewrite_tcp;
+use crate::tcp_sender::{data_range, Path, Sender};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpCidr};
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 /// Largest IP packet either way: what fits one cell.
 const MTU: usize = crate::onion_bwd::MAX_BWD_IP_LEN;
-/// From the client. The kernel commits the pages only as they are used.
-const RECEIVE_BUFFER: usize = 256 * 1024;
-/// Toward the client: a round trip through four relays is most of a second,
-/// and this is all that can be under way in that time.
-const SEND_BUFFER: usize = 1024 * 1024;
+/// Each way: a round trip through four relays is most of a second, and this is
+/// all that can be under way in that time. The kernel commits the pages only as
+/// they are used, and a connection uses them only as its window grows.
+const BUFFER: usize = 2 << 20;
+/// The scale of the window field that belongs to [`BUFFER`]. Both ends must
+/// know it, because an instant connection does not wait to be told.
+const WINDOW_SHIFT: u8 = 6;
+/// How long a packet waits for the ones before it. The delay of two mixes with
+/// a mean of 20 ms each exceeds this once in 20,000 cells; at half the time it
+/// would be once in 60, and each of those looks like a loss to TCP.
+const HOLD: Duration = Duration::from_millis(250);
 /// Packets handed over before looking at the inputs again.
 const BURST: usize = 32;
 const KEEP_ALIVE: SmolDuration = SmolDuration::from_secs(60);
 const PEER_GONE: SmolDuration = SmolDuration::from_secs(150);
+/// The SYN of an instant connection is sent again when nothing has come back for
+/// this long. Shorter than smoltcp's first repeat of the data behind it.
+const SYN_AGAIN: Duration = Duration::from_millis(900);
+const SYN_TRIES: u32 = 6;
+
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
+const ACK: u8 = 0x10;
 
 /// The packets waiting to go into and out of the stack.
 #[derive(Default)]
@@ -72,6 +100,9 @@ impl Device for Link {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = MTU;
+        // Packets arrive in authenticated cells or from this machine.
+        caps.checksum.tcp = Checksum::Tx;
+        caps.checksum.ipv4 = Checksum::Tx;
         caps
     }
 }
@@ -86,7 +117,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(local: SocketAddr, receive_buffer: usize) -> Self {
+    fn new(local: SocketAddr) -> Self {
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = rand::random();
         let started = Instant::now();
@@ -97,8 +128,8 @@ impl Endpoint {
             let _ = addrs.push(IpCidr::new(local.ip().into(), 0));
         });
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; receive_buffer]),
-            tcp::SocketBuffer::new(vec![0; SEND_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; BUFFER]),
+            tcp::SocketBuffer::new(vec![0; BUFFER]),
         );
         socket.set_nagle_enabled(false);
         // `Sender` decides how much is under way.
@@ -120,7 +151,7 @@ impl Endpoint {
         SmolInstant::from_micros(self.started.elapsed().as_micros() as i64)
     }
 
-    fn tcp(&mut self) -> &mut tcp::Socket<'static> {
+    fn socket(&mut self) -> &mut tcp::Socket<'static> {
         self.sockets.get_mut(self.socket)
     }
 
@@ -137,20 +168,57 @@ impl Endpoint {
                 Duration::from_micros(d.total_micros())
             })
     }
+
+    fn open(&mut self, local: SocketAddr, to: SocketAddr) -> bool {
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.socket);
+        socket.connect(self.interface.context(), to, local).is_ok()
+    }
+
+    /// Take the SYN this end has just produced, choose the other side's first
+    /// sequence number, and answer in its place. Returns the SYN to send.
+    fn answer_own_syn(&mut self, local: SocketAddr, to: SocketAddr) -> Option<Vec<u8>> {
+        let mut syn = self.link.outgoing.pop_front()?;
+        let first = sequence_number(&syn)?;
+        // Zero would mean that nothing was chosen.
+        let chosen = rand::random::<u32>() | 1;
+        rewrite_tcp(&mut syn, |tcp| {
+            tcp[8..12].copy_from_slice(&chosen.to_be_bytes())
+        });
+        let mss = (MTU - if to.is_ipv4() { 40 } else { 60 }) as u16;
+        let [mss_high, mss_low] = mss.to_be_bytes();
+        // Maximum segment size, selective acknowledgements, window scale.
+        #[rustfmt::skip]
+        let options = [2, 4, mss_high, mss_low, 4, 2, 3, 3, WINDOW_SHIFT, 0, 0, 0];
+        let mut answer = crate::ip_pkt::build_tcp_segment(
+            to.ip(),
+            to.port(),
+            local.ip(),
+            local.port(),
+            chosen,
+            first.wrapping_add(1),
+            SYN | ACK,
+            &options,
+        )?;
+        // The options were passed as data; make them part of the header.
+        let header = (20 + options.len()) / 4;
+        rewrite_tcp(&mut answer, |tcp| tcp[12] = (header as u8) << 4);
+        self.link.incoming.push_back(answer);
+        Some(syn)
+    }
 }
 
-/// The client's data in the order it was sent. The mixes change that order, and
-/// a stack that sees a gap reports a loss at once, which halves the client's
-/// speed. So a packet after a gap waits a moment for what is missing.
+/// The other side's data in the order it was sent. The mixes change that order,
+/// and a stack that sees a gap reports a loss at once, which slows the sender
+/// down. So a packet after a gap waits a moment for what is missing.
 struct Arrivals {
-    /// Position in the stream that comes next, counted from the client's SYN.
+    /// Position in the stream that comes next, counted from the SYN.
     next: Option<(u64, u32)>,
     waiting: BTreeMap<u64, (Instant, Vec<u8>)>,
 }
 
 impl Arrivals {
     /// Most packets that may wait; the socket has no room for more anyway.
-    const MOST: usize = RECEIVE_BUFFER / 1024;
+    const MOST: usize = BUFFER / 1024;
 
     fn new() -> Self {
         Self {
@@ -159,7 +227,7 @@ impl Arrivals {
         }
     }
 
-    /// Take a packet from the client and put what is due into `out`.
+    /// Take a packet and put what is due into `out`.
     fn push(&mut self, packet: Vec<u8>, now: Instant, out: &mut VecDeque<Vec<u8>>) {
         // A FIN takes its place in the stream like data.
         let place = data_range(&packet).or_else(|| Some((fin_at(&packet)?, 0)));
@@ -215,152 +283,343 @@ impl Arrivals {
     }
 }
 
-/// The sequence number of a packet that ends the stream.
-fn fin_at(packet: &[u8]) -> Option<u32> {
-    const FIN: u8 = 0x01;
-    let flags = *packet.get(crate::ip_pkt::l4_offset(packet)? + 13)?;
-    (flags & FIN != 0).then(|| sequence_number(packet))?
+/// How this end begins.
+pub enum Start {
+    /// Answer the SYN that is the first packet from the other side.
+    Answer,
+    /// Open a connection to this address; `instant` does not wait for the answer.
+    Open { to: SocketAddr, instant: bool },
 }
 
-fn sequence_number(packet: &[u8]) -> Option<u32> {
-    let at = crate::ip_pkt::l4_offset(packet)? + 4;
-    Some(u32::from_be_bytes(packet.get(at..at + 4)?.try_into().ok()?))
+/// Everything about one end except the two streams of data.
+pub struct End {
+    /// The address this end has towards the other side.
+    pub local: SocketAddr,
+    pub start: Start,
+    /// What is known about the way to the other side. `None`: it is this
+    /// machine, and nothing is gained by holding back.
+    pub path: Option<Arc<Path>>,
+    /// Cancelled when the connection breaks off instead of ending, here or by
+    /// whoever holds the other half of the relay; ends this side the same way.
+    pub broken: CancellationToken,
+    /// Told when the other side has answered.
+    pub answered: Option<oneshot::Sender<()>>,
 }
 
-/// Carry one connection between the client, whose IP packets arrive on
-/// `from_client` starting with the SYN, and `destination`. `local` is the
-/// address the client asked for. Returns when both sides are finished, or
-/// either has failed.
-pub async fn serve(
-    local: SocketAddr,
-    mut from_client: mpsc::Receiver<Vec<u8>>,
-    to_client: mpsc::Sender<Vec<u8>>,
-    destination: TcpStream,
-) {
-    let mut end = Endpoint::new(local, RECEIVE_BUFFER);
-    if end.tcp().listen(local).is_err() {
-        return;
-    }
-    let _ = destination.set_nodelay(true);
-    let (reader, writer) = destination.into_split();
-    let mut writer = Some(writer);
-    let mut destination_finished = false;
-    let mut sender = Sender::new(SEND_BUFFER);
+/// The state of an instant connection at the side that opened it.
+struct Unconfirmed {
+    syn: Vec<u8>,
+    sent: Instant,
+    tries: u32,
+}
+
+/// Carry one connection between the other side, whose IP packets come in through
+/// `arriving` and go out through `leaving`, and `stream`. Returns when both
+/// directions have ended or the connection broke off.
+pub async fn carry<S>(
+    end: End,
+    mut arriving: mpsc::Receiver<Vec<u8>>,
+    leaving: mpsc::Sender<Vec<u8>>,
+    stream: S,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let End {
+        local,
+        start,
+        path,
+        broken,
+        mut answered,
+    } = end;
+    // Whatever ends this function early must end the other half as well.
+    let mut guard = Some(broken.clone().drop_guard());
+    let mut tcp = Endpoint::new(local);
+    let mut pipe = Pipe::new(stream);
+    let mut sender = path.map(|p| Sender::new(BUFFER, p));
     let mut arrivals = Arrivals::new();
+    let mut unconfirmed = None;
+    // Added to the sequence numbers this end sends.
+    let mut shift = 0u32;
+    match start {
+        Start::Answer => {
+            if tcp.socket().listen(local).is_err() {
+                return;
+            }
+        }
+        Start::Open { to, instant } => {
+            if !tcp.open(local, to) {
+                return;
+            }
+            tcp.poll();
+            if instant {
+                let Some(syn) = tcp.answer_own_syn(local, to) else {
+                    return;
+                };
+                if leaving.send(syn.clone()).await.is_err() {
+                    return;
+                }
+                unconfirmed = Some(Unconfirmed {
+                    syn,
+                    sent: Instant::now(),
+                    tries: 1,
+                });
+            }
+        }
+    }
     loop {
-        arrivals.due(Instant::now(), &mut end.link.incoming);
-        end.poll();
-        sender.acknowledged(end.tcp().send_queue());
-        let over = !end.tcp().is_open();
+        arrivals.due(Instant::now(), &mut tcp.link.incoming);
+        tcp.poll();
+        if let Some(s) = &mut sender {
+            s.acknowledged(tcp.socket().send_queue());
+        }
+        let over = !tcp.socket().is_open();
+        if let Some(u) = &mut unconfirmed {
+            if u.sent.elapsed() >= SYN_AGAIN * u.tries {
+                if u.tries == SYN_TRIES {
+                    return;
+                }
+                (u.sent, u.tries) = (Instant::now(), u.tries + 1);
+                if leaving.send(u.syn.clone()).await.is_err() {
+                    return;
+                }
+            }
+        }
         loop {
             let now = Instant::now();
-            let may_leave = over || sender.next_departure() <= now;
+            let may_leave = over || sender.as_ref().is_none_or(|s| s.next_departure() <= now);
             if may_leave {
-                if let Some(packet) = sender.repair(now) {
-                    if to_client.send(packet).await.is_err() {
+                if let Some(packet) = sender.as_mut().and_then(|s| s.repair(now)) {
+                    if leaving.send(packet).await.is_err() {
                         return;
                     }
                     continue;
                 }
             }
-            match end.link.outgoing.front() {
+            match tcp.link.outgoing.front() {
                 Some(packet) if may_leave || data_range(packet).is_none() => {}
                 _ => break,
             }
-            let packet = end.link.outgoing.pop_front().unwrap_or_default();
-            if sender.sending(&packet, now) && to_client.send(packet).await.is_err() {
+            let mut packet = tcp.link.outgoing.pop_front().unwrap_or_default();
+            if shift != 0 {
+                move_sequence(&mut packet, shift);
+            }
+            if sender.as_mut().is_none_or(|s| s.sending(&packet, now))
+                && leaving.send(packet).await.is_err()
+            {
                 return;
             }
         }
+        let socket = tcp.socket();
         if over {
+            if pipe.read_ended && pipe.write_ended {
+                // A clean end is no reason to break off the other half.
+                if let Some(guard) = guard.take() {
+                    guard.disarm();
+                }
+            }
             return;
         }
-        let socket = end.tcp();
-        let established = socket.may_send() || socket.may_recv();
-        // The client closed its sending side and everything was passed on.
-        if writer.is_some()
-            && !socket.may_recv()
-            && !socket.can_recv()
-            && !matches!(socket.state(), tcp::State::Listen | tcp::State::SynReceived)
-        {
-            // Dropping the write half closes that direction only.
-            writer = None;
+        if socket.may_send() && unconfirmed.is_none() {
+            if let Some(answered) = answered.take() {
+                let _ = answered.send(());
+            }
         }
-        let can_write = socket.can_recv();
-        let room = sender.room();
-        let can_read = established && !destination_finished && socket.can_send() && room > 0;
         // With packets waiting for their turn, that turn is the next event.
-        let mut wait = if end.link.outgoing.is_empty() && !sender.has_repairs() {
-            end.next_event()
-        } else {
-            sender
-                .next_departure()
-                .saturating_duration_since(Instant::now())
+        let now = Instant::now();
+        let mut wait = match &sender {
+            Some(s) if !tcp.link.outgoing.is_empty() || s.has_repairs() => {
+                s.next_departure().saturating_duration_since(now)
+            }
+            _ => tcp.next_event(),
         };
         if let Some(at) = arrivals.deadline() {
-            wait = wait.min(at.saturating_duration_since(Instant::now()));
+            wait = wait.min(at.saturating_duration_since(now));
         }
+        if let Some(u) = &unconfirmed {
+            wait = wait.min((SYN_AGAIN * u.tries).saturating_sub(u.sent.elapsed()));
+        }
+        let room = sender.as_ref().map_or(BUFFER, Sender::room);
 
         tokio::select! {
-            packet = from_client.recv() => {
+            packet = arriving.recv() => {
                 let Some(packet) = packet else { return };
-                sender.heard(&packet);
                 let now = Instant::now();
-                arrivals.push(packet, now, &mut end.link.incoming);
-                while let Ok(more) = from_client.try_recv() {
-                    sender.heard(&more);
-                    arrivals.push(more, now, &mut end.link.incoming);
-                    if end.link.incoming.len() >= BURST {
+                let mut next = Some(packet);
+                while let Some(mut packet) = next {
+                    unconfirmed = None;
+                    if let Some(s) = &mut sender {
+                        s.heard(&packet, now);
+                    }
+                    let listening = tcp.socket().state() == tcp::State::Listen;
+                    if let Some(chosen) = chosen_sequence(&packet).filter(|_| listening) {
+                        // Our own first number is not known yet: learn it from
+                        // the SYN-ACK, which the other side does not need.
+                        tcp.link.incoming.push_back(packet.clone());
+                        arrivals.push(packet, now, &mut VecDeque::new());
+                        tcp.poll();
+                        let Some(ours) = tcp.link.outgoing.pop_front().as_deref().and_then(sequence_number) else {
+                            return;
+                        };
+                        shift = chosen.wrapping_sub(ours);
+                    } else {
+                        if shift != 0 {
+                            move_acknowledgement(&mut packet, shift);
+                        }
+                        arrivals.push(packet, now, &mut tcp.link.incoming);
+                    }
+                    if tcp.link.incoming.len() >= BURST {
                         break;
                     }
+                    next = arriving.try_recv().ok();
                 }
             }
-            r = reader.readable(), if can_read => {
-                let moved = r.and_then(|()| {
-                    end.tcp()
-                        .send(|free| {
-                            let most = free.len().min(room);
-                            match reader.try_read(&mut free[..most]) {
-                            Ok(n) => (n, Ok(n)),
-                            Err(e) => (0, Err(e)),
-                        }})
-                        .unwrap_or(Ok(0))
-                });
-                match moved {
-                    Ok(0) => {
-                        destination_finished = true;
-                        end.tcp().close();
+            result = std::future::poll_fn(|cx| pipe.exchange(cx, tcp.socket(), room)) => {
+                match result {
+                    Ok(taken) => {
+                        if let Some(s) = sender.as_mut().filter(|_| taken > 0) {
+                            s.given(taken);
+                        }
                     }
-                    Ok(n) => sender.given(n),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    // Reset by the destination: tell the client the same.
-                    Err(_) => end.tcp().abort(),
+                    Err(_) => tcp.socket().abort(),
                 }
             }
-            r = writable(&writer), if can_write => {
-                let moved = r.and_then(|()| {
-                    let Some(w) = &writer else { return Ok(0) };
-                    end.tcp()
-                        .recv(|bytes| match w.try_write(bytes) {
-                            Ok(n) => (n, Ok(n)),
-                            Err(e) => (0, Err(e)),
-                        })
-                        .unwrap_or(Ok(0))
-                });
-                match moved {
-                    Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => end.tcp().abort(),
-                    _ => {}
-                }
-            }
+            _ = broken.cancelled() => tcp.socket().abort(),
             _ = tokio::time::sleep(wait) => {}
         }
     }
 }
 
-async fn writable(writer: &Option<tokio::net::tcp::OwnedWriteHalf>) -> std::io::Result<()> {
-    match writer {
-        Some(w) => w.writable().await,
-        None => std::future::pending().await,
+/// The stream on this side of the relay and which directions have ended.
+struct Pipe<S> {
+    stream: S,
+    read_ended: bool,
+    write_ended: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            read_ended: false,
+            write_ended: false,
+        }
+    }
+
+    /// Move what can be moved between the stream and the socket, at most `room`
+    /// bytes towards the socket. Returns those once anything has moved or ended.
+    fn exchange(
+        &mut self,
+        cx: &mut Context<'_>,
+        socket: &mut tcp::Socket<'static>,
+        room: usize,
+    ) -> Poll<io::Result<usize>> {
+        let mut moved = false;
+        let mut taken = 0;
+        if !self.read_ended && room > 0 && socket.can_send() {
+            let read = socket.send(|free| {
+                let most = free.len().min(room);
+                let mut buffer = ReadBuf::new(&mut free[..most]);
+                match Pin::new(&mut self.stream).poll_read(cx, &mut buffer) {
+                    Poll::Ready(Ok(())) => (buffer.filled().len(), Some(Ok(buffer.filled().len()))),
+                    Poll::Ready(Err(e)) => (0, Some(Err(e))),
+                    Poll::Pending => (0, None),
+                }
+            });
+            match read {
+                Ok(Some(Ok(0))) => {
+                    (self.read_ended, moved) = (true, true);
+                    socket.close();
+                }
+                Ok(Some(Ok(n))) => (taken, moved) = (n, true),
+                Ok(Some(Err(e))) => return Poll::Ready(Err(e)),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        while socket.can_recv() {
+            let written =
+                socket.recv(
+                    |bytes| match Pin::new(&mut self.stream).poll_write(cx, bytes) {
+                        Poll::Ready(Ok(n)) => (n, Some(Ok(n))),
+                        Poll::Ready(Err(e)) => (0, Some(Err(e))),
+                        Poll::Pending => (0, None),
+                    },
+                );
+            match written {
+                Ok(Some(Ok(n))) if n > 0 => moved = true,
+                Ok(Some(Err(e))) => return Poll::Ready(Err(e)),
+                Ok(Some(Ok(_))) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        // The other side has finished and everything was passed on.
+        let begun = !matches!(
+            socket.state(),
+            tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
+        );
+        if !self.write_ended && begun && !socket.may_recv() && !socket.can_recv() {
+            match Pin::new(&mut self.stream).poll_shutdown(cx) {
+                Poll::Ready(_) => (self.write_ended, moved) = (true, true),
+                Poll::Pending => {}
+            }
+        }
+        if moved {
+            Poll::Ready(Ok(taken))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+fn tcp_part(packet: &[u8]) -> Option<&[u8]> {
+    packet
+        .get(crate::ip_pkt::l4_offset(packet)?..)
+        .filter(|t| t.len() >= 20)
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn sequence_number(packet: &[u8]) -> Option<u32> {
+    word(tcp_part(packet)?, 4)
+}
+
+/// The sequence number of a packet that ends the stream.
+fn fin_at(packet: &[u8]) -> Option<u32> {
+    (tcp_part(packet)?[13] & FIN != 0).then(|| sequence_number(packet))?
+}
+
+/// Whether `packet` opens a connection.
+pub fn is_syn(packet: &[u8]) -> bool {
+    tcp_part(packet).is_some_and(|t| t[13] & (SYN | ACK) == SYN)
+}
+
+/// The first sequence number that an instant SYN has chosen for its receiver.
+fn chosen_sequence(packet: &[u8]) -> Option<u32> {
+    let chosen = word(tcp_part(packet)?, 8)?;
+    (is_syn(packet) && chosen != 0).then_some(chosen)
+}
+
+fn add(bytes: &mut [u8], by: u32) {
+    if let Some(value) = word(bytes, 0) {
+        bytes[..4].copy_from_slice(&value.wrapping_add(by).to_be_bytes());
+    }
+}
+
+/// Add `shift` to the sequence number of a packet this end sends.
+fn move_sequence(packet: &mut [u8], shift: u32) {
+    rewrite_tcp(packet, |tcp| add(&mut tcp[4..8], shift));
+}
+
+/// Take `shift` from the acknowledgement of a packet this end receives. Its
+/// selective ones were read before and smoltcp does not use them. The checksum
+/// is not looked at any more either.
+fn move_acknowledgement(packet: &mut [u8], shift: u32) {
+    let Some(off) = crate::ip_pkt::l4_offset(packet) else {
+        return;
+    };
+    if packet.get(off + 13).is_some_and(|flags| flags & ACK != 0) {
+        add(&mut packet[off + 8..off + 12], shift.wrapping_neg());
     }
 }
 
