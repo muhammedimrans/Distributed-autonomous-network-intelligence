@@ -30,6 +30,9 @@ can: connections open at once, and their data follows without waiting (ADR 0054)
 - **Containment (Linux):** an nftables table allows only loopback, the tunnel and the Guard. It stays in
   place if the daemon dies, until you disconnect. If it cannot be installed, the client refuses to connect.
 - **TLS to the Guard:** `use_real_tls = true` wraps the first link in TLS 1.3 on port 8443.
+- **Steady circuits (optional):** `steady_rate = 1` to `4` sends the same number of cells every second in both directions,
+  used or not. An observer of both ends then cannot match them by time and volume. It costs 0.7 to 20 GB an hour
+  (ADR 0055).
 - **DNS** goes through the tunnel (DoH); `.zero` names never leave the machine.
 
 The wire format and handshake are specified in [`spec/`](spec/), with test vectors. Why things are the way

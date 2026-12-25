@@ -192,7 +192,7 @@ impl Slots {
         self.room.notify_waiters();
     }
 
-    /// Items dropped so far.
+    #[cfg(test)]
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }

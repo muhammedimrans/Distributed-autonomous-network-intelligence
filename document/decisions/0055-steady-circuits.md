@@ -1,0 +1,77 @@
+# ADR 0055: Steady circuits: constant rate in both directions, driven by the client's clock
+
+**Status:** Accepted, 2026-12-25. Off by default (`steady_rate = 0`).
+**Affects:** `src/v3/steady.rs` (new), the client's sending path, the exit's replies, when a relay passes on a
+`DESTROY`. Specified in `spec/wire.md` §5.9a and §5.7. Cells look as before.
+**Replaces:** ADR 0042 (slot-scheduled emission, client to guard only, never on by default) and the rate ladder of
+architecture §12.3. `emission_scheduler` and `emission_step` are gone from the configuration.
+
+## Problem
+
+Somebody who sees a user's line and the line of a website can compare when bytes pass and how many. That finds out who
+visits what, without breaking any encryption. Tor calls it out of scope. Link padding (ADR 0038) does not help: it
+fills silence with 50 cells a second, but a page still stands out as a burst on top. In the measurement below an
+observer matched @MATCH0@ of the recordings with it on.
+
+ADR 0042 went half the way. It put the client's cells on a clock, but only up to the guard, which can tell padding
+from data, and it left the replies alone. Most traffic is replies.
+
+## Decision
+
+1. **The client sends one cell per tick, always as far as the exit**: a waiting packet, or cover. Guard and mixes cannot
+   tell the two apart, only the exit can.
+2. **The exit answers every cell it receives with the same number of cells**: what is waiting, or cover. Replies follow the
+   client's clock and not the website. The exit needs no timer, and no client can make it send more than 32 for one.
+3. **Small packets share a cell.** Otherwise acknowledgements would use up the few cells that go to the exit. They also do
+   not wait behind bulk data.
+4. **Nothing falls back.** No data leaves before the exit has shown that it knows steady circuits. If it does not within
+   10 s, the client does not connect; a circuit that replaces another later is given up in the same way.
+5. **The rate is chosen by the user and never by the traffic.** It is divided among the circuits, so level 3 costs as much
+   as level 1.
+6. **A relay waits up to 5 s, at random, before it passes a `DESTROY` on**, on every circuit. At once, the two showed which
+   circuit on one link belongs to which on the next.
+
+## Cost and speed
+
+A cell is 1348 bytes on the line. What is not used for data is used for cover, so the cost is the same around the
+clock:
+
+| `steady_rate` | To the exit | Back for each | Uses | Down at most | Up at most |
+|---|---|---|---|---|---|
+| 1 | 30/s | 4 | 0.7 GB an hour | 140 KB/s | 35 KB/s |
+| 2 | 60/s | 8 | 2.6 GB an hour | 560 KB/s | 70 KB/s |
+| 3 | 120/s | 12 | 7.6 GB an hour | 1.7 MB/s | 140 KB/s |
+| 4 | 240/s | 16 | 19.8 GB an hour | 4.5 MB/s | 280 KB/s |
+
+For comparison, the link padding that is on by default uses 0.5 GB an hour per circuit, and 1.5 GB at level 3. The
+architecture said 8 MB; its table was wrong by a factor of 30 and is corrected.
+
+Measured in the lab (`scripts/lab`):
+
+@SPEED@
+
+## Does it work?
+
+`scripts/lab/attack.py` plays the observer. A script browses for seven minutes: pages of 2 to 8 files with pauses of 1 to
+10 s. The observer records both lines in steps of a tenth of a second, cuts them into parts of 20 s, and matches every part at the
+website with the most similar one at the client, at any delay up to 1.5 s.
+
+@ATTACK@
+
+## What it does not do
+
+- **Beginning and end stay visible.** Cells flow on every link of a circuit from the moment it is built until it is closed.
+- **Interference.** A guard that holds a user's cells back for a moment and an exit that watches for a gap can still find each
+  other. Loop cells (level 3) can show that this happens. They do not prevent it.
+- **Patience.** Who is online whenever a certain account is active can be found out over weeks. Staying connected helps.
+- **Relays pay as well.** Every relay on the path carries the cover. A network with many steady users needs more capacity.
+- **Speed.** The rate is also the limit. Calls and pages are fine at rate 2, big downloads are not.
+
+## What was considered
+
+- **Padding that follows the traffic** (Maybenot and Mullvad's DAITA, RegulaTor, DeTorrent). Much cheaper, and an observer
+  does worse, but still far better than by guessing; the papers report rates, not zero. A possible second mode.
+- **A rate that rises while the user is active.** Costs little when idle, and shows when the user is active, to the minute.
+  That is most of what the attack needs over time.
+- **A clock at the exit.** One more thing for the two ends to agree on, and a relay would send without being asked.
+- **Steady only to the first mix.** Cheaper for the exit; the exit side then shows the shape again to whoever watches there.

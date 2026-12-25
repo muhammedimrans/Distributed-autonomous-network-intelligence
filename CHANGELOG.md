@@ -11,6 +11,11 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Steady circuits (ADR 0055).** With `steady_rate = 1` to `4` the client and the exit send the same number of cells around
+  the clock, so nobody on the way can see when or how much is used. Off by default because of what it costs. The
+  client does not connect if an exit does not know it. Replaces `emission_scheduler` and `emission_step`.
+- A relay waits up to 5 s before it passes on that a circuit was closed.
+- The documentation gave the cost of link padding 30 times too low. It is 0.5 GB an hour per circuit.
 - **Faster at every level (ADR 0054).** Connections open at once and send data behind the SYN; all connections over a
   circuit share what is known about it; order is told apart from loss; uploads no longer depend on the operating
   system's TCP. Relays must be updated before clients. `instant_connect = false` turns the first part off.

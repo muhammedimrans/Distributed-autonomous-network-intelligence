@@ -10,9 +10,10 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Before calling it private against a strong observer
 
-- [ ] **Turn on constant-rate sending.** Measure `emission_scheduler` per rate step, then choose a default.
-- [ ] **Cover traffic for replies.** Mixes now delay replies (ADR 0053), but the exit → client direction still has
-      no cover of its own beyond the guard link. Published attacks on mixnets use it. Needs a design and an ADR.
+- [ ] **Decide the default of `steady_rate`** (ADR 0055). It stops the timing attack that link padding does not, and costs
+      0.7 to 20 GB an hour. Confirm it on real servers first.
+- [ ] **A cheaper second mode** for people who cannot pay that, with padding that follows the traffic in part (Maybenot).
+      Weaker by design, and it must say so.
 - [ ] **Independent security review.**
 
 ## Speed (ADR 0054)

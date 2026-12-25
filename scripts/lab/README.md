@@ -18,3 +18,6 @@ sudo scripts/lab/run.sh target/release/zero direct 1       # the same without a 
 | `SHELL_IN_CLIENT='…'` | run this in the client's namespace instead of the measurement |
 
 `wire.c` is the internet: it moves packets between the namespaces with delay, jitter, loss and a limited rate.
+
+`observe.py` records what passes a machine, `browse.sh` plays a person, and `attack.py` tries to find out from two
+recordings which parts belong together (ADR 0055).
