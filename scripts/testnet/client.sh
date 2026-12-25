@@ -13,6 +13,7 @@ ZPC=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-cycles || ech
 ZRO=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-rollover || echo 0)     # 1 = fresh-client test right after an hourly consensus boundary
 ZPL=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-levels || echo "3 2 1 3")   # levels to measure, in this order
 ZPB=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-browse || echo "")   # LEVEL[:RATE] to browse at while the lines are recorded
+ZPQ=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-rounds || echo 3)   # downloads and uploads per level and size
 ZPBS=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-browse-seconds || echo 420)
 curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-record > /tmp/record.py || rm -f /tmp/record.py
 ZSA=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-start-at || echo 0)     # epoch: hold the first connect until then
@@ -234,22 +235,24 @@ for L in ${ZPL:-3 2 1 3}; do
   SP "level $L: connect s $(med 5 '%{time_connect}' "${U}1000") | first byte s $(med 5 '%{time_starttransfer}' "${U}1000") | 100 KB page s $(med 5 '%{time_total}' "${U}100000")"
   T=$(for i in 1 2 3; do a=$(date +%s%N); curl -s -m 90 --http1.1 -Z --parallel-max 6 $R "${OBJ[@]}"; echo $(( ($(date +%s%N)-a)/1000000 )); done | sort -n | sed -n 2p)
   SP "level $L: 24 objects of 40 KB, 6 at once ms $T"
-  SP "level $L: B/s: 5 MB down $(med 3 '%{speed_download}' "${U}5000000") | SOCKS $(med 1 '%{speed_download}' --socks5-hostname 127.0.0.1:1080 "${U}5000000") | 20 MB down $(med 1 '%{speed_download}' "${U}20000000") | 2 MB up $(med 3 '%{speed_upload}' --data-binary @/tmp/up.bin https://speed.cloudflare.com/__up)"
+  SP "level $L: B/s: 5 MB down $(med $ZPQ '%{speed_download}' "${U}5000000") | SOCKS $(med 1 '%{speed_download}' --socks5-hostname 127.0.0.1:1080 "${U}5000000") | 20 MB down $(med 1 '%{speed_download}' "${U}20000000") | 2 MB up $(med $ZPQ '%{speed_upload}' --data-binary @/tmp/up.bin https://speed.cloudflare.com/__up)"
 done
 sleep 3; while read -r l; do S "SUMMARY $l"; sleep 1; done < /tmp/speed.txt
 # ---- a person browsing, at each setting, while the guard, the exit and this client record their lines ----
 if [ -n "$ZPB" ] && [ -s /tmp/record.py ]; then
   G=$(tcpdump -nn -c 1 -i "$IF" 'udp and dst portrange 9001-9010' 2>/dev/null | awk '{split($5,a,"."); print a[1]"."a[2]"."a[3]"."a[4]}')
   python3 /tmp/record.py client only "$G" & REC=$!
+  # Files of 50 to 440 KB go up in between, one or two a minute.
+  uploads() { RANDOM=11; while :; do sleep $((10 + RANDOM % 30)); head -c $((50000 + RANDOM * 12)) /dev/urandom > /tmp/up.x; curl -s -m 60 $R -o /dev/null --data-binary @/tmp/up.x https://speed.cloudflare.com/__up; done; }
   for L in $ZPB; do
     S "browse $L: $(go "$L" | cut -c1-140)"; S "browse $L start $(date +%s) guard $G"
-    RANDOM=7; END=$(( $(date +%s) + ZPBS )); PAGES=0; BAD=0
+    uploads & UPL=$!; RANDOM=$((PAGES_SEED = ${PAGES_SEED:-7} + 1)); END=$(( $(date +%s) + ZPBS )); PAGES=0; BAD=0
     while [ "$(date +%s)" -lt "$END" ]; do
       u=(); for i in $(seq $((2 + RANDOM % 7))); do u+=(-o /dev/null "${U}$((3000 + RANDOM * 3))"); done
       curl -s -m 60 --http1.1 -Z --parallel-max 6 $R -w '%{http_code}\n' "${u[@]}" > /tmp/codes; PAGES=$((PAGES + 1)); BAD=$((BAD + $(grep -vc '^200' /tmp/codes)))
       sleep $((1 + RANDOM % 9)).$((RANDOM % 10))
     done
-    S "browse $L stop $(date +%s) pages $PAGES, files that failed $BAD"
+    kill $UPL; S "browse $L stop $(date +%s) pages $PAGES, files that failed $BAD"
   done
   sleep 65; kill $REC
 fi
