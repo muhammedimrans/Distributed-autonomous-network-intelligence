@@ -1,224 +1,44 @@
-//! SOCKS5 proxy (127.0.0.1:1080). CONNECT to IPv4 addresses and host names is
+//! SOCKS5 proxy (127.0.0.1:1080). CONNECT to IP addresses and host names is
 //! carried through the V3 circuit. `.zero` names are refused; hidden services
 //! are reached with `zero hs-connect`.
+//!
+//! The proxy opens an ordinary TCP connection that can only leave through the
+//! tunnel device, so the kernel's TCP does the work and the packets take the
+//! same path as every other program's (ADR 0053).
 
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 pub const SOCKS5_PORT: u16 = 1080;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-// ---------------------------------------------------------------------------
-// V3 bridge
-//
-// SOCKS5 has no captured TUN packet to piggyback on, so this synthesizes
-// one: each SOCKS5 CONNECT is assigned a synthetic local port (from a
-// reserved range, disjoint from any real TUN-assigned port) on
-// `crate::tun::CLIENT_TUN_IP`, and its bytes are wrapped into real IP/TCP
-// segments via the shared `ip_pkt::build_tcp_segment` — the same builder
-// `forwarder.rs`'s exit-side V3 TCP handling uses — and fed into the same
-// `sphinx_pkt_tx` channel real captured TUN packets already use. No new
-// transport/crypto: this is packet synthesis only, feeding the existing V3
-// data plane.
-// ---------------------------------------------------------------------------
-
-/// Reserved synthetic local port range for SOCKS5-originated V3 flows.
-///
-/// The range must stay clear of the ports the kernel hands out to real TUN
-/// flows, because a SOCKS5 flow and a TUN flow share the same local address
-/// (`CLIENT_TUN_IP`) and are told apart only by this port. Linux picks
-/// ephemeral source ports from `net.ipv4.ip_local_port_range`, which
-/// defaults to 32768-60999, so the range sits just above that ceiling
-/// (ADR 0048). The earlier 55000-58999 lay inside the default range and
-/// swallowed the SYN-ACK of every TUN flow whose source port fell into it —
-/// about 14% of connections timed out with no log line.
-const V3_SOCKS5_PORT_BASE: u16 = 61000;
-const V3_SOCKS5_PORT_COUNT: u16 = 4000;
-
-/// Parse the text of `/proc/sys/net/ipv4/ip_local_port_range` ("lo<ws>hi")
-/// and return the kernel's ephemeral range when it overlaps the reserved
-/// SOCKS5-V3 range. Pure, so the parsing and the overlap test are unit-tested.
-#[cfg(any(target_os = "linux", test, feature = "internals"))]
-pub fn ephemeral_range_overlapping_reserved(range_text: &str) -> Option<(u16, u16)> {
-    let mut it = range_text.split_whitespace();
-    let lo: u16 = it.next()?.parse().ok()?;
-    let hi: u16 = it.next()?.parse().ok()?;
-    let rsv_lo = u32::from(V3_SOCKS5_PORT_BASE);
-    let rsv_hi = rsv_lo + u32::from(V3_SOCKS5_PORT_COUNT) - 1;
-    (u32::from(lo) <= rsv_hi && u32::from(hi) >= rsv_lo).then_some((lo, hi))
-}
-
-/// Log a loud warning once at start-up when this host's ephemeral range
-/// overlaps the reserved SOCKS5-V3 range (a non-default sysctl). Overlap
-/// is no longer fatal — a backward packet is only claimed for a *live*
-/// SOCKS5 flow — but a TUN flow that happens to share a port with a live
-/// SOCKS5 flow would be mis-delivered, so the operator should know.
-pub fn warn_if_reserved_range_overlaps_ephemeral() {
+/// Open a TCP connection that leaves through the tunnel device `interface`,
+/// or fail. It is bound to the tunnel's own address, and on Linux to the device
+/// itself, so without the tunnel there is no connection rather than a direct one.
+async fn connect_through_tunnel(interface: &str, to: SocketAddr) -> std::io::Result<TcpStream> {
+    let (socket, from) = match to {
+        SocketAddr::V4(_) => (TcpSocket::new_v4()?, IpAddr::V4(crate::tun::CLIENT_TUN_IP)),
+        SocketAddr::V6(_) => (
+            TcpSocket::new_v6()?,
+            IpAddr::V6(crate::tun::CLIENT_TUN_IPV6),
+        ),
+    };
     #[cfg(target_os = "linux")]
-    if let Ok(text) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") {
-        if let Some((lo, hi)) = ephemeral_range_overlapping_reserved(&text) {
-            eprintln!(
-                "[socks5] WARNING: the kernel ephemeral port range {lo}-{hi} overlaps the reserved \
-                 SOCKS5-V3 range {}-{}; a TUN flow sharing a port with a live SOCKS5 flow would be \
-                 mis-delivered. Lower net.ipv4.ip_local_port_range below {}.",
-                V3_SOCKS5_PORT_BASE,
-                V3_SOCKS5_PORT_BASE + V3_SOCKS5_PORT_COUNT - 1,
-                V3_SOCKS5_PORT_BASE
-            );
-        }
-    }
+    socket.bind_device(Some(interface.as_bytes()))?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = interface;
+    socket.bind(SocketAddr::new(from, 0))?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(to))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
-/// Signals delivered to a SOCKS5 connection's local flow handler from the
-/// V3 backward-cell consumer (`daemon.rs`).
-#[derive(Debug)]
-enum V3Socks5Event {
-    /// A real SYN-ACK arrived from the exit — carries its seq number so we
-    /// can ack it correctly on the next segment we send.
-    Established(u32),
-    /// A real RST (or destination-unreachable) arrived — connect failed.
-    Refused,
-    /// A real data segment's payload.
-    Data(Vec<u8>),
-    /// A real FIN arrived — clean close.
-    Closed,
-}
-
-/// Registry of live SOCKS5-originated V3 flows, keyed by synthetic local
-/// port (unique per flow since `CLIENT_TUN_IP` is constant). Shared
-/// (`Arc`) between `start_socks5_proxy`'s connection handlers and
-/// `daemon.rs`'s V3 backward-cell consumer.
-pub struct V3SocksFlowTable {
-    flows: Mutex<std::collections::HashMap<u16, mpsc::Sender<V3Socks5Event>>>,
-    next_port: AtomicU16,
-}
-
-impl Default for V3SocksFlowTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl V3SocksFlowTable {
-    pub fn new() -> Self {
-        Self {
-            flows: Mutex::new(std::collections::HashMap::new()),
-            next_port: AtomicU16::new(0),
-        }
-    }
-
-    /// Allocate a free synthetic port and register `tx` for it. `None` if
-    /// every port in the reserved range is currently in use — the fixed
-    /// range size is itself the bound on concurrent SOCKS5-V3 flows
-    /// (Step 5 "memory usage is bounded").
-    fn register(&self, tx: mpsc::Sender<V3Socks5Event>) -> Option<u16> {
-        let mut flows = self.flows.lock().unwrap();
-        if flows.len() >= V3_SOCKS5_PORT_COUNT as usize {
-            return None;
-        }
-        for _ in 0..V3_SOCKS5_PORT_COUNT {
-            let offset = self.next_port.fetch_add(1, Ordering::Relaxed) % V3_SOCKS5_PORT_COUNT;
-            let port = V3_SOCKS5_PORT_BASE + offset;
-            if let std::collections::hash_map::Entry::Vacant(e) = flows.entry(port) {
-                e.insert(tx);
-                return Some(port);
-            }
-        }
-        None
-    }
-
-    fn deregister(&self, port: u16) {
-        self.flows.lock().unwrap().remove(&port);
-    }
-
-    /// Try to route a recovered V3 backward IP packet to a registered
-    /// SOCKS5 flow. Returns `true` only if a *live* SOCKS5 flow owns the
-    /// destination port; the caller then must not also inject the packet
-    /// into the real TUN device. A packet whose port has no live SOCKS5
-    /// flow returns `false` and goes to the TUN device: the kernel either
-    /// has a real socket on that port (a genuine TUN flow — claiming it
-    /// here is what used to swallow its SYN-ACK) or answers with a RST,
-    /// which the exit drops for a flow it no longer has (ADR 0048).
-    pub fn try_deliver_backward_packet(&self, ip_pkt: &[u8]) -> bool {
-        let Some(dst_ip) = crate::ip_pkt::dst_ip(ip_pkt) else {
-            return false;
-        };
-        if dst_ip != IpAddr::V4(crate::tun::CLIENT_TUN_IP) {
-            return false;
-        }
-        if crate::ip_pkt::ip_protocol(ip_pkt) != 6 {
-            return false;
-        }
-        let Some(off) = crate::ip_pkt::l4_offset(ip_pkt) else {
-            return false;
-        };
-        if ip_pkt.len() < off + 4 {
-            return false;
-        }
-        let dst_port = u16::from_be_bytes([ip_pkt[off + 2], ip_pkt[off + 3]]);
-        if !(V3_SOCKS5_PORT_BASE..V3_SOCKS5_PORT_BASE + V3_SOCKS5_PORT_COUNT).contains(&dst_port) {
-            return false;
-        }
-
-        let tx = {
-            let flows = self.flows.lock().unwrap();
-            flows.get(&dst_port).cloned()
-        };
-        let Some(tx) = tx else {
-            // No live SOCKS5 flow owns this port: it is genuine TUN
-            // traffic (or a late packet of a closed SOCKS5 flow, which the
-            // kernel answers with a RST). Never claim it.
-            return false;
-        };
-        if ip_pkt.len() < off + 14 {
-            return true;
-        }
-        let flags = ip_pkt[off + 13];
-        let tcp_off = ((ip_pkt[off + 12] >> 4) as usize) * 4;
-        let payload = if ip_pkt.len() > off + tcp_off {
-            ip_pkt[off + tcp_off..].to_vec()
-        } else {
-            vec![]
-        };
-        let is_syn = flags & 0x02 != 0;
-        let is_ack = flags & 0x10 != 0;
-        let is_rst = flags & 0x04 != 0;
-        let is_fin = flags & 0x01 != 0;
-
-        let event = if is_rst {
-            V3Socks5Event::Refused
-        } else if is_syn && is_ack {
-            let seq = u32::from_be_bytes([
-                ip_pkt[off + 4],
-                ip_pkt[off + 5],
-                ip_pkt[off + 6],
-                ip_pkt[off + 7],
-            ]);
-            V3Socks5Event::Established(seq)
-        } else if is_fin {
-            V3Socks5Event::Closed
-        } else if !payload.is_empty() {
-            V3Socks5Event::Data(payload)
-        } else {
-            return true; // pure ACK — nothing to deliver
-        };
-        let _ = tx.try_send(event);
-        true
-    }
-}
-
-/// Everything `handle_socks5` needs to bridge into the V3 data plane.
-#[derive(Clone)]
-pub struct Socks5V3Context {
-    pub sphinx_tx: mpsc::Sender<Vec<u8>>,
-    pub flows: Arc<V3SocksFlowTable>,
-}
-
-pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, v3: Socks5V3Context) {
+pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, interface: String) {
     let bind = format!("127.0.0.1:{}", SOCKS5_PORT);
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
@@ -236,9 +56,9 @@ pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, v3:
             result = listener.accept() => {
                 match result {
                     Ok((stream, _from)) => {
-                        let v3_2 = v3.clone();
+                        let interface = interface.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_socks5(stream, v3_2).await {
+                            if let Err(e) = handle_socks5(stream, &interface).await {
                                 eprintln!("[socks5] connection failed: {}", e);
                             }
                         });
@@ -250,7 +70,7 @@ pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, v3:
     }
 }
 
-async fn handle_socks5(mut client: TcpStream, v3: Socks5V3Context) -> Result<(), String> {
+async fn handle_socks5(mut client: TcpStream, interface: &str) -> Result<(), String> {
     let mut buf = [0u8; 256];
     let n = client.read(&mut buf).await.map_err(|e| e.to_string())?;
     if n < 2 || buf[0] != 5 {
@@ -359,6 +179,16 @@ async fn handle_socks5(mut client: TcpStream, v3: Socks5V3Context) -> Result<(),
             let port = u16::from_be_bytes([buf[5 + len], buf[5 + len + 1]]);
             (domain, port)
         }
+        4 => {
+            let Some(raw) = buf.get(4..20).and_then(|b| <[u8; 16]>::try_from(b).ok()) else {
+                return Err("short ipv6".into());
+            };
+            if n < 22 {
+                return Err("short ipv6".into());
+            }
+            let port = u16::from_be_bytes([buf[20], buf[21]]);
+            (std::net::Ipv6Addr::from(raw).to_string(), port)
+        }
         t => {
             let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             return Err(format!("unsupported atyp {}", t));
@@ -371,394 +201,57 @@ async fn handle_socks5(mut client: TcpStream, v3: Socks5V3Context) -> Result<(),
         return refuse_zero_domain(&mut client).await;
     }
 
-    // P3-5: every SOCKS5 CONNECT goes through the real V3 onion path. The
-    // classical direct `TcpStream::connect(exit_addr)` + `ZERO_PROXY` exit
-    // shortcut (which bypassed Guard/Mix1/Mix2 entirely) is deleted.
-    handle_connect_v3(&mut client, &host, port, &v3).await
-}
-
-/// Bridge a SOCKS5 CONNECT into the real V3 onion-forward/backward data
-/// plane instead of `TcpStream::connect(exit_addr)`. Synthesizes a real
-/// TCP 3-way handshake and data stream (SYN → SYN-ACK → data → FIN) on a
-/// reserved local port, exactly like a captured TUN packet would carry,
-/// and feeds it into the same `sphinx_tx` channel / `forward_packet_v3`
-/// exit-side machinery the TUN path uses — no separate crypto/transport.
-/// See docs/migration/CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
-async fn handle_connect_v3(
-    client: &mut TcpStream,
-    host: &str,
-    port: u16,
-    v3: &Socks5V3Context,
-) -> Result<(), String> {
-    // Hostname resolution — the V3 forward path carries only a raw IP packet through the onion layers, so a concrete
-    // destination IP must be known before a synthetic SYN can be built. The name is resolved through the daemon's own
-    // DoH proxy (127.0.0.1:5354), whose upstream queries leave through the tunnel — never through the host's system
-    // resolver, which is blocked by containment and would otherwise be a DNS leak (found live on the GCP testnet,
-    // 2026-12-12: every `--socks5-hostname` CONNECT failed with reply 4). Only A records are requested (IPv4-only path).
-    let dst_ip: IpAddr = if let Ok(v4) = host.parse::<Ipv4Addr>() {
-        IpAddr::V4(v4)
-    } else if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
-        IpAddr::V6(v6)
+    let ip = if let Ok(ip) = host.parse::<IpAddr>() {
+        ip
     } else {
-        match crate::socks5_resolve::resolve_a(host).await {
+        // Through the daemon's own DoH proxy, whose queries leave through the
+        // tunnel. The system resolver would be a leak, and containment blocks it.
+        match crate::socks5_resolve::resolve_a(&host).await {
             Ok(v4) => IpAddr::V4(v4),
             Err(e) => {
-                let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                reply(&mut client, 4).await;
                 // Never the name: this text reaches the daemon's log.
-                return Err(format!("[socks5-v3] DNS resolution failed: {e:?}"));
+                return Err(format!("DNS resolution failed: {e:?}"));
             }
         }
     };
-    // The synthetic source is IPv4 CLIENT_TUN_IP; `ip_pkt::build_tcp_segment`
-    // requires matching address families, so an IPv6 destination cannot be
-    // represented yet — reject explicitly rather than silently failing.
-    if !matches!(dst_ip, IpAddr::V4(_)) {
-        let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-        return Err("[socks5-v3] IPv6 destinations not yet supported".into());
-    }
-
-    let (tx, mut rx) = mpsc::channel::<V3Socks5Event>(64);
-    let local_port = match v3.flows.register(tx) {
-        Some(p) => p,
-        None => {
-            let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Err("[socks5-v3] no free synthetic port (flow table full)".into());
+    let mut remote = match connect_through_tunnel(interface, SocketAddr::new(ip, port)).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            let refused = e.kind() == std::io::ErrorKind::ConnectionRefused;
+            reply(&mut client, if refused { 5 } else { 4 }).await;
+            // The kind only, never the destination.
+            return Err(format!("no connection through the tunnel: {:?}", e.kind()));
         }
     };
-
-    let src_ip = IpAddr::V4(crate::tun::CLIENT_TUN_IP);
-    let our_isn: u32 = rand::random();
-
-    let syn =
-        crate::ip_pkt::build_tcp_segment(src_ip, local_port, dst_ip, port, our_isn, 0, 0x02, &[]);
-    let syn = match syn {
-        Some(p) => p,
-        None => {
-            v3.flows.deregister(local_port);
-            let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Err("[socks5-v3] failed to build synthetic SYN".into());
-        }
-    };
-    if v3.sphinx_tx.send(syn).await.is_err() {
-        v3.flows.deregister(local_port);
-        let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-        return Err("[socks5-v3] V3 forward channel closed".into());
-    }
-
-    let established_seq =
-        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
-            Ok(Some(V3Socks5Event::Established(seq))) => seq,
-            Ok(Some(V3Socks5Event::Refused)) => {
-                v3.flows.deregister(local_port);
-                let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                // No destination host/port: CLAUDE.md's forbidden-fields
-                // list covers "destination addresses or ports", and this
-                // string reaches the daemon's log via the caller's
-                // `[socks5] connection failed: {e}`. The synthetic port is
-                // a process-local flow id, not a network address, so it is
-                // the identifier that belongs here.
-                return Err(format!(
-                    "[socks5-v3] exit refused the connection on synthetic port {local_port}"
-                ));
-            }
-            Ok(Some(_)) | Ok(None) => {
-                v3.flows.deregister(local_port);
-                let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                return Err("[socks5-v3] unexpected event waiting for SYN-ACK".into());
-            }
-            Err(_) => {
-                v3.flows.deregister(local_port);
-                let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                return Err(format!(
-                    "[socks5-v3] no SYN-ACK from the exit within 15s on synthetic port {local_port}"
-                ));
-            }
-        };
-
-    client
-        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await
-        .map_err(|e| e.to_string())?;
-    // No destination host/port in this log line — CLAUDE.md forbids
-    // logging destination addresses/ports. `local_port` is a synthetic,
-    // per-flow identifier internal to this process, not a network address.
-    println!("[socks5-v3] tunnel open via synthetic port {}", local_port);
-
-    // our_seq: bytes we (the synthetic client) have sent, starting just
-    // past our own SYN. peer_seq: bytes received from the exit's real
-    // stream, starting just past its SYN-ACK — used as the ack field on
-    // our own segments, mirroring `forwarder.rs`'s exit-side V3TcpFlow.
-    let our_seq = Arc::new(AtomicU32::new(our_isn.wrapping_add(1)));
-    let peer_seq = Arc::new(AtomicU32::new(established_seq.wrapping_add(1)));
-
-    // Single task, `tokio::select!` between the two directions (not
-    // `tokio::spawn`): `client` is a borrow (`&mut TcpStream`), and the two
-    // split halves borrowing it cannot be moved into independently spawned
-    // 'static tasks — the same constraint `socks5_circuit_proxy` above
-    // already works within for the classical `.zero` proxy loop.
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let sphinx_tx = v3.sphinx_tx.clone();
-
-    let read_to_v3 = async {
-        // One read is one segment, and a segment must fit one cell.
-        let mut buf = vec![0u8; crate::tun::TUN_MTU - 40];
-        loop {
-            let n = match cr.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            let seq = our_seq.fetch_add(n as u32, Ordering::Relaxed);
-            let ack = peer_seq.load(Ordering::Relaxed);
-            if let Some(seg) = crate::ip_pkt::build_tcp_segment(
-                src_ip,
-                local_port,
-                dst_ip,
-                port,
-                seq,
-                ack,
-                0x18,
-                &buf[..n],
-            ) {
-                if sphinx_tx.send(seg).await.is_err() {
-                    break;
-                }
-            }
-        }
-        let seq = our_seq.load(Ordering::Relaxed);
-        let ack = peer_seq.load(Ordering::Relaxed);
-        if let Some(fin) =
-            crate::ip_pkt::build_tcp_segment(src_ip, local_port, dst_ip, port, seq, ack, 0x11, &[])
-        {
-            let _ = sphinx_tx.send(fin).await;
-        }
-    };
-
-    let write_from_v3 = async {
-        while let Some(event) = rx.recv().await {
-            match event {
-                V3Socks5Event::Data(payload) => {
-                    peer_seq.fetch_add(payload.len() as u32, Ordering::Relaxed);
-                    if cw.write_all(&payload).await.is_err() {
-                        break;
-                    }
-                }
-                V3Socks5Event::Closed | V3Socks5Event::Refused => break,
-                V3Socks5Event::Established(_) => {}
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = read_to_v3 => {},
-        _ = write_from_v3 => {},
-    }
-
-    v3.flows.deregister(local_port);
-    println!("[socks5-v3] tunnel closed on synthetic port {}", local_port);
+    reply(&mut client, 0).await;
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
     Ok(())
 }
+
+/// Send the SOCKS5 reply `code` (RFC 1928 section 6).
+async fn reply(client: &mut TcpStream, code: u8) {
+    let _ = client.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+}
+
 /// `.zero` names are not resolvable over SOCKS5 yet; hidden services are
 /// reached with `zero hs-connect`. Refused here, never sent to an exit.
 async fn refuse_zero_domain(client: &mut TcpStream) -> Result<(), String> {
-    let _ = client
-        .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await; // SOCKS5 "host unreachable"
+    reply(client, 4).await; // host unreachable
     Err(".zero is not available over SOCKS5; use `zero hs-connect`".into())
 }
 
-// ---------------------------------------------------------------------------
-// V3 SOCKS5 bridge — focused tests (CRITICAL_TCP_V3_BYPASS_REMEDIATION_
-// REPORT.md §11). `V3SocksFlowTable`'s port-allocation and backward-packet
-// classification logic is pure and synchronous, so it is tested directly
-// here rather than via a running SOCKS5 proxy.
 #[cfg(test)]
-mod v3_socks5_bridge_tests {
+mod tests {
     use super::*;
 
-    /// A backward-direction packet as it actually arrives at
-    /// `try_deliver_backward_packet`: FROM the real destination TO the
-    /// client's synthetic `CLIENT_TUN_IP:dst_port` — the reverse of an
-    /// outbound client packet.
-    fn syn_ack_pkt(dst_port: u16, seq: u32) -> Vec<u8> {
-        crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-            80,
-            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
-            dst_port,
-            seq,
-            1,
-            0x12,
-            &[],
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn register_allocates_distinct_ports_and_refuses_at_capacity() {
-        let table = V3SocksFlowTable::new();
-        let mut ports = std::collections::HashSet::new();
-        for _ in 0..V3_SOCKS5_PORT_COUNT {
-            let (tx, _rx) = mpsc::channel(1);
-            let p = table.register(tx).expect("must succeed under the cap");
-            assert!(
-                ports.insert(p),
-                "each registration must get a distinct port"
-            );
-        }
-        let (tx, _rx) = mpsc::channel(1);
-        assert!(
-            table.register(tx).is_none(),
-            "must refuse once every reserved port is in use"
-        );
-    }
-
-    #[test]
-    fn deregister_frees_a_port_for_reuse() {
-        // Allocation is round-robin over the reserved range (see
-        // `register`'s `next_port` counter), not a LIFO free-list —
-        // deliberately, so a port isn't handed to a brand-new flow right
-        // after its previous owner closes, which would make a
-        // still-in-flight late packet for the OLD flow ambiguous with the
-        // NEW one (a late packet now falls through to the TUN, where the
-        // kernel answers it with a RST — see ADR 0048). So the observable invariant is "a freed port
-        // becomes available again" — not "the very next register() call
-        // returns that exact port" — proven by exhausting the range, then
-        // showing exactly one more registration succeeds after freeing
-        // exactly one port.
-        let table = V3SocksFlowTable::new();
-        let mut rxs = Vec::with_capacity(V3_SOCKS5_PORT_COUNT as usize);
-        let mut first_port = None;
-        for _ in 0..V3_SOCKS5_PORT_COUNT {
-            let (tx, rx) = mpsc::channel(1);
-            let p = table.register(tx).expect("must succeed under the cap");
-            first_port.get_or_insert(p);
-            rxs.push(rx);
-        }
-        let (tx_over, _rx_over) = mpsc::channel(1);
-        assert!(
-            table.register(tx_over).is_none(),
-            "table must be at capacity"
-        );
-
-        table.deregister(first_port.unwrap());
-        let (tx2, _rx2) = mpsc::channel(1);
-        assert!(
-            table.register(tx2).is_some(),
-            "a freed port must become available again"
-        );
-    }
-
-    // ── Item 18 (SOCKS5-side): concurrent flows stay isolated — a backward ─
-    // packet for one flow's port must never be delivered to another flow.
+    /// A listener on this machine is reachable without the tunnel, so the only
+    /// thing that can stop the connection is the binding.
     #[tokio::test]
-    async fn concurrent_flows_are_isolated_by_port() {
-        let table = V3SocksFlowTable::new();
-        let (tx_a, mut rx_a) = mpsc::channel(4);
-        let (tx_b, mut rx_b) = mpsc::channel(4);
-        let port_a = table.register(tx_a).unwrap();
-        let port_b = table.register(tx_b).unwrap();
-        assert_ne!(port_a, port_b);
-
-        assert!(table.try_deliver_backward_packet(&syn_ack_pkt(port_a, 500)));
-        match rx_a.try_recv() {
-            Ok(V3Socks5Event::Established(seq)) => assert_eq!(seq, 500),
-            other => panic!("flow A must receive its own SYN-ACK, got {other:?}"),
-        }
-        assert!(
-            rx_b.try_recv().is_err(),
-            "flow B must not see flow A's event"
-        );
-    }
-
-    // ── Item 3/18: a packet not addressed to the reserved synthetic range ──
-    // must be reported as "not ours" so the caller falls through to real
-    // TUN injection instead of swallowing genuine TUN-destined traffic.
-    #[test]
-    fn packet_outside_the_reserved_port_range_is_not_claimed() {
-        let table = V3SocksFlowTable::new();
-        let (tx, _rx) = mpsc::channel(1);
-        let _ = table.register(tx).unwrap();
-        // A real TUN-assigned ephemeral port, well below the reserved range.
-        let pkt = syn_ack_pkt(40000, 1);
-        assert!(
-            !table.try_deliver_backward_packet(&pkt),
-            "must not claim a packet outside the reserved range"
-        );
-    }
-
-    #[test]
-    fn packet_for_a_port_with_no_live_flow_is_not_claimed() {
-        let table = V3SocksFlowTable::new();
-        let (tx, _rx) = mpsc::channel(1);
-        let port = table.register(tx).unwrap();
-        table.deregister(port);
-        let pkt = syn_ack_pkt(port, 1);
-        assert!(
-            !table.try_deliver_backward_packet(&pkt),
-            "a port with no live SOCKS5 flow must fall through to TUN injection"
-        );
-    }
-
-    // Regression for the intermittent TUN connect timeouts (ADR 0048): the
-    // reserved range used to be 55000-58999, inside Linux's default
-    // ephemeral range 32768-60999, and every backward packet addressed to
-    // it was swallowed. 13 of 13 failed fetches in two testnet runs had a
-    // source port in that range. A real TUN flow on any of those ports
-    // must now reach the TUN device.
-    #[test]
-    fn tun_flows_on_the_old_reserved_ports_are_not_swallowed() {
-        let table = V3SocksFlowTable::new();
-        for port in 55000u16..59000 {
-            assert!(
-                !table.try_deliver_backward_packet(&syn_ack_pkt(port, 1)),
-                "SYN-ACK for TUN port {port} was claimed by the SOCKS5 bridge"
-            );
-        }
-    }
-
-    #[test]
-    fn reserved_range_is_above_the_linux_default_ephemeral_range() {
-        assert!(u32::from(V3_SOCKS5_PORT_BASE) > 60999);
-        assert!(
-            u32::from(V3_SOCKS5_PORT_BASE) + u32::from(V3_SOCKS5_PORT_COUNT) - 1 <= 65535,
-            "reserved range must fit in the u16 port space"
-        );
-    }
-
-    #[test]
-    fn ephemeral_range_overlap_is_detected_from_the_sysctl_text() {
-        // Linux default: no overlap.
-        assert_eq!(ephemeral_range_overlapping_reserved("32768\t60999\n"), None);
-        // Typical BSD/macOS/Windows range: overlap.
-        assert_eq!(
-            ephemeral_range_overlapping_reserved("49152 65535"),
-            Some((49152, 65535))
-        );
-        // Lowered ceiling just under the reserved base: no overlap.
-        assert_eq!(ephemeral_range_overlapping_reserved("1024 60999"), None);
-        // Garbage never panics and never warns.
-        assert_eq!(ephemeral_range_overlapping_reserved(""), None);
-        assert_eq!(ephemeral_range_overlapping_reserved("x y"), None);
-    }
-
-    #[test]
-    fn rst_is_classified_as_refused() {
-        let table = V3SocksFlowTable::new();
-        let (tx, mut rx) = mpsc::channel(4);
-        let port = table.register(tx).unwrap();
-        let rst = crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-            80,
-            IpAddr::V4(crate::tun::CLIENT_TUN_IP),
-            port,
-            0,
-            0,
-            0x04,
-            &[],
-        )
-        .unwrap();
-        assert!(table.try_deliver_backward_packet(&rst));
-        assert!(matches!(rx.try_recv(), Ok(V3Socks5Event::Refused)));
+    async fn without_the_tunnel_there_is_no_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        assert!(TcpStream::connect(to).await.is_ok());
+        assert!(connect_through_tunnel("zp-absent0", to).await.is_err());
     }
 }

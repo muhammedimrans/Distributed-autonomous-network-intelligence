@@ -87,6 +87,8 @@ zero relay-admission admit --fingerprint b2:… --label "mix, Frankfurt"
 zero node submit-descriptor --admin-da http://127.0.0.1:8091/submit    # reads ~/.zero_protocol/descriptor.json
 ```
 
-A relay is listed from the next consensus the merger publishes. Each period is published once and never
-replaced, so to include a new relay within the hour, restart the merger. If you delete an authority's state,
+A relay is listed from the next consensus, at the start of the next hour. A period is published once and never
+changes; restarting the merger republishes the same document from its `state_dir`. For a first start, set
+`min_relays = 4` in `config/merge.toml` so that nothing is published before the first four relays are in.
+If you delete an authority's state,
 restart every relay: they hold a consensus that no longer matches.

@@ -80,6 +80,7 @@ rustls        = { version = "0.23", default-features = false, features = ["ring"
 rcgen         = "0.13"
 adiantum = "0.2.0"
 aes = "0.9.2"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "assembler-max-segment-count-32"] }
 
 # TUN interface — Linux/macOS only
 [target.'cfg(not(target_os = "windows"))'.dependencies]
@@ -106,4 +107,5 @@ features = ["rustls-tls", "json"]
 zero_protocol = { path = ".", features = ["internals"] }
 hex      = "0.4"
 rand     = "0.8"
+socket2  = "0.6"
 tempfile = "3"

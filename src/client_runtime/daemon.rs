@@ -2299,11 +2299,6 @@ async fn start_vpn(
     // TCP flow) is deleted; every protocol now goes through the real V3
     // pipeline, whose exit-side `forward_packet_v3` handles TCP end to end.
     let (sphinx_pkt_tx, sphinx_pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-    // V3 SOCKS5 bridge: shared between the inbound backward-cell consumer
-    // (delivery) and the SOCKS5 proxy (registration/forward).
-    let socks5_v3_flows: Arc<crate::socks5::V3SocksFlowTable> =
-        Arc::new(crate::socks5::V3SocksFlowTable::new());
-    crate::socks5::warn_if_reserved_range_overlaps_ephemeral();
     let capture_rx_orig = tun.capture_rx;
     {
         let sp_tx = sphinx_pkt_tx.clone();
@@ -2509,13 +2504,9 @@ async fn start_vpn(
     // SOCKS5 proxy — TCP tunnel through exit node
     {
         let s5_cancel = cancel.clone();
-        // V3 bridge context — SOCKS5 is V3-only (P3-5).
-        let s5_v3 = crate::socks5::Socks5V3Context {
-            sphinx_tx: sphinx_pkt_tx.clone(),
-            flows: socks5_v3_flows.clone(),
-        };
+        let interface = tun.interface_name.clone();
         tokio::spawn(async move {
-            crate::socks5::start_socks5_proxy(s5_cancel, s5_v3).await;
+            crate::socks5::start_socks5_proxy(s5_cancel, interface).await;
         });
     }
 
@@ -2528,7 +2519,6 @@ async fn start_vpn(
         let last_pong_ms_inbound = last_pong_ms.clone();
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
-        let socks5_v3_flows = socks5_v3_flows.clone();
 
         tokio::spawn(async move {
             // Runtime-4: one reassembly state machine for the general V3
@@ -2761,21 +2751,12 @@ async fn start_vpn(
                                             };
                                             if let Some(ip_pkt) = assembled {
                                                 if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                                    // V3 SOCKS5 bridge: a backward packet addressed to
-                                                    // one of the reserved synthetic SOCKS5-V3 ports
-                                                    // belongs to a local SOCKS5 flow, not the real TUN
-                                                    // device — no real kernel socket owns that port.
-                                                    // See CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
-                                                    let delivered_to_socks5 = socks5_v3_flows
-                                                        .try_deliver_backward_packet(&ip_pkt);
-                                                    if !delivered_to_socks5 {
-                                                        br.fetch_add(
-                                                            ip_pkt.len() as u64,
-                                                            Ordering::Relaxed,
-                                                        );
-                                                        if inject_tx.send(ip_pkt).await.is_err() {
-                                                            eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
-                                                        }
+                                                    br.fetch_add(
+                                                        ip_pkt.len() as u64,
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    if inject_tx.send(ip_pkt).await.is_err() {
+                                                        eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
                                                     }
                                                 } else {
                                                     eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
