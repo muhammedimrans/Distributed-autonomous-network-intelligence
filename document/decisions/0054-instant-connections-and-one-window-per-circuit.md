@@ -35,7 +35,9 @@ can carry, and uploads depended on the operating system's TCP, which takes the c
      quarter does, because then packets are queueing.
    - After a silence of about a round trip the last packet is sent again, to learn what is missing (RFC 8985, tail loss
      probe).
-6. **DNS keeps one HTTP/2 connection to its resolver**, opened when the tunnel comes up. A name in regular use is asked
+6. **The exit refuses at once.** A connection that its policy forbids, or that is over its limits, is answered with a
+   reset. Before, the exit said nothing, and with instant connections the program would wait for the answer.
+7. **DNS keeps one HTTP/2 connection to its resolver**, opened when the tunnel comes up. A name in regular use is asked
    for again before its answer runs out.
 
 `instant_connect = false` in `config.toml` turns decision 1 off.
@@ -50,7 +52,7 @@ can carry, and uploads depended on the operating system's TCP, which takes the c
 - The client's route to the Guard failed on machines whose default route is `onlink`, as on some cloud servers. Packets
   for the Guard then went into the tunnel. The client now copies the machine's real route, and does not connect
   without it.
-- The DNS cache had no limit.
+- The DNS cache had no limit, and the DNS client used a proxy named in its environment, outside the tunnel.
 
 ## Measured
 
@@ -105,4 +107,6 @@ confirm the figures.
   one burst where there were two or three.
 - Each end reserves 4 MB of address space per connection, and uses as much memory as was under way at its peak. An
   exit with many busy clients needs a limit for all of them together; that is in `progress.md`.
+- A client and an exit on one machine do not work together: the exit's own connections enter the client's tunnel and
+  go round. Only the tests do this, and only towards addresses where it cannot happen.
 - The daemon ends all TCP connections. When it stops, they break off.

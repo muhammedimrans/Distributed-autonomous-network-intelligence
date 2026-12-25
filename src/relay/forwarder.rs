@@ -435,6 +435,7 @@ impl ExitForwarder {
         // verbatim, not weakened or duplicated.
         if let PolicyVerdict::Block { reason: _ } = policy.check_egress(dst_ip, dst_port) {
             crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+            refuse(pkt, &v3_ctx).await;
             return None;
         }
 
@@ -474,7 +475,10 @@ impl ExitForwarder {
                 crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Udp);
             }
             6 => {
-                self.forward_tcp(pkt, flow, SocketAddr::new(dst_ip, dst_port), v3_ctx);
+                let destination = SocketAddr::new(dst_ip, dst_port);
+                if !self.forward_tcp(pkt, flow, destination, v3_ctx.clone()) {
+                    refuse(pkt, &v3_ctx).await;
+                }
                 crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Tcp);
             }
             _ => {}
@@ -530,24 +534,31 @@ impl ExitForwarder {
     }
 
     /// Give a client's TCP packet to its connection, opening one for a SYN.
-    fn forward_tcp(&self, pkt: &[u8], flow: FlowKey, destination: SocketAddr, ctx: V3ReplyCtx) {
+    /// Returns false if there are too many already.
+    fn forward_tcp(
+        &self,
+        pkt: &[u8],
+        flow: FlowKey,
+        destination: SocketAddr,
+        ctx: V3ReplyCtx,
+    ) -> bool {
         let key = (flow, ctx.cid);
         let (tx, rx) = {
             let mut flows = self.tcp_flows.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(open) = flows.get(&key) {
                 // A full queue drops the packet and TCP sends it again.
                 let _ = open.try_send(pkt.to_vec());
-                return;
+                return true;
             }
             if !is_syn(pkt) {
                 drop(flows);
                 self.keep_for_syn(pkt, key, ctx);
-                return;
+                return true;
             }
             let same_circuit = flows.keys().filter(|(_, cid)| *cid == ctx.cid).count();
             if flows.len() >= MAX_TCP_FLOWS || same_circuit >= MAX_TCP_FLOWS_PER_CIRCUIT {
                 crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                return;
+                return false;
             }
             // Entered before connecting, so that a repeated SYN joins the
             // queue instead of opening a second connection.
@@ -599,6 +610,15 @@ impl ExitForwarder {
                 send_v3_backward_ip(&ctx, &reset).await;
             }
         });
+        true
+    }
+}
+
+/// Tell the client at once that a connection will not be made. It may have told
+/// its program already that it is open.
+async fn refuse(pkt: &[u8], ctx: &V3ReplyCtx) {
+    if let Some(reset) = is_syn(pkt).then(|| reset_for(pkt)).flatten() {
+        send_v3_backward_ip(ctx, &reset).await;
     }
 }
 
@@ -1094,11 +1114,35 @@ mod v3_tcp_bridge_tests {
         forwarder
             .forward_packet_v3(&syn, &policy, ctx.clone())
             .await;
-        assert!(stays_silent(&up).await, "the circuit is at its limit");
+        // At its limit the circuit gets a refusal and not silence.
+        assert!(is_reset(&recv_and_open(&up, &sess).await.1));
         forwarder.tcp_flows.lock().unwrap().clear();
         fill(MAX_TCP_FLOWS, [0; 8]);
         forwarder.forward_packet_v3(&syn, &policy, ctx).await;
-        assert!(stays_silent(&up).await, "the exit is at its limit");
+        assert!(is_reset(&recv_and_open(&up, &sess).await.1));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn is_reset(packet: &[u8]) -> bool {
+        packet[33] & 0x04 != 0
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_destination_is_refused_at_once() {
+        let (to, accepted) = echo_server().await;
+        let sess = single_hop_session_pair(0xE2).await;
+        let (ctx, up) = test_ctx(&sess, [0xE2; 8]).await;
+        let policy = ExitPolicy::default();
+        let forwarder = ExitForwarder::new();
+        let syn = packet(59998, to, 1, 0, SYN, &[]);
+        forwarder
+            .forward_packet_v3(&syn, &policy, ctx.clone())
+            .await;
+        assert!(is_reset(&recv_and_open(&up, &sess).await.1));
+        // Only the SYN is answered, or every packet would cost one.
+        let data = packet(59998, to, 2, 1, 0x18, b"data");
+        forwarder.forward_packet_v3(&data, &policy, ctx).await;
+        assert!(stays_silent(&up).await);
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

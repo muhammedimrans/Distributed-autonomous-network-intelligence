@@ -63,6 +63,8 @@ pub async fn run_dns_proxy(cancel: CancellationToken) {
     // is kept, and HTTP/2 carries all questions over it side by side.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
+        // A proxy from the environment would see the names, outside the tunnel.
+        .no_proxy()
         .pool_idle_timeout(None)
         .http2_keep_alive_interval(Duration::from_secs(45))
         .http2_keep_alive_timeout(Duration::from_secs(10))
