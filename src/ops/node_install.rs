@@ -621,7 +621,7 @@ pub fn install_node_with(
     }
 
     // 8. Build, dual-sign, and persist this relay's real self-descriptor
-    // (architecture §3.3: "...publish descriptor to DirAuths + DHT").
+    // (architecture §3.3: "...publish descriptor to DirAuths").
     // The descriptor advertises the ANNOUNCE address, never the local bind.
     // Best-effort here: the classical identity above is already valid; the
     // enrollment flow (`ops/enrollment.rs`) rebuilds it strictly and fails hard.

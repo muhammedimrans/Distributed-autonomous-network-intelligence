@@ -40,12 +40,6 @@ pub struct RemoteNode {
     /// Hex-encoded ML-DSA-65 relay identity public key — the same key
     /// `fingerprint` is a BLAKE2b-256 hash of. Empty for nodes sourced
     /// outside verified consensus, same convention as `ed25519_pk`.
-    /// Carried through `nodelist_from_consensus` (not previously plumbed
-    /// past `RelayDescriptor.identity`) so a B′ prototype bridge can
-    /// construct the entry Guard's full dual-key identity
-    /// (`payments_bprime::guard_binding::GuardId`) from verified-consensus
-    /// data only, per CLAUDE.md's relay-key-handling invariant — never
-    /// from a handshake message.
     #[serde(default)]
     pub ml_dsa65_pk: String,
     #[serde(default)]
@@ -58,7 +52,7 @@ pub struct RemoteNode {
     #[serde(default)]
     pub ml_kem_768: String,
     /// §4.1 diversity key. Empty for nodes sourced outside verified
-    /// consensus (DHT, gossip, seed fallback) — diversity checks never
+    /// consensus (tests only) — diversity checks never
     /// treat an empty fingerprint as a match (F-034/Phase 3 Part 1).
     #[serde(default)]
     pub fingerprint: String,
@@ -77,7 +71,7 @@ pub struct RemoteNode {
     /// chars, which is structurally disjoint from DirAuth key_id slugs
     /// like `"da-01"`, so there's no practical collision). Populated by
     /// `nodelist_from_consensus()` only — `false` for nodes sourced
-    /// outside verified consensus (DHT, gossip, seed fallback), same
+    /// outside verified consensus (tests only), same
     /// "absence means no signal, not innocence-by-default" caution as
     /// `fingerprint` being empty for those sources. This is
     /// `GuardCheckInput.revoked`'s real data source (F-031/guard-set
@@ -122,8 +116,7 @@ impl RemoteNode {
     /// P0-4 / D-A2: true only when this node carries a consensus-shaped
     /// identity — a `b2:` + 64-hex fingerprint and a 32-byte static X25519
     /// key. Only `nodelist_from_consensus` (verified consensus) produces
-    /// such records; DHT NodeAds, gossip peers and hard-coded seeds never
-    /// do, so they can never be selected for a V3 circuit.
+    /// such records, so nothing else can be selected for a V3 circuit.
     pub fn has_consensus_identity(&self) -> bool {
         is_consensus_fingerprint(&self.fingerprint) && is_hex_of_len(&self.x25519_pk, 32)
     }
@@ -236,8 +229,7 @@ fn load_trusted_authorities() -> crate::dirauth::TrustedAuthoritySet {
 /// Two categories, distinguished by [`is_verification_failure`]:
 ///   - Network-class (`Unreachable`, `ServerError`, `ReadFailure`): the
 ///     directory simply didn't answer, or didn't finish answering. Says
-///     nothing about trust — falling back to a lower-trust path (seed
-///     nodes, DHT) is legitimate resilience on this branch.
+///     nothing about trust — keeping the last verified document is right.
 ///   - Verification-class (`Rejected`, `Equivocation`): a consensus WAS
 ///     fetched and is affirmatively untrusted. CLAUDE.md: "never
 ///     downgrade silently" — callers MUST NOT fall back to an unverified
@@ -878,8 +870,7 @@ pub fn select_hs_path_to(
 ///
 /// 1. **Consensus-only candidates (P0-4, D-A2).** Every pool is filtered to
 ///    nodes that are `is_v3_capable()` *and* `has_consensus_identity()`.
-///    DHT NodeAds, gossip peers and seed nodes carry no consensus identity
-///    and can never be chosen.
+///    Nothing else carries a consensus identity.
 /// 2. **Keys re-bound from the consensus record (P0-4).** After selection
 ///    every hop's static keys and fingerprint are copied from its verified
 ///    record, so nothing (e.g. a persisted guard entry) can inject keys.
@@ -1130,7 +1121,7 @@ impl DiversityIdentity for RemoteNode {
 /// of either. Tracked as its own note, not silently folded in here.
 ///
 /// An empty/unknown fingerprint never matches anything, on either side —
-/// nodes sourced outside verified consensus (DHT, gossip, seed fallback)
+/// nodes sourced outside verified consensus (tests only)
 /// carry no fingerprint and are simply not diversity-checked on that axis.
 /// AS/provider follow the identical rule (ADR 0010 §2): `None` on either
 /// side never matches, including `None` vs `None` — same "absence is not
@@ -1732,7 +1723,7 @@ mod c3_2_relay_publish_to_consensus_tests {
         assert_eq!(listing.fingerprint, desc.fingerprint);
 
         // 4. The authoritative distribution channel: a consensus document
-        //    carrying that listing (Decision 2 — consensus, not DHT).
+        //    carrying that listing.
         let doc = doc_with(vec![listing]);
 
         // 5. Client-side fetch/parse — Layer A (RemoteNode).
@@ -2722,9 +2713,8 @@ mod p0_4_p0_5_consensus_binding_tests {
         }
     }
 
-    /// A node as DHT NodeAds / gossip / seeds produce it: V3 key present,
-    /// but no consensus identity.
-    fn dht_node(i: u8, role: &str) -> RemoteNode {
+    /// A node with a V3 key but no consensus identity.
+    fn unlisted_node(i: u8, role: &str) -> RemoteNode {
         RemoteNode {
             fingerprint: String::new(),
             x25519_pk: String::new(),
@@ -2775,7 +2765,7 @@ mod p0_4_p0_5_consensus_binding_tests {
     #[test]
     fn consensus_identity_is_required_and_dht_records_never_have_it() {
         assert!(consensus_node(1, "guard").has_consensus_identity());
-        assert!(!dht_node(1, "guard").has_consensus_identity());
+        assert!(!unlisted_node(1, "guard").has_consensus_identity());
         assert!(!is_consensus_fingerprint("b2:abcd"));
         assert!(!is_consensus_fingerprint(&hex::encode([1u8; 32])));
     }
@@ -2783,10 +2773,10 @@ mod p0_4_p0_5_consensus_binding_tests {
     #[test]
     fn dht_seed_or_gossip_nodes_are_never_selected_for_v3() {
         let nl = list(vec![
-            dht_node(1, "guard"),
-            dht_node(2, "mix"),
-            dht_node(3, "mix"),
-            dht_node(4, "exit"),
+            unlisted_node(1, "guard"),
+            unlisted_node(2, "mix"),
+            unlisted_node(3, "mix"),
+            unlisted_node(4, "exit"),
         ]);
         let err = select_path_require_v3_with_guard_set(&nl, 3, None, None, NOW).unwrap_err();
         assert!(

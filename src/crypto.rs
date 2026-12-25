@@ -156,15 +156,8 @@ pub fn ed25519_verify(verifying_key: &[u8; 32], message: &[u8], signature: &[u8;
 
 /// Dual-signature container: ML-DSA-65 + Ed25519 (architecture §5.3).
 ///
-/// `Serialize`/`Deserialize` (manual, below — not derived) exist only for
-/// the B′ payments prototype's durable-persistence use
-/// (`payments_bprime::persistence`, feature-gated) — purely additive, no
-/// change to how this type is signed, verified, or used anywhere else in
-/// the codebase. Manual, not `#[derive(...)]`, because this crate's `serde`
-/// version only implements `Serialize`/`Deserialize` for fixed-size arrays
-/// up to a small bound, well short of `[u8; 64]`; encoding both fields as
-/// hex strings sidesteps that limit without a new dependency and matches
-/// the same convention already used for `payments_bprime::identity::DualPublicKey`.
+/// Serialized by hand, as hex, because `serde` has no implementation for arrays
+/// as long as `[u8; 64]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DualSignature {
     pub ml_dsa65: Vec<u8>,

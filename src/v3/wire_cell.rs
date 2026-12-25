@@ -826,20 +826,6 @@ pub fn reassemble_consensus_resp(cells: &[[u8; CELL_TOTAL_LEN]]) -> Option<Conse
 }
 
 // ---------------------------------------------------------------------------
-// BPRIME_INCREMENT_CLOSE / BPRIME_INCREMENT_ACK — spec/wire.md §5.5–§5.6,
-// ADR 0027.
-//
-// Deliberately operates on raw byte components (`Vec<u8>`/fixed arrays),
-// not on `payments_bprime::identity::DualPublicKey`/`crypto::DualSignature`
-// — this module is not feature-gated (always compiled, like the rest of
-// `wire_cell.rs`), matching the existing CONSENSUS_REQ/RESP precedent of
-// working on primitive wire fields rather than importing a higher-level
-// domain type. `bprime_bridge.rs` (which does have both `wire_cell` and
-// `payments_bprime` in scope) converts between these raw fields and real
-// `GuardBoundIncrement`/`DualPublicKey`/`DualSignature` values.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

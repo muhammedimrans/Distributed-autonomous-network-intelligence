@@ -422,8 +422,7 @@ impl MultiCircuit {
 // already-built V3 circuits a TCP packet is sealed under. It does not
 // touch UDP/ICMP (unaffected — those protocols have no flow/stream
 // identity for a mismatched CID to break), the wire format, onion_fwd/
-// onion_bwd, cryptography, the Exit's per-CID flow scoping, DiversityValidator,
-// or the DHT.
+// onion_bwd, cryptography, the Exit's per-CID flow scoping, or DiversityValidator.
 
 /// Identifies one TCP flow by its 5-tuple (protocol is always TCP here —
 /// this key is only ever constructed by `tcp_flow_key`, which already
@@ -791,7 +790,7 @@ const MAX_MISSED_PINGS: u32 = 3;
 /// site that uses it today) specifically so this fragile match is
 /// unit-testable on its own: no test harness in this codebase can reach
 /// the `tokio::spawn`'d closure that calls it — that requires a real TUN
-/// device and real DHT bootstrap via `start_vpn`, the same blocker as
+/// device and a directory via `start_vpn`, the same blocker as
 /// F-033 sites 3-6 — so this function's own tests are the only
 /// meaningful coverage this stopgap can honestly get.
 fn is_verification_rejection_stopgap(start_vpn_err: &str) -> bool {
@@ -1727,23 +1726,10 @@ async fn start_vpn(
     // can create it.
     let mut unfinished = RemoveTunOnFailure(Some(interface.clone()));
 
-    // ── DHT peer discovery + NodeList (shared across all circuits) ─────────────
     let dir = crate::directory::DirectoryClient::new(dir_url);
-    // ADR 0006 Part A: load consensus tip for 0x04 advertise even when path
-    // selection used DHT/seeds (non-fatal if directory unreachable).
-    //
-    // Deliberately NOT a hard failure on a verification-class error, unlike
-    // the circuit_nodes fetch above: this call doesn't feed circuit_nodes at
-    // all (it only populates dir's tip/last_hash for NAT advertise), and
-    // fetch_nodes() verifies before writing that state — a rejected
-    // consensus here never reaches self.tip, so there is nothing to
-    // silently trust. Failing the whole connection over this supplementary,
-    // best-effort fetch would abort an already-resolved circuit (built via
-    // DHT or seeds above) over unrelated tip bookkeeping. What WAS wrong
-    // (F-033) is that `let _ = ...` discarded the distinction entirely —
-    // a verification failure and a plain unreachable directory logged
-    // identically (i.e. not at all). Network-class failures stay exactly as
-    // silent as before, matching this call's original intent.
+    // ADR 0006 part A: the tip that keepalives advertise. Best effort, because
+    // paths come from the fetch below, which must succeed; but a document that
+    // fails verification is worth a warning.
     if dir.consensus_tip().read().ok().and_then(|g| *g).is_none() {
         if let Err(e) = dir.fetch_nodes().await {
             if e.is_verification_failure() {
@@ -3712,7 +3698,7 @@ fn fmt_bytes(b: u64) -> String {
 // F-036 — is_verification_rejection_stopgap()'s fragile string match, tested
 // on its own. Honest scope note: no test harness anywhere in this codebase
 // reaches spawn_health_monitor's auto-reconnect closure (daemon.rs ~668-681)
-// — it requires a real TUN device and real DHT bootstrap via start_vpn, same
+// — it requires a real TUN device and a directory via start_vpn, same
 // blocker documented at F-033 sites 3-6. This tests the actual fragile part
 // (does the substring match correctly track start_vpn's real error text)
 // rather than fabricating integration coverage that doesn't exist.

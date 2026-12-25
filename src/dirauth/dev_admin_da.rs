@@ -2,9 +2,7 @@
 //!
 //! **This module is NOT production PG-5.** Production Administrative DA
 //! headcount, key custody, and rate-limit policy remain governance-gated —
-//! see `document/V3_MASTER.md`'s PG-5 governance-decision-package entries
-//! and `docs/migration/PAYMENTS_IMPLEMENTATION_DECISION_MATRIX.md` item
-//! "X" (thresholds pending operator recruitment). Every numeric default
+//! thresholds wait for operators. Every numeric default
 //! here is `DEV_TEST_ONLY` and MUST NOT be read as a production decision.
 //!
 //! Reuses existing, unmodified primitives only: [`ConsensusVote`],

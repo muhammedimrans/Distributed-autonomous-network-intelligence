@@ -3,7 +3,30 @@
 **Status:** Design Freeze
 **Supersedes:** v2.1.1 (single-operator), v2.2 (freeze candidate)
 **Target horizon:** 2026 → 2031, no breaking redesign
-**Implementation baseline:** existing Rust codebase at `0.1.0-alpha.1` (2294 tests)
+
+---
+
+## What is built (25 December 2026)
+
+This document is the design. The code implements part of it. Where the two differ, `spec/` and the ADRs decide;
+what is left to do is in `progress.md`.
+
+| Section | State |
+|---|---|
+| 2 Directory Authorities, consensus, `prev_hash` chain | Built. Each hour has one final document (ADR 0052). No public transparency log |
+| 3 Roles | Guard, mix, exit and Directory Authority. No HSDir or bridge |
+| 3.3 Admission, 4.2 stake weighting | An operator is admitted by hand. The weighting reads a stake field, but nothing locks or proves a stake. No probation |
+| 4 Path selection and diversity | Built. AS, provider and country need a dataset at the Admin DA |
+| 5, 7, 8, 9 Cryptography, handshake, cells, onion layers | Built |
+| 6 Anonymous credentials | Retired, not built |
+| 10 MTU | Built. TCP ends at the exit, which runs its own stack (ADR 0053) |
+| 11 Transports | `RAW_UDP`, and `TLS13` on the client-guard link, port 8443. No `OBFS`, `QUIC` or bridges |
+| 12 Profiles, padding, loop cells | Built. The constant-rate sender exists but is off by default |
+| 12.5 Mix delay | **Differs:** on at every mix, in both directions; see the note there |
+| 13 Hidden services | Echo demonstration only. No vanguards |
+| 14 DHT and names | Removed (ADR 0051) |
+| 15 Telemetry | No export. Local counters only |
+| 16 Payments, stake, rewards | Removed (ADR 0051) |
 
 ---
 
@@ -950,6 +973,11 @@ What loops actually buy:
 Loops are the highest value-per-cost mechanism in the whole traffic-analysis section, which is why L3 is defined around them rather than around mix delay.
 
 ### 12.5 Mix delay — off by default, and why
+
+> **As built (ADRs 0051, 0053).** A relay installed as a mix delays every cell, in both directions, by an
+> exponentially distributed time with a mean of 20 ms and a cap of 200 ms. The reasoning below still holds: with
+> stable circuit identifiers the delay blurs timing and does not hide which circuit a cell belongs to. It is
+> one more obstacle for a correlation attack, not mixnet anonymity, and must not be described as such.
 
 `mix_delay_max_ms` defaults to **0**.
 

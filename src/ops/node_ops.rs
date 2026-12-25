@@ -386,8 +386,7 @@ pub fn default_backup_path() -> PathBuf {
 /// Backup all critical configuration files into a single JSON archive.
 ///
 /// Files included (when present):
-///   node.toml, dns_signing.key, reputation.db, accounting.db,
-///   hs_vanguards.json, admission.toml, hs/*.key
+///   node.toml, dns_signing.key, reputation.db, admission.toml, hs/*.key
 ///
 /// Returns the number of files backed up.
 pub fn backup_to(output_path: &Path) -> Result<usize, String> {
@@ -398,7 +397,6 @@ pub fn backup_to(output_path: &Path) -> Result<usize, String> {
         "node.toml",
         "dns_signing.key",
         "reputation.db",
-        "hs_vanguards.json",
         "admission.toml",
     ];
 
@@ -470,7 +468,6 @@ fn collect_backup_bytes() -> Result<(usize, Vec<u8>), String> {
         "node.toml",
         "dns_signing.key",
         "reputation.db",
-        "hs_vanguards.json",
         "admission.toml",
     ];
 
@@ -880,7 +877,7 @@ mod tests {
     fn doctor_check_constructors() {
         let p = DoctorCheck::pass("Keys", "ok");
         assert_eq!(p.status, CheckStatus::Pass);
-        let w = DoctorCheck::warn("DHT", "no cache");
+        let w = DoctorCheck::warn("Backup", "none yet");
         assert_eq!(w.status, CheckStatus::Warn);
         let f = DoctorCheck::fail("Config", "missing");
         assert_eq!(f.status, CheckStatus::Fail);

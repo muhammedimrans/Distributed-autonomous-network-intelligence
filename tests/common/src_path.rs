@@ -12,7 +12,7 @@ pub fn src_file(name: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let want = name.strip_prefix("src/").unwrap_or(name);
     // An exact path (e.g. "config.rs" = src/config.rs) wins over files of
-    // the same name in subfolders (src/payments_bprime/config.rs).
+    // the same name in subfolders.
     let exact = root.join(want);
     if exact.is_file() {
         return exact;

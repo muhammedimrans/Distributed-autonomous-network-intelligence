@@ -806,7 +806,7 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
         // ── Fast-path: drop NAT control + cover packets immediately ────────
         // These must be checked FIRST — before any protocol handler — so that
         // a byte collision (e.g. MSG_PUNCH == 0x10) cannot accidentally reach
-        // the Sphinx or DHT branches.
+        // anything below.
         if msg_type == packet::MSG_PUNCH || msg_type == packet::MSG_KEEPALIVE {
             continue; // NAT hole-punch / keepalive — no processing needed
         }
@@ -854,7 +854,7 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
                     // spec/handshake.md §7 relay step 1 (ADR 0040): an
                     // unsupported `protocol_version` or `suite_id` MAY be
                     // answered with RETRY rather than silently discarded.
-                    // ADR 0040 §4: an unlisted bridge MUST NOT expose this
+                    // ADR 0040 §4: an unlisted guard MUST NOT expose this
                     // branch on a raw port — it answers deterministically,
                     // so it is a scanning oracle for an address whose
                     // existence is the secret.

@@ -1,15 +1,9 @@
 // Beta Phase 2 — Hardening verification tests.
 //
 // Covers:
-//   BETA-4  DHT-first bootstrap persistence
 //   BETA-5  Release deployment configuration
 //   BETA-6  Wintun version pinning
 //   BETA-7  Version consistency
-
-// ── BETA-4: DHT-first bootstrap ──────────────────────────────────────────────
-
-#[cfg(test)]
-mod beta4_dht_bootstrap {}
 
 // ── BETA-5: Release deployment configuration ─────────────────────────────────
 

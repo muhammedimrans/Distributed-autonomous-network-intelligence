@@ -53,7 +53,7 @@ fn unkeyed_32_matches_sodiumoxide() {
     let inputs: &[&[u8]] = &[
         b"",
         b"hello",
-        b"zero-protocol dht descriptor",
+        b"zero-protocol descriptor",
         &[0u8; 64],
         &[0xFFu8; 32],
     ];
@@ -90,29 +90,6 @@ fn unkeyed_32_different_inputs_differ() {
     let a = blake2b_var(b"zero-sphinx-v1-enc", 32);
     let b = blake2b_var(b"zero-sphinx-v1-mac", 32);
     assert_ne!(a, b);
-}
-
-// ── C-2: Unkeyed 16-byte (NodeID, obfs4 magic) ───────────────────────────────
-
-/// BLAKE2b-128 (unkeyed, 16-byte output) — NodeID derivation compatibility.
-#[test]
-fn unkeyed_16_matches_sodiumoxide() {
-    let pks: &[&[u8; 32]] = &[&[0x01u8; 32], &[0x42u8; 32], &[0xFFu8; 32]];
-    for pk in pks {
-        let got = blake2b_var(pk.as_ref(), 16);
-        assert_eq!(
-            got.len(),
-            16,
-            "16-byte unkeyed output length mismatch for pk {:?}",
-            &pk[..4]
-        );
-        assert_eq!(
-            got,
-            blake2b_var(pk.as_ref(), 16),
-            "16-byte unkeyed must be deterministic for pk {:?}",
-            &pk[..4]
-        );
-    }
 }
 
 // ── C-3: Unkeyed 24-byte (Sphinx payload nonce) ──────────────────────────────
@@ -291,54 +268,6 @@ fn circuit_key_derivation_input_matches_sodiumoxide() {
         got,
         blake2b_var(&input, 32),
         "circuit_key derivation output must be deterministic"
-    );
-}
-
-// ── C-10: DHT NodeId derivation compatibility ─────────────────────────────────
-
-/// DHT NodeId::from_signing_key uses BLAKE2b-256 unkeyed with a domain separator.
-#[test]
-fn dht_node_id_derivation_matches_sodiumoxide() {
-    let pk = [0x55u8; 32];
-    let mut inp = Vec::with_capacity(43);
-    inp.extend_from_slice(&pk);
-    inp.extend_from_slice(b"zero-dht-id");
-
-    let got = blake2b_var(&inp, 32);
-    assert_eq!(
-        got.len(),
-        32,
-        "DHT NodeId derivation output must be 32 bytes"
-    );
-    assert_eq!(
-        got,
-        blake2b_var(&inp, 32),
-        "DHT NodeId derivation output must be deterministic"
-    );
-}
-
-// ── C-11: Obfs4 magic bytes compatibility ────────────────────────────────────
-
-/// obfs4_magic uses BLAKE2b-128 (16-byte) unkeyed, taking first 4 bytes.
-#[test]
-fn obfs4_magic_hash_matches_sodiumoxide() {
-    let shared_key = [0x42u8; 32];
-    let mut inp = Vec::with_capacity(36);
-    inp.extend_from_slice(&shared_key);
-    inp.extend_from_slice(b"obfs4-lite-magic");
-
-    let got = blake2b_var(&inp, 16);
-    assert_eq!(got.len(), 16, "obfs4_magic hash must be 16 bytes");
-    assert_eq!(
-        got,
-        blake2b_var(&inp, 16),
-        "obfs4_magic hash must be deterministic"
-    );
-    // Magic is the first 4 bytes — verify they are stable
-    assert_eq!(
-        got[..4],
-        blake2b_var(&inp, 16)[..4],
-        "obfs4 magic 4-byte prefix must be stable"
     );
 }
 

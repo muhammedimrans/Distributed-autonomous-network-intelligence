@@ -1011,35 +1011,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Item 36 — DHT record cannot become authoritative: this whole PG-5
-    // path never reads `--directory=dht` state, and the client used to
-    // verify (`DirectoryClient::fetch_nodes`) only trusts
-    // `verify_consensus_raw` output — never a DHT-sourced value. Assert
-    // the negative directly: no symbol in this module or its callees
-    // references DHT node-list state.
-    // -----------------------------------------------------------------
-    #[test]
-    fn test_36_dht_record_cannot_become_authoritative() {
-        // Structural assertion: `run_pg5_round`'s only outputs are a
-        // `ConsensusDocument` (dual-signed) and counts — nothing here
-        // constructs or consults `crate::dht`'s node-list types. Proven
-        // by the fact this module never imports them (compiles without
-        // `crate::dht` in scope for any type used above).
-        let descs = vec![one_relay_desc("203.0.121.9")];
-        let outcome = run_pg5_round(
-            &descs,
-            5,
-            &all_online(5),
-            5,
-            &all_online(5),
-            current_period(),
-            now(),
-        )
-        .expect("round");
-        assert!(!outcome.signed_doc.signatures.is_empty());
-    }
-
-    // -----------------------------------------------------------------
     // Item 37 — old (already-superseded) consensus rejected: two rounds
     // at the same period must be byte-identical (deterministic), so a
     // client that already holds round 1's tip rejects a same-period

@@ -13,9 +13,7 @@
 /// canonical, production-enforced source of truth for this frozen
 /// CLAUDE.md constant is `onion_bwd::MAX_BWD_IP_LEN` (the constant real
 /// backward-path traffic in `node_loop.rs`/`forwarder.rs` is actually
-/// checked against). This name is kept — rather than deleted — because
-/// `zero_protocol::mtu::INNER_MTU_BYTES` is asserted directly by
-/// `tests/phase1h_zdil_canary_tests.rs`'s CLAUDE.md frozen-table check.
+/// checked against).
 pub const INNER_MTU_BYTES: usize = crate::onion_bwd::MAX_BWD_IP_LEN;
 
 /// Standard IPv4 TCP MSS clamp target (1220 MTU − 20 IP − 20 TCP = 1180 B).

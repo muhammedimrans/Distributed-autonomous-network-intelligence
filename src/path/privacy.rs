@@ -20,9 +20,6 @@ use std::time::Duration;
 // PrivacyLevel
 // ---------------------------------------------------------------------------
 
-/// `Serialize`/`Deserialize` are derived only for the B′ payments
-/// prototype's durable-persistence use (`payments_bprime::persistence`,
-/// feature-gated) — purely additive.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]

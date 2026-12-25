@@ -1,31 +1,6 @@
-//! Relay descriptor self-publication — C3-2.
-//!
-//! Architecture §3.3's admission pipeline: `zero node install` generates the
-//! full identity (Ed25519 + ML-DSA-65 + X25519 + ML-KEM-768), then
-//! "publish descriptor to DirAuths + DHT". This module implements the
-//! construct-and-sign half of that step for the consensus/DirAuth channel,
-//! using a relay's real, persisted [`NodeIdentity`] — never a placeholder,
-//! zero-filled, or test key.
-//!
-//! What this module deliberately does **not** implement: network
-//! transmission of the signed descriptor to a DirAuth. No such channel
-//! exists anywhere in this repository for *any* descriptor field, not just
-//! `ml_kem_768` — confirmed empirically in
-//! `docs/migration/CRITICAL3_ARCHITECTURE_DECISIONS.md` Decision 3, whose
-//! own conclusion is that this may be separate, out-of-repo operator/DirAuth
-//! tooling. Inventing a client→DirAuth submission wire protocol from
-//! scratch here would be new, unspecified wire surface (no message type in
-//! `spec/wire.md`, no ADR) — exactly what this task's scope excludes
-//! ("do not redesign V3", "do not create a new ADR unless unavoidable").
-//! Instead, [`write_self_descriptor`] persists the signed descriptor to disk
-//! next to `node.toml`, the artifact a submission mechanism would pick up
-//! and forward — the same shape Tor-style relays use to hand a descriptor to
-//! separate upload tooling.
-//!
-//! Additive-only module, same pattern as `descriptor.rs`'s own header
-//! comment: does not touch `node_ads.rs`'s DHT publication path (out of
-//! scope per Decision 2 — DHT is not an authorized V3 relay-discovery
-//! channel) or `node_loop.rs`'s runtime handshake-key loading.
+//! Builds and signs this relay's own descriptor from its stored identity and
+//! writes it next to `node.toml`. `zero node submit-descriptor` hands it to an
+//! Admin DA (ADR 0034).
 
 use std::path::PathBuf;
 

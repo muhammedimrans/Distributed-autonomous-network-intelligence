@@ -366,8 +366,7 @@ pub fn construct_set(
 // persisted-set entry point daemon.rs actually calls.
 //
 // `online` on a RemoteNode is a consensus-presence flag, not a liveness
-// signal — every current source (nodelist_from_consensus(), seed_nodes(),
-// gossip, DHT) hardcodes it true. construct_set() itself does no network
+// signal — nodelist_from_consensus() always sets it true. construct_set() itself does no network
 // I/O by design (stays a pure, synchronous, easily-testable function — see
 // its own doc comment). The actual reachability guarantee `load_or_pick()`
 // provides via a live UDP handshake has to come from the caller, applied
@@ -460,8 +459,7 @@ const WARM_PROMOTION_SETTLE_MAX_SECS: i64 = 180;
 
 /// One §4.3 rotation trigger. Intentionally carries no address or other
 /// per-node identifying data itself — callers that log a `RotationEvent`
-/// decide what accompanies it, same as the existing `[vanguard]` eprintln
-/// below already logs its own chosen guard's address (this is client-side
+/// decide what accompanies it, and may log its own guard's address (this is client-side
 /// operational state about the client's own guard choice, not the
 /// relay/network-observable telemetry CLAUDE.md's forbidden-logging list
 /// targets — it names destination addresses/circuit IDs/session keys etc.,
@@ -977,10 +975,6 @@ pub async fn probe_and_rotate(
 
     events
 }
-
-// ---------------------------------------------------------------------------
-// Vanguard — pinned second hop (1–3 days)
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1975,9 +1969,6 @@ mod tests {
     // load_or_construct_set() is the first thing in this module to touch
     // real HOME-based persistence in a test — guard_set_path()/
     // guard_excluded_path() hardcode std::env::var("HOME") internally
-    // (unlike hs_vanguard.rs's manager, which takes an injectable
-    // directory — refactoring guard.rs's persistence layer to match would
-    // be its own out-of-scope change, not part of "wire construct_set()").
     // HOME is process-global env state, so every test touching it holds
     // HOME_MUTEX for its duration — same convention as ZERO_DEV_DIRAUTH's
     // ENV_MUTEX in client.rs/vpn.rs's F-033 tests.
@@ -2197,7 +2188,7 @@ mod tests {
 ///
 /// `spec/handshake.md` §7 relay step 1 makes this exact exchange the
 /// sanctioned liveness signal (ADR 0040 records the decision and its
-/// limits, including why an unlisted bridge must not answer this probe): an unsupported `protocol_version` or
+/// limits, including why an unlisted guard must not answer this probe): an unsupported `protocol_version` or
 /// `suite_id` MAY be answered with `RETRY`, and "the `RETRY` tells it only
 /// that the relay is reachable at this address". Nothing here performs or
 /// provokes asymmetric work — the relay rejects on the two version fields

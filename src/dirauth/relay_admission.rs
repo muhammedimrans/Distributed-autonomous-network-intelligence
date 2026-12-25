@@ -13,11 +13,7 @@
 //! **Fail-closed roster, modeled on [`super::trust::TrustedAuthoritySet`]:**
 //! [`RelayAdmissionRoster::load`] returns `Err` on a missing, empty, or
 //! unparseable file — no silent fallback, no fixture, no fail-open
-//! default. This is deliberately a *different* type from
-//! `crate::admission::AdmissionConfig` (fail-open by default, plaintext
-//! tokens) — that type's semantics are correct for its own NodeAd/DHT
-//! registration use case but wrong for gating entry into the authoritative
-//! consensus (see ADR 0034 "Rejected alternatives").
+//! default.
 //!
 //! **Tokens are stored hashed, never plaintext**, and compared in
 //! constant time (CLAUDE.md: "Constant-time comparison for keys, MACs,
@@ -137,9 +133,7 @@ pub fn hash_token(token: &str) -> String {
 }
 
 /// Generate a fresh, cryptographically random 256-bit bearer token,
-/// hex-encoded. Mirrors `crate::admission::AdmissionConfig::generate_token`'s
-/// shape but at double the entropy, since this token gates consensus
-/// admission rather than local DHT registration.
+/// hex-encoded.
 pub fn generate_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];

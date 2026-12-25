@@ -2,8 +2,8 @@
 ///
 /// Covers: crypto (X25519, PQ ML-KEM-768, onion layers, hybrid KDF),
 /// packet encoding/decoding, relay payload serialization, replay protection,
-/// reputation scoring, directory path selection, config defaults, Sphinx
-/// wire format, privacy policy enforcement, and STUN/DHT gating invariants.
+/// reputation scoring, directory path selection, config defaults, and
+/// privacy policy enforcement.
 #[cfg(test)]
 mod crypto_tests {
     use crate::crypto::*;

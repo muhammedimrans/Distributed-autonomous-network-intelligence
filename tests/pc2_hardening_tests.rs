@@ -130,6 +130,6 @@ fn unsafe_block_inventory_documented() {
     // key_protect.rs:115-162 — DPAPI via windows-sys (JUSTIFIED: Windows key protection)
     //
     // Total: 29 unsafe blocks. 0 REMOVE. 0 REVIEW. All 29 JUSTIFIED.
-    // No unsafe in: protocol, crypto, DHT, reputation, accounting, sphinx.
+    // No unsafe in: protocol, crypto, reputation.
     // unsafe inventory documented above
 }

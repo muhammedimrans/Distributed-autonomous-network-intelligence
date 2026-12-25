@@ -11,7 +11,7 @@
 //! CLI arm), and every node/daemon process fetches/verifies the
 //! authority's real published consensus via its own unmodified
 //! `--dir <url>` directory-fetch path (`directory_mode` defaults to
-//! `"legacy"` — the authoritative HTTP path, never DHT-only trust).
+//! `"legacy"` — the authoritative HTTP path).
 //!
 //! DEV_TEST_ONLY. Loopback addresses with distinct ports stand in for
 //! distinct hosts for the authority chain (this session's established
@@ -443,10 +443,7 @@ async fn test_full_pg5_authority_and_v3_node_environment() {
 
     // ===================================================================
     // 5. A real client daemon, trusting the SAME authoritative roster,
-    //    against the SAME real published consensus (Part L — never
-    //    DHT-only trust; `directory_mode` defaults to "legacy", the
-    //    authoritative HTTP path, and no `--directory=dht` flag is
-    //    passed here).
+    //    against the SAME real published consensus.
     // ===================================================================
     let client_home = homes.join("client");
     std::fs::create_dir_all(client_home.join(".zero_protocol")).unwrap();
