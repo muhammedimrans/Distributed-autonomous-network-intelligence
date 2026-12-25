@@ -4,8 +4,6 @@
 //!   M-01  — multipath select_path now receives Some(&rep) everywhere
 //!   BETA-2 — ReleaseServerConfig::load() requires both URL and pubkey
 //!   BETA-3 — check_for_update() aborts when signing key is absent
-
-use zero_protocol::directory::{NodeList, RemoteNode};
 use zero_protocol::release_manager::{
     trusted_verifying_key, verify_binary_sha256, ChannelManifest, ReleaseChannel,
     ReleaseServerConfig, ZERO_RELEASE_PUBKEY_HEX,

@@ -1387,22 +1387,18 @@ mod v3_tcp_bridge_tests {
         {
             let accept_count = accept_count.clone();
             tokio::spawn(async move {
-                loop {
-                    if let Ok((mut sock, _)) = listener.accept().await {
-                        accept_count.fetch_add(1, O::Relaxed);
-                        tokio::spawn(async move {
-                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                            let mut buf = [0u8; 256];
-                            while let Ok(n) = sock.read(&mut buf).await {
-                                if n == 0 {
-                                    break;
-                                }
-                                let _ = sock.write_all(&buf[..n]).await;
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    accept_count.fetch_add(1, O::Relaxed);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 256];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
                             }
-                        });
-                    } else {
-                        break;
-                    }
+                            let _ = sock.write_all(&buf[..n]).await;
+                        }
+                    });
                 }
             });
         }

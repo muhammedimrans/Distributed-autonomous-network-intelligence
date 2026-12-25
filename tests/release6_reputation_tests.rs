@@ -7,7 +7,6 @@ use zero_protocol::reputation::{
     SCORE_MIN,
 };
 
-use zero_protocol::directory::{NodeList, RemoteNode};
 
 // ---------------------------------------------------------------------------
 // Helpers

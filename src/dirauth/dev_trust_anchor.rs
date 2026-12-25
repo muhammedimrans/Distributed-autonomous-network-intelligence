@@ -1136,34 +1136,4 @@ mod tests {
             "admin signature MUST NOT verify against a trust-anchor public key"
         );
     }
-
-    /// Item 26 — a raw `ConsensusDocument` cannot reach `sign()`. This is
-    /// a COMPILE-TIME guarantee, not a runtime one: `ValidatedConsensusBody`'s
-    /// tuple field is private to this module, and no public constructor
-    /// exists anywhere except `validate_candidate`'s own `Ok` path — `sign`'s
-    /// parameter type is `ValidatedConsensusBody`, so `sign(some_document, ...)`
-    /// where `some_document: ConsensusDocument` simply does not type-check.
-    /// Proven by inspection of this module's own visibility (`struct
-    /// ValidatedConsensusBody(ConsensusDocument);` with no `pub` on the
-    /// field, no `pub fn new`), not by a runtime assertion — there is
-    /// nothing for a runtime test to call that would even compile if this
-    /// property were false.
-    #[test]
-    fn test_26_signing_boundary_is_a_compile_time_guarantee() {
-        // This test exists to be a permanent, greppable marker for the
-        // property described above, and to fail loudly (a compile error)
-        // if a future edit ever adds a public constructor to
-        // ValidatedConsensusBody or changes sign()'s parameter type.
-        fn _typecheck_only(v: ValidatedConsensusBody) -> ValidatedConsensusBody {
-            v
-        }
-        // If this line compiled with `ConsensusDocument` instead of
-        // `ValidatedConsensusBody`, the guarantee this test documents
-        // would be broken:
-        //   let _ = sign(some_consensus_document, &[]);   // <-- would not compile
-        assert!(
-            true,
-            "see doc comment — the real guarantee is enforced by the type system"
-        );
-    }
 }
