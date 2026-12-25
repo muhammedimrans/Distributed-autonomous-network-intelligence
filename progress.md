@@ -4,18 +4,17 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Before anyone else uses it
 
-- [ ] **Run the consolidated build on a live testnet** across at least one hourly boundary: TUN and SOCKS5 HTTPS,
-      a capture of two consecutive links, and a hop that succeeds on the ADR 0050 retry.
-- [ ] **Relays that missed a consensus.** On 2026-12-14 some relays never took the 09:00 and 10:00 documents.
-      The cause is unknown. Relays now log why a refresh failed.
+- [ ] **Finish the live testnet run.** Done on 25 December: HTTPS over TUN and SOCKS5, DNS, the guard's TLS link,
+      a capture of two consecutive links, 50 of 50 fetches. Still open: an hourly change with ADR 0052 in place, a
+      hop that succeeds on the ADR 0050 retry, and speed with ADR 0053.
 - [ ] **Containment on Windows (WFP) and macOS (pf).** Until then the client there needs `containment = false`.
 - [ ] **First tagged release**, so that `install.sh` has something to install.
 
 ## Before calling it private against a strong observer
 
 - [ ] **Turn on constant-rate sending.** Measure `emission_scheduler` per rate step, then choose a default.
-- [ ] **Cover and mixing for replies.** Published attacks on mixnets use the exit → client direction, which has
-      neither today. Needs a design and an ADR.
+- [ ] **Cover traffic for replies.** Mixes now delay replies (ADR 0053), but the exit → client direction still has
+      no cover of its own beyond the guard link. Published attacks on mixnets use it. Needs a design and an ADR.
 - [ ] **Independent security review.**
 
 ## Later

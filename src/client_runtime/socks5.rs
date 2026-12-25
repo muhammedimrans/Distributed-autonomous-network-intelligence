@@ -23,7 +23,7 @@ async fn connect_through_tunnel(interface: &str, to: SocketAddr) -> std::io::Res
         SocketAddr::V4(_) => (TcpSocket::new_v4()?, IpAddr::V4(crate::tun::CLIENT_TUN_IP)),
         SocketAddr::V6(_) => (
             TcpSocket::new_v6()?,
-            IpAddr::V6(crate::tun::CLIENT_TUN_IPV6),
+            IpAddr::V6(crate::ip_pkt::CLIENT_TUN_IPV6),
         ),
     };
     #[cfg(target_os = "linux")]
