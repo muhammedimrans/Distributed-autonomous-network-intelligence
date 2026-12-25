@@ -55,7 +55,7 @@ fn r15_channel_manifest_sign_and_verify() {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
 
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 
     let mut m = sample_manifest();
@@ -69,8 +69,8 @@ fn r15_channel_manifest_wrong_key_rejects() {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
 
-    let sk = SigningKey::generate(&mut OsRng);
-    let wrong_sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
+    let wrong_sk = zero_protocol::crypto::ed25519_signing_key();
     let wrong_vk = wrong_sk.verifying_key();
 
     let mut m = sample_manifest();
@@ -87,7 +87,7 @@ fn r15_channel_manifest_tampered_version_fails() {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
 
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 
     let mut m = sample_manifest();

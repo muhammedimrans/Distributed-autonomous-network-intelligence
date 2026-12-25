@@ -5,7 +5,7 @@ use zero_protocol::release_signing::{verify_release, ReleaseManifest};
 
 fn make_signing_key() -> ed25519_dalek::SigningKey {
     use rand::rngs::OsRng;
-    ed25519_dalek::SigningKey::generate(&mut OsRng)
+    zero_protocol::crypto::ed25519_signing_key()
 }
 
 // ---------------------------------------------------------------------------

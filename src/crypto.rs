@@ -1,57 +1,66 @@
 use x25519_dalek::{PublicKey as X25519Pk, StaticSecret};
 
 // Post-quantum: ML-KEM-768 (NIST FIPS 203)
-use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport, TryKeyInit};
+use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey, EncapsulationKey};
+use zeroize::Zeroizing;
 
-// ML-KEM-768 sizes
-pub const MLKEM768_EK_SIZE: usize = 1184; // encapsulation key (public key)
+/// ML-KEM-768 encapsulation (public) key.
+pub const MLKEM768_EK_SIZE: usize = 1184;
+/// ML-KEM-768 decapsulation (secret) key, stored as its FIPS 203 seed `d ‖ z`.
+pub const MLKEM768_DK_SIZE: usize = 64;
 
-/// PQ keypair: (encapsulation_key_bytes, decapsulation_key_bytes)
 pub struct PqKeyPair {
-    pub ek: Vec<u8>, // 1184 bytes — send to peer
-    pub dk: Vec<u8>, // 2400 bytes — keep secret
+    /// Encapsulation key — send to the peer.
+    pub ek: [u8; MLKEM768_EK_SIZE],
+    /// Decapsulation-key seed — secret, wiped on drop.
+    pub dk: Zeroizing<[u8; MLKEM768_DK_SIZE]>,
+}
+
+/// `N` bytes from the operating system's random generator.
+pub fn random_bytes<const N: usize>() -> Zeroizing<[u8; N]> {
+    use rand::RngCore;
+    let mut b = Zeroizing::new([0u8; N]);
+    rand::rngs::OsRng.fill_bytes(&mut *b);
+    b
+}
+
+/// A fresh X25519 secret.
+pub fn x25519_secret() -> StaticSecret {
+    StaticSecret::from(*random_bytes())
+}
+
+/// A fresh Ed25519 signing key.
+pub fn ed25519_signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&random_bytes())
 }
 
 /// Generate an ML-KEM-768 keypair.
 pub fn pq_generate_keypair() -> PqKeyPair {
-    let mut rng = rand::thread_rng();
-    let (dk, ek) = MlKem768::generate(&mut rng);
-    PqKeyPair {
-        ek: ek.as_bytes().as_slice().to_vec(),
-        dk: dk.as_bytes().as_slice().to_vec(),
-    }
+    let dk = random_bytes::<MLKEM768_DK_SIZE>();
+    let ek = DecapsulationKey::from_seed((*dk).into())
+        .encapsulation_key()
+        .to_bytes();
+    PqKeyPair { ek: ek.into(), dk }
 }
 
-/// Client-side PQ encapsulation.
-/// Takes peer's encapsulation key, returns (ciphertext, shared_secret).
-#[allow(deprecated)]
+/// Encapsulate to a peer's key: `(ciphertext, shared_secret)`. `None` if the
+/// key has the wrong length or fails the FIPS 203 §7.2 modulus check.
 pub fn pq_encapsulate(ek_bytes: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
-    let enc =
-        ml_kem::Encoded::<EncapsulationKey<ml_kem::MlKem768Params>>::clone_from_slice(ek_bytes);
-    let ek = EncapsulationKey::<ml_kem::MlKem768Params>::from_bytes(&enc);
-    let mut rng = rand::thread_rng();
-    let (ct, ss) = ek.encapsulate(&mut rng).ok()?;
-    let mut ss_bytes = [0u8; 32];
-    ss_bytes.copy_from_slice(ss.as_slice());
-    Some((ct.as_slice().to_vec(), ss_bytes))
+    let ek = EncapsulationKey::new_from_slice(ek_bytes).ok()?;
+    let (ct, ss) = ek.encapsulate();
+    Some((ct.to_vec(), ss.into()))
 }
 
-/// Server-side PQ decapsulation.
-/// Takes own decapsulation key + ciphertext, returns shared_secret.
-#[allow(deprecated)]
-pub fn pq_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Option<[u8; 32]> {
-    let dk_enc =
-        ml_kem::Encoded::<DecapsulationKey<ml_kem::MlKem768Params>>::clone_from_slice(dk_bytes);
-    let dk = DecapsulationKey::<ml_kem::MlKem768Params>::from_bytes(&dk_enc);
-    let ct_enc = ml_kem::array::Array::clone_from_slice(ct_bytes);
-    let ss = dk.decapsulate(&ct_enc).ok()?;
-    let mut ss_bytes = [0u8; 32];
-    ss_bytes.copy_from_slice(ss.as_slice());
-    Some(ss_bytes)
+/// Recover the shared secret from a ciphertext with our own seed. `None` only
+/// on a wrong length: a forged ciphertext yields an unrelated secret (implicit
+/// rejection), which the caller's `auth_tag` check then refuses.
+pub fn pq_decapsulate(seed: &[u8], ct_bytes: &[u8]) -> Option<[u8; 32]> {
+    let seed: [u8; MLKEM768_DK_SIZE] = seed.try_into().ok()?;
+    let ct = Ciphertext::try_from(ct_bytes).ok()?;
+    let dk = DecapsulationKey::from_seed(seed.into());
+    Some(dk.decapsulate(&ct).into())
 }
-
-pub fn init() {}
 
 // ---------------------------------------------------------------------------
 // ML-DSA-65 (FIPS 204) — dual-signing identity alongside Ed25519
@@ -221,7 +230,7 @@ pub fn dual_verify(
 }
 
 pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
-    let sk = StaticSecret::random_from_rng(rand::thread_rng());
+    let sk = crate::crypto::x25519_secret();
     let pk = X25519Pk::from(&sk);
     (*pk.as_bytes(), sk.to_bytes())
 }
@@ -236,12 +245,9 @@ pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
 pub fn ed25519_generate_keypair() -> ([u8; 32], [u8; 32]) {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = crate::crypto::ed25519_signing_key();
     (sk.verifying_key().to_bytes(), sk.to_bytes())
 }
-
-#[cfg(any(test, feature = "internals"))]
-pub const MLKEM768_DK_SIZE: usize = 2400; // decapsulation key (secret key)
 
 #[cfg(test)]
 mod tests {

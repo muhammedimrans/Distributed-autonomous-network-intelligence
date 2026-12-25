@@ -157,7 +157,7 @@ async fn v3_hidden_service_full_flow_end_to_end() {
     let decrypted = service.handle_introduce2(&payload).await.unwrap();
     assert_eq!(decrypted.cookie.0, cookie.0);
     assert_eq!(decrypted.rp_addr, rp_addr);
-    let svc_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+    let svc_eph_sk = zero_protocol::crypto::x25519_secret();
     let svc_eph_pk = x25519_dalek::PublicKey::from(&svc_eph_sk).to_bytes();
     let auth_tag = HiddenService::compute_rendezvous1_auth(
         &svc_eph_sk,

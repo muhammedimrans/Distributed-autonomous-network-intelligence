@@ -53,7 +53,7 @@ pub struct NodeIdentity {
     /// value as "not yet generated", never as a zero-filled placeholder key.
     #[serde(default)]
     pub ml_kem_768_pk: String,
-    /// C3-2: hex-encoded ML-KEM-768 decapsulation key (2400 B secret),
+    /// C3-2: hex-encoded ML-KEM-768 decapsulation key (64 B seed, secret),
     /// key_protect-wrapped like `signing_sk`/`ml_dsa65_sk`/`x25519_sk`.
     /// Empty on pre-C3-2 configs.
     #[serde(default)]
@@ -88,7 +88,7 @@ fn protect_or_plaintext(raw: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Variable-length sibling of `protect_or_plaintext`, for secrets that are
-/// not a fixed 32-byte seed (e.g. the 2400 B ML-KEM-768 decapsulation key).
+/// not a fixed 32-byte seed (e.g. the 64 B ML-KEM-768 seed).
 /// Same protect-or-plaintext-with-warning behavior.
 fn protect_or_plaintext_bytes(raw: &[u8]) -> Vec<u8> {
     match crate::key_protect::protect(raw) {
@@ -133,29 +133,22 @@ pub fn decode_node_secret_bytes_hex(hex_str: &str) -> Option<Vec<u8>> {
 /// keypairs — architecture §3.3's admission pipeline names all four).
 pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
     use rand::rngs::OsRng;
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = crate::crypto::ed25519_signing_key();
     let signing_pk = signing_key.verifying_key().to_bytes();
     let signing_sk = signing_key.to_bytes();
 
     // Dual-sign identity: ML-DSA-65 alongside Ed25519 (architecture §5.3).
     let ml = crate::crypto::ml_dsa65_generate_keypair();
 
-    let x25519_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let x25519_sk = crate::crypto::x25519_secret();
     let x25519_pk = x25519_dalek::PublicKey::from(&x25519_sk);
 
     // C3-2: post-quantum KEM identity keypair (cryptographically random,
     // fresh per install — never derived from, or replacing, the classical
     // Ed25519/X25519 pair generated above). See crypto::pq_generate_keypair.
-    let mut pq = crate::crypto::pq_generate_keypair();
+    let pq = crate::crypto::pq_generate_keypair();
     let ml_kem_768_pk = hex::encode(&pq.ek);
     let ml_kem_768_sk = hex::encode(protect_or_plaintext_bytes(&pq.dk));
-    // The raw (unprotected) decapsulation key bytes must not linger in
-    // memory once wrapped for storage — CLAUDE.md "zeroize secrets on
-    // teardown". `PqKeyPair.dk` is a plain `Vec<u8>`, not a zeroizing
-    // wrapper, so this is done explicitly here.
-    use zeroize::Zeroize;
-    pq.dk.zeroize();
-
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

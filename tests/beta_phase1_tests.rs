@@ -171,7 +171,7 @@ fn beta2_release_server_config_succeeds_with_valid_key_and_url() {
     let _guard = ENV_MUTEX.lock().unwrap();
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_URL", "https://releases.example.com");
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
@@ -192,7 +192,7 @@ fn beta2_release_server_config_manifest_url_format() {
     let _guard = ENV_MUTEX.lock().unwrap();
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_URL", "https://releases.example.com/");
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
@@ -239,7 +239,7 @@ fn beta3_trusted_verifying_key_returns_some_for_real_key() {
     let _guard = ENV_MUTEX.lock().unwrap();
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
     let key = trusted_verifying_key();
@@ -254,7 +254,7 @@ fn beta3_trusted_verifying_key_returns_some_for_real_key() {
 fn beta3_manifest_signature_valid_accepts() {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let mut manifest = ChannelManifest {
         version: "0.2.0-beta.1".to_string(),
@@ -274,8 +274,8 @@ fn beta3_manifest_signature_valid_accepts() {
 fn beta3_manifest_signature_wrong_key_rejects() {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk1 = SigningKey::generate(&mut OsRng);
-    let sk2 = SigningKey::generate(&mut OsRng);
+    let sk1 = zero_protocol::crypto::ed25519_signing_key();
+    let sk2 = zero_protocol::crypto::ed25519_signing_key();
     let vk2 = sk2.verifying_key();
     let mut manifest = ChannelManifest {
         version: "0.2.0-beta.1".to_string(),
@@ -296,7 +296,7 @@ fn beta3_manifest_signature_wrong_key_rejects() {
 fn beta3_manifest_signature_tampered_payload_rejects() {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let mut manifest = ChannelManifest {
         version: "0.2.0-beta.1".to_string(),
@@ -318,7 +318,7 @@ fn beta3_manifest_signature_tampered_payload_rejects() {
 fn beta3_manifest_signature_bad_hex_rejects() {
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let manifest = ChannelManifest {
         version: "0.2.0".to_string(),
@@ -414,7 +414,7 @@ fn beta_upgrade_gate_requires_both_url_and_key() {
     // Key only → still blocked (no URL).
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
     assert!(

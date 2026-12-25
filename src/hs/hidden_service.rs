@@ -15,9 +15,7 @@ pub struct HsIdentity {
 
 impl HsIdentity {
     pub fn generate() -> Self {
-        Self::from_secret(x25519_dalek::StaticSecret::random_from_rng(
-            rand::thread_rng(),
-        ))
+        Self::from_secret(crate::crypto::x25519_secret())
     }
 
     fn from_secret(dh_secret: x25519_dalek::StaticSecret) -> Self {
@@ -289,11 +287,11 @@ mod tests {
     #[test]
     fn derive_session_keys_symmetric() {
         // Client and service must derive the same keys
-        let client_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let client_eph_sk = crate::crypto::x25519_secret();
         let client_eph_pk = x25519_dalek::PublicKey::from(&client_eph_sk).to_bytes();
-        let service_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let service_eph_sk = crate::crypto::x25519_secret();
         let service_eph_pk = x25519_dalek::PublicKey::from(&service_eph_sk).to_bytes();
-        let svc_static_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_static_sk = crate::crypto::x25519_secret();
         let svc_static_pk = x25519_dalek::PublicKey::from(&svc_static_sk).to_bytes();
         let cookie = RendezvousCookie::generate();
 
@@ -331,9 +329,9 @@ mod tests {
 
     #[test]
     fn rendezvous1_auth_tag_verifiable() {
-        let svc_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_eph_sk = crate::crypto::x25519_secret();
         let svc_eph_pk = x25519_dalek::PublicKey::from(&svc_eph_sk).to_bytes();
-        let client_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let client_eph_sk = crate::crypto::x25519_secret();
         let client_eph_pk = x25519_dalek::PublicKey::from(&client_eph_sk).to_bytes();
         let cookie = RendezvousCookie::generate();
 
@@ -355,11 +353,11 @@ mod tests {
 
     #[test]
     fn session_keys_differ_per_connection() {
-        let client_sk1 = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
-        let client_sk2 = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
-        let svc_static = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let client_sk1 = crate::crypto::x25519_secret();
+        let client_sk2 = crate::crypto::x25519_secret();
+        let svc_static = crate::crypto::x25519_secret();
         let svc_pk = x25519_dalek::PublicKey::from(&svc_static).to_bytes();
-        let svc_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_eph_sk = crate::crypto::x25519_secret();
         let svc_eph_pk = x25519_dalek::PublicKey::from(&svc_eph_sk).to_bytes();
         let cookie = RendezvousCookie::generate();
         let (k1, _) =

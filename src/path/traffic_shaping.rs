@@ -6,7 +6,7 @@
 //! 3. Link-level slot pacer injecting real packets, L3 loop cells, or constant dummy padding.
 //! 4. Synthetic Chaff & Loop Cell Generator adhering to 1320-byte wire geometry.
 
-use rand_core::{OsRng, RngCore};
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 

@@ -109,7 +109,7 @@ pub async fn serve(
             continue;
         };
         println!("[hs-serve] introduced; joining rendezvous {rp_addr}");
-        let svc_eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let svc_eph_sk = crate::crypto::x25519_secret();
         let svc_eph_pk = x25519_dalek::PublicKey::from(&svc_eph_sk).to_bytes();
         let auth_tag =
             HiddenService::compute_rendezvous1_auth(&svc_eph_sk, &dec.client_eph_pk, &dec.cookie);

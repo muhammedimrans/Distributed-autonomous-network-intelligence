@@ -907,7 +907,7 @@ pub async fn run() {
                     }
                     None => {
                         use rand::rngs::OsRng;
-                        let k = ed25519_dalek::SigningKey::generate(&mut OsRng);
+                        let k = crate::crypto::ed25519_signing_key();
                         println!(
                             "Signing with ephemeral key (run 'zero release keygen' to persist): {}",
                             hex::encode(k.verifying_key().to_bytes())

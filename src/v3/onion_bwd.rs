@@ -316,7 +316,7 @@ pub fn build_exit_return_cell_segment(
     flags: u16,
     segment_id: u32,
 ) -> Result<crate::wire_cell::WireCell, OnionBwdError> {
-    use rand_core::{OsRng, RngCore};
+    use rand::{rngs::OsRng, RngCore};
     let mut nonce192 = [0u8; EXIT_NONCE_LEN];
     OsRng.fill_bytes(&mut nonce192);
     build_exit_return_cell_with_nonce(

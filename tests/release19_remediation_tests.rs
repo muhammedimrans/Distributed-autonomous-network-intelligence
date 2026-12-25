@@ -165,7 +165,7 @@ fn r19_3_trusted_verifying_key_returns_none_for_placeholder() {
 
     // A real key must decode correctly
     use rand::rngs::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pk_hex = hex::encode(sk.verifying_key().to_bytes());
     let pk_bytes = hex::decode(&pk_hex).unwrap();
     let arr: [u8; 32] = pk_bytes.try_into().unwrap();
@@ -178,7 +178,7 @@ fn r19_3_generate_and_load_persistent_signing_key() {
     // We can't use the real config dir safely in tests, but we can verify
     // the key generation logic produces consistent keypairs
     use rand::rngs::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let seed = sk.to_bytes();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
 
@@ -239,7 +239,7 @@ fn r19_3_manifest_sign_verify_roundtrip() {
     use rand::rngs::OsRng;
     use zero_protocol::release_manager::ChannelManifest;
 
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 
     let mut manifest = ChannelManifest {
@@ -266,8 +266,8 @@ fn r19_3_manifest_signature_fails_with_wrong_key() {
     use rand::rngs::OsRng;
     use zero_protocol::release_manager::ChannelManifest;
 
-    let sk1 = ed25519_dalek::SigningKey::generate(&mut OsRng);
-    let sk2 = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk1 = zero_protocol::crypto::ed25519_signing_key();
+    let sk2 = zero_protocol::crypto::ed25519_signing_key();
 
     let mut manifest = ChannelManifest {
         version: "0.1.0-r19".to_string(),

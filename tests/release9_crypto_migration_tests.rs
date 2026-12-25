@@ -14,7 +14,7 @@ use zero_protocol::crypto;
 fn ed25519_sign_verify_roundtrip() {
     use ed25519_dalek::{Signer, SigningKey, Verifier};
     let mut rng = rand::thread_rng();
-    let sk = SigningKey::generate(&mut rng);
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let msg = b"zero-protocol-test-message-release9";
     let sig = sk.sign(msg);
@@ -40,10 +40,10 @@ fn x25519_ecdh_produces_shared_secret() {
     use rand::rngs::OsRng;
     use x25519_dalek::{PublicKey, StaticSecret};
 
-    let alice_sk = StaticSecret::random_from_rng(OsRng);
+    let alice_sk = zero_protocol::crypto::x25519_secret();
     let alice_pk = PublicKey::from(&alice_sk);
 
-    let bob_sk = StaticSecret::random_from_rng(OsRng);
+    let bob_sk = zero_protocol::crypto::x25519_secret();
     let bob_pk = PublicKey::from(&bob_sk);
 
     let alice_shared = alice_sk.diffie_hellman(&bob_pk);

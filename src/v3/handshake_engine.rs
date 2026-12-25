@@ -149,7 +149,7 @@ pub struct ClientPendingHandshake {
     pub(crate) client_eph_x25519_sk: Zeroizing<[u8; 32]>,
     pub(crate) client_x25519_pk: [u8; 32],
     pub(crate) client_mlkem_ek: [u8; 1184],
-    pub(crate) client_mlkem_dk: Zeroizing<[u8; 2400]>,
+    pub(crate) client_mlkem_dk: Zeroizing<[u8; crate::crypto::MLKEM768_DK_SIZE]>,
     pub(crate) network_id: u32,
     pub(crate) protocol_version: u16,
     pub(crate) suite_id: u16,
@@ -180,20 +180,10 @@ pub fn client_initiate(
     let (client_x25519_pk, client_eph_x25519_sk_bytes) = generate_keypair();
     let client_eph_x25519_sk = Zeroizing::new(client_eph_x25519_sk_bytes);
 
-    // Fresh ML-KEM-768 keypair.  Copy dk into a fixed-size Zeroizing wrapper
-    // so the size invariant is type-level (2400 is the ML-KEM-768 constant).
-    // PqKeyPair does not implement ZeroizeOnDrop, so the source Vec must be
-    // explicitly zeroized before drop to avoid leaving the dk in freed heap.
-    let mut pq_kp = pq_generate_keypair();
-    let client_mlkem_ek: [u8; 1184] = pq_kp
-        .ek
-        .as_slice()
-        .try_into()
-        .expect("pq_generate_keypair always produces 1184-byte ek");
-    let mut client_mlkem_dk = Zeroizing::new([0u8; 2400]);
-    client_mlkem_dk.copy_from_slice(&pq_kp.dk);
-    pq_kp.dk.zeroize(); // zero source heap bytes before drop — PqKeyPair has no ZeroizeOnDrop
-    drop(pq_kp);
+    let crate::crypto::PqKeyPair {
+        ek: client_mlkem_ek,
+        dk: client_mlkem_dk,
+    } = pq_generate_keypair();
 
     let create = CreatePayload {
         protocol_version,

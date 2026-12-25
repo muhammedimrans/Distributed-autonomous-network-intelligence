@@ -11,7 +11,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 /// SigningKey::generate produces a valid 32-byte seed key.
 #[test]
 fn keygen_produces_32_byte_signing_key() {
-    let sk = SigningKey::generate(&mut rand::thread_rng());
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let seed = sk.to_bytes();
     assert_eq!(seed.len(), 32);
 }
@@ -19,15 +19,15 @@ fn keygen_produces_32_byte_signing_key() {
 /// generate() produces distinct keys across calls.
 #[test]
 fn keygen_produces_distinct_keys() {
-    let sk1 = SigningKey::generate(&mut rand::thread_rng());
-    let sk2 = SigningKey::generate(&mut rand::thread_rng());
+    let sk1 = zero_protocol::crypto::ed25519_signing_key();
+    let sk2 = zero_protocol::crypto::ed25519_signing_key();
     assert_ne!(sk1.to_bytes(), sk2.to_bytes());
 }
 
 /// verifying_key().to_bytes() produces the 32-byte public key.
 #[test]
 fn verifying_key_is_32_bytes() {
-    let sk = SigningKey::generate(&mut rand::thread_rng());
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pk_bytes: [u8; 32] = sk.verifying_key().to_bytes();
     assert_eq!(pk_bytes.len(), 32);
 }
@@ -37,7 +37,7 @@ fn verifying_key_is_32_bytes() {
 /// Basic sign → verify roundtrip succeeds.
 #[test]
 fn sign_verify_roundtrip() {
-    let sk = SigningKey::generate(&mut rand::thread_rng());
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pk_bytes: [u8; 32] = sk.verifying_key().to_bytes();
 
     let msg = b"zero-protocol dht descriptor";
@@ -52,7 +52,7 @@ fn sign_verify_roundtrip() {
 /// Signature over different messages must not verify.
 #[test]
 fn sign_verify_wrong_message_fails() {
-    let sk = SigningKey::generate(&mut rand::thread_rng());
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let pk_bytes: [u8; 32] = sk.verifying_key().to_bytes();
 
     let sig: Signature = sk.sign(b"correct message");
@@ -69,8 +69,8 @@ fn sign_verify_wrong_message_fails() {
 /// Signature bytes from one keypair must not verify under a different key.
 #[test]
 fn sign_verify_wrong_key_fails() {
-    let sk1 = SigningKey::generate(&mut rand::thread_rng());
-    let sk2 = SigningKey::generate(&mut rand::thread_rng());
+    let sk1 = zero_protocol::crypto::ed25519_signing_key();
+    let sk2 = zero_protocol::crypto::ed25519_signing_key();
     let pk2_bytes: [u8; 32] = sk2.verifying_key().to_bytes();
 
     let msg = b"some dht message";
@@ -87,7 +87,7 @@ fn sign_verify_wrong_key_fails() {
 /// from_bytes() roundtrip: seed → SigningKey → seed bytes preserved.
 #[test]
 fn signing_key_seed_roundtrip() {
-    let sk = SigningKey::generate(&mut rand::thread_rng());
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let seed: [u8; 32] = sk.to_bytes();
     let sk2 = SigningKey::from_bytes(&seed);
     assert_eq!(sk2.to_bytes(), seed);
@@ -100,7 +100,7 @@ fn signing_key_seed_roundtrip() {
 /// Signature to_bytes() → from_bytes() is lossless and verifies correctly.
 #[test]
 fn signature_bytes_roundtrip() {
-    let sk = SigningKey::generate(&mut rand::thread_rng());
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let msg = b"descriptor payload bytes";
     let sig: Signature = sk.sign(msg);
     let sig_bytes: [u8; 64] = sig.to_bytes();
@@ -113,7 +113,7 @@ fn signature_bytes_roundtrip() {
 /// Signatures are deterministic: same key + message → same 64-byte output.
 #[test]
 fn signature_is_deterministic() {
-    let sk = SigningKey::generate(&mut rand::thread_rng());
+    let sk = zero_protocol::crypto::ed25519_signing_key();
     let msg = b"determinism test payload";
     let sig1: [u8; 64] = sk.sign(msg).to_bytes();
     let sig2: [u8; 64] = sk.sign(msg).to_bytes();

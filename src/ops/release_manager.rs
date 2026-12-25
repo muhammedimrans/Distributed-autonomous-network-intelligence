@@ -204,7 +204,7 @@ pub fn get_configured_release_url() -> Option<String> {
 /// and return the (signing_key_bytes, pubkey_hex) pair.
 pub fn generate_and_save_signing_key() -> Result<(Vec<u8>, String), String> {
     use rand::rngs::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk = crate::crypto::ed25519_signing_key();
     let seed = sk.to_bytes();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     let path = signing_key_path();
