@@ -40,6 +40,7 @@ fn mock_node(
 
 #[test]
 fn test_5point_diversity_fingerprint_collision() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let node1 = mock_node(
         "198.51.100.1:9001",
         "guard",
@@ -66,6 +67,7 @@ fn test_5point_diversity_fingerprint_collision() {
 
 #[test]
 fn test_5point_diversity_family_collision() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let node1 = mock_node(
         "198.51.100.1:9001",
         "guard",
@@ -92,6 +94,7 @@ fn test_5point_diversity_family_collision() {
 
 #[test]
 fn test_5point_diversity_ipv4_16_subnet_collision() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let node1 = mock_node(
         "198.51.100.10:9001",
         "guard",
@@ -353,6 +356,7 @@ fn test_5point_diversity_same_subnet_override_does_not_weaken_other_rules() {
 
 #[test]
 fn test_5point_diversity_asn_and_provider_collision() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let node1 = mock_node(
         "198.51.100.10:9001",
         "guard",
@@ -392,6 +396,7 @@ fn test_5point_diversity_asn_and_provider_collision() {
 
 #[test]
 fn test_guard_exit_country_separation() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let guard = mock_node(
         "198.51.100.10:9001",
         "guard",
@@ -430,6 +435,7 @@ fn test_guard_exit_country_separation() {
 
 #[test]
 fn test_client_asn_isolation() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let guard = mock_node(
         "198.51.100.10:9001",
         "guard",
@@ -455,6 +461,7 @@ fn test_client_asn_isolation() {
 
 #[test]
 fn test_sublinear_stake_curve() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     // weight = min(1, sqrt(stake / s_min)): quartering stake halves weight,
     // meeting s_min gives full weight, anything above is capped (§4.2).
     // s_min comes from the consensus parameter (guard default 300 = 3x
@@ -480,6 +487,7 @@ fn test_sublinear_stake_curve() {
 
 #[test]
 fn test_l1_l2_l3_path_selection_conformance() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let guard = mock_node(
         "198.51.10.1:9001",
         "guard",
@@ -570,6 +578,7 @@ fn test_l1_l2_l3_path_selection_conformance() {
 
 #[test]
 fn test_json_vectors_load_and_validate() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let json_bytes = include_bytes!("phase5_path_selection_vectors.json");
     let parsed: serde_json::Value = serde_json::from_slice(json_bytes)
         .expect("Failed to parse phase5_path_selection_vectors.json");
@@ -799,6 +808,7 @@ fn primary_member(n: &RemoteNode, now: i64) -> zero_protocol::guard::GuardSetMem
 
 #[test]
 fn pinned_guard_below_the_reputation_floor_is_skipped_for_a_healthy_one() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let now = 1_700_000_000;
     let bad = mock_node(
         "198.51.10.1:9001",
@@ -870,6 +880,7 @@ fn pinned_guard_below_the_reputation_floor_is_skipped_for_a_healthy_one() {
 
 #[test]
 fn pinned_guard_set_entirely_below_the_floor_fails_closed() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let now = 1_700_000_000;
     let bad = mock_node(
         "198.51.10.1:9001",
@@ -928,6 +939,7 @@ fn pinned_guard_set_entirely_below_the_floor_fails_closed() {
 
 #[test]
 fn pinned_guard_is_used_normally_when_no_reputation_store_is_supplied() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let now = 1_700_000_000;
     let guard = mock_node(
         "198.51.10.1:9001",
