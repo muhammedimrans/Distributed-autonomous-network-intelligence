@@ -2284,13 +2284,16 @@ async fn start_vpn(
     // `TcpStream::connect(exit_addr)` that bypassed Guard/Mix1/Mix2 for every
     // TCP flow) is deleted; every protocol now goes through the real V3
     // pipeline, whose exit-side `forward_packet_v3` handles TCP end to end.
-    let (sphinx_pkt_tx, sphinx_pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    // Each packet comes with the time it may leave.
+    let (sphinx_pkt_tx, sphinx_pkt_rx) =
+        tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(1024);
     let capture_rx_orig = tun.capture_rx;
     {
         let sp_tx = sphinx_pkt_tx.clone();
         let mtu_inject = tun.inject_tx.clone();
         tokio::spawn(async move {
             let mut rx = capture_rx_orig;
+            let mut last_departure = tokio::time::Instant::now();
             while let Some(pkt) = rx.recv().await {
                 if !crate::ip_pkt::is_ip_packet(&pkt) {
                     continue;
@@ -2330,7 +2333,22 @@ async fn start_vpn(
                 // P3-4: V3-only — every protocol (TCP included) goes to the
                 // real V3 onion-forward path; the direct-to-exit tun_stack
                 // shortcut is gone.
-                let _ = sp_tx.send(pkt).await;
+                //
+                // Hold every packet for a moment, so that its arrival here
+                // does not show on the wire: up to 5 ms, or with
+                // `poisson_mixing` an exponential time of 40 ms on average.
+                // The times overlap, so holding costs delay but no speed, and
+                // no packet overtakes another.
+                let hold = if poisson_mixing {
+                    crate::traffic_shaping::PoissonDelay::sample_from_os(
+                        crate::traffic_shaping::POISSON_HOLD_MEAN_MS as f64,
+                        POISSON_MAX_HOLD,
+                    )
+                } else {
+                    std::time::Duration::from_micros(rand::random::<u64>() % 5000)
+                };
+                last_departure = last_departure.max(tokio::time::Instant::now() + hold);
+                let _ = sp_tx.send((last_departure, pkt)).await;
             }
         });
     }
@@ -2346,26 +2364,11 @@ async fn start_vpn(
             loop {
                 tokio::select! {
                     _ = ct.cancelled() => break,
-                    Some(ip_pkt) = capture_rx.recv() => {
+                    Some((departs, ip_pkt)) = capture_rx.recv() => {
                         if ip_pkt.len() > TUN_MTU { continue; }
                         bs.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
 
-                        // Hold this packet briefly before it is onion-wrapped.
-                        //
-                        // Default: 0–5 ms uniform jitter. With `poisson_mixing` on, a
-                        // memoryless exponential hold: it breaks the arrival-time
-                        // correlation that uniform jitter only blurs, for a ~40 ms mean cost.
-                        let hold = if poisson_mixing {
-                            crate::traffic_shaping::PoissonDelay::sample_from_os(
-                                crate::traffic_shaping::POISSON_HOLD_MEAN_MS as f64,
-                                POISSON_MAX_HOLD,
-                            )
-                        } else {
-                            std::time::Duration::from_millis(rand::random::<u64>() % 6)
-                        };
-                        if !hold.is_zero() {
-                            tokio::time::sleep(hold).await;
-                        }
+                        tokio::time::sleep_until(departs).await;
 
                         let c = core.read().await;
                         // Round-robin across ALL circuits including circuit[0].
@@ -2795,7 +2798,6 @@ async fn start_vpn(
                                                 as u64,
                                             std::sync::atomic::Ordering::Relaxed,
                                         );
-                                        eprintln!("[health] circuit[{}] V3 return liveness timestamp updated", recv_cidx);
                                     }
                                     continue;
                                 } else {
@@ -3116,6 +3118,7 @@ async fn build_circuit_attempt(
             .await
             .map_err(|e| format!("bind: {}", e))?,
     );
+    crate::udp_buffer::enlarge(&socket);
     let mut v3_sessions_vec: Vec<crate::handshake_engine::V3SessionKeys> = Vec::new();
 
     if needs_stun {

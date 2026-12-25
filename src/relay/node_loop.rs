@@ -487,6 +487,7 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
     let socket = UdpSocket::bind(bind)
         .await
         .unwrap_or_else(|e| panic!("Failed to bind {}: {}", bind, e));
+    crate::udp_buffer::enlarge(&socket);
 
     println!("╔══════════════════════════════════════════════════");
     println!("║ Node  : {} [{}]", bind, node_type);

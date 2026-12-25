@@ -5,6 +5,7 @@
 //! Cells arrive reordered by the mixes and some are lost; ordering, repeats,
 //! windows and congestion are smoltcp's work, one small stack per connection.
 
+use crate::tcp_sender::{data_range, Sender};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
@@ -23,11 +24,6 @@ const RECEIVE_BUFFER: usize = 256 * 1024;
 /// Toward the client: a round trip through four relays is most of a second,
 /// and this is all that can be under way in that time.
 const SEND_BUFFER: usize = 1024 * 1024;
-/// A new connection may send this much before the first answer: about a web
-/// page. smoltcp's own controllers begin with 2 KB, which costs a page several
-/// round trips of three quarters of a second.
-const FIRST_WINDOW: usize = 64 * 1024;
-const SMALLEST_WINDOW: usize = 16 * 1024;
 /// Packets handed over before looking at the inputs again.
 const BURST: usize = 32;
 const KEEP_ALIVE: SmolDuration = SmolDuration::from_secs(60);
@@ -89,7 +85,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(local: SocketAddr) -> Self {
+    fn new(local: SocketAddr, receive_buffer: usize) -> Self {
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = rand::random();
         let started = Instant::now();
@@ -100,11 +96,11 @@ impl Endpoint {
             let _ = addrs.push(IpCidr::new(local.ip().into(), 0));
         });
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; RECEIVE_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; receive_buffer]),
             tcp::SocketBuffer::new(vec![0; SEND_BUFFER]),
         );
         socket.set_nagle_enabled(false);
-        // `Window` below decides how much is under way.
+        // `Sender` decides how much is under way.
         socket.set_congestion_control(tcp::CongestionControl::None);
         socket.set_keep_alive(Some(KEEP_ALIVE));
         socket.set_timeout(Some(PEER_GONE));
@@ -142,79 +138,6 @@ impl Endpoint {
     }
 }
 
-/// How much may be on its way to the client at once. It grows with every
-/// acknowledgement, doubling each round trip until the first loss and by a
-/// sixteenth after that, and shrinks by three tenths when something had to be
-/// sent again, at most once per round trip.
-struct Window {
-    size: usize,
-    /// Doubling ends here.
-    calm_above: usize,
-    /// One past the last byte sent so far.
-    sent_to: Option<u32>,
-    /// Repeats below this belong to a loss that was already answered.
-    answered_to: Option<u32>,
-    /// Bytes given to the socket and not yet acknowledged.
-    unacknowledged: usize,
-}
-
-impl Window {
-    fn new() -> Self {
-        Self {
-            size: FIRST_WINDOW,
-            calm_above: usize::MAX,
-            sent_to: None,
-            answered_to: None,
-            unacknowledged: 0,
-        }
-    }
-
-    fn room(&self) -> usize {
-        self.size.saturating_sub(self.unacknowledged)
-    }
-
-    fn acknowledged(&mut self, still_waiting: usize) {
-        let bytes = self.unacknowledged.saturating_sub(still_waiting);
-        // An unused window says nothing about what the path can take.
-        if self.unacknowledged > self.size / 2 {
-            let doubling = self.size < self.calm_above;
-            self.size += if doubling { bytes } else { bytes / 16 };
-            self.size = self.size.min(SEND_BUFFER);
-        }
-        self.unacknowledged = still_waiting;
-    }
-
-    /// Look at a packet that leaves for the client.
-    fn sending(&mut self, packet: &[u8]) {
-        let Some((sequence, length)) = data_range(packet) else {
-            return;
-        };
-        let before = |a: u32, b: u32| (a.wrapping_sub(b) as i32) < 0;
-        let end = sequence.wrapping_add(length);
-        match self.sent_to {
-            Some(high) if before(sequence, high) => {
-                if self.answered_to.is_none_or(|a| !before(sequence, a)) {
-                    self.size = (self.size / 10 * 7).max(SMALLEST_WINDOW);
-                    self.calm_above = self.size;
-                    self.answered_to = Some(high);
-                }
-                if before(high, end) {
-                    self.sent_to = Some(end);
-                }
-            }
-            _ => self.sent_to = Some(end),
-        }
-    }
-}
-
-/// Sequence number and data length of a TCP packet that carries data.
-fn data_range(packet: &[u8]) -> Option<(u32, u32)> {
-    let tcp = packet.get(crate::ip_pkt::l4_offset(packet)?..)?;
-    let sequence = u32::from_be_bytes(tcp.get(4..8)?.try_into().ok()?);
-    let data = tcp.len().checked_sub((tcp.get(12)? >> 4) as usize * 4)?;
-    (data > 0).then_some((sequence, data as u32))
-}
-
 /// Carry one connection between the client, whose IP packets arrive on
 /// `from_client` starting with the SYN, and `destination`. `local` is the
 /// address the client asked for. Returns when both sides are finished, or
@@ -225,7 +148,7 @@ pub async fn serve(
     to_client: mpsc::Sender<Vec<u8>>,
     destination: TcpStream,
 ) {
-    let mut end = Endpoint::new(local);
+    let mut end = Endpoint::new(local, RECEIVE_BUFFER);
     if end.tcp().listen(local).is_err() {
         return;
     }
@@ -233,17 +156,32 @@ pub async fn serve(
     let (reader, writer) = destination.into_split();
     let mut writer = Some(writer);
     let mut destination_finished = false;
-    let mut window = Window::new();
+    let mut sender = Sender::new(SEND_BUFFER);
     loop {
         end.poll();
-        window.acknowledged(end.tcp().send_queue());
-        while let Some(packet) = end.link.outgoing.pop_front() {
-            window.sending(&packet);
-            if to_client.send(packet).await.is_err() {
+        sender.acknowledged(end.tcp().send_queue());
+        let over = !end.tcp().is_open();
+        loop {
+            let now = Instant::now();
+            let may_leave = over || sender.next_departure() <= now;
+            if may_leave {
+                if let Some(packet) = sender.repair(now) {
+                    if to_client.send(packet).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            match end.link.outgoing.front() {
+                Some(packet) if may_leave || data_range(packet).is_none() => {}
+                _ => break,
+            }
+            let packet = end.link.outgoing.pop_front().unwrap_or_default();
+            if sender.sending(&packet, now) && to_client.send(packet).await.is_err() {
                 return;
             }
         }
-        if !end.tcp().is_open() {
+        if over {
             return;
         }
         let socket = end.tcp();
@@ -258,15 +196,24 @@ pub async fn serve(
             writer = None;
         }
         let can_write = socket.can_recv();
-        let room = window.room();
+        let room = sender.room();
         let can_read = established && !destination_finished && socket.can_send() && room > 0;
-        let wait = end.next_event();
+        // With packets waiting for their turn, that turn is the next event.
+        let wait = if end.link.outgoing.is_empty() && !sender.has_repairs() {
+            end.next_event()
+        } else {
+            sender
+                .next_departure()
+                .saturating_duration_since(Instant::now())
+        };
 
         tokio::select! {
             packet = from_client.recv() => {
                 let Some(packet) = packet else { return };
+                sender.heard(&packet);
                 end.link.incoming.push_back(packet);
                 while let Ok(more) = from_client.try_recv() {
+                    sender.heard(&more);
                     end.link.incoming.push_back(more);
                     if end.link.incoming.len() >= BURST {
                         break;
@@ -289,7 +236,7 @@ pub async fn serve(
                         destination_finished = true;
                         end.tcp().close();
                     }
-                    Ok(n) => window.unacknowledged += n,
+                    Ok(n) => sender.given(n),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     // Reset by the destination: tell the client the same.
                     Err(_) => end.tcp().abort(),
@@ -363,7 +310,7 @@ mod tests {
         out: mpsc::Sender<Vec<u8>>,
         mut input: mpsc::Receiver<Vec<u8>>,
     ) -> Result<Vec<u8>, tcp::State> {
-        let mut end = Endpoint::new("10.7.0.2:40000".parse().unwrap());
+        let mut end = Endpoint::new("10.7.0.2:40000".parse().unwrap(), 4 << 20);
         let Endpoint {
             interface,
             sockets,
@@ -421,9 +368,9 @@ mod tests {
     struct Mixed {
         base: u64,
         ordered: bool,
-        /// Packets per second the narrowest relay passes on; it queues up to
-        /// 150 and drops the rest.
-        rate: Option<f64>,
+        /// Packets per second the narrowest relay passes on, and how many it
+        /// queues before it drops the rest.
+        rate: Option<(f64, f64)>,
     }
 
     fn mixed_link(m: Mixed, seed: u64) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
@@ -436,10 +383,10 @@ mod tests {
             let mut free_at = Instant::now();
             while let Some(packet) = rx_in.recv().await {
                 let mut queued = Duration::ZERO;
-                if let Some(rate) = m.rate {
+                if let Some((rate, holds)) = m.rate {
                     let now = Instant::now();
                     queued = free_at.saturating_duration_since(now);
-                    if queued.as_secs_f64() * rate > 150.0 {
+                    if queued.as_secs_f64() * rate > holds {
                         n += 1;
                         continue;
                     }
@@ -536,7 +483,10 @@ mod tests {
         for (ordered, rate, bytes) in [
             (false, None, 1_000_000),
             (true, None, 5_000_000),
-            (true, Some(250.0), 5_000_000),
+            (true, Some((250.0, 150.0)), 5_000_000),
+            // A fast relay whose socket holds ninety packets.
+            (true, Some((20_000.0, 90.0)), 5_000_000),
+            (true, Some((1_000.0, 90.0)), 5_000_000),
             (true, None, 100_000),
         ] {
             let path = Mixed {
@@ -546,7 +496,7 @@ mod tests {
             };
             let took = transfer_over(100, bytes, path).await.as_secs_f64();
             println!(
-                "ordered={ordered} limit={rate:?} packets/s: {bytes} bytes in {took:.1} s, {:.0} KB/s",
+                "ordered={ordered} limit={rate:?} (packets/s, queue): {bytes} bytes in {took:.1} s, {:.0} KB/s",
                 bytes as f64 / took / 1000.0
             );
         }

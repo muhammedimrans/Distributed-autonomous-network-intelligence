@@ -238,6 +238,7 @@ pub fn generate_systemd_unit_with(
         Wants=network-online.target\n\
         \n\
         [Service]\n\
+        ExecStartPre=-+/bin/sh -c '[ $$(cat /proc/sys/net/core/rmem_max) -ge 4194304 ] || echo 4194304 > /proc/sys/net/core/rmem_max'\n\
         ExecStart={exe} node {bind_addr} --type {role}{dir_arg}\n\
         Restart=on-failure\n\
         RestartSec=5s\n\
@@ -246,7 +247,7 @@ pub fn generate_systemd_unit_with(
         TimeoutStopSec=30\n\
         KillMode=mixed\n\
         User=zero\n\
-        MemoryMax=512M\n\
+        MemoryMax=60%\n\
         LimitNOFILE=65536\n\
         EnvironmentFile=-/etc/zero_protocol/env\n\
         \n\

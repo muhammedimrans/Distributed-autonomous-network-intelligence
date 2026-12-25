@@ -112,12 +112,16 @@ pub mod node_loop;
 pub mod reply;
 #[path = "relay/tcp_endpoint.rs"]
 pub mod tcp_endpoint;
+#[path = "relay/tcp_sender.rs"]
+pub mod tcp_sender;
 
 // ── transports ──────────────────────────────────────────────────
 #[path = "transports/guard_link.rs"]
 pub mod guard_link;
 #[path = "transports/tls_transport.rs"]
 pub mod tls_transport;
+#[path = "transports/udp_buffer.rs"]
+pub mod udp_buffer;
 
 // ── v3 ──────────────────────────────────────────────────────────
 #[path = "v3/bwd_reassembly.rs"]

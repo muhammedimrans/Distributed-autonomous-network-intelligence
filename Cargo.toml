@@ -57,6 +57,7 @@ ml-dsa           = { version = "0.1.1", features = ["zeroize"] }
 tokio            = { version = "1", features = ["full"] }
 rand             = "0.8"
 rand_distr       = "0.4"
+socket2          = "0.6"
 hex              = "0.4"
 ed25519-dalek    = { version = "3", features = ["zeroize"] }
 dirs-next        = "2.0"
@@ -107,5 +108,4 @@ features = ["rustls-tls", "json"]
 zero_protocol = { path = ".", features = ["internals"] }
 hex      = "0.4"
 rand     = "0.8"
-socket2  = "0.6"
 tempfile = "3"
