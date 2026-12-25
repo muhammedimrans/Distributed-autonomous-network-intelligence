@@ -3226,8 +3226,7 @@ async fn build_circuit_attempt(
 
     let v3_sequence = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
-    for i in 1..path.hops.len() {
-        let hop = &path.hops[i];
+    for (i, hop) in path.hops.iter().enumerate().skip(1) {
         let hop_addr_str = hop.address.to_string();
         let (static_x25519, static_mlkem, fp) =
             crate::handshake_runtime::extract_hop_v3_keys_strict(hop)

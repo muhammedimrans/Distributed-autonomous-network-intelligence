@@ -1,12 +1,9 @@
 # 0050 — A Client Retries a Failed Hop Once, Bound to the Previous Period's Consensus Hash
 
 **Date:** 2026-12-15
-**Status:** **Proposed** (design changed from what was first suggested after reading the handshake spec;
-needs maintainer review before any code)
-**Affects:** `spec/handshake.md` §5 (new §5.1) and §9; `src/client_runtime/daemon.rs` and
-`src/v3/handshake_runtime.rs` (client retry); `src/dirauth/observation.rs` (the freshness cell also
-holds the loaded document's `prev_hash`); `src/path/reputation.rs` (one classification);
-`docs/migration/V3_HANDSHAKE_FAILURE_REPUTATION_POLICY_DECISION.md` (one premise).
+**Status:** Accepted 2026-12-25 and implemented. Not yet run on a live testnet.
+**Affects:** `spec/handshake.md` (new §5.1, §9 row); `src/client_runtime/daemon.rs` (`build_circuit`),
+`src/dirauth/observation.rs` (`PreviousPeriod`), `src/path/reputation.rs` (`HandshakeFailureClass::of`).
 **Does not affect:** `CREATE`/`EXTEND`/`CREATED`/`EXTENDED` layouts, any relay, `TH`'s field list or order,
 the key schedule, any wire constant.
 **Vector:** `spec/vectors/handshake_consensus_skew.json` (generator `tools/gen-handshake-skew-vectors.py`,
@@ -69,18 +66,21 @@ Add to `spec/handshake.md` after §5:
 > 1. The failed attempt ended at §7 client step 8 (`auth_tag` mismatch). A timeout, an echo mismatch, a
 >    capability violation or a decapsulation failure does not qualify.
 > 2. The loaded document's period began less than 300 s ago by the client's clock.
-> 3. The loaded document carries a well-formed `prev_hash` (`"b2:"` and 64 lowercase hex digits) and it
->    differs from the hash already tried.
+> 3. The loaded document carries a well-formed `prev_hash` (`"b2:"` and 64 lowercase hex digits, not all
+>    zero) and it differs from the hash already tried.
 > 4. No fallback attempt has yet been made at this hop in this circuit build.
 >
-> The fallback attempt is a new handshake in every respect: fresh ephemeral X25519 and ML-KEM keys, a new
-> Circuit ID on the link if the hop is a `CREATE`, and the failed attempt's state is torn down and zeroized
-> first. Relay identity and static keys are still read from the loaded, verified document; only the hash
-> input changes. A relay does nothing differently and learns nothing: it binds its own current hash as before.
-> The fallback reaches back exactly one period. It is not a mode and is never signalled.
+> The fallback attempt is made on a **new circuit, rebuilt from the Guard** along the same path: new Circuit
+> ID, fresh ephemeral X25519 and ML-KEM keys at every hop, and the failed circuit's state dropped and
+> zeroized first. It cannot reuse the failed circuit: the extending relay joined the failed hop to it when it
+> relayed the `EXTENDED`, so a second `EXTEND` would be passed on to that hop instead of being acted on.
+> Hops that needed the fallback keep it for the rest of the build; all others stay on the loaded document.
+> Relay identity and static keys are still read from the loaded, verified document; only the hash input
+> changes. A relay does nothing differently and learns nothing: it binds its own current hash as before. The
+> fallback reaches back exactly one period. It is not a mode and is never signalled.
 >
-> Every fallback attempt and its outcome MUST be logged, carrying the hop index and the period and nothing
-> per-circuit (`CLAUDE.md`'s log rules), so that a downgrade is never silent.
+> Every fallback attempt MUST be logged, carrying the hop index and nothing per-circuit, so that it is never
+> silent.
 
 Add to §9 the row: `spec/vectors/handshake_consensus_skew.json` — `TH` and `auth_tag` for a client and a
 relay one period apart, with and without the fallback.
@@ -122,7 +122,7 @@ the score above 15, about 13 hours from a score of 5.
 * **No downgrade lever for an attacker.** The fallback hash comes from the client's own signed document, not
   from the wire. An attacker who corrupts a reply can make the client try once more; the retry succeeds only
   against a relay that really holds the previous document.
-* **Load.** One extra handshake per failed hop per build, only in the 300 s after a boundary. An attacker who
+* **Load.** One extra circuit build per lagging hop, only in the 300 s after a boundary. An attacker who
   can already drop or corrupt packets can cause retries today.
 * **Key and nonce reuse:** none; the retry uses fresh ephemeral keys and a new Circuit ID (invariants 1–3).
 * **Observable behaviour (invariant 7):** the relay's behaviour does not change. The client's extra
@@ -143,9 +143,12 @@ the score above 15, about 13 hours from a score of 5.
 * Done: `handshake_consensus_skew.json` (5 cases), checked by the generator, by hand with `b2sum` and
   `openssl` for `relay_one_period_behind` (both `TH` and `auth_tag`), and by the Rust engine
   (`test_consensus_skew_vectors`).
-* To write with the implementation: the fallback fires only for a step-8 mismatch inside 300 s of the
-  boundary and only once per hop; it never fires on timeout or on any other error; a successful fallback
-  records one success and no failure; a failed fallback records one `Transient` failure; the retry uses new
-  ephemeral keys and a new Circuit ID; no fallback without a well-formed `prev_hash`.
+* Done with the implementation: `daemon::previous_period_retry_tests` (a real CREATE and EXTEND exchange with
+  a second hop, and with both hops, one period behind; a hop on any other document; outside the window) and
+  `observation::previous_period_tests` (window edges, malformed `prev_hash`). They check that every attempt
+  has its own Circuit ID and ephemeral key, and how the hop is scored.
+* **Correction found while implementing.** The proposal retried the `EXTEND` on the same circuit. That can
+  never work: see the paragraph on the new circuit in §3. The tests' stand-in guard therefore extends a
+  circuit once only, like a real relay.
 * Live: one testnet run across an hourly boundary, relays on the `510e860` poll, client with the fallback.
   Pass if hop handshakes that fail on the first attempt succeed on the fallback and no relay is blacklisted.
