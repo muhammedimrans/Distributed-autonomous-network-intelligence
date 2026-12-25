@@ -100,7 +100,7 @@ impl TunnelTcp {
     }
 
     /// A TCP packet from a program, out of the TUN device.
-    pub fn from_program(self: &Arc<Self>, packet: Vec<u8>) {
+    pub fn packet_from_program(self: &Arc<Self>, packet: Vec<u8>) {
         let Some((from, to)) = addresses(&packet) else {
             return;
         };
@@ -241,7 +241,7 @@ impl TunnelTcp {
     }
 
     /// A TCP packet from the exit, out of number `circuit`.
-    pub fn from_exit(&self, circuit: usize, packet: Vec<u8>) {
+    pub fn packet_from_exit(&self, circuit: usize, packet: Vec<u8>) {
         let port = addresses(&packet).map(|(_, to)| to.port());
         let connections = self.connections();
         match port.and_then(|p| connections.tunnel.get(&p)) {
@@ -369,7 +369,7 @@ mod tests {
         let this = tunnel.clone();
         tokio::spawn(async move {
             while let Some(packet) = back.recv().await {
-                this.from_exit(its, packet);
+                this.packet_from_exit(its, packet);
             }
         });
         let this = tunnel.clone();
@@ -409,12 +409,12 @@ mod tests {
             b"forged",
         )
         .unwrap();
-        tunnel.from_exit(1 - its, packet.clone());
+        tunnel.packet_from_exit(1 - its, packet.clone());
         assert!(opening.arriving.try_recv().is_err());
         // The other exit is told that there is no such connection.
         let answer = out[1 - its].try_recv().unwrap();
         assert_ne!(answer[33] & 0x04, 0);
-        tunnel.from_exit(its, packet);
+        tunnel.packet_from_exit(its, packet);
         assert!(opening.arriving.try_recv().is_ok());
     }
 

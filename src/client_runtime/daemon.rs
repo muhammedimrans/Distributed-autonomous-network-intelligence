@@ -2187,7 +2187,7 @@ async fn start_vpn(
                     }
                 }
                 if crate::ip_pkt::ip_protocol(&pkt) == 6 {
-                    programs.from_program(pkt);
+                    programs.packet_from_program(pkt);
                 } else {
                     let _ = to_circuits.send((None, pkt)).await;
                 }
@@ -2577,7 +2577,7 @@ async fn start_vpn(
                                             };
                                             br.fetch_add(packet.len() as u64, Ordering::Relaxed);
                                             if crate::ip_pkt::ip_protocol(&packet) == 6 {
-                                                tcp.from_exit(recv_cidx, packet);
+                                                tcp.packet_from_exit(recv_cidx, packet);
                                             } else if !packet.is_empty()
                                                 && inject_tx.send(packet).await.is_err()
                                             {
