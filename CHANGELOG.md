@@ -11,7 +11,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- **Steady circuits (ADR 0055), on by default at level 3.** The client and the exit send the same number of cells around the
+- **Steady circuits (ADRs 0055, 0056), on by default at level 3.** The client and the exit send the same number of cells around the
   clock, so nobody on the way can see when or how much is used. **This uses 3.5 GB an hour and limits the speed: at level 3
   to about 180 KB/s for one download and 80 KB/s for one upload.**
   `steady_rate = 0` turns it off, `1` to `4` sets the speed for every level. The client does not connect if an exit

@@ -12,7 +12,7 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Before calling it private against a strong observer
 
-- [ ] **Repeat on real servers** (ADR 0055): uploads on steady circuits, and the timing attack with them on and off, with several
+- [ ] **Repeat on real servers** (ADRs 0055, 0056): uploads on steady circuits, and the timing attack with them on and off, with several
       recordings: the lab cannot tell a very faint trace from chance.
 - [ ] **A cheaper second mode** for people who cannot pay that, with padding that follows the traffic in part (Maybenot).
       Weaker by design, and it must say so.
