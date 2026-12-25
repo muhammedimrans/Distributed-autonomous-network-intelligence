@@ -14,6 +14,7 @@ sudo scripts/lab/run.sh target/release/zero direct 1       # the same without a 
 |---|---|
 | `TOPOLOGY=file` | other delays; the lines `loss PERCENT` and `rate MBIT QUEUE_MS` make the network worse |
 | `ROUNDS=n` | requests per figure (default 5) |
+| `EXIT=file` | another version of `zero` for the exit |
 | `KEEP=1` | keep the logs and print where they are |
 | `SHELL_IN_CLIENT='…'` | run this in the client's namespace instead of the measurement |
 

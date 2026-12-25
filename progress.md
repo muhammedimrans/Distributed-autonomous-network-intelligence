@@ -5,6 +5,8 @@ One list, in order. Everything not on it is either done or deliberately out of s
 ## Before anyone else uses it
 
 - [ ] **Containment on Windows (WFP) and macOS (pf).** Until then the client there needs `containment = false`.
+- [ ] **No gap while reconnecting.** Connecting again or changing the level takes containment down for the seconds it takes
+      to fetch the relay list and build circuits. The list that is already there, or the old circuit, could be used.
 - [ ] **Routes on macOS.** The client builds there but cannot send traffic through the tunnel; connecting now says so.
 - [ ] **First tagged release**, so that `install.sh` has something to install.
 

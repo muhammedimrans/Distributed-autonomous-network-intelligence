@@ -323,25 +323,10 @@ async fn resolve_hop_hdr_key(
     peer_addr: SocketAddr,
     session_hdr: &[u8; 32],
 ) -> Option<[u8; 32]> {
-    let peer = {
-        let idx = consensus_index.read().await;
-        idx.resolve_address(&peer_addr).cloned()
-    };
-    match peer {
-        Some(peer) => {
-            let peer_x25519: [u8; 32] = hex::decode(&peer.x25519_pk)
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())?;
-            let peer_fp = crate::consensus_index::fingerprint_string_to_digest(&peer.fingerprint)?;
-            crate::handshake_runtime::derive_link_hdr_key(
-                my_static_x25519_sk,
-                &peer_x25519,
-                my_fingerprint,
-                &peer_fp,
-            )
-        }
-        None => Some(*session_hdr),
-    }
+    let index = consensus_index.read().await;
+    index
+        .link_key(&peer_addr, my_static_x25519_sk, my_fingerprint)
+        .unwrap_or(Some(*session_hdr))
 }
 
 /// ADR 0028: `v3_relay_sessions` is keyed only by each session's own

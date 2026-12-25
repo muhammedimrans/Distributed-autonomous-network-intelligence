@@ -36,3 +36,10 @@ print(f"correlation, right pairs: {np.diag(score).mean():.2f}; wrong pairs: {sco
 for name, s in (("down", D), ("up", U)):
     s = second(s) / 1000
     print(f"client's link, {name}: {s.mean():.0f} KB/s; in busy seconds {s[busy].mean() if busy.any() else 0:.0f}, in quiet ones {s[quiet].mean() if quiet.any() else 0:.0f}; it varies by {100 * s.std() / s.mean():.1f}%")
+# The whole recording at once: does the client's line at the right time resemble the website's more than at wrong times?
+z = lambda x: (x - x.mean()) / (x.std() or 1)
+for name, s in (("down", D), ("up", U)):
+    turned = [float((z(R) * np.roll(z(s), -shift)).mean()) for shift in range(len(R))]
+    now, others = max(turned[: LAG + 1]), np.array(turned[100:-100])
+    tops = np.array([others[i : i + LAG + 1].max() for i in range(0, len(others) - LAG, LAG + 1)])
+    print(f"whole recording, {name}: {now:.3f} at the right time; at {100 * (tops >= now).mean():.0f}% of {len(tops)} wrong times it is as much or more (0% = found, about 50% = nothing to see)")

@@ -1446,7 +1446,7 @@ async fn handle_command(
                     t_connect_cmd.elapsed().as_millis(),
                     was_connected
                 );
-                disconnect_vpn(state, false).await;
+                disconnect_vpn(state, true).await;
                 eprintln!(
                     "[TIMING] +{}ms disconnect_vpn finish ({}ms)",
                     t_connect_cmd.elapsed().as_millis(),
@@ -1511,7 +1511,7 @@ async fn handle_command(
         }
 
         DaemonCommand::SetLevel { level } => {
-            disconnect_vpn(state, false).await;
+            disconnect_vpn(state, true).await;
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             match start_vpn(level, state, dir_url).await {
                 Ok(()) => {
@@ -3253,7 +3253,27 @@ async fn build_circuit_attempt(
     })
 }
 
-async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
+/// `explicit`: the user asked for it, also as part of connecting anew. That is the
+/// only thing that takes containment down (ADR 0041), and it does so without a
+/// connection too: a failed connect leaves the machine contained.
+async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, explicit: bool) {
+    if !explicit {
+        if crate::containment::is_active() {
+            eprintln!(
+            "[containment] stays: nothing leaves this machine until `zero daemon --disconnect` \
+             (or, without a daemon: nft delete table inet {})",
+            crate::containment::TABLE
+        );
+        }
+    } else if let Err(e) = crate::containment::remove() {
+        eprintln!(
+            "[containment] WARNING: could not remove the filter ({e}). This machine may still \
+             be limited to the tunnel. Remove it with: nft delete table inet {}",
+            crate::containment::TABLE
+        );
+    } else {
+        println!("[containment] removed (explicit disconnect)");
+    }
     let t_disc = std::time::Instant::now();
     eprintln!("[TIMING][disc] +0ms disconnect_vpn start");
     let (token, iface, dns_snap, bypass_ips) = {
@@ -3290,18 +3310,6 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
         {
             #[cfg(target_os = "windows")]
             crate::tun::disable_kill_switch();
-            // P2-13: an explicit disconnect is the ONLY thing that takes
-            // containment down. Idempotent, so a disconnect with nothing
-            // installed (or after a crash-and-restart) is not an error.
-            match crate::containment::remove() {
-                Ok(()) => println!("[containment] removed (explicit disconnect)"),
-                Err(e) => eprintln!(
-                    "[containment] WARNING: could not remove the filter ({e}) — \
-                     this host may still be restricted to the tunnel. \
-                     Remove it with: nft delete table inet {}",
-                    crate::containment::TABLE
-                ),
-            }
             eprintln!(
                 "[TIMING][disc] +{}ms disable_kill_switch finish",
                 t_disc.elapsed().as_millis()

@@ -73,7 +73,7 @@ bg ta1 $auth "$Z" trust-anchor partial-sign --config ta1.toml; bg ta2 $auth "$Z"
 bg merge $auth "$Z" trust-anchor merge-start --config merge.toml --interval-secs 2
 for i in $(seq 30); do sleep 1; $auth curl -sf http://127.0.0.1:8096/api/v1/consensus >consensus.json && break; done
 [ -s consensus.json ] || { echo "no consensus"; tail -3 merge.log; exit 1; }
-for n in guard mix1 mix2 exit; do a=$(ip_of "$n"):9001; HOME=$W/$n bg "$n" ip netns exec "$n" "$Z" node "$a" --type "${n%[0-9]}" --dir http://127.0.0.1:8096; done
+for n in guard mix1 mix2 exit; do a=$(ip_of "$n"):9001; HOME=$W/$n B=$Z; [ "$n" = exit ] && B=${EXIT:-$Z}; bg "$n" ip netns exec "$n" "$B" node "$a" --type "${n%[0-9]}" --dir http://127.0.0.1:8096; done
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=site -keyout site.key -out site.crt 2>/dev/null; cat site.key site.crt >site.pem
 bg site ip netns exec site python3 "$HERE/site.py" "$W/site.pem"; sleep 4
 export HOME=$W/client; client="ip netns exec client"

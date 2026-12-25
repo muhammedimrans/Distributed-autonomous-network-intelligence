@@ -11,7 +11,7 @@ architecture §12.3. `emission_scheduler` and `emission_step` are gone from the 
 Somebody who sees a user's line and the line of a website can compare when bytes pass and how many. That finds out who
 visits what, without breaking any encryption. Tor calls it out of scope. Link padding (ADR 0038) does not help: it
 fills silence with 50 cells a second, but a page still stands out as a burst on top. In the measurement below an
-observer matched @MATCH0@ of the recordings with it on.
+observer matched 95 to 100% of the recordings with it on.
 
 ADR 0042 went half the way. It put the client's cells on a clock, but only up to the guard, which can tell padding
 from data, and it left the replies alone. Most traffic is replies.
@@ -48,7 +48,23 @@ architecture said 8 MB; its table was wrong by a factor of 30 and is corrected.
 
 Measured in the lab (`scripts/lab`):
 
-@SPEED@
+| | Not steady | Rate 2 | Rate 3 | Rate 4 |
+|---|---|---|---|---|
+| Level 1: HTTPS, first byte | 0.98 s | 1.03 s | 0.99 s | 0.99 s |
+| Level 1: page of 100 KB | 1.15 s | 1.25 s | 1.21 s | 1.19 s |
+| Level 1: 24 objects of 40 KB | 2.8 s | 3.5 s | 2.9 s | 2.8 s |
+| Level 1: 20 MB download | 4000 KB/s | 531 KB/s | 1624 KB/s | 3832 KB/s |
+| Level 3: HTTPS, first byte | 1.47 s | 1.66 s | 1.57 s | not measured |
+| Level 3: page of 100 KB | 1.93 s | 2.57 s | 2.47 s | not measured |
+| Level 3: 24 objects of 40 KB | 4.3 s | 5.4 s | 4.6 s | not measured |
+| Level 3: 20 MB download | 2200 KB/s | 174 KB/s | 556 KB/s | not measured |
+
+At rate 1 a page of 100 KB takes 1.8 s at level 1, and a download runs at 98 KB/s. At level 3 one download gets a third of the
+rate, because there are three circuits. Rate 4 at level 3 was more than the two processor cores of the lab could do.
+
+A relay spends about 40 µs of processor time per cell in the lab, so one core carries the cover of some 40 users at rate 2. It was
+twice that before this change: every cell cost a key exchange with the neighbouring relay. The key is now kept as long
+as the consensus it came from.
 
 ## Does it work?
 
@@ -56,7 +72,18 @@ Measured in the lab (`scripts/lab`):
 10 s. The observer records both lines in steps of a tenth of a second, cuts them into parts of 20 s, and matches every part at the
 website with the most similar one at the client, at any delay up to 1.5 s.
 
-@ATTACK@
+Matched correctly, of 20 parts (guessing finds 1):
+
+| The observer sees | Link padding (default) | Steady, rate 2 |
+|---|---|---|
+| Level 1, the client's line | 19 | 2 |
+| Level 3, the client's line | 20 | 0 |
+| Level 3, what the guard passes on, without its padding | 20 | 1 |
+
+With all seven minutes at once, the correlation at the right time is 0.60 to 0.81 by default. With steady circuits it is 0.02 to
+0.04, and 21 to 81% of the wrong times give as much or more. The client's line varies by 0.7 to 2.8% from second to second.
+
+This is one simple attack on one simulated network. It shows that the obvious signal is gone, not that there is none.
 
 ## What it does not do
 
@@ -64,6 +91,8 @@ website with the most similar one at the client, at any delay up to 1.5 s.
 - **Interference.** A guard that holds a user's cells back for a moment and an exit that watches for a gap can still find each
   other. Loop cells (level 3) can show that this happens. They do not prevent it.
 - **Patience.** Who is online whenever a certain account is active can be found out over weeks. Staying connected helps.
+- **A relay that is told to stop.** The number of cells back is up to 32 for one. They only go to the client that asked, over
+  its own circuit, so nobody else can be flooded with them.
 - **Relays pay as well.** Every relay on the path carries the cover. A network with many steady users needs more capacity.
 - **Speed.** The rate is also the limit. Calls and pages are fine at rate 2, big downloads are not.
 
