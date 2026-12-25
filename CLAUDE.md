@@ -9,7 +9,7 @@ Keep this file under one page. It holds invariants, not architecture.
 
 - **Wire format, handshake, key schedule, consensus schema:** `spec/` — normative.
 - **Rationale and design:** `document/architecture/ZERO_PROTOCOL_V3_ARCHITECTURE.md` — explanatory, not normative.
-- **Current module state:** `document/migration/INVENTORY.md` — generated; do not hand-edit.
+- **What is left to do:** `progress.md`.
 - **Why a decision was made:** `document/decisions/` — append-only.
 
 If `spec/` and any other document disagree, `spec/` wins and the other document is wrong.
@@ -20,7 +20,8 @@ If `spec/` and any other document disagree, `spec/` wins and the other document 
 2. **No `spec/` change without an ADR** in `document/decisions/`.
 3. **Test vectors before implementation.** If `spec/vectors/` has no vector for what you are building, write the vector first and verify one entry by hand.
 4. **One phase task per session.** Cite the spec section and the vector file.
-5. **Delete the path you replaced.** No long-lived dual paths. A fast path that skips a security property is the defect class that produced TCP-bypasses-Sphinx.
+5. **Connect it or do not write it.** Code no command reaches is a build failure.
+6. **Delete the path you replaced.** No long-lived dual paths. A fast path that skips a security property is the defect class that produced TCP-bypasses-Sphinx.
 
 ## Cryptographic invariants — never violated
 
@@ -80,7 +81,7 @@ Capture two consecutive links of one circuit. Payload bytes MUST differ in >99% 
   - `ZERO_V3_TEST_RELAX_NODE_RULES` — master switch for all four; a rule's own variable set to `0` still wins.
   Implemented as `path_selection::DiversityTestOverride`. They are read only in a binary built with `testnet-unsafe-diversity`; any other value has no effect. Fingerprint uniqueness and operator-family exclusion have no switch.
 - **Scope:** `DiversityValidator::V3_TEST_ALLOW_SAME_SUBNET_ENV` / `same_subnet_test_override_enabled()`, `src/path_selection.rs`, inside `check_diversity`'s Rule 3 (IPv4 `/16`/IPv6 `/32`) branch only. Deliberately does **not** reach the persisted-guard-set construction/refill path (`guard::construct_set`/`refill_warm_slot` via `directory::violates_diversity`) — that asymmetry is intentional, recorded in ADR 0035, not an oversight.
-- **Client-side only.** Nothing in Authority/relay/consensus-generation/DHT code reads this variable. It is not deployed to any relay or DirAuth server — it only affects which paths a client is willing to select from an already-verified consensus.
+- **Client-side only.** Nothing in Authority/relay/consensus-generation code reads this variable. It is not deployed to any relay or DirAuth server — it only affects which paths a client is willing to select from an already-verified consensus.
 - **NOT for production.** Every time it takes effect it prints a loud `[security] ERROR: ZERO_V3_TEST_ALLOW_SAME_SUBNET=1 — bypassing IPv4/16 same-subnet rule ...` line — this is deliberate, per "never downgrade silently."
 - **Narrow bypass, with a caveat (ADR 0035):** it skips only the `/16`/`/32` same-subnet check (Rule 3). Fingerprint uniqueness, operator-family exclusion, guard-exit country/AS-with-client separation, V3 capability filtering, revocation, online status, protocol-version/trust verification, and role-pool requirements are all unaffected. **AS-number and hosting-provider isolation (Rules 4/5) and the country rule are enforced only when the DirAuths publish `network_attribution`** — each Admin DA fills it from its local dataset (`network_attribution_dataset` in the Admin DA config, `src/dirauth/attribution.rs`, ADR 0010); with no dataset configured the consensus carries none and those rules have nothing to compare. If the testnet DirAuths do get a dataset, Mix1/Mix2/Exit in one hosting network will also need `ZERO_V3_TEST_ALLOW_SAME_AS=1` / `ZERO_V3_TEST_ALLOW_SAME_PROVIDER=1` (or the master switch).
 - **Must be removed** once Mix2 and Exit are re-homed to genuinely distinct IPv4 `/16` networks. At that point the override (and the `testnet-unsafe-diversity` feature) become dead code and should be deleted along with its tests in `tests/phase5_path_selection_tests.rs`, not left in place "just in case."
