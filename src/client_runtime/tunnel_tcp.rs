@@ -4,6 +4,9 @@
 //! carries its data through the circuit to the exit. The program gets its answers
 //! at once, and the long way is crossed by an end that knows it, whatever the
 //! operating system's TCP is like. The SOCKS5 proxy uses the same connections.
+//!
+//! With several circuits every connection gets one when it opens and stays there
+//! to its last packet: the exit knows a connection only together with its circuit.
 
 use crate::tcp_endpoint::{carry, is_syn, End, Start};
 use crate::tcp_sender::Path;
@@ -27,16 +30,33 @@ type Packets = mpsc::Sender<Vec<u8>>;
 struct Connections {
     /// By the program's address and the destination.
     programs: HashMap<(SocketAddr, SocketAddr), Packets>,
-    /// By our port on the way to the exit.
-    tunnel: HashMap<u16, Packets>,
+    /// By our port on the way to the exit; the number is the circuit.
+    tunnel: HashMap<u16, (usize, Packets)>,
+    circuits: Vec<Way>,
+}
+
+/// One circuit, as its connections see it.
+struct Way {
+    to_exit: Packets,
+    /// What is known about the way to its exit.
+    path: Arc<Path>,
+    /// Cancelled when the circuit is gone, and its connections with it.
+    gone: CancellationToken,
+}
+
+impl Way {
+    fn new(to_exit: Packets) -> Self {
+        Self {
+            to_exit,
+            path: Arc::default(),
+            gone: CancellationToken::new(),
+        }
+    }
 }
 
 pub struct TunnelTcp {
     connections: Mutex<Connections>,
-    to_exit: Packets,
     to_programs: Packets,
-    /// What is known about the way to the exit.
-    path: Arc<Path>,
     /// Answer programs before the exit has.
     instant: bool,
 }
@@ -46,17 +66,33 @@ pub struct Opening {
     port: u16,
     arriving: mpsc::Receiver<Vec<u8>>,
     to: SocketAddr,
+    to_exit: Packets,
+    path: Arc<Path>,
+    /// Cancelled when the connection breaks off.
+    pub broken: CancellationToken,
 }
 
 impl TunnelTcp {
-    pub fn new(to_exit: Packets, to_programs: Packets, instant: bool) -> Arc<Self> {
+    /// `circuits` take packets to the exit, one sender for each circuit.
+    pub fn new(circuits: Vec<Packets>, to_programs: Packets, instant: bool) -> Arc<Self> {
         Arc::new(Self {
-            connections: Mutex::default(),
-            to_exit,
+            connections: Mutex::new(Connections {
+                circuits: circuits.into_iter().map(Way::new).collect(),
+                ..Default::default()
+            }),
             to_programs,
-            path: Arc::default(),
             instant,
         })
+    }
+
+    /// A new circuit has taken the place of number `circuit`. Its exit does not
+    /// know the connections of the old one, so they end now and not after minutes
+    /// of silence.
+    pub fn circuit_replaced(&self, circuit: usize) {
+        if let Some(way) = self.connections().circuits.get_mut(circuit) {
+            way.gone.cancel();
+            *way = Way::new(way.to_exit.clone());
+        }
     }
 
     fn connections(&self) -> MutexGuard<'_, Connections> {
@@ -103,7 +139,7 @@ impl TunnelTcp {
             return;
         };
         let (near, far) = tokio::io::duplex(PIPE);
-        let broken = CancellationToken::new();
+        let broken = opening.broken.clone();
         let (answered, answer) = oneshot::channel();
         let program = async {
             // Programs try IPv6 and IPv4 at once and keep what answers first,
@@ -129,10 +165,7 @@ impl TunnelTcp {
             };
             carry(end, rx, self.to_programs.clone(), near).await;
         };
-        tokio::join!(
-            program,
-            self.carry(opening, far, broken.clone(), Some(answered))
-        );
+        tokio::join!(program, self.carry(opening, far, Some(answered)));
     }
 
     fn answers_at_once(&self, to: SocketAddr) -> bool {
@@ -146,12 +179,31 @@ impl TunnelTcp {
         if connections.tunnel.len() >= MOST {
             return None;
         }
+        // The quickest circuit, unless it is busier than others.
+        let mut open = vec![0; connections.circuits.len()];
+        for (circuit, _) in connections.tunnel.values() {
+            open[*circuit] += 1;
+        }
+        let (circuit, way) = connections
+            .circuits
+            .iter()
+            .enumerate()
+            .min_by_key(|(i, way)| (way.path.cost(open[*i]), open[*i]))?;
+        let (to_exit, path) = (way.to_exit.clone(), way.path.clone());
+        let broken = way.gone.child_token();
         loop {
             let port = rand::random::<u16>().max(1024);
             if let std::collections::hash_map::Entry::Vacant(free) = connections.tunnel.entry(port)
             {
-                free.insert(tx);
-                return Some(Opening { port, arriving, to });
+                free.insert((circuit, tx));
+                return Some(Opening {
+                    port,
+                    arriving,
+                    to,
+                    to_exit,
+                    path,
+                    broken,
+                });
             }
         }
     }
@@ -162,10 +214,9 @@ impl TunnelTcp {
         &self,
         opening: Opening,
         stream: S,
-        broken: CancellationToken,
         answered: Option<oneshot::Sender<()>>,
     ) {
-        let Opening { port, arriving, to } = opening;
+        let Opening { port, to, .. } = opening;
         let ip = match to {
             SocketAddr::V4(_) => IpAddr::V4(crate::tun::CLIENT_TUN_IP),
             SocketAddr::V6(_) => IpAddr::V6(crate::ip_pkt::CLIENT_TUN_IPV6),
@@ -176,11 +227,11 @@ impl TunnelTcp {
                 to,
                 instant: self.answers_at_once(to),
             },
-            path: Some(self.path.clone()),
-            broken,
+            path: Some(opening.path),
+            broken: opening.broken,
             answered,
         };
-        carry(end, arriving, self.to_exit.clone(), stream).await;
+        carry(end, opening.arriving, opening.to_exit, stream).await;
         self.connections().tunnel.remove(&port);
     }
 
@@ -189,15 +240,22 @@ impl TunnelTcp {
         self.answers_at_once(to)
     }
 
-    /// A TCP packet from the exit.
-    pub fn from_exit(&self, packet: Vec<u8>) {
+    /// A TCP packet from the exit, out of number `circuit`.
+    pub fn from_exit(&self, circuit: usize, packet: Vec<u8>) {
         let port = addresses(&packet).map(|(_, to)| to.port());
         let connections = self.connections();
-        if let Some(open) = port.and_then(|p| connections.tunnel.get(&p)) {
-            let _ = open.try_send(packet);
-        } else if let Some(reset) = stray(&packet) {
-            // Tell the exit, or it would repeat this for minutes.
-            let _ = self.to_exit.try_send(reset);
+        match port.and_then(|p| connections.tunnel.get(&p)) {
+            // Only the exit that has the connection may speak in it.
+            Some((its, open)) if *its == circuit => {
+                let _ = open.try_send(packet);
+            }
+            _ => {
+                // Tell the exit, or it would repeat this for minutes.
+                let way = connections.circuits.get(circuit);
+                if let Some((way, reset)) = way.zip(stray(&packet)) {
+                    let _ = way.to_exit.try_send(reset);
+                }
+            }
         }
     }
 }
@@ -219,4 +277,155 @@ fn addresses(packet: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
             SocketAddr::new(flow.dst_ip, flow.dst_port),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ip_pkt::build_tcp_segment;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const SITE: &str = "192.0.2.1:443";
+
+    type Out = mpsc::Receiver<Vec<u8>>;
+
+    fn tunnel(circuits: usize) -> (Arc<TunnelTcp>, Vec<Out>, Out) {
+        let (to_exit, out) = (0..circuits).map(|_| mpsc::channel(256)).unzip();
+        let (to_programs, programs) = mpsc::channel(256);
+        (TunnelTcp::new(to_exit, to_programs, true), out, programs)
+    }
+
+    /// The circuits' numbers of the next `n` connections, which stay open.
+    fn next(tunnel: &TunnelTcp, n: usize) -> (Vec<usize>, Vec<Opening>) {
+        let open: Vec<_> = (0..n)
+            .map(|_| tunnel.open(SITE.parse().unwrap()).unwrap())
+            .collect();
+        let connections = tunnel.connections();
+        let circuits = open.iter().map(|o| connections.tunnel[&o.port].0);
+        (circuits.collect(), open)
+    }
+
+    #[tokio::test]
+    async fn the_quicker_circuit_comes_first_until_it_is_busy() {
+        let (tunnel, _out, _) = tunnel(3);
+        let ways: Vec<_> = {
+            let connections = tunnel.connections();
+            connections
+                .circuits
+                .iter()
+                .map(|w| w.path.clone())
+                .collect()
+        };
+        for (way, ms) in ways.iter().zip([700, 500, 900]) {
+            way.measured(Duration::from_millis(ms), Instant::now());
+        }
+        let (circuits, open) = next(&tunnel, 4);
+        assert_eq!(circuits, [1, 0, 2, 1]);
+        drop(open);
+    }
+
+    #[tokio::test]
+    async fn a_circuit_without_a_measurement_is_tried() {
+        let (tunnel, _out, _) = tunnel(2);
+        let way = tunnel.connections().circuits[0].path.clone();
+        way.measured(Duration::from_millis(1), Instant::now());
+        assert_eq!(next(&tunnel, 1).0, [1]);
+        // Before anything is known they take turns.
+        let (tunnel, _out, _) = self::tunnel(3);
+        assert_eq!(next(&tunnel, 4).0, [0, 1, 2, 0]);
+    }
+
+    /// The exit has to see the end of a connection too, also when the program
+    /// stopped sending long before.
+    #[tokio::test]
+    async fn a_connection_stays_on_its_circuit_to_the_last_packet() {
+        let (tunnel, mut out, _) = tunnel(3);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let (mut program, ours) = tokio::io::duplex(1 << 16);
+        let opening = tunnel.open(to).unwrap();
+        let its = tunnel.connections().tunnel[&opening.port].0;
+        // The exit: gets what comes out of that circuit and nothing else.
+        let (to_client, mut back) = mpsc::channel(256);
+        let (to_exit, arriving) = mpsc::channel(256);
+        let mut circuit = out.remove(its);
+        tokio::spawn(async move {
+            while let Some(packet) = circuit.recv().await {
+                let _ = to_exit.send(packet).await;
+            }
+        });
+        let destination = TcpStream::connect(to).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let end = End {
+            local: to,
+            start: Start::Answer,
+            path: Some(Arc::default()),
+            broken: CancellationToken::new(),
+            answered: None,
+        };
+        let exit = tokio::spawn(carry(end, arriving, to_client, destination));
+        let this = tunnel.clone();
+        tokio::spawn(async move {
+            while let Some(packet) = back.recv().await {
+                this.from_exit(its, packet);
+            }
+        });
+        let this = tunnel.clone();
+        let client = tokio::spawn(async move { this.carry(opening, ours, None).await });
+
+        program.write_all(b"question").await.unwrap();
+        program.shutdown().await.unwrap();
+        let mut question = String::new();
+        server.read_to_string(&mut question).await.unwrap();
+        assert_eq!(question, "question");
+        server.write_all(&[7; 500_000]).await.unwrap();
+        drop(server);
+        let mut answer = Vec::new();
+        program.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer.len(), 500_000);
+        client.await.unwrap();
+        tokio::time::timeout(Duration::from_millis(500), exit)
+            .await
+            .expect("the exit did not see the end")
+            .unwrap();
+        assert!(out.iter_mut().all(|other| other.try_recv().is_err()));
+    }
+
+    #[tokio::test]
+    async fn an_exit_cannot_speak_in_anothers_connection() {
+        let (tunnel, mut out, _) = tunnel(2);
+        let mut opening = tunnel.open(SITE.parse().unwrap()).unwrap();
+        let its = tunnel.connections().tunnel[&opening.port].0;
+        let packet = build_tcp_segment(
+            "192.0.2.1".parse().unwrap(),
+            443,
+            "10.7.0.2".parse().unwrap(),
+            opening.port,
+            1,
+            1,
+            0x18,
+            b"forged",
+        )
+        .unwrap();
+        tunnel.from_exit(1 - its, packet.clone());
+        assert!(opening.arriving.try_recv().is_err());
+        // The other exit is told that there is no such connection.
+        let answer = out[1 - its].try_recv().unwrap();
+        assert_ne!(answer[33] & 0x04, 0);
+        tunnel.from_exit(its, packet);
+        assert!(opening.arriving.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn connections_end_with_their_circuit() {
+        let (tunnel, _out, _) = tunnel(2);
+        let (circuits, open) = next(&tunnel, 2);
+        tunnel.circuit_replaced(circuits[0]);
+        assert!(open[0].broken.is_cancelled());
+        assert!(!open[1].broken.is_cancelled());
+        let (_, later) = next(&tunnel, 1);
+        assert!(!later[0].broken.is_cancelled());
+    }
 }

@@ -27,6 +27,8 @@ const LARGEST_WINDOW: usize = 4 << 20;
 const RESERVED: usize = 16 * 1024;
 /// Until the round trip has been measured.
 const ASSUMED_ROUND_TRIP: Duration = Duration::from_millis(500);
+/// How long the shortest round trip counts without being reached again.
+const REMEMBERED: Duration = Duration::from_secs(30);
 /// Variation that the mixes cause by themselves, in the round trip and in the
 /// order of arrival.
 const QUEUEING: Duration = Duration::from_millis(60);
@@ -52,8 +54,8 @@ struct State {
     calm_above: usize,
     /// Bytes of all connections that are not known to have arrived.
     under_way: usize,
-    /// The shortest round trip seen.
-    round_trip: Option<Duration>,
+    /// The shortest round trip seen lately, and when.
+    round_trip: Option<(Duration, Instant)>,
     /// When the window last shrank.
     shrunk: Option<Instant>,
     /// When the next data packet may leave.
@@ -81,6 +83,18 @@ impl Path {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What another connection may expect here if there are `others`; less is
+    /// better. A path that nobody has measured yet is tried first.
+    pub fn cost(&self, others: usize) -> Duration {
+        let round_trip = self.state().round_trip.map_or(Duration::ZERO, |(r, _)| r);
+        round_trip * (others as u32 + 1)
+    }
+
+    #[cfg(test)]
+    pub fn measured(&self, round_trip: Duration, now: Instant) {
+        self.state().round_trip_took(round_trip, now);
+    }
+
     /// Ends when another connection may have made room.
     pub async fn more_room(&self) {
         self.room.notified().await;
@@ -89,7 +103,7 @@ impl Path {
 
 impl State {
     fn round_trip(&self) -> Duration {
-        self.round_trip.unwrap_or(ASSUMED_ROUND_TRIP)
+        self.round_trip.map_or(ASSUMED_ROUND_TRIP, |(r, _)| r)
     }
 
     /// `bytes` have arrived.
@@ -107,8 +121,11 @@ impl State {
     /// means that packets are queueing at some relay. Go down to what the path
     /// carried, plus a quarter, before that queue overflows.
     fn round_trip_took(&mut self, took: Duration, now: Instant) {
-        let shortest = self.round_trip.map_or(took, |r| r.min(took));
-        self.round_trip = Some(shortest);
+        // The internet may have found another way, and it may be longer.
+        let known = self
+            .round_trip
+            .filter(|(r, at)| *r < took && now.saturating_duration_since(*at) < REMEMBERED);
+        let (shortest, _) = *self.round_trip.insert(known.unwrap_or((took, now)));
         if took > shortest.mul_f64(1.25) + QUEUEING {
             let carried = self.window as f64 * shortest.as_secs_f64() / took.as_secs_f64();
             self.shrink_to((carried * 1.25) as usize, now);
@@ -504,6 +521,19 @@ mod tests {
         // The first copies arrive after all, long before the second ones could.
         s.heard(&ack(at(8), &[]), t + Duration::from_millis(1020));
         assert!(!s.has_repairs());
+    }
+
+    #[test]
+    fn a_way_that_has_become_longer_is_accepted() {
+        let (path, t) = (Path::default(), Instant::now());
+        let after = |s| t + Duration::from_secs(s);
+        path.measured(Duration::from_millis(300), t);
+        path.measured(Duration::from_millis(900), after(1));
+        let shrunk = path.state().window;
+        assert!(shrunk < FIRST_WINDOW, "it looked like a queue");
+        path.measured(Duration::from_millis(900), after(31));
+        path.measured(Duration::from_millis(900), after(33));
+        assert_eq!(path.state().window, shrunk);
     }
 
     #[test]

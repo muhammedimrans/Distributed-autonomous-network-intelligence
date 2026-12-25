@@ -12,7 +12,6 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 
 pub const SOCKS5_PORT: u16 = 1080;
 
@@ -202,12 +201,11 @@ async fn handle_socks5(mut client: TcpStream, tunnel: &TunnelTcp) -> Result<(), 
         return Err("too many connections".into());
     };
     let _ = client.set_nodelay(true);
-    let broken = CancellationToken::new();
     if tunnel.is_instant(to) {
         // The program's first data then travels right behind the request. If the
         // exit cannot connect, the connection breaks off.
         reply(&mut client, 0).await;
-        tunnel.carry(opening, client, broken, None).await;
+        tunnel.carry(opening, client, None).await;
         return Ok(());
     }
     // Hold the program's data back until the exit has connected.
@@ -222,7 +220,7 @@ async fn handle_socks5(mut client: TcpStream, tunnel: &TunnelTcp) -> Result<(), 
         let _ = tokio::io::copy_bidirectional(&mut client, &mut far).await;
         Ok(())
     };
-    let (_, result) = tokio::join!(tunnel.carry(opening, near, broken, Some(answered)), relay);
+    let (_, result) = tokio::join!(tunnel.carry(opening, near, Some(answered)), relay);
     result
 }
 
