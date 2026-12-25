@@ -467,7 +467,10 @@ impl Sender {
             if !s.arrived && was_late(s) {
                 path.found(s.length, now.saturating_duration_since(s.first));
             }
-            if !s.repeated && self.measure_from.is_none_or(|m| !before(s.sequence, m)) {
+            // Reported before: then it was not on its way until now, but waited
+            // behind a gap.
+            if !s.repeated && !s.arrived && self.measure_from.is_none_or(|m| !before(s.sequence, m))
+            {
                 measured = Some(now.saturating_duration_since(s.at));
             }
             self.sent.pop_front();
@@ -727,6 +730,16 @@ mod tests {
             state.lost(MSS as u32, t + Duration::from_millis(1100 + ms));
         }
         assert!(state.window < FIRST_WINDOW / 10 * 7);
+    }
+
+    #[test]
+    fn waiting_behind_a_gap_is_not_a_queue() {
+        let (mut s, t, at) = ten_sent();
+        s.heard(&ack(at(1), &[]), t + Duration::from_millis(400));
+        s.heard(&ack(at(1), &[(at(2), at(10))]), t + Duration::from_secs(1));
+        assert!(s.repair(t + Duration::from_secs(1)).is_some());
+        s.heard(&ack(at(10), &[]), t + Duration::from_secs(3));
+        assert_eq!(s.path.state().window, FIRST_WINDOW);
     }
 
     #[test]
