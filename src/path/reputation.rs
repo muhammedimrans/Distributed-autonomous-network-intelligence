@@ -15,7 +15,6 @@ pub const DECAY_TARGET: f32 = 50.0;
 pub const DECAY_RATE: f32 = 0.02;
 
 const REP_FILE: &str = "reputation.db";
-const REP_LEGACY_FILE: &str = ".zero/reputation.json";
 
 // ---------------------------------------------------------------------------
 // CircuitOutcome
@@ -119,18 +118,6 @@ pub fn rep_weight(score: f32) -> u32 {
 // Key helpers
 // ---------------------------------------------------------------------------
 
-/// Detect whether a reputation key looks like an old-style `ip:port` key
-/// (not a 64-character hex string).
-fn is_legacy_ip_port_key(key: &str) -> bool {
-    // Already-migrated keys start with "legacy_" — never re-prefix them.
-    if key.starts_with("legacy_") {
-        return false;
-    }
-    // Hex pubkeys are exactly 64 lowercase hex chars.
-    // IP:port keys contain a '.' or ':' in the first few characters.
-    key.len() != 64 || key.chars().any(|c| !c.is_ascii_hexdigit())
-}
-
 // ---------------------------------------------------------------------------
 // ReputationStore
 // ---------------------------------------------------------------------------
@@ -148,46 +135,10 @@ impl ReputationStore {
 
     /// Load from an explicit path.  Used by `load()` and by tests.
     pub fn load_from_path(path: std::path::PathBuf) -> Self {
-        // Try the given path first, then the legacy dot-file path (one-time migration).
-        let raw_entries: HashMap<String, ReputationEntry> = if path.exists() {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            // Try legacy path
-            let legacy = std::env::var("HOME")
-                .ok()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default()
-                .join(REP_LEGACY_FILE);
-            if legacy.exists() {
-                std::fs::read_to_string(&legacy)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            }
-        };
-
-        // Migrate legacy IP:port keys to `legacy_<ip_port>` format so they
-        // don't collide with hex pubkey entries (Release 9 key convention).
-        let entries: HashMap<String, ReputationEntry> = raw_entries
-            .into_iter()
-            .map(|(k, v)| {
-                if is_legacy_ip_port_key(&k) {
-                    // Prefix legacy keys so they're recognisable but don't
-                    // overlap with the 64-char hex pubkey namespace.
-                    let migrated = format!("legacy_{}", k);
-                    eprintln!("[reputation] migrated legacy key '{}' -> '{}'", k, migrated);
-                    (migrated, v)
-                } else {
-                    (k, v)
-                }
-            })
-            .collect();
-
+        let entries: HashMap<String, ReputationEntry> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         eprintln!(
             "[reputation] Loaded {} entries from {}",
             entries.len(),

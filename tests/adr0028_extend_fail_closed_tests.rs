@@ -743,6 +743,7 @@ async fn run_suite() {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         _ta_children.push(KillOnDrop(spawn_logged(
@@ -783,6 +784,7 @@ async fn run_suite() {
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     let _merge_child = KillOnDrop(spawn_logged(

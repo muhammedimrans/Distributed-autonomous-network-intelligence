@@ -53,6 +53,9 @@ admin_measurement_endpoints = []
 publication_bind = "127.0.0.1:0"
 partial_signing = true
 partial_signing_bind = "127.0.0.1:8094"
+# Where the merger publishes. Required: each document names the previously
+# published one, and only the published copy says which that was (ADR 0052).
+reconstruct_from_url = "http://127.0.0.1:8096/api/v1/consensus"
 partial_endpoints = []
 state_dir = "state/ta1"
 # append: zero roster admin_roster keys/admin.toml

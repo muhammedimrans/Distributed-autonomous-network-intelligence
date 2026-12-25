@@ -254,6 +254,7 @@ async fn test_real_two_process_admin_da_and_trust_anchor_round() {
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
 
@@ -457,6 +458,7 @@ async fn test_trust_anchor_refuses_admin_da_key() {
             publication_bind: format!("127.0.0.1:{}", free_port()),
             state_dir: dir.join("state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
 
@@ -669,6 +671,7 @@ async fn test_real_multi_da_probing_and_measurement_evidence() {
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
 
@@ -862,6 +865,7 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: dir.join(format!("trust-{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         partial_children.push(KillOnDrop(
@@ -914,6 +918,7 @@ async fn test_real_three_independent_trust_anchor_processes_merge_to_threshold()
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     let merge_child = KillOnDrop(
@@ -1074,6 +1079,7 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-1-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     let partial_child = KillOnDrop(
@@ -1112,6 +1118,7 @@ async fn test_real_merge_once_below_threshold_fails_closed() {
             publication_bind: format!("127.0.0.1:{publication_port}"),
             state_dir: dir.join("trust-merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     let mut merge_child = Command::new(zero_bin())
@@ -1248,6 +1255,7 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: dir.join(format!("trust-{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         partial_children.push(KillOnDrop(
@@ -1287,6 +1295,7 @@ async fn test_real_continuous_merger_process_serves_and_restarts() {
         publication_bind: format!("127.0.0.1:{publication_port}"),
         state_dir: dir.join("trust-merge-state"),
         reconstruct_from_url: None,
+        min_relays: 0,
     };
     write_toml(&merge_cfg_path, &build_merge_cfg());
 

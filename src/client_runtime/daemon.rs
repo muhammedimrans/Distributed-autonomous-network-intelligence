@@ -1674,6 +1674,17 @@ async fn handle_command(
 // VPN lifecycle
 // ---------------------------------------------------------------------------
 
+/// Destroys the TUN device unless the connection was completed.
+struct RemoveTunOnFailure(Option<String>);
+
+impl Drop for RemoveTunOnFailure {
+    fn drop(&mut self) {
+        if let Some(name) = self.0.take() {
+            crate::tun::destroy_tun(&name);
+        }
+    }
+}
+
 async fn start_vpn(
     level_u8: u8,
     state: &Arc<Mutex<DaemonState>>,
@@ -1712,6 +1723,9 @@ async fn start_vpn(
         t_vpn.elapsed().as_millis()
     );
     let interface = tun.interface_name.clone();
+    // Every failure below must remove the device again, or no later connect
+    // can create it.
+    let mut unfinished = RemoveTunOnFailure(Some(interface.clone()));
 
     // ── DHT peer discovery + NodeList (shared across all circuits) ─────────────
     let dir = crate::directory::DirectoryClient::new(dir_url);
@@ -2907,6 +2921,7 @@ async fn start_vpn(
             bypass_ips,
         };
     }
+    unfinished.0 = None;
     eprintln!(
         "[TIMING][vpn] +{}ms Connected event emitted — start_vpn complete",
         t_vpn.elapsed().as_millis()

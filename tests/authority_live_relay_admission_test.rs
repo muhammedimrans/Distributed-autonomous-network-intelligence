@@ -189,6 +189,7 @@ async fn contract_end_to_end_and_multi_round_chain_verified() {
         partial_endpoints: vec![],
         state_dir: dir.join("ta-state"),
         reconstruct_from_url: None,
+        min_relays: 0,
     };
     let trusted = TrustedAuthoritySet {
         authorities: vec![trust_authority],
@@ -480,6 +481,7 @@ fn trust_anchor_config(
         partial_endpoints: vec![],
         state_dir: dir.join("ta-state"),
         reconstruct_from_url: None,
+        min_relays: 0,
     }
 }
 

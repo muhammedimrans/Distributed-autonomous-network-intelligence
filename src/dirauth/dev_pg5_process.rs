@@ -630,19 +630,19 @@ pub struct TrustAnchorConfig {
     #[serde(default)]
     pub partial_endpoints: Vec<String>,
     pub state_dir: PathBuf,
-    /// Restart continuity (task §6): a `GET /api/v1/consensus`-shaped URL
-    /// (the already-existing publication endpoint — this process's own
-    /// prior instance, the merger, or any already-published mirror) this
-    /// process fetches from ONCE at startup to reconstruct the last
-    /// published document's chain hash, before running its first round.
-    /// Without this, a restarted process would default to `prev_hash=""`
-    /// even though every client that bootstrapped before the restart
-    /// already holds a non-empty tip, reproducing the exact
-    /// `PrevHashMismatch` deadlock this field exists to avoid. `None`
-    /// (the default) preserves the pre-existing genesis-only behavior for
-    /// every config/test that predates this field.
+    /// Where the consensus is published. Each new document must name the
+    /// previously *published* one as its predecessor, and only the published
+    /// copy says which that was: a signer's own memory can differ, because a
+    /// period's candidate changes whenever a relay joins. Set it on every
+    /// partial signer (ADR 0052); without it, a relay joining within an hour
+    /// makes the next hour's document unacceptable to everyone.
     #[serde(default)]
     pub reconstruct_from_url: Option<String>,
+    /// Merger only: publish the first document once it lists this many
+    /// relays. A published period is final, so a relay that comes later waits
+    /// for the next hour.
+    #[serde(default)]
+    pub min_relays: usize,
 }
 
 impl TrustAnchorConfig {
@@ -1731,6 +1731,13 @@ pub async fn run_trust_anchor_partial_signing_process(
                 .to_string(),
         });
     }
+    if config.reconstruct_from_url.is_none() {
+        eprintln!(
+            "[trust-anchor:{}] WARNING: reconstruct_from_url is not set. If a relay joins \
+             during an hour, every client and relay will reject the next hour's consensus.",
+            config.authority_id
+        );
+    }
     // Task §3/§6: this process lives for as long as the listener does, so
     // the minimal in-memory state required for chain continuity across
     // rounds — "the last document THIS process successfully signed" — can
@@ -1787,47 +1794,110 @@ async fn handle_partial_conn(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(now_unix / 3600);
 
-    // Compute the chain input for THIS period without holding the lock
-    // across the (async) round below — a std Mutex must never be held
-    // across an .await point.
-    let chain_input = chain_state
-        .lock()
-        .expect("chain_state lock poisoned")
-        .chain_input(period)
-        .cloned();
+    let chain_input = match predecessor(&config, &chain_state, period).await {
+        Ok(Predecessor::Document(doc)) => doc.map(|d| *d),
+        Ok(Predecessor::AlreadyPublished(doc)) => {
+            // This period is settled: hand back what was published.
+            let body = serde_json::to_vec(&doc).expect("ConsensusDocument serializes");
+            respond(&mut conn, "200 OK", &body).await;
+            return;
+        }
+        Err(why) => {
+            respond(&mut conn, "503 Service Unavailable", why.as_bytes()).await;
+            return;
+        }
+    };
 
     match run_trust_anchor_round(&config, period, now_unix, chain_input.as_ref()).await {
         Ok(doc) => {
-            // Task §5: only a fully aggregated + validated + signed
-            // candidate updates the held state — a failed round below
-            // this line never runs, so the previous state is retained
-            // automatically (nothing to roll back). `record()` itself
-            // only advances the chain on genuine forward period
-            // progress, so a resubmission for the same period reproduces
-            // byte-identical output on every retry.
-            chain_state
-                .lock()
-                .expect("chain_state lock poisoned")
-                .record(doc.clone());
+            // With a publication to consult, only published documents count.
+            if config.reconstruct_from_url.is_none() {
+                chain_state
+                    .lock()
+                    .expect("chain_state lock poisoned")
+                    .record(doc.clone());
+            }
 
             let body = serde_json::to_vec(&doc).expect("ConsensusDocument serializes");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = conn.write_all(resp.as_bytes()).await;
-            let _ = conn.write_all(&body).await;
+            respond(&mut conn, "200 OK", &body).await;
         }
         Err(e) => {
-            let body = format!("{e}");
-            let resp = format!(
-                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = conn.write_all(resp.as_bytes()).await;
-            let _ = conn.write_all(body.as_bytes()).await;
+            respond(
+                &mut conn,
+                "503 Service Unavailable",
+                e.to_string().as_bytes(),
+            )
+            .await;
         }
     }
+}
+
+async fn respond(conn: &mut tokio::net::TcpStream, status: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = conn.write_all(head.as_bytes()).await;
+    let _ = conn.write_all(body).await;
+}
+
+/// What a signer needs to know before it signs a period.
+enum Predecessor {
+    /// Chain to this document; `None` at the very beginning.
+    Document(Option<Box<ConsensusDocument>>),
+    /// The period already has its one document.
+    AlreadyPublished(Box<ConsensusDocument>),
+}
+
+/// Find the published predecessor of `period` (ADR 0052). The published copy
+/// counts only with a threshold of valid Trust Anchor signatures.
+async fn predecessor(
+    config: &TrustAnchorConfig,
+    chain_state: &Mutex<ChainState>,
+    period: u64,
+) -> Result<Predecessor, String> {
+    let Some(url) = &config.reconstruct_from_url else {
+        let held = chain_state.lock().expect("chain_state lock poisoned");
+        return Ok(Predecessor::Document(
+            held.chain_input(period).cloned().map(Box::new),
+        ));
+    };
+    let published = match fetch_partial(url).await {
+        Ok(doc) if is_threshold_signed(&doc, config) => Some(doc),
+        Ok(_) => return Err("the published consensus is not validly signed".into()),
+        Err(_) => None,
+    };
+    let mut held = chain_state.lock().expect("chain_state lock poisoned");
+    if let Some(doc) = published {
+        // `previous` holds the last document seen published.
+        if held
+            .previous
+            .as_ref()
+            .map_or(true, |p| p.period <= doc.period)
+        {
+            held.previous = Some(doc);
+        }
+    }
+    match &held.previous {
+        Some(doc) if doc.period == period => {
+            Ok(Predecessor::AlreadyPublished(Box::new(doc.clone())))
+        }
+        Some(doc) if doc.period > period => Err("a later period is already published".into()),
+        Some(doc) => Ok(Predecessor::Document(Some(Box::new(doc.clone())))),
+        // Nothing was ever published, as far as anyone can tell.
+        None => Ok(Predecessor::Document(None)),
+    }
+}
+
+fn is_threshold_signed(doc: &ConsensusDocument, config: &TrustAnchorConfig) -> bool {
+    let roster = TrustedAuthoritySet {
+        authorities: config.trust_roster.clone(),
+        k: config.trust_k,
+    };
+    doc.canonical_bytes().is_ok_and(|body| {
+        crate::dirauth::verify::count_dual_valid_authorities(doc, &roster, &body)
+            .is_ok_and(|valid| valid >= roster.k)
+    })
 }
 
 /// Restart continuity (task §6, option A): fetch whatever consensus
@@ -2044,14 +2114,45 @@ pub async fn run_trust_anchor_merge_process(
         merge_partial_consensus_signatures(&partials, trust_roster)
     }
 
-    let (publication_state, mut listener_handle) = loop {
+    // The document survives a restart: a period is published once and stays
+    // as it is, or the next one would not chain to what everybody holds.
+    let saved_at = config.state_dir.join("published_consensus.json");
+    let mut saved: Option<ConsensusDocument> = std::fs::read(&saved_at)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .filter(|doc| is_threshold_signed(doc, &config));
+    let save = |doc: &ConsensusDocument| -> Result<(), ProcessError> {
+        let raw = serde_json::to_vec(doc).expect("ConsensusDocument serializes");
+        crate::enrollment::write_atomic(&saved_at, &raw, 0o644).map_err(|e| {
+            ProcessError::ConfigParse {
+                path: saved_at.clone(),
+                detail: format!("cannot save the published consensus: {e}"),
+            }
+        })
+    };
+
+    let (publication_state, mut listener_handle, mut published_period) = loop {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let period = now_unix / 3600;
-        match try_merge(&config, &trust_roster, period).await {
+        let first = match saved.take() {
+            Some(doc) => Ok(doc),
+            None => try_merge(&config, &trust_roster, period).await,
+        };
+        match first {
+            Ok(merged) if merged.relays.len() < config.min_relays => {
+                eprintln!(
+                    "[trust-anchor-merge:{}] waiting: {} of {} relays",
+                    config.authority_id,
+                    merged.relays.len(),
+                    config.min_relays
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+            }
             Ok(merged) => {
+                save(&merged)?;
                 let (addr, publication_state, handle) =
                     start_publication_server(&config.publication_bind, merged.clone())
                         .await
@@ -2063,7 +2164,7 @@ pub async fn run_trust_anchor_merge_process(
                      (serving until shutdown, re-merging every {interval_secs}s)",
                     config.authority_id, merged.period
                 );
-                break (publication_state, handle);
+                break (publication_state, handle, merged.period);
             }
             Err(e) => {
                 eprintln!(
@@ -2084,11 +2185,20 @@ pub async fn run_trust_anchor_merge_process(
                     .as_secs();
                 let period = now_unix / 3600;
                 match try_merge(&config, &trust_roster, period).await {
-                    Ok(merged) => match publication_state.update(merged.clone()) {
-                        Ok(()) => eprintln!(
-                            "[trust-anchor-merge:{}] DEV_TEST_ONLY — refreshed published consensus to period={}",
-                            config.authority_id, merged.period
-                        ),
+                    // Settled: a period has one document.
+                    Ok(merged) if merged.period == published_period => {}
+                    Ok(merged) => match save(&merged).and_then(|()| {
+                        publication_state.update(merged.clone()).map_err(|e| {
+                            ProcessError::Network { detail: e.to_string() }
+                        })
+                    }) {
+                        Ok(()) => {
+                            published_period = merged.period;
+                            eprintln!(
+                                "[trust-anchor-merge:{}] DEV_TEST_ONLY — refreshed published consensus to period={} relays={}",
+                                config.authority_id, merged.period, merged.relays.len()
+                            );
+                        }
                         Err(e) => eprintln!(
                             "[trust-anchor-merge:{}] re-merge produced period={} but publish was refused: {e}",
                             config.authority_id, merged.period
@@ -2475,6 +2585,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
 
         let signed = run_trust_anchor_round(&ta_cfg, current_period(), now(), None)
@@ -2537,6 +2648,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         let result = run_trust_anchor_round(&ta_cfg, current_period(), now(), None).await;
         assert!(matches!(
@@ -2616,6 +2728,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         let (pub_addr, signed_doc, _pub_handle) =
             run_trust_anchor_once(ta_cfg.clone(), current_period(), now())
@@ -2708,6 +2821,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         let result = run_trust_anchor_round(&ta_cfg, current_period(), now(), None).await;
         // One vote was fetched (so the count-based InsufficientAdminVotes
@@ -2838,6 +2952,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         ta_cfg
             .validate()
@@ -3153,6 +3268,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
 
         let signed = run_trust_anchor_round(&ta_cfg, period, n, None)
@@ -3615,6 +3731,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
 
         // Round 1, round 2 ("restart") — same config, both must succeed
@@ -3707,6 +3824,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         (dir, admin_handle, ta_cfg)
     }
@@ -3910,6 +4028,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("ta-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         let ta1_cfg = base("trust-anchor-01", ta1_key);
         let ta2_cfg = base("trust-anchor-02", ta2_key);
@@ -3959,6 +4078,80 @@ mod tests {
             "unsigned content must be byte-identical — required by the merge byte-equality gate"
         );
 
+        admin_handle.abort();
+    }
+
+    /// The 14 and 25 December testnet failure: a relay joined during an hour,
+    /// the signers remembered a candidate nobody had received, and the next
+    /// hour's document was refused by every client and relay.
+    #[tokio::test]
+    async fn a_relay_joining_mid_period_does_not_break_the_chain() {
+        let (_dir, admin_handle, mut signer) =
+            setup_single_signer_round_fixture("chain-relay-joins").await;
+        signer.partial_signing = true;
+        let period = current_period();
+
+        // The hour's document is published with one relay.
+        let published = run_trust_anchor_round(&signer, period, period * 3600 + 10, None)
+            .await
+            .unwrap();
+        let (addr, publication, server) =
+            crate::dirauth::dev_pg5_service::start_publication_server(
+                "127.0.0.1:0",
+                published.clone(),
+            )
+            .await
+            .unwrap();
+        signer.reconstruct_from_url = Some(format!("http://{addr}/api/v1/consensus"));
+        let held = Mutex::new(ChainState::default());
+
+        // A second relay joins. The hour is settled, so its document stays.
+        let (desc, _) = build_relay_at("203.0.141.99:9001");
+        crate::dirauth::dev_pg5_service::submit_descriptor_over_http(
+            admin_handle.submission_addr,
+            &desc,
+            None,
+        )
+        .await
+        .unwrap();
+        match predecessor(&signer, &held, period).await.unwrap() {
+            Predecessor::AlreadyPublished(doc) => {
+                assert_eq!(doc.chain_hash_string(), published.chain_hash_string())
+            }
+            Predecessor::Document(_) => panic!("a settled period must not be signed again"),
+        }
+
+        // The next hour names the published document, even when the
+        // publication cannot be reached at that moment.
+        for reachable in [true, false] {
+            if !reachable {
+                signer.reconstruct_from_url = Some("http://127.0.0.1:1/none".into());
+            }
+            let Predecessor::Document(Some(before)) =
+                predecessor(&signer, &held, period + 1).await.unwrap()
+            else {
+                panic!("the published document is the predecessor");
+            };
+            let next = run_trust_anchor_round(
+                &signer,
+                period + 1,
+                (period + 1) * 3600 + 10,
+                Some(&before),
+            )
+            .await
+            .unwrap();
+            assert_eq!(next.prev_hash, published.chain_hash_string().unwrap());
+            assert_eq!(next.relays.len(), 2);
+        }
+
+        // Without enough signatures the published copy is not believed.
+        let mut forged = published;
+        forged.period += 1;
+        publication.update(forged).unwrap();
+        signer.reconstruct_from_url = Some(format!("http://{addr}/api/v1/consensus"));
+        assert!(predecessor(&signer, &held, period + 2).await.is_err());
+
+        server.abort();
         admin_handle.abort();
     }
 
@@ -4106,6 +4299,7 @@ mod tests {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: dir.join(format!("trust-{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             };
             let handle = run_trust_anchor_partial_signing_process(cfg).await.unwrap();
             partial_urls.push(format!("http://{}/partial", handle.partial_addr));
@@ -4210,6 +4404,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         // `run_trust_anchor_merge_process` never returns its bound
         // address, so reserve a fixed port ahead of time the same way
@@ -4411,6 +4606,7 @@ mod tests {
             publication_bind: "127.0.0.1:0".to_string(),
             state_dir: dir.join("trust-1-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         let restarted_handle = run_trust_anchor_partial_signing_process(restarted_cfg)
             .await
@@ -4684,6 +4880,7 @@ mod tests {
             publication_bind: publication_addr.to_string(),
             state_dir: dir.join("trust-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         };
         let process_task = tokio::spawn(run_trust_anchor_process(ta_cfg, 1));
 

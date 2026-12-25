@@ -282,6 +282,7 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
                 publication_bind: "127.0.0.1:0".to_string(),
                 state_dir: base.join(format!("ta{i}-state")),
                 reconstruct_from_url: None,
+                min_relays: 0,
             },
         );
         children.push(KillOnDrop(spawn_logged(
@@ -323,6 +324,7 @@ pub async fn bring_up_testnet(run_label: &str) -> Testnet {
             publication_bind: format!("127.0.0.1:{merger_pub_port}"),
             state_dir: base.join("merge-state"),
             reconstruct_from_url: None,
+            min_relays: 0,
         },
     );
     children.push(KillOnDrop(spawn_logged(
