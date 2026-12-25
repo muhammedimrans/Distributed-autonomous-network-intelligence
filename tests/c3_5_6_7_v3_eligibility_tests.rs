@@ -390,7 +390,7 @@ fn item13_v3_handshake_failure_cannot_downgrade() {
         .unwrap_or(src.len());
     let boc_v3_body = &src[boc_v3_start..boc_v3_end];
     assert!(
-        boc_v3_body.contains("return Err(format!(\"V3 handshake failed for hop"),
+        boc_v3_body.contains("Err(BuildError::Other(message)) => return Err(message)"),
         "a per-hop V3 handshake failure must return Err directly, not fall through to \
          a different code path"
     );

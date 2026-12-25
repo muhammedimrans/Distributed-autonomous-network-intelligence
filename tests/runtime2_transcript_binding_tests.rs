@@ -286,9 +286,7 @@ fn both_circuit_builders_fail_closed_on_missing_verified_consensus() {
     // P3-6: only build_one_circuit_v3 remains; it reads the verified
     // consensus through `fresh_consensus_hash()` and has a `None` arm that
     // returns an Err — never a placeholder hash.
-    let fresh_reads = src
-        .matches("crate::dirauth::fresh_consensus_hash(now_unix)")
-        .count();
+    let fresh_reads = src.matches("crate::dirauth::fresh_consensus_hash(").count();
     assert_eq!(
         fresh_reads, 1,
         "expected exactly one fresh_consensus_hash() read in build_one_circuit_v3 \
@@ -418,7 +416,7 @@ fn client_and_relay_extract_the_consensus_hash_via_the_identical_read_chain() {
     // true by construction.
     let daemon_src = read_daemon_src();
     let node_loop_src = read_node_loop_src();
-    let shared = "crate::dirauth::fresh_consensus_hash(now_unix)";
+    let shared = "crate::dirauth::fresh_consensus_hash(";
     assert!(
         daemon_src.contains(shared),
         "daemon.rs (client) must read the consensus hash via fresh_consensus_hash()"

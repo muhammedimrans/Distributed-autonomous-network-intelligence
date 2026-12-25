@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
 pub const SYSTEMD_UNIT_DIR: &str = "/etc/systemd/system";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

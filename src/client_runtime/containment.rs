@@ -36,6 +36,8 @@
 //! reachable. The `inet` family covers IPv4 and IPv6 in one table, so the
 //! classic "VPN leaks over IPv6" hole is closed by the same policy.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))] // nftables: Linux only
+
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 

@@ -42,6 +42,7 @@ const V3_SOCKS5_PORT_COUNT: u16 = 4000;
 /// Parse the text of `/proc/sys/net/ipv4/ip_local_port_range` ("lo<ws>hi")
 /// and return the kernel's ephemeral range when it overlaps the reserved
 /// SOCKS5-V3 range. Pure, so the parsing and the overlap test are unit-tested.
+#[cfg(any(target_os = "linux", test, feature = "internals"))]
 pub fn ephemeral_range_overlapping_reserved(range_text: &str) -> Option<(u16, u16)> {
     let mut it = range_text.split_whitespace();
     let lo: u16 = it.next()?.parse().ok()?;
