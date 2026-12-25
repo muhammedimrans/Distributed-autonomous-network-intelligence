@@ -173,7 +173,7 @@ pub struct Sender {
     /// One past the last byte sent so far.
     sent_to: Option<u32>,
     /// The latest bare acknowledgement: number, window, how often it came again.
-    bare: (u32, u16, u32),
+    bare: Option<(u32, u16, u32)>,
 }
 
 /// The received ranges a client can report in one packet: first byte, end.
@@ -193,7 +193,7 @@ impl Sender {
             measure_from: None,
             sent: VecDeque::new(),
             sent_to: None,
-            bare: (0, 0, 0),
+            bare: None,
         }
     }
 
@@ -305,16 +305,19 @@ impl Sender {
             .and_then(|tcp| packet.get(tcp + 13..tcp + 16))
             .map_or((0, 0), |b| (b[0], u16::from_be_bytes([b[1], b[2]])));
         const ACK: u8 = 0x10;
-        if self.sent.is_empty()
-            || flags != ACK
-            || data_range(packet).is_some()
-            || (self.bare.0, self.bare.1) != (acknowledged, window)
-        {
-            self.bare = (acknowledged, window, 0);
-            return true;
+        let bare = flags == ACK && data_range(packet).is_none() && !self.sent.is_empty();
+        match &mut self.bare {
+            // Overtaken on the way. smoltcp ignores it too.
+            Some((latest, ..)) if before(acknowledged, *latest) => true,
+            Some((latest, same, again)) if bare && (*latest, *same) == (acknowledged, window) => {
+                *again += 1;
+                *again < 3
+            }
+            _ => {
+                self.bare = Some((acknowledged, window, 0));
+                true
+            }
         }
-        self.bare.2 += 1;
-        self.bare.2 < 3
     }
 
     fn learn(&mut self, acknowledged: u32, ranges: Ranges, now: Instant) {
@@ -350,11 +353,14 @@ impl Sender {
                 latest = latest.max(left_at(s));
             }
         }
+        // Mixes change the order of packets, the more so the more there are of
+        // them. A quarter of the round trip is what RFC 8985 allows.
+        let overtaking = QUEUEING.max(path.round_trip() / 4);
         // Whatever left clearly earlier than a packet that has arrived, and
         // has not arrived itself, is lost.
         let Some(latest) = latest else { return };
         for s in self.sent.iter_mut() {
-            if !s.arrived && !s.lost && s.at + QUEUEING < latest {
+            if !s.arrived && !s.lost && s.at + overtaking < latest {
                 s.lost = true;
                 path.lost(now);
             }
@@ -441,7 +447,7 @@ mod tests {
         p
     }
 
-    /// Ten packets, 20 ms apart, across the wrap of the sequence numbers.
+    /// Ten packets, 80 ms apart, across the wrap of the sequence numbers.
     fn ten_sent() -> (Sender, Instant, impl Fn(u32) -> u32) {
         let start = u32::MAX - 3500;
         let at = move |n: u32| start.wrapping_add(n * MSS as u32);
@@ -449,7 +455,7 @@ mod tests {
         let t = Instant::now();
         s.given(10 * MSS);
         for n in 0..10 {
-            assert!(s.sending(&data(at(n)), t + Duration::from_millis(20 * u64::from(n))));
+            assert!(s.sending(&data(at(n)), t + Duration::from_millis(80 * u64::from(n))));
         }
         (s, t, at)
     }
@@ -470,7 +476,7 @@ mod tests {
     #[test]
     fn recent_packets_are_given_time() {
         let (mut s, t, at) = ten_sent();
-        // 8 arrived; 7 left only 20 ms before it and may still be on its way.
+        // 8 arrived; 7 left only 80 ms before it and may still be on its way.
         s.heard(&ack(at(7), &[(at(8), at(9))]), t + Duration::from_secs(1));
         assert!(!s.has_repairs());
     }
@@ -479,36 +485,36 @@ mod tests {
     fn a_lost_repair_is_repaired_again() {
         let (mut s, t, at) = ten_sent();
         s.heard(&ack(at(1), &[(at(2), at(10))]), t + Duration::from_secs(1));
-        assert!(s.repair(t + Duration::from_millis(500)).is_some());
+        assert!(s.repair(t + Duration::from_secs(1)).is_some());
         s.given(MSS);
-        s.sending(&data(at(10)), t + Duration::from_millis(700));
-        s.heard(&ack(at(1), &[(at(2), at(11))]), t + Duration::from_secs(1));
-        assert_eq!(s.repair(t + Duration::from_secs(1)), Some(data(at(1))));
+        s.sending(&data(at(10)), t + Duration::from_millis(1700));
+        s.heard(&ack(at(1), &[(at(2), at(11))]), t + Duration::from_secs(2));
+        assert_eq!(s.repair(t + Duration::from_secs(2)), Some(data(at(1))));
     }
 
     #[test]
     fn a_needless_repair_does_not_condemn_everything_behind_it() {
         let (mut s, t, at) = ten_sent();
-        s.heard(
-            &ack(at(1), &[(at(8), at(10))]),
-            t + Duration::from_millis(500),
-        );
-        assert!(s.repair(t + Duration::from_millis(510)).is_some());
-        while s.repair(t + Duration::from_millis(510)).is_some() {}
+        s.heard(&ack(at(1), &[(at(8), at(10))]), t + Duration::from_secs(1));
+        assert!(s.repair(t + Duration::from_millis(1010)).is_some());
+        while s.repair(t + Duration::from_millis(1010)).is_some() {}
         for n in 10..13 {
-            s.sending(&data(at(n)), t + Duration::from_millis(400 + u64::from(n)));
+            s.sending(&data(at(n)), t + Duration::from_millis(1000 + u64::from(n)));
         }
         // The first copies arrive after all, long before the second ones could.
-        s.heard(&ack(at(8), &[]), t + Duration::from_millis(520));
+        s.heard(&ack(at(8), &[]), t + Duration::from_millis(1020));
         assert!(!s.has_repairs());
     }
 
     #[test]
     fn smoltcp_does_not_see_three_equal_acknowledgements() {
         let (mut s, t, at) = ten_sent();
-        let later = t + Duration::from_millis(500);
+        let later = t + Duration::from_secs(1);
         let seen = [(); 5].map(|()| s.heard(&ack(at(1), &[]), later));
         assert_eq!(seen, [true, true, true, false, false]);
+        // One that was overtaken does not start the count again.
+        assert!(s.heard(&ack(at(0), &[]), later));
+        assert!(!s.heard(&ack(at(1), &[]), later));
         assert!(s.heard(&ack(at(2), &[]), later));
         // The end of the other side's data always gets through.
         for _ in 0..4 {
