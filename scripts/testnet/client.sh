@@ -11,6 +11,7 @@ ZPN=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-stress-n || e
 ZPR=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-stress-oldrange || echo 20)   # forced-source-port phase (ADR 0048); also read before the daemon starts
 ZPC=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-cycles || echo 0)       # N x (disconnect, connect) cycles counting hop-1 handshake failures
 ZRO=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-rollover || echo 0)     # 1 = fresh-client test right after an hourly consensus boundary
+ZPL=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-levels || echo "3 2 1 3")   # levels to measure, in this order
 ZSA=$(curl -sf -m 5 -H 'Metadata-Flavor: Google' $MD/attributes/zp-start-at || echo 0)     # epoch: hold the first connect until then
 S "start (v6) authority=$AUTH local=$LOCALIP cycles=$ZPC rollover=$ZRO start-at=$ZSA"
 
@@ -204,16 +205,20 @@ S "daemon journal tail: $(journalctl -u zp-client -n 8 --no-pager 2>&1 | cut -c1
 
 # ---- speed and latency per level ----
 SPIP=""; for i in 1 2 3 4 5; do SPIP=$(dig +short +time=8 +tries=1 @127.0.0.1 -p 5354 speed.cloudflare.com 2>/dev/null | grep -E '^[0-9.]+$' | head -1); [ -n "$SPIP" ] && break; sleep 2; done
-W='http=%{http_code} %{speed_download} B/s %{time_total}s'; R="--resolve speed.cloudflare.com:443:$SPIP"
+R="--resolve speed.cloudflare.com:443:$SPIP"; U='https://speed.cloudflare.com/__down?bytes='
 head -c 2000000 /dev/urandom > /tmp/up.bin
 SP() { S "$1"; echo "$1" >> /tmp/speed.txt; }; rm -f /tmp/speed.txt
-for L in 3 2 1 3; do
+# med N ARGS...: the median of N requests, and how many of them succeeded
+med() { local n=$1 f=$2; shift 2; for i in $(seq "$n"); do curl -s -m 90 $R -o /dev/null -w "%{http_code} $f\n" "$@"; done | sort -n -k2 | awk '$1==200{a[++n]=$2} END{printf "%s (%d ok)", n?a[int((n+1)/2)]:"-", n}'; }
+OBJ=(); for i in $(seq 24); do OBJ+=(-o /dev/null "${U}40000"); done
+for L in ${ZPL:-3 2 1 3}; do
   HOME=/root timeout 60 /usr/local/bin/zero daemon --disconnect >/dev/null 2>&1; sleep 2
   C=$(HOME=/root timeout 120 /usr/local/bin/zero daemon --connect $L 2>&1 | tr '\n' ' ' | cut -c1-40); sleep 4
   SP "level $L: $C | ping $(ping -c 10 -i 0.3 -W 5 1.1.1.1 2>&1 | tail -1)"
-  SP "level $L: 5 MB down (TUN): $(curl -sS -m 90 $R -o /dev/null -w "$W" 'https://speed.cloudflare.com/__down?bytes=5000000' 2>&1 | head -c 160)"
-  SP "level $L: 5 MB down (SOCKS): $(curl -sS -m 90 --socks5-hostname 127.0.0.1:1080 -o /dev/null -w "$W" 'https://speed.cloudflare.com/__down?bytes=5000000' 2>&1 | head -c 160)"
-  SP "level $L: 2 MB up (TUN): $(curl -sS -m 90 $R -o /dev/null -w 'http=%{http_code} %{speed_upload} B/s %{time_total}s' --data-binary @/tmp/up.bin 'https://speed.cloudflare.com/__up' 2>&1 | head -c 160)"
+  SP "level $L: connect s $(med 5 '%{time_connect}' "${U}1000") | first byte s $(med 5 '%{time_starttransfer}' "${U}1000") | 100 KB page s $(med 5 '%{time_total}' "${U}100000")"
+  T=$(for i in 1 2 3; do a=$(date +%s%N); curl -s -m 90 --http1.1 -Z --parallel-max 6 $R "${OBJ[@]}"; echo $(( ($(date +%s%N)-a)/1000000 )); done | sort -n | sed -n 2p)
+  SP "level $L: 24 objects of 40 KB, 6 at once ms $T"
+  SP "level $L: B/s: 5 MB down $(med 3 '%{speed_download}' "${U}5000000") | SOCKS $(med 1 '%{speed_download}' --socks5-hostname 127.0.0.1:1080 "${U}5000000") | 20 MB down $(med 1 '%{speed_download}' "${U}20000000") | 2 MB up $(med 3 '%{speed_upload}' --data-binary @/tmp/up.bin https://speed.cloudflare.com/__up)"
 done
 sleep 3; while read -r l; do S "SUMMARY $l"; sleep 1; done < /tmp/speed.txt
 HOME=/root timeout 60 /usr/local/bin/zero daemon --disconnect >/dev/null 2>&1; sleep 2; HOME=/root timeout 120 /usr/local/bin/zero daemon --connect 3 >/dev/null 2>&1; sleep 4

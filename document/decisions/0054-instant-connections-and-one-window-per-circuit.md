@@ -81,8 +81,24 @@ The same with 0.5% of all packets lost on every link and 40 Mbit/s per link:
 | 20 MB download | 96 → 1382 KB/s | 16 → 319 KB/s |
 | 2 MB upload | 159 → 582 KB/s | — |
 
-The lab has no competing traffic, and all its relays share two processor cores. A run on real servers still has to
-confirm the figures.
+Then on six real servers, 25 December 2026: guard in Mumbai, mixes in Belgium and South Carolina, exit in Iowa, client in
+Oregon. The version before (`78e7ac6`) and this one (`7819a63`) ran on the same servers within half an hour, against
+`speed.cloudflare.com`:
+
+| | Level 1 | Level 2 | Level 3 |
+|---|---|---|---|
+| Round trip | 489, 477 ms | 555, 559 ms | 768, 774 ms |
+| Connection open | 0.50 → 0.00 s | 0.56 → 0.00 s | 0.76 → 0.00 s |
+| HTTPS, first byte | 1.55 → 1.04 s | 1.84 → 1.22 s | 2.53 → 1.70 s |
+| HTTPS page of 100 KB | 2.17 → 1.20 s | 2.59 → 1.47 s | 3.55 → 2.60 s |
+| 24 objects of 40 KB, 6 at once | 3.86 → 2.92 s | 5.29 → 3.76 s | 6.07 → 5.04 s |
+| 5 MB download | 904 → 2179 KB/s | 737 → 1690 KB/s | 547 → 852 KB/s |
+| 5 MB download, SOCKS5 | 660 → 1809 KB/s | 535 → 1468 KB/s | 404 → 1093 KB/s |
+| 20 MB download | 1616 → 3057 KB/s | 1272 → 2589 KB/s | 950 → 1798 KB/s |
+| 2 MB upload | 271 → 959 KB/s | 213 → 794 KB/s | 157 → 327 KB/s |
+
+Level 3 of this version is the mean of two rounds. In the same run 40 of 40 fetches and 150 of 150 pings succeeded, the
+two-link capture passed for all data cells, and none of about 253,000 packets at the exit contained the client's address.
 
 ## What was considered and left out
 
