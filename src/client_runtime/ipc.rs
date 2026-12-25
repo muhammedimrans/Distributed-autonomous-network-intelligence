@@ -277,11 +277,22 @@ pub struct DaemonStatus {
     pub bytes_recv: u64,
     /// Unix timestamp when connected (seconds since epoch).
     pub connected_at: Option<i64>,
+    /// What a steady circuit uses all the time, in MB an hour (ADR 0055).
+    #[serde(default)]
+    pub steady_mb_per_hour: Option<u64>,
     /// Daemon version string.
     pub version: String,
 }
 
 impl DaemonStatus {
+    /// What the user must know about the cost of a steady circuit.
+    pub fn steady_line(&self) -> Option<String> {
+        let gb = self.steady_mb_per_hour? as f64 / 1000.0;
+        Some(format!(
+            "constant rate, uses {gb:.1} GB an hour also when idle (steady_rate = 0 in config.toml turns it off)"
+        ))
+    }
+
     pub fn disconnected() -> Self {
         Self {
             state: "disconnected".into(),
@@ -292,6 +303,7 @@ impl DaemonStatus {
             bytes_sent: 0,
             bytes_recv: 0,
             connected_at: None,
+            steady_mb_per_hour: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }

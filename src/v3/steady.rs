@@ -52,6 +52,11 @@ impl Rate {
         let up = u64::from(self.up) * (crate::wire_cell::CELL_TOTAL_LEN as u64 + 28);
         (up, up * u64::from(self.replies))
     }
+
+    pub fn mb_per_hour(&self) -> u64 {
+        let (up, down) = self.cost();
+        (up + down) * 3600 / 1_000_000
+    }
 }
 
 /// Something that waits for its cell.

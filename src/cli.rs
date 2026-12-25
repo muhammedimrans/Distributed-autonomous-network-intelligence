@@ -629,7 +629,12 @@ pub async fn run() {
                         std::process::exit(1);
                     };
                     match daemon::send_command(ipc::DaemonCommand::Connect { level }).await {
-                        Ok(r) if r.ok => println!("✓ Connected at L{}", level),
+                        Ok(r) if r.ok => {
+                            println!("✓ Connected at L{}", level);
+                            if let Some(line) = r.status.and_then(|s| s.steady_line()) {
+                                println!("  Traffic: {line}");
+                            }
+                        }
                         Ok(r) => eprintln!("✗ {}", r.error.unwrap_or_default()),
                         Err(e) => eprintln!("✗ {}", e),
                     }

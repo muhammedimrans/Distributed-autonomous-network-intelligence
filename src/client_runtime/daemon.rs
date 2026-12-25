@@ -449,6 +449,7 @@ enum VpnState {
         bytes_sent: Arc<std::sync::atomic::AtomicU64>,
         bytes_recv: Arc<std::sync::atomic::AtomicU64>,
         connected_at: i64,
+        steady_mb_per_hour: Option<u64>,
         /// Cancel token — drop to stop both outbound and inbound tasks
         cancel: CancellationToken,
         circuit_rotations: Arc<std::sync::atomic::AtomicU32>,
@@ -492,6 +493,7 @@ impl DaemonState {
                 bytes_sent,
                 bytes_recv,
                 connected_at,
+                steady_mb_per_hour,
                 circuit_rotations,
                 ..
             } => DaemonStatus {
@@ -511,6 +513,7 @@ impl DaemonState {
                 bytes_sent: bytes_sent.load(std::sync::atomic::Ordering::Relaxed),
                 bytes_recv: bytes_recv.load(std::sync::atomic::Ordering::Relaxed),
                 connected_at: Some(*connected_at),
+                steady_mb_per_hour: *steady_mb_per_hour,
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
         }
@@ -1547,8 +1550,9 @@ async fn start_vpn(
     let t_vpn = std::time::Instant::now();
     eprintln!("[TIMING][vpn] +0ms start_vpn L{}", level_u8);
     let zero_cfg = crate::config::ZeroConfig::load();
-    let steady = crate::steady::Rate::from_setting(zero_cfg.steady_rate);
-    if steady.is_none() && zero_cfg.steady_rate != 0 {
+    let steady_rate = zero_cfg.steady_rate_at(level_u8);
+    let steady = crate::steady::Rate::from_setting(steady_rate);
+    if steady.is_none() && steady_rate != 0 {
         return Err("steady_rate must be a number from 0 (off) to 4".into());
     }
     use crate::tun::{self, CLIENT_TUN_IP, TUN_MTU};
@@ -2099,15 +2103,15 @@ async fn start_vpn(
     }
     if let Some(rate) = steady {
         spawn_steady_clock(core.clone(), cancel.clone(), rate, n_circuits_built);
-        let (up, down) = rate.cost();
+        let (_, down) = rate.cost();
         eprintln!(
             "[steady] on: {} cells/s to the exits and {} back for each, whatever you do. This uses \
-             {} MB an hour, up to {} KB/s down (steady_rate = {})",
+             {} MB an hour, up to {} KB/s down (steady_rate = {}; 0 turns it off)",
             rate.up,
             rate.replies,
-            (up + down) * 3600 / 1_000_000,
+            rate.mb_per_hour(),
             down / 1000,
-            zero_cfg.steady_rate
+            steady_rate
         );
     } else if zero_cfg.link_padding {
         spawn_link_padding(core.clone(), cancel.clone());
@@ -2736,9 +2740,9 @@ async fn start_vpn(
             crate::tun::clear_adapter_dns(&interface);
         }
         return Err(
-            "steady_rate is set, but an exit did not agree to a steady circuit; it may run an \
-                    older version. Not connected, because without it your traffic could be seen to \
-                    come and go. Set steady_rate = 0 to connect without"
+            "an exit did not agree to a steady circuit; it may run an older version. Not \
+             connected, because without it your traffic could be seen to come and go. Set \
+             steady_rate = 0 in config.toml to connect without"
                 .into(),
         );
     }
@@ -2755,6 +2759,7 @@ async fn start_vpn(
             bytes_sent,
             bytes_recv,
             connected_at,
+            steady_mb_per_hour: steady.map(|r| r.mb_per_hour()),
             circuit_rotations,
             cancel,
             dns_snapshot,
@@ -3464,6 +3469,7 @@ pub async fn print_status() {
     match send_command(DaemonCommand::Status).await {
         Ok(resp) => {
             if let Some(status) = resp.status {
+                let steady = status.steady_line();
                 // State with icon
                 let icon = match status.state.as_str() {
                     "connected" => "✓",
@@ -3480,6 +3486,10 @@ pub async fn print_status() {
                         l,
                         status.level_name.unwrap_or_default()
                     );
+                }
+
+                if let Some(line) = &steady {
+                    println!("  Traffic : {line}");
                 }
 
                 // Uptime

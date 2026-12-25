@@ -75,7 +75,8 @@ pub struct ZeroConfig {
     /// second, and gets the same number back, whatever the user does. Nobody
     /// between client and exit can then tell when, whether or how much is sent.
     ///
-    /// `0` = off. `1` to `4` = how fast, for all circuits together. The number is
+    /// Not set (the default): `2` at level 3, off at the others. `0` = off at every
+    /// level. `1` to `4` = how fast, for all circuits together. The number is
     /// the speed limit and also what is used around the clock:
     ///
     /// | | down at most | up at most | uses |
@@ -87,8 +88,8 @@ pub struct ZeroConfig {
     ///
     /// Env override `ZERO_STEADY_RATE=0..4` (session-only). Other values refuse to
     /// connect.
-    #[serde(default)]
-    pub steady_rate: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steady_rate: Option<u8>,
     /// Hold each outbound packet for a memoryless (exponential) delay, mean
     /// `traffic_shaping::POISSON_HOLD_MEAN_MS`, instead of 0–5 ms uniform
     /// jitter. A real anonymity gain bought with ~40 ms of latency per
@@ -118,7 +119,7 @@ impl Default for ZeroConfig {
             link_padding: true,
             loop_cells: true,
             containment: true,
-            steady_rate: 0,
+            steady_rate: None,
             poisson_mixing: false,
             instant_connect: true,
         }
@@ -203,9 +204,14 @@ impl ZeroConfig {
         }
         if let Ok(rate) = std::env::var("ZERO_STEADY_RATE") {
             // Not a number: a value that refuses to connect, rather than none.
-            cfg.steady_rate = rate.trim().parse().unwrap_or(u8::MAX);
+            cfg.steady_rate = Some(rate.trim().parse().unwrap_or(u8::MAX));
         }
         cfg
+    }
+
+    /// What `steady_rate` comes to at this privacy level.
+    pub fn steady_rate_at(&self, level: u8) -> u8 {
+        self.steady_rate.unwrap_or(if level >= 3 { 2 } else { 0 })
     }
 
     /// Save config to ~/.zero_protocol/config.toml
@@ -262,6 +268,21 @@ mod cover_switch_tests {
             .join("\n");
         let parsed: ZeroConfig = toml::from_str(&old).unwrap();
         assert!(parsed.link_padding && parsed.loop_cells);
+    }
+
+    #[test]
+    fn steady_circuits_are_on_at_level_3_until_the_user_says_otherwise() {
+        let d = ZeroConfig::default();
+        assert_eq!([1, 2, 3].map(|l| d.steady_rate_at(l)), [0, 0, 2]);
+        let text = toml::to_string(&d).unwrap();
+        assert!(
+            !text.contains("steady_rate"),
+            "not the user's choice: {text}"
+        );
+        for rate in [0, 1, 4] {
+            let set: ZeroConfig = toml::from_str(&format!("steady_rate = {rate}\n{text}")).unwrap();
+            assert_eq!([1, 2, 3].map(|l| set.steady_rate_at(l)), [rate; 3]);
+        }
     }
 
     #[test]

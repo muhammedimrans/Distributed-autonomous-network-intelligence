@@ -292,6 +292,12 @@ ZP_UNIT2_EOF
   systemctl daemon-reload; systemctl enable zp-cap zp-cap-an; systemctl restart zp-cap zp-cap-an   # restart: units already started at boot would keep running the OLD analyzer
   echo "ZPSTATUS[$LABEL] wire capture running on $IFACE (local $LIP, relays $RIPS)"
 fi
+# ---- optional (metadata zp-record, zp-record-args): play the observer of this server's line (record.py) ----
+if md attributes/zp-record-args >/dev/null; then
+  mkdir -p /opt/zp; md attributes/zp-record > /opt/zp/record.py
+  printf '[Unit]\nDescription=zp line recorder\n[Service]\nExecStart=/usr/bin/python3 /opt/zp/record.py %s\nRestart=always\n[Install]\nWantedBy=multi-user.target\n' "$LABEL $(md attributes/zp-record-args)" > /etc/systemd/system/zp-record.service
+  systemctl daemon-reload; systemctl enable zp-record; systemctl restart zp-record
+fi
 # ---- optional (metadata zp-watch-ip, on the exit): does the client's address ever get here? ----
 WATCH=$(md attributes/zp-watch-ip || true)
 if [ -n "$WATCH" ]; then
