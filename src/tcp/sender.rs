@@ -172,6 +172,8 @@ pub struct Sender {
     sent: VecDeque<Sent>,
     /// One past the last byte sent so far.
     sent_to: Option<u32>,
+    /// The latest bare acknowledgement: number, window, how often it came again.
+    bare: (u32, u16, u32),
 }
 
 /// The received ranges a client can report in one packet: first byte, end.
@@ -191,6 +193,7 @@ impl Sender {
             measure_from: None,
             sent: VecDeque::new(),
             sent_to: None,
+            bare: (0, 0, 0),
         }
     }
 
@@ -290,10 +293,31 @@ impl Sender {
     }
 
     /// A packet came from the other side: learn what arrived and what did not.
-    pub fn heard(&mut self, packet: &[u8], now: Instant) {
+    /// Returns whether smoltcp may see it. It takes three equal acknowledgements
+    /// for a loss, but mixes change the order of packets all the time.
+    pub fn heard(&mut self, packet: &[u8], now: Instant) -> bool {
         let Some((acknowledged, ranges)) = acknowledgements(packet) else {
-            return;
+            return true;
         };
+        self.learn(acknowledged, ranges, now);
+        // Flags and window.
+        let (flags, window) = crate::ip_pkt::l4_offset(packet)
+            .and_then(|tcp| packet.get(tcp + 13..tcp + 16))
+            .map_or((0, 0), |b| (b[0], u16::from_be_bytes([b[1], b[2]])));
+        const ACK: u8 = 0x10;
+        if self.sent.is_empty()
+            || flags != ACK
+            || data_range(packet).is_some()
+            || (self.bare.0, self.bare.1) != (acknowledged, window)
+        {
+            self.bare = (acknowledged, window, 0);
+            return true;
+        }
+        self.bare.2 += 1;
+        self.bare.2 < 3
+    }
+
+    fn learn(&mut self, acknowledged: u32, ranges: Ranges, now: Instant) {
         let mut path = self.path.state();
         // When the latest packet that has arrived was sent. If one was sent twice
         // and the answer came sooner than a round trip after the second time, it
@@ -477,6 +501,22 @@ mod tests {
         // The first copies arrive after all, long before the second ones could.
         s.heard(&ack(at(8), &[]), t + Duration::from_millis(520));
         assert!(!s.has_repairs());
+    }
+
+    #[test]
+    fn smoltcp_does_not_see_three_equal_acknowledgements() {
+        let (mut s, t, at) = ten_sent();
+        let later = t + Duration::from_millis(500);
+        let seen = [(); 5].map(|()| s.heard(&ack(at(1), &[]), later));
+        assert_eq!(seen, [true, true, true, false, false]);
+        assert!(s.heard(&ack(at(2), &[]), later));
+        // The end of the other side's data always gets through.
+        for _ in 0..4 {
+            s.heard(&ack(at(2), &[]), later);
+        }
+        let mut end = ack(at(2), &[]);
+        end[33] |= 1;
+        assert!(s.heard(&end, later));
     }
 
     #[test]

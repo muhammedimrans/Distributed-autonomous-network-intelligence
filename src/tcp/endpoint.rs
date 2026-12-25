@@ -45,6 +45,8 @@ const WINDOW_SHIFT: u8 = 6;
 /// a mean of 20 ms each exceeds this once in 20,000 cells; at half the time it
 /// would be once in 60, and each of those looks like a loss to TCP.
 const HOLD: Duration = Duration::from_millis(250);
+/// Longer than smoltcp holds back an acknowledgement (10 ms).
+const LAST_WORD: Duration = Duration::from_millis(15);
 /// Packets handed over before looking at the inputs again.
 const BURST: usize = 32;
 const KEEP_ALIVE: SmolDuration = SmolDuration::from_secs(60);
@@ -449,6 +451,7 @@ pub async fn carry<S>(
             }
         }
     }
+    let mut leave = None;
     loop {
         arrivals.due(Instant::now(), &mut tcp.link.incoming);
         for packet in &tcp.link.incoming {
@@ -461,14 +464,12 @@ pub async fn carry<S>(
         // Both directions can be finished on the wire while the last data still
         // waits here for the stream.
         let state = tcp.socket().state();
-        let over =
-            state == tcp::State::Closed || (state == tcp::State::TimeWait && pipe.write_ended);
-        if over {
-            // The last acknowledgement may be waiting for company. Without it
-            // the other side would send its last data again.
-            tcp.socket().set_ack_delay(None);
-            tcp.poll();
+        if state == tcp::State::TimeWait && pipe.write_ended && leave.is_none() {
+            // The last acknowledgement may still be waiting for company. Without
+            // it the other side would send its last data again.
+            leave = Some(Instant::now() + LAST_WORD);
         }
+        let over = state == tcp::State::Closed || leave.is_some_and(|at| at <= Instant::now());
         if let Some(u) = &mut unconfirmed {
             if u.sent.elapsed() >= SYN_AGAIN * u.tries {
                 if u.tries == SYN_TRIES {
@@ -532,6 +533,9 @@ pub async fn carry<S>(
         if let Some(at) = arrivals.deadline() {
             wait = wait.min(at.saturating_duration_since(now));
         }
+        if let Some(at) = leave {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
         if let Some(u) = &unconfirmed {
             wait = wait.min((SYN_AGAIN * u.tries).saturating_sub(u.sent.elapsed()));
         }
@@ -555,8 +559,9 @@ pub async fn carry<S>(
                 let mut next = Some(packet);
                 while let Some(mut packet) = next {
                     unconfirmed = None;
-                    if let Some(s) = &mut sender {
-                        s.heard(&packet, now);
+                    if sender.as_mut().is_some_and(|s| !s.heard(&packet, now)) {
+                        next = arriving.try_recv().ok();
+                        continue;
                     }
                     let listening = tcp.socket().state() == tcp::State::Listen;
                     if let Some(chosen) = chosen_sequence(&packet).filter(|_| listening) {
@@ -935,6 +940,8 @@ mod tests {
     #[tokio::test]
     async fn everything_is_acknowledged_before_an_end_leaves() {
         let links = (rough_link(0.0, 30..31, 3), rough_link(0.0, 30..31, 4));
+        // A circuit stays when one connection over it ends.
+        let _circuit = links.0 .0.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = listener.local_addr().unwrap();
         let destination = TcpStream::connect(to).await.unwrap();
@@ -964,6 +971,7 @@ mod tests {
         let destination = TcpStream::connect(to).await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
         let links = (rough_link(0.0, 20..21, 5), rough_link(0.0, 20..21, 6));
+        let _circuit = links.0 .0.clone();
         let (mut program, [client, exit]) = tunnel(to, destination, links, true);
         program.write_all(b"hello").await.unwrap();
         server.read_exact(&mut [0; 5]).await.unwrap();
