@@ -10,9 +10,11 @@
 
 use crate::tcp_endpoint::{carry, is_syn, End, Start};
 use crate::tcp_sender::Path;
-use std::collections::HashMap;
+use rand::Rng;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -23,6 +25,11 @@ const QUEUE: usize = 1024;
 const PIPE: usize = 256 * 1024;
 /// Most connections at one time.
 const MOST: usize = 8192;
+/// A port is not used again for this long after its connection has ended: late
+/// packets of the old connection would end the new one.
+const PORT_RESTS: Duration = Duration::from_secs(60);
+/// Most ports that rest; with those in use this leaves enough to choose from.
+const MOST_RESTING: usize = 32 * 1024;
 
 type Packets = mpsc::Sender<Vec<u8>>;
 
@@ -33,6 +40,35 @@ struct Connections {
     /// By our port on the way to the exit; the number is the circuit.
     tunnel: HashMap<u16, (usize, Packets)>,
     circuits: Vec<Way>,
+    /// Ports of ended connections, the oldest first.
+    resting: VecDeque<(Instant, u16)>,
+    rests: HashSet<u16>,
+}
+
+impl Connections {
+    /// A port for a new connection. It is random and not the next one, because
+    /// numbers in a row would show two exits that they serve the same client.
+    fn free_port(&mut self) -> u16 {
+        while let Some((since, port)) = self.resting.front() {
+            if since.elapsed() < PORT_RESTS && self.resting.len() <= MOST_RESTING {
+                break;
+            }
+            self.rests.remove(port);
+            self.resting.pop_front();
+        }
+        loop {
+            let port = rand::thread_rng().gen_range(1024..=u16::MAX);
+            if !self.tunnel.contains_key(&port) && !self.rests.contains(&port) {
+                return port;
+            }
+        }
+    }
+
+    fn ended(&mut self, port: u16) {
+        if self.tunnel.remove(&port).is_some() && self.rests.insert(port) {
+            self.resting.push_back((Instant::now(), port));
+        }
+    }
 }
 
 /// One circuit, as its connections see it.
@@ -191,21 +227,16 @@ impl TunnelTcp {
             .min_by_key(|(i, way)| (way.path.cost(open[*i]), open[*i]))?;
         let (to_exit, path) = (way.to_exit.clone(), way.path.clone());
         let broken = way.gone.child_token();
-        loop {
-            let port = rand::random::<u16>().max(1024);
-            if let std::collections::hash_map::Entry::Vacant(free) = connections.tunnel.entry(port)
-            {
-                free.insert((circuit, tx));
-                return Some(Opening {
-                    port,
-                    arriving,
-                    to,
-                    to_exit,
-                    path,
-                    broken,
-                });
-            }
-        }
+        let port = connections.free_port();
+        connections.tunnel.insert(port, (circuit, tx));
+        Some(Opening {
+            port,
+            arriving,
+            to,
+            to_exit,
+            path,
+            broken,
+        })
     }
 
     /// Carry `stream` through the tunnel until it ends. `answered` is told when
@@ -232,7 +263,7 @@ impl TunnelTcp {
             answered,
         };
         carry(end, opening.arriving, opening.to_exit, stream).await;
-        self.connections().tunnel.remove(&port);
+        self.connections().ended(port);
     }
 
     /// Whether [`Self::carry`] reports success before the exit has connected.
@@ -283,7 +314,6 @@ fn addresses(packet: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
 mod tests {
     use super::*;
     use crate::ip_pkt::build_tcp_segment;
-    use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -416,6 +446,29 @@ mod tests {
         assert_ne!(answer[33] & 0x04, 0);
         tunnel.packet_from_exit(its, packet);
         assert!(opening.arriving.try_recv().is_ok());
+    }
+
+    /// Late packets of a connection must not meet the next one.
+    #[test]
+    fn a_port_rests_after_use() {
+        let mut connections = Connections::default();
+        let (tx, _rx) = mpsc::channel(1);
+        let mut used = HashSet::new();
+        for _ in 0..20_000 {
+            let port = connections.free_port();
+            assert!(used.insert(port), "{port} again");
+            connections.tunnel.insert(port, (0, tx.clone()));
+            connections.ended(port);
+        }
+        assert!(used.iter().all(|port| *port >= 1024));
+        // Nor does it run out of them.
+        for _ in 0..100_000 {
+            let port = connections.free_port();
+            connections.tunnel.insert(port, (0, tx.clone()));
+            connections.ended(port);
+        }
+        assert_eq!(connections.resting.len(), connections.rests.len());
+        assert!(connections.resting.len() <= MOST_RESTING + 1);
     }
 
     #[tokio::test]
