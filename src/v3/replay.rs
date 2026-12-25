@@ -1,12 +1,8 @@
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
 // SlidingReplayWindow — architecture §9.5 (sequence bitmap)
 // ---------------------------------------------------------------------------
-//
-// Isolated from the legacy `ReplayWindow` (nonce HashSet) above. Do not wire
-// this into the daemon yet; live callers still use `ReplayWindow`.
 //
 // Memory: 1024 B bitmap + Option<u64> for H. No generation counters —
 // clear-on-advance is sufficient because slot(seq) = seq % W has period W

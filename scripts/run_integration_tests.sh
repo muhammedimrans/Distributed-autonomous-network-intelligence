@@ -11,13 +11,13 @@
 # device (root / CAP_NET_ADMIN) and binds relays to the RFC 5737 / RFC 2544
 # addresses set up by scripts/setup_test_ip_aliases.sh.
 #
-# Both modes use --features dev-fixtures,payments_bprime (the multi-process
+# Both modes use --features dev-fixtures (the multi-process
 # tests and several others are gated on dev-fixtures).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 MODE="${1:-unprivileged}"
-FEATURES="dev-fixtures,payments_bprime"
+FEATURES="dev-fixtures"
 
 MULTIPROCESS=(
   adr0028_extend_fail_closed_tests

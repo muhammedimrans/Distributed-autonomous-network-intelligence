@@ -56,6 +56,7 @@ use crate::dirauth::vote::ConsensusVote;
 /// distinct from [`super::dev_admin_da::dev_admin_da_seeds`]'s own label.
 /// `key_separation_tests` proves this distinctness is real, not merely a
 /// comment.
+#[cfg(any(test, feature = "dev-fixtures"))]
 const TRUST_ANCHOR_SEED_DOMAIN: &[u8] = b"zero-pg5-dev-trust-anchor-v1";
 
 /// Deterministic, PUBLIC, dev-only seed pair for trust-anchor fixture `i`
@@ -85,6 +86,7 @@ pub fn dev_trust_anchor_seeds(i: u8) -> ([u8; MLDSA65_SEED_LEN], [u8; 32]) {
 }
 
 /// One dev trust-anchor's identity.
+#[allow(dead_code)] // public halves: read by tests only
 pub struct DevTrustAnchorIdentity {
     pub key_id: String,
     ml_dsa65_seed: [u8; MLDSA65_SEED_LEN],

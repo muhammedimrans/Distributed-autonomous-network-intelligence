@@ -36,6 +36,7 @@ use crate::wire_cell::{
 
 /// Derive a deterministic 32-byte relay fingerprint from the node's signing public key
 /// and X25519 public key if not explicitly configured from descriptor.
+#[cfg(any(test, feature = "internals"))]
 pub fn derive_relay_fingerprint(signing_pub_hex: &str, node_pk: &[u8; 32]) -> [u8; 32] {
     use blake2::{
         digest::{Update, VariableOutput},

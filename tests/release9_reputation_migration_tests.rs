@@ -1,8 +1,6 @@
 //! Release 9 — Phase R9-3 — Reputation by Ed25519 pubkey migration tests.
 
-use zero_protocol::reputation::{
-    pubkey_to_rep_key, ReputationEntry, ReputationStore, SCORE_INITIAL,
-};
+use zero_protocol::reputation::{ReputationEntry, ReputationStore, SCORE_INITIAL};
 
 // ---------------------------------------------------------------------------
 // Migration idempotency — regression tests for legacy_* double-prefix bug
@@ -96,48 +94,6 @@ fn repeated_load_save_cycles_keep_same_key() {
 // ---------------------------------------------------------------------------
 // pubkey_to_rep_key helper
 // ---------------------------------------------------------------------------
-
-#[test]
-fn pubkey_to_rep_key_is_64_hex_chars() {
-    let pk = [0xABu8; 32];
-    let key = pubkey_to_rep_key(&pk);
-    assert_eq!(key.len(), 64, "hex-encoded 32-byte pubkey must be 64 chars");
-    // Verify it's valid hex
-    hex::decode(&key).expect("pubkey_to_rep_key must produce valid hex");
-}
-
-#[test]
-fn pubkey_to_rep_key_all_zeros() {
-    let pk = [0u8; 32];
-    let key = pubkey_to_rep_key(&pk);
-    assert_eq!(key, "0".repeat(64));
-}
-
-#[test]
-fn pubkey_to_rep_key_all_ones() {
-    let pk = [0xFFu8; 32];
-    let key = pubkey_to_rep_key(&pk);
-    assert_eq!(key, "ff".repeat(32));
-}
-
-#[test]
-fn pubkey_to_rep_key_deterministic() {
-    let pk = [0x42u8; 32];
-    let k1 = pubkey_to_rep_key(&pk);
-    let k2 = pubkey_to_rep_key(&pk);
-    assert_eq!(k1, k2, "pubkey_to_rep_key must be deterministic");
-}
-
-#[test]
-fn pubkey_key_different_from_ip_key() {
-    let pk = [0x01u8; 32];
-    let pk_key = pubkey_to_rep_key(&pk);
-    let ip_key = "127.0.0.1:9001";
-    assert_ne!(
-        pk_key, ip_key,
-        "Pubkey key and IP:port key must not collide"
-    );
-}
 
 // ---------------------------------------------------------------------------
 // score_by_pk / weight_by_pk

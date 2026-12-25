@@ -21,10 +21,11 @@
 
 #![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
-use crate::crypto::dual_sign;
-use crate::descriptor::SignatureEntry;
-use crate::descriptor::ALG_ED25519;
-use crate::descriptor::ALG_ML_DSA65;
+#[cfg(test)]
+use crate::{
+    crypto::dual_sign,
+    descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65},
+};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -65,6 +66,7 @@ pub const DEV_TEST_ONLY_GLOBAL_MAX_PER_WINDOW: usize = 100;
 /// from [`super::dev_trust_anchor::dev_trust_anchor_seeds`]'s own label.
 /// This distinctness is what `key_separation_tests` proves is real, not
 /// merely asserted in a comment.
+#[cfg(any(test, feature = "dev-fixtures"))]
 const ADMIN_DA_SEED_DOMAIN: &[u8] = b"zero-pg5-dev-admin-da-v1";
 
 /// Deterministic, PUBLIC, dev-only seed pair for admin-DA fixture `i`

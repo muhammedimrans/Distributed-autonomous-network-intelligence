@@ -21,6 +21,7 @@ impl RendezvousCookie {
 pub struct HsSession {
     pub k_cs: [u8; 32], // client → service encryption key
     pub k_sc: [u8; 32], // service → client encryption key
+    #[allow(dead_code)] // read by tests only
     pub cookie: RendezvousCookie,
 }
 

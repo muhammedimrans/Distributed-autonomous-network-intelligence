@@ -81,6 +81,7 @@ pub struct ContainmentSpec {
 pub enum ContainmentError {
     /// No kernel-level containment implementation for this platform yet.
     /// Deliberately an error, not a silent no-op — see `install`.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Unsupported(&'static str),
     /// `nft` is not installed, or not on PATH.
     ToolMissing,

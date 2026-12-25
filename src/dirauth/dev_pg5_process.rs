@@ -730,6 +730,7 @@ impl TrustAnchorConfig {
 /// Handles for a running Admin DA process's two listeners plus the
 /// shared state they operate on — returned so a caller (the `start` CLI
 /// arm, or a test) can hold them open until shutdown.
+#[allow(dead_code)] // addresses and state: read by tests only
 pub struct AdminDaProcessHandle {
     pub submission_addr: std::net::SocketAddr,
     pub vote_export_addr: std::net::SocketAddr,

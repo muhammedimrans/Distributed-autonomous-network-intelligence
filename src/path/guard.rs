@@ -610,6 +610,7 @@ fn triggers_for(
 /// the slot, or `None` if no Warm member was available (only possible for
 /// an unconditional trigger — see `check_and_rotate`'s doc comment).
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // addresses are for tests; they must not be logged
 pub struct RotationEvent {
     pub old_address: String,
     pub old_fingerprint: String,

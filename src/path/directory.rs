@@ -719,6 +719,7 @@ pub struct CircuitPath {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "internals"), allow(dead_code))] // some fields: tests only
 pub struct HopInfo {
     pub address: SocketAddr,
     pub public_key: String,
@@ -1210,20 +1211,6 @@ pub(crate) fn pick_weighted<'a>(nodes: &[&'a RemoteNode]) -> Option<&'a RemoteNo
 // ---------------------------------------------------------------------------
 // Signing helpers (simplified for v1 — production uses proper Ed25519)
 // ---------------------------------------------------------------------------
-
-/// Sign a message with an Ed25519 private key.
-/// Returns the signature as a hex string (128 chars), or an error if the key is malformed.
-/// CRYPTO-09: replaced `.expect()` panic with proper error propagation.
-fn sign_ed25519(secret_key_hex: &str, message: &[u8]) -> Result<String, String> {
-    use ed25519_dalek::{Signer, SigningKey};
-    let sk_bytes =
-        hex::decode(secret_key_hex).map_err(|e| format!("invalid signing key hex: {}", e))?;
-    let sk_arr: [u8; 32] = sk_bytes
-        .try_into()
-        .map_err(|_| "signing key must be exactly 32 bytes".to_string())?;
-    let signing_key = SigningKey::from_bytes(&sk_arr);
-    Ok(hex::encode(signing_key.sign(message).to_bytes()))
-}
 
 // ---------------------------------------------------------------------------
 // F-031/guard-set wiring, Step A — nodelist_from_consensus() must correctly

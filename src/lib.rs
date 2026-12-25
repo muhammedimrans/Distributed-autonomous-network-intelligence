@@ -8,6 +8,14 @@
 //! The `internals` feature makes the modules public for the integration tests in `tests/`. It is
 //! enabled only through the dev-dependency on this crate and must never be used in a release build.
 
+// The authority code (aggregation, votes, shared randomness) is reached only by the authority commands,
+// which the plain client/relay build leaves out. CI checks dead code with `authority-live` on, where
+// all of it must be reachable.
+#![cfg_attr(
+    not(any(feature = "authority-live", feature = "dev-fixtures")),
+    allow(dead_code)
+)]
+
 mod modules;
 
 #[cfg(not(feature = "internals"))]

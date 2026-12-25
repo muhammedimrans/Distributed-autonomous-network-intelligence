@@ -115,15 +115,6 @@ pub fn rep_weight(score: f32) -> u32 {
 // Key helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a 32-byte Ed25519 pubkey to the reputation store key format.
-///
-/// Using the hex-encoded pubkey as the key means the reputation store is
-/// Sybil-resistant: a node cannot change its identity without losing its
-/// reputation history.
-pub fn pubkey_to_rep_key(pk: &[u8; 32]) -> String {
-    hex::encode(pk)
-}
-
 /// Detect whether a reputation key looks like an old-style `ip:port` key
 /// (not a 64-character hex string).
 fn is_legacy_ip_port_key(key: &str) -> bool {

@@ -43,6 +43,8 @@ pub use observation::{
     fresh_consensus_hash, fresh_consensus_tip, live_consensus_freshness, live_consensus_tip,
     ConsensusTip, EquivocationDetected, ObservationSource, ObservedConsensusHashes,
 };
-pub use trust::{TrustedAuthoritySet, DEV_DIRAUTH_ENV, MAX_CLOCK_SKEW_SECS};
+#[cfg(any(test, feature = "dev-fixtures", feature = "internals"))]
+pub use trust::DEV_DIRAUTH_ENV;
+pub use trust::{TrustedAuthoritySet, MAX_CLOCK_SKEW_SECS};
 pub use verify::{verify_consensus_raw, ConsensusVerifyError};
 pub use vote::RelayNetworkInfo;

@@ -190,6 +190,7 @@ impl DiversityTestOverride {
     ];
 
     /// Master switch relaxing every rule above.
+    #[cfg(any(test, feature = "testnet-unsafe-diversity", feature = "internals"))]
     pub const ALL_ENV: &'static str = "ZERO_V3_TEST_RELAX_NODE_RULES";
 
     /// The environment variable controlling this rule.
