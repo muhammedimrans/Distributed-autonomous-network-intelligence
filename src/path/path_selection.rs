@@ -169,6 +169,7 @@ impl DiversityCandidate for GuardSetMember {
 /// - Client side only: persisted guard-set construction (`guard::construct_set`)
 ///   never honours these switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // named after the rule each relaxes
 pub enum DiversityTestOverride {
     /// Rule 3 — same IPv4 /16 or IPv6 /32.
     SameSubnet,

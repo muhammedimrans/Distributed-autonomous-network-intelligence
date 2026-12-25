@@ -705,13 +705,13 @@ mod tests {
 
         // The Guard's real TLS listener, bridged to that UDP port.
         let (cert_der, key_der) = crate::tls_transport::generate_or_load_node_tls_cert(0);
-        let mut listener =
+        let listener =
             crate::tls_transport::GuardTlsListener::bind("127.0.0.1:0", cert_der.clone(), key_der)
                 .await
                 .expect("bind guard TLS listener");
         let tls_addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            if let Ok(session) = listener.accept().await {
+            if let Some(session) = listener.accept().await.unwrap().handshake().await {
                 crate::tls_transport::run_tls_udp_bridge(session, relay_addr).await;
             }
         });

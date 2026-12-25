@@ -178,25 +178,31 @@ impl tokio_rustls::rustls::client::danger::ServerCertVerifier for TofuVerifier {
         tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
         tokio_rustls::rustls::Error,
     > {
-        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
         tokio_rustls::rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider.signature_verification_algorithms,
+            &tls_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        tokio_rustls::rustls::crypto::ring::default_provider()
+        tls_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-// ── TlsTransport (ZeroTransport Implementation) ──────────────────────────────
+/// The TLS crypto provider. It has no post-quantum key exchange; that is
+/// acceptable here because TLS is only the outer wrapper of the guard link.
+/// Every cell inside it is already protected by the V3 handshake
+/// (X25519 + ML-KEM-768).
+#[allow(deprecated)] // rustls steers towards providers with PQ key exchange
+pub fn tls_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+}
 
-// ── Legacy Compatibility Helpers ────────────────────────────────────────────
+// ── Guard link ──────────────────────────────────────────────────────────────
 
 /// Client-side counterpart to `GuardTlsListener`/`GuardTlsSession`. Connects to
 /// a guard hop's TLS-guard-transport listener and returns the raw TLS stream
@@ -215,22 +221,20 @@ pub async fn connect_tls_guard(
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
     let client_config = if cert_der.is_empty() {
         let tofu_verifier = Arc::new(TofuVerifier::load_or_create(addr));
-        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_protocol_versions(&[
-            &tokio_rustls::rustls::version::TLS13,
-        ])
-        .dangerous()
-        .with_custom_certificate_verifier(tofu_verifier)
-        .with_no_client_auth();
+        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(tls_provider())
+            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(tofu_verifier)
+            .with_no_client_auth();
         cfg.alpn_protocols = vec![TLS_ALPN_H2.to_vec(), TLS_ALPN_HTTP11.to_vec()];
         cfg
     } else {
         let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
         root_store.add(CertificateDer::from(cert_der).into_owned())?;
-        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_protocol_versions(&[
-            &tokio_rustls::rustls::version::TLS13,
-        ])
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+        let mut cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(tls_provider())
+            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
         cfg.alpn_protocols = vec![TLS_ALPN_H2.to_vec(), TLS_ALPN_HTTP11.to_vec()];
         cfg
     };
@@ -256,11 +260,11 @@ impl GuardTlsListener {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let certs = vec![CertificateDer::from(cert_der)];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
-        let server_config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
-            &tokio_rustls::rustls::version::TLS13,
-        ])
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        let server_config =
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(tls_provider())
+                .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)?;
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let listener = TcpListener::bind(bind_addr).await?;
         Ok(Self {
@@ -269,12 +273,34 @@ impl GuardTlsListener {
         })
     }
 
-    pub async fn accept(
-        &mut self,
-    ) -> Result<GuardTlsSession, Box<dyn std::error::Error + Send + Sync>> {
+    /// Accept one TCP connection. The TLS handshake is the caller's next step,
+    /// in its own task: here, a peer that connects and stays silent would keep
+    /// every other client out.
+    pub async fn accept(&self) -> std::io::Result<PendingGuardTls> {
         let (tcp, _) = self.inner.accept().await?;
-        let stream = self.acceptor.accept(tcp).await?;
-        Ok(GuardTlsSession { stream })
+        Ok(PendingGuardTls {
+            tcp,
+            acceptor: self.acceptor.clone(),
+        })
+    }
+}
+
+/// How long a peer has to finish the TLS handshake.
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A TCP connection that has not completed its TLS handshake yet.
+#[doc(hidden)]
+pub struct PendingGuardTls {
+    tcp: TcpStream,
+    acceptor: TlsAcceptor,
+}
+
+impl PendingGuardTls {
+    /// `None` on a failed or overdue handshake; the connection is closed.
+    pub async fn handshake(self) -> Option<GuardTlsSession> {
+        let done = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, self.acceptor.accept(self.tcp));
+        let stream = done.await.ok()?.ok()?;
+        Some(GuardTlsSession { stream })
     }
 }
 
@@ -321,7 +347,7 @@ pub async fn recv_cell_from_stream<R: AsyncReadExt + Unpin>(r: &mut R) -> std::i
 #[doc(hidden)]
 pub async fn run_tls_udp_bridge(session: GuardTlsSession, main_addr: SocketAddr) {
     let bridge_sock = match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
-        Ok(s) => Arc::new(s),
+        Ok(s) => s,
         Err(e) => {
             eprintln!("[tls-bridge] bind failed: {}", e);
             return;
@@ -329,21 +355,27 @@ pub async fn run_tls_udp_bridge(session: GuardTlsSession, main_addr: SocketAddr)
     };
 
     let (mut tls_read, mut tls_write) = tokio::io::split(session.stream);
-    let bs1 = bridge_sock.clone();
-    tokio::spawn(async move {
+    let from_client = async {
         while let Ok(cell) = recv_cell_from_stream(&mut tls_read).await {
-            let _ = bs1.send_to(&cell, main_addr).await;
+            let _ = bridge_sock.send_to(&cell, main_addr).await;
         }
-    });
-
-    let mut buf = [0u8; 65536];
-    while let Ok((n, _from)) = bridge_sock.recv_from(&mut buf).await {
-        if send_cell_to_stream(&mut tls_write, &buf[..n])
-            .await
-            .is_err()
-        {
-            break;
+    };
+    let to_client = async {
+        let mut buf = [0u8; 65536];
+        while let Ok((n, _)) = bridge_sock.recv_from(&mut buf).await {
+            if send_cell_to_stream(&mut tls_write, &buf[..n])
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
+    };
+    // Either side ending ends the bridge: a client that left must not keep a
+    // socket and a task alive on the guard.
+    tokio::select! {
+        _ = from_client => {}
+        _ = to_client => {}
     }
 }
 
@@ -354,5 +386,54 @@ impl GuardTlsListener {
     /// OS choose).
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.inner.local_addr()
+    }
+}
+
+#[cfg(test)]
+mod guard_listener_tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn listener() -> (GuardTlsListener, SocketAddr, Vec<u8>) {
+        let _ = tls_provider().as_ref().clone().install_default();
+        let (cert, key) = generate_self_signed_cert();
+        let l = GuardTlsListener::bind("127.0.0.1:0", cert.clone(), key)
+            .await
+            .unwrap();
+        let addr = l.local_addr().unwrap();
+        (l, addr, cert)
+    }
+
+    /// A peer that connects and never speaks must not keep others out.
+    #[tokio::test]
+    async fn a_silent_peer_does_not_block_the_next_client() {
+        let (l, addr, cert) = listener().await;
+        tokio::spawn(async move {
+            while let Ok(p) = l.accept().await {
+                tokio::spawn(p.handshake());
+            }
+        });
+        let _silent = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), connect_tls_guard(addr, cert))
+            .await
+            .expect("the second client was blocked")
+            .expect("TLS handshake");
+    }
+
+    /// The bridge task ends when its client goes away.
+    #[tokio::test]
+    async fn the_bridge_ends_when_the_client_disconnects() {
+        let (l, addr, cert) = listener().await;
+        let bridge = tokio::spawn(async move {
+            let s = l.accept().await.unwrap().handshake().await.unwrap();
+            run_tls_udp_bridge(s, addr).await;
+        });
+        let client = connect_tls_guard(addr, cert).await.unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), bridge)
+            .await
+            .expect("bridge outlived its client")
+            .unwrap();
     }
 }

@@ -52,6 +52,7 @@ pub enum ConsensusFetchOutcome {
     /// Responder confirmed the client's already-verified tip.
     Unchanged,
     /// New document passed `verify_consensus_raw`.
+    #[allow(dead_code)] // the runtime stores it through `DirectoryClient::load_verified_raw`
     Accepted(Box<ConsensusDocument>),
 }
 

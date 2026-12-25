@@ -333,10 +333,10 @@ pub fn validate_candidate(
     // check step 8 cannot provide, since valid_from/valid_until are pure
     // functions of `held.period`, not of real time.
     let earliest = parse_rfc3339_z(&rederived.valid_from)
-        .map_err(|e| ValidationError::Canonicalize(e))?
+        .map_err(ValidationError::Canonicalize)?
         .saturating_sub(MAX_CLOCK_SKEW_SECS);
     let latest = parse_rfc3339_z(&rederived.valid_until)
-        .map_err(|e| ValidationError::Canonicalize(e))?
+        .map_err(ValidationError::Canonicalize)?
         .saturating_add(MAX_CLOCK_SKEW_SECS);
     if now_unix < earliest || now_unix > latest {
         return Err(ValidationError::ValidityWindow);

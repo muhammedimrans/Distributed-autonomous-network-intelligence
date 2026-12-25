@@ -137,6 +137,7 @@ impl MeasurementRecord {
     /// the only intended callers are `DevAdminDaState::record_measurement`
     /// (production-shaped path) and this module's own tests (which need
     /// to construct forged/tampered records deliberately).
+    #[allow(clippy::too_many_arguments)] // one per signed field
     pub(crate) fn new_signed(
         target_fingerprint: String,
         period: u64,

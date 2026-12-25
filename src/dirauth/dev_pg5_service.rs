@@ -280,18 +280,11 @@ impl AdminDaSubmissionServer {
     ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
-        let handle = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((conn, _)) => {
-                        let st = state.clone();
-                        let dir = state_dir.clone();
-                        let adm = admission.clone();
-                        tokio::spawn(handle_submit_conn(conn, st, dir, adm));
-                    }
-                    Err(_) => break,
-                }
-            }
+        let handle = crate::dirauth::serve(listener, move |conn| {
+            let st = state.clone();
+            let dir = state_dir.clone();
+            let adm = admission.clone();
+            handle_submit_conn(conn, st, dir, adm)
         });
         Ok((addr, handle))
     }
@@ -432,16 +425,9 @@ pub async fn start_publication_server(
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     let st = state.clone();
-    let handle = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((conn, _)) => {
-                    let s = st.clone();
-                    tokio::spawn(handle_consensus_conn(conn, s));
-                }
-                Err(_) => break,
-            }
-        }
+    let handle = crate::dirauth::serve(listener, move |conn| {
+        let s = st.clone();
+        handle_consensus_conn(conn, s)
     });
     Ok((addr, state, handle))
 }

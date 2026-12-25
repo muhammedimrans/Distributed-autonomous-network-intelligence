@@ -39,15 +39,15 @@ use crate::dirauth::sr::{SrCommit, SrReveal};
 use crate::dirauth::verify::parse_rfc3339_z;
 use crate::dirauth::vote::{ConsensusVote, RelayListing};
 
-/// This module has no fixed pool size. The dev/test program is a gradual
-/// growth curve — `n = 1 → 2 → 3 → 4 → 5`, `5` being this program's
-/// MAXIMUM testnet population, never a default or a production decision
-/// — see [`super::dev_pg5_config`] for the shared `AuthorityPoolConfig`
-/// (`n`, derived `k = floor(n/2)+1`) every admin-DA-pool caller
-/// constructs and passes in explicitly. Nothing in this module hardcodes
-/// a headcount; see `document/V3_MASTER.md`'s PG-5 escalation table for
-/// why (`ADMIN_DA_COUNT` is OPEN — no source assigns this role a
-/// production headcount).
+// This module has no fixed pool size. The dev/test program is a gradual
+// growth curve — `n = 1 → 2 → 3 → 4 → 5`, `5` being this program's
+// MAXIMUM testnet population, never a default or a production decision
+// — see [`super::dev_pg5_config`] for the shared `AuthorityPoolConfig`
+// (`n`, derived `k = floor(n/2)+1`) every admin-DA-pool caller
+// constructs and passes in explicitly. Nothing in this module hardcodes
+// a headcount; see `document/V3_MASTER.md`'s PG-5 escalation table for
+// why (`ADMIN_DA_COUNT` is OPEN — no source assigns this role a
+// production headcount).
 
 /// DEV_TEST_ONLY per-fingerprint resubmission cooldown. Bounds processing
 /// cost of repeated resubmission even once freshness makes a resubmission

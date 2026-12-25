@@ -1008,6 +1008,7 @@ fn spawn_loop_cells(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken, 
 /// Sends RELAY_PING on each circuit every HEALTH_CHECK_INTERVAL_SECS.
 /// If a circuit misses MAX_MISSED_PINGS consecutive pings it is rebuilt
 /// immediately using a fresh path that excludes the failed nodes.
+#[allow(clippy::too_many_arguments)]
 fn spawn_health_monitor(
     core: Arc<RwLock<MultiCircuit>>,
     cancel: CancellationToken,
@@ -2606,21 +2607,16 @@ async fn start_vpn(
 
                 // ADR 0006 Part A — §2.5 KEEPALIVE (period, consensus_hash) from a hop.
                 if let Some((period, hash)) = crate::wire_cell::try_parse_consensus_keepalive(raw) {
-                    match observations.lock() {
-                        Ok(mut g) => {
-                            if let Err(e) = g.observe(
-                                period,
-                                hash,
-                                crate::dirauth::ObservationSource::KeepalivePeer,
-                            ) {
-                                eprintln!(
-                                    "[daemon] EQUIVOCATION fail-closed: {e} — tearing down VPN"
-                                );
-                                ct.cancel();
-                                break;
-                            }
+                    if let Ok(mut g) = observations.lock() {
+                        if let Err(e) = g.observe(
+                            period,
+                            hash,
+                            crate::dirauth::ObservationSource::KeepalivePeer,
+                        ) {
+                            eprintln!("[daemon] EQUIVOCATION fail-closed: {e} — tearing down VPN");
+                            ct.cancel();
+                            break;
                         }
-                        Err(_) => {}
                     }
                     continue;
                 }
@@ -3298,11 +3294,10 @@ pub(crate) async fn build_one_circuit_v3_over(
         }
     }
 
-    // The build is done, so release the link's borrow and take the halves
+    // The build is done, so the link's borrow ends here and the halves come
     // back. Nothing is lost in the handover: TLS runs over TCP, so any cell
     // the Guard sends between the last EXTENDED and the pump's first read
     // sits in the stream until the pump reads it.
-    drop(link);
     let tls_write = match (tls, tls_halves) {
         (Some(t), Some((mut read, write))) => {
             let inbound_tx = t.inbound_tx;

@@ -1069,17 +1069,10 @@ pub async fn start_vote_export_server(
 ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
-    let handle = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((conn, _)) => {
-                    let st = state.clone();
-                    let adm = admission.clone();
-                    tokio::spawn(handle_vote_export_conn(conn, st, adm));
-                }
-                Err(_) => break,
-            }
-        }
+    let handle = crate::dirauth::serve(listener, move |conn| {
+        let st = state.clone();
+        let adm = admission.clone();
+        handle_vote_export_conn(conn, st, adm)
     });
     Ok((addr, handle))
 }
@@ -1146,16 +1139,9 @@ pub async fn start_measurement_export_server(
 ) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
-    let handle = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((conn, _)) => {
-                    let st = state.clone();
-                    tokio::spawn(handle_measurement_export_conn(conn, st));
-                }
-                Err(_) => break,
-            }
-        }
+    let handle = crate::dirauth::serve(listener, move |conn| {
+        let st = state.clone();
+        handle_measurement_export_conn(conn, st)
     });
     Ok((addr, handle))
 }
@@ -1736,17 +1722,10 @@ pub async fn run_trust_anchor_partial_signing_process(
     let addr = listener.local_addr().map_err(|e| ProcessError::PortBind {
         detail: e.to_string(),
     })?;
-    let task = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((conn, _)) => {
-                    let cfg = config.clone();
-                    let state = chain_state.clone();
-                    tokio::spawn(handle_partial_conn(conn, cfg, state));
-                }
-                Err(_) => break,
-            }
-        }
+    let task = crate::dirauth::serve(listener, move |conn| {
+        let cfg = config.clone();
+        let state = chain_state.clone();
+        handle_partial_conn(conn, cfg, state)
     });
     Ok(TrustAnchorPartialHandle {
         partial_addr: addr,

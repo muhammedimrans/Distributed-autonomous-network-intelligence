@@ -16,7 +16,9 @@ use crate::privacy::PrivacyLevel;
 use crate::*;
 
 pub async fn run() {
-    rustls::crypto::ring::default_provider()
+    crate::tls_transport::tls_provider()
+        .as_ref()
+        .clone()
         .install_default()
         .expect("failed to install rustls ring CryptoProvider");
     let args: Vec<String> = std::env::args().collect();

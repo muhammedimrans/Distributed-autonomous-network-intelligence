@@ -644,7 +644,7 @@ pub async fn run_node_typed_with_monitor(
         let tls_bind = format!("{}:{}", bind_ip, tls_port);
         let main_sock_addr = socket.local_addr().unwrap();
         match crate::tls_transport::GuardTlsListener::bind(&tls_bind, cert_der, key_der).await {
-            Ok(mut listener) => {
+            Ok(listener) => {
                 println!(
                     "[{}] Real TLS 1.3 guard listener on port {}",
                     bind, tls_port
@@ -652,13 +652,19 @@ pub async fn run_node_typed_with_monitor(
                 tokio::spawn(async move {
                     loop {
                         match listener.accept().await {
-                            Ok(session) => {
-                                let main_addr = main_sock_addr;
-                                tokio::spawn(crate::tls_transport::run_tls_udp_bridge(
-                                    session, main_addr,
-                                ));
+                            Ok(pending) => {
+                                tokio::spawn(async move {
+                                    if let Some(session) = pending.handshake().await {
+                                        crate::tls_transport::run_tls_udp_bridge(
+                                            session,
+                                            main_sock_addr,
+                                        )
+                                        .await;
+                                    }
+                                });
                             }
-                            Err(e) => eprintln!("[tls] accept error: {}", e),
+                            // Typically out of file handles: retry, don't spin.
+                            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                         }
                     }
                 });

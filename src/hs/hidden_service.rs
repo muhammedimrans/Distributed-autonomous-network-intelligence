@@ -49,13 +49,14 @@ pub struct HiddenService {
     /// INTRODUCE2 nonce replay window: FIFO deque for ordering + set for O(1) lookup.
     /// Oldest nonce is evicted first when INTRODUCE2_NONCE_WINDOW is exceeded.
     /// Never cleared wholesale — prevents the temporary blind-spot a full clear() creates.
-    nonce_seen: Arc<
-        Mutex<(
-            std::collections::VecDeque<[u8; 32]>,
-            std::collections::HashSet<[u8; 32]>,
-        )>,
-    >,
+    nonce_seen: Arc<Mutex<NonceWindow>>,
 }
+
+/// Seen nonces in arrival order, and as a set for lookup.
+type NonceWindow = (
+    std::collections::VecDeque<[u8; 32]>,
+    std::collections::HashSet<[u8; 32]>,
+);
 
 impl HiddenService {
     pub fn new(identity: HsIdentity) -> Self {
@@ -106,7 +107,7 @@ impl HiddenService {
         // Plaintext layout:
         // rp_addr_len(1) || rp_addr(rp_addr_len) || rp_node_id(32) || cookie(32)
         // || client_eph_pk_again(32) || timestamp:8LE || nonce:32
-        if plain.len() < 1 {
+        if plain.is_empty() {
             return None;
         }
         let rp_addr_len = plain[0] as usize;
@@ -192,7 +193,7 @@ impl HiddenService {
         let mut h = Blake2b256::new();
         h.update(b"zero-hs-v1-rz1-auth");
         h.update(dh2.as_bytes());
-        h.update(&cookie.0);
+        h.update(cookie.0);
         h.finalize().into()
     }
 
@@ -216,15 +217,15 @@ impl HiddenService {
         mh.update(b"zero-hs-v1-handshake");
         mh.update(dh1.as_bytes());
         mh.update(dh2.as_bytes());
-        mh.update(&cookie.0);
+        mh.update(cookie.0);
         let master: [u8; 32] = mh.finalize().into();
         let mut ch = Blake2b256::new();
         ch.update(b"zero-hs-v1-cs");
-        ch.update(&master);
+        ch.update(master);
         let k_cs: [u8; 32] = ch.finalize().into();
         let mut sh = Blake2b256::new();
         sh.update(b"zero-hs-v1-sc");
-        sh.update(&master);
+        sh.update(master);
         let k_sc: [u8; 32] = sh.finalize().into();
         (k_cs, k_sc)
     }

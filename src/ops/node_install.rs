@@ -2,7 +2,6 @@
 //! Implements `zero node install --type guard|mix|exit`
 #![allow(clippy::should_implement_trait)]
 
-use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -146,7 +145,7 @@ pub fn generate_identity(role: NodeRole, bind_addr: String) -> NodeIdentity {
     // fresh per install — never derived from, or replacing, the classical
     // Ed25519/X25519 pair generated above). See crypto::pq_generate_keypair.
     let pq = crate::crypto::pq_generate_keypair();
-    let ml_kem_768_pk = hex::encode(&pq.ek);
+    let ml_kem_768_pk = hex::encode(pq.ek);
     let ml_kem_768_sk = hex::encode(protect_or_plaintext_bytes(&pq.dk[..]));
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

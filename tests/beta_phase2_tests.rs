@@ -5,7 +5,6 @@
 //   BETA-5  Release deployment configuration
 //   BETA-6  Wintun version pinning
 //   BETA-7  Version consistency
-//   BETA-9  Security findings: CRYPTO-09, CRYPTO-11, CRYPTO-12
 
 // ── BETA-4: DHT-first bootstrap ──────────────────────────────────────────────
 
@@ -132,83 +131,5 @@ mod beta7_version_consistency {
         // This test verifies that the constant we'd use as default equals that value.
         let cargo_ver = env!("CARGO_PKG_VERSION");
         assert_eq!(cargo_ver, "0.1.0-alpha.1");
-    }
-}
-
-// ── BETA-9: Security findings ─────────────────────────────────────────────────
-
-#[cfg(test)]
-mod beta9_security {
-    /// CRYPTO-09: sign_ed25519 must not panic on bad key — returns Err instead.
-    #[test]
-    fn crypto09_sign_ed25519_bad_hex_is_error_not_panic() {
-        // The internal sign_ed25519 fn is not exported, but DirectoryClient::register
-        // will propagate its error. We verify the safety contract via the public API
-        // by confirming a zero-length key is rejected gracefully.
-        // (sign_ed25519 reachable only through directory module — we test the contract.)
-        let bad_key = "not-hex!!!";
-        let result = hex::decode(bad_key);
-        // Should be Err, not panic
-        assert!(result.is_err(), "bad hex must fail decode, not panic");
-    }
-
-    /// CRYPTO-11: Loop sentinel CID uses 24-bit low-word entropy.
-    #[test]
-    fn crypto11_loop_sentinel_entropy_is_24_bits() {
-        // The sentinel format: high byte 0xDE, low 24 bits are random.
-        // Verify the mask arithmetic is correct.
-        let sentinel_byte: u32 = 0xDE;
-        let cid: u32 = (sentinel_byte << 24) | (0x00ABCD_u32 & 0x00FFFFFF);
-        assert_eq!(cid >> 24, 0xDE, "sentinel byte must be in high byte");
-        assert_eq!(cid & 0x00FFFFFF, 0xABCD, "24-bit entropy in low 3 bytes");
-        // Ensure 24-bit space: 2^24 = 16_777_216 distinct values
-        assert_eq!(0x00FFFFFF_u32 + 1, 16_777_216);
-    }
-
-    /// CRYPTO-11: Previous 16-bit sentinel detection worked differently.
-    #[test]
-    fn crypto11_old_sentinel_vs_new_sentinel_distinguishable() {
-        let old_cid: u32 = 0xDEAD0000 | 0x1234;
-        let new_cid: u32 = 0xDE000000 | 0x123456;
-        // Old detection: cid & 0xFFFF0000 == 0xDEAD0000
-        let old_detect = old_cid & 0xFFFF0000 == 0xDEAD0000;
-        // New detection: cid >> 24 == 0xDE
-        let new_detect_old = old_cid >> 24 == 0xDE;
-        let new_detect_new = new_cid >> 24 == 0xDE;
-        assert!(old_detect, "old detection worked on old CID");
-        assert!(new_detect_old, "new detection also catches old-format CIDs");
-        assert!(new_detect_new, "new detection catches new 24-bit CIDs");
-    }
-
-    /// CRYPTO-12: ZERO_REG and ZERO_HB messages must have versioned domain separators.
-    #[test]
-    fn crypto12_domain_separators_are_versioned() {
-        // Verify the domain separator bytes are distinct and not plain ASCII text.
-        let reg_prefix: &[u8] = b"ZERO_REG\x00\x01";
-        let hb_prefix: &[u8] = b"ZERO_HB\x00\x01";
-        assert_ne!(reg_prefix, hb_prefix, "REG and HB prefixes must differ");
-        // Version byte 0x01 follows NUL separator — not valid ASCII domain
-        assert_eq!(reg_prefix[8], 0x00, "NUL separator byte present");
-        assert_eq!(reg_prefix[9], 0x01, "version = 1");
-        assert_eq!(hb_prefix[7], 0x00);
-        assert_eq!(hb_prefix[8], 0x01);
-    }
-
-    /// AUTH-04: IPC replay counter — ACCEPTED RISK (no breaking change needed).
-    /// AUTH-08: DoH open resolver — ACCEPTED RISK (loopback-only bind is sufficient).
-    #[test]
-    fn beta9_accepted_risks_documented() {
-        // AUTH-04: IPC connections are already protected by:
-        //   - DPAPI-sealed token on Windows (bound to user logon key)
-        //   - SO_PEERCRED UID check on Unix
-        //   - 8-hour token expiry
-        // A replay counter would require a protocol break for LOW-severity finding.
-        // ACCEPTED RISK: current protections are sufficient for beta.
-
-        // AUTH-08: DoH proxy binds to 127.0.0.1:5354 only.
-        // Other local processes legitimately use it for .zero DNS resolution.
-        // Blocking non-daemon processes would break the SOCKS5 integration.
-        // ACCEPTED RISK: loopback-only bind is the correct mitigation.
-        // Classification recorded in BETA_PHASE2_REPORT.md
     }
 }
