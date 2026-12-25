@@ -350,6 +350,11 @@ impl Sender {
                 repeated: false,
             });
         } else {
+            // The other side has reported it but does not acknowledge it, though
+            // nothing before it is missing: it must have dropped it after all.
+            if let Some(first) = self.sent.front_mut().filter(|s| s.sequence == sequence) {
+                first.arrived = false;
+            }
             if let Some(s) = self.sent.iter_mut().find(|s| s.sequence == sequence) {
                 if s.arrived || now.duration_since(s.at) < path.round_trip() {
                     return false;
@@ -678,6 +683,15 @@ mod tests {
         let later = t + Duration::from_secs(2);
         assert!(s.sending(&data(at(9)), later), "the last one is lost");
         assert!(!s.sending(&data(at(9)), later), "but once is enough");
+    }
+
+    #[test]
+    fn a_report_is_not_trusted_for_ever() {
+        let (mut s, t, at) = ten_sent();
+        s.heard(&ack(at(1), &[(at(1), at(10))]), t + Duration::from_secs(1));
+        let later = t + Duration::from_secs(3);
+        assert!(s.sending(&data(at(1)), later), "still not acknowledged");
+        assert!(!s.sending(&data(at(2)), later));
     }
 
     #[test]

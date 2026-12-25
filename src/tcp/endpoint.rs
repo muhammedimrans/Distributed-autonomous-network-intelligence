@@ -41,10 +41,9 @@ const BUFFER: usize = 2 << 20;
 /// The scale of the window field that belongs to [`BUFFER`]. Both ends must
 /// know it, because an instant connection does not wait to be told.
 const WINDOW_SHIFT: u8 = 6;
-/// How long a packet waits for the ones before it. The delay of two mixes with
-/// a mean of 20 ms each exceeds this once in 20,000 cells; at half the time it
-/// would be once in 60, and each of those looks like a loss to TCP.
-const HOLD: Duration = Duration::from_millis(250);
+/// With a gap in what has arrived, the other side is told at most this often
+/// what there is behind it.
+const REPORT: Duration = Duration::from_millis(10);
 /// Longer than smoltcp holds back an acknowledgement (10 ms).
 const LAST_WORD: Duration = Duration::from_millis(15);
 /// Packets handed over before looking at the inputs again.
@@ -211,48 +210,63 @@ impl Endpoint {
 }
 
 /// The other side's data in the order it was sent. The mixes change that order,
-/// and a stack that sees a gap reports a loss at once, which slows the sender
-/// down. So a packet after a gap waits a moment for what is missing.
+/// so a packet after a gap is the normal case. It waits here until the gap is
+/// closed: smoltcp would keep track of four gaps and drop everything else, also
+/// what the other side has been told is here and will never send again.
+#[derive(Default)]
 struct Arrivals {
     /// Position in the stream that comes next, counted from the SYN.
     next: Option<(u64, u32)>,
-    waiting: BTreeMap<u64, (Instant, Vec<u8>)>,
+    waiting: BTreeMap<u64, Vec<u8>>,
+    received: Received,
+    newest: Newest,
+    /// When to tell the other side what waits here.
+    report: Option<Instant>,
 }
 
 impl Arrivals {
     /// Most packets that may wait; the socket has no room for more anyway.
     const MOST: usize = BUFFER / 1024;
 
-    fn new() -> Self {
-        Self {
-            next: None,
-            waiting: BTreeMap::new(),
-        }
-    }
-
-    /// Take a packet and put what is due into `out`.
+    /// Take a packet and put what can be used now into `out`.
     fn push(&mut self, packet: Vec<u8>, now: Instant, out: &mut VecDeque<Vec<u8>>) {
         // A FIN takes its place in the stream like data.
         let place = data_range(&packet).or_else(|| Some((fin_at(&packet)?, 0)));
-        let Some((sequence, length)) = place else {
-            if let (None, Some(syn)) = (self.next, sequence_number(&packet)) {
+        let Some(((sequence, length), (position, expected))) = place.zip(self.next) else {
+            let is_first = tcp_part(&packet).is_some_and(|tcp| tcp[13] & SYN != 0);
+            if let (None, Some(syn), true) = (self.next, sequence_number(&packet), is_first) {
                 self.next = Some((1 << 32, syn.wrapping_add(1)));
             }
-            out.push_back(packet);
-            return;
-        };
-        let Some((position, expected)) = self.next else {
-            out.push_back(packet);
+            self.hand_over(packet, out);
             return;
         };
         let ahead = i64::from(sequence.wrapping_sub(expected) as i32);
+        let at = position.saturating_add_signed(ahead);
         if ahead <= 0 {
-            self.pass(position.saturating_add_signed(ahead), length, packet, out);
-        } else if self.waiting.len() < Self::MOST {
-            let at = position.saturating_add_signed(ahead);
-            self.waiting.entry(at).or_insert((now, packet));
+            self.pass(at, length, packet, out);
+        } else {
+            // What it acknowledges does not have to wait.
+            if let Some(bare) = self.newest.news_in(&packet, expected) {
+                self.hand_over(bare, out);
+            }
+            let there = self.waiting.get(&at).map(Vec::len);
+            if there.map_or(self.waiting.len() < Self::MOST, |l| l < packet.len()) {
+                self.received.add(&packet);
+                self.waiting.insert(at, packet);
+            }
+            self.report.get_or_insert(now + REPORT);
         }
-        self.due(now, out);
+        while let (Some((position, _)), Some(first)) = (self.next, self.waiting.first_entry()) {
+            if *first.key() > position {
+                break;
+            }
+            let (at, packet) = first.remove_entry();
+            let length = data_range(&packet).map_or(0, |(_, length)| length);
+            self.pass(at, length, packet, out);
+        }
+        if self.waiting.is_empty() {
+            self.report = None;
+        }
     }
 
     fn pass(&mut self, at: u64, length: u32, packet: Vec<u8>, out: &mut VecDeque<Vec<u8>>) {
@@ -263,26 +277,75 @@ impl Arrivals {
                 *position = end;
             }
         }
+        self.hand_over(packet, out);
+    }
+
+    fn hand_over(&mut self, mut packet: Vec<u8>, out: &mut VecDeque<Vec<u8>>) {
+        self.newest.apply(&mut packet);
         out.push_back(packet);
     }
 
-    /// Hand on everything that follows without a gap or has waited long enough.
-    fn due(&mut self, now: Instant, out: &mut VecDeque<Vec<u8>>) {
-        while let (Some((position, _)), Some(first)) = (self.next, self.waiting.first_entry()) {
-            let at = *first.key();
-            if at > position && first.get().0 + HOLD > now {
-                break;
-            }
-            let (_, packet) = first.remove();
-            let length = data_range(&packet).map_or(0, |(_, length)| length);
-            self.pass(at, length, packet, out);
+    /// `packet` is about to leave: if it is an acknowledgement, it takes the
+    /// report along.
+    fn tell(&mut self, packet: &mut Vec<u8>) {
+        if self.received.report(packet) {
+            self.report = None;
         }
     }
+}
 
-    fn deadline(&self) -> Option<Instant> {
-        self.waiting
-            .first_key_value()
-            .map(|(_, (at, _))| *at + HOLD)
+/// The numbers of the last packet this end sent, for one more acknowledgement
+/// like it.
+struct Said {
+    from: SocketAddr,
+    to: SocketAddr,
+    sequence: u32,
+    acknowledged: u32,
+    window: [u8; 2],
+}
+
+impl Said {
+    fn in_packet(packet: &[u8], before: Option<&Self>) -> Option<Self> {
+        let tcp = tcp_part(packet)?;
+        let address = |ip: Option<std::net::IpAddr>, at: usize| {
+            Some(SocketAddr::new(
+                ip?,
+                u16::from_be_bytes([tcp[at], tcp[at + 1]]),
+            ))
+        };
+        let length = data_range(packet).map_or(0, |(_, length)| length);
+        let marks = u32::from(tcp[13] & SYN != 0) + u32::from(tcp[13] & FIN != 0);
+        let end = word(tcp, 4)?.wrapping_add(length + marks);
+        Some(Self {
+            from: address(crate::ip_pkt::src_ip(packet), 0)?,
+            to: address(crate::ip_pkt::dst_ip(packet), 2)?,
+            // Not that of a repeat.
+            sequence: match before {
+                Some(b) if self::before(end, b.sequence) => b.sequence,
+                _ => end,
+            },
+            acknowledged: word(tcp, 8)?,
+            window: match tcp[13] & SYN {
+                0 => [tcp[14], tcp[15]],
+                // The window of a SYN has no scale.
+                _ => ((BUFFER >> WINDOW_SHIFT) as u16).to_be_bytes(),
+            },
+        })
+    }
+
+    fn again(&self) -> Option<Vec<u8>> {
+        let mut packet = crate::ip_pkt::build_tcp_segment(
+            self.from.ip(),
+            self.from.port(),
+            self.to.ip(),
+            self.to.port(),
+            self.sequence,
+            self.acknowledged,
+            ACK,
+            &[],
+        )?;
+        rewrite_tcp(&mut packet, |tcp| tcp[14..16].copy_from_slice(&self.window));
+        Some(packet)
     }
 }
 
@@ -318,12 +381,13 @@ impl Received {
     }
 
     /// Put the ranges into `packet` if it is an acknowledgement without data.
-    fn report(&mut self, packet: &mut Vec<u8>) {
+    /// Returns whether it was.
+    fn report(&mut self, packet: &mut Vec<u8>) -> bool {
         let Some(tcp) = tcp_part(packet).filter(|t| t[13] == ACK) else {
-            return;
+            return false;
         };
         let (Some(sequence), Some(acknowledged)) = (word(tcp, 4), word(tcp, 8)) else {
-            return;
+            return false;
         };
         self.ranges.retain(|&(_, to)| before(acknowledged, to));
         let beyond: Vec<_> = self
@@ -333,7 +397,7 @@ impl Received {
             .take(Self::REPORTED)
             .collect();
         if beyond.is_empty() || data_range(packet).is_some() {
-            return;
+            return false;
         }
         let window = [tcp[14], tcp[15]];
         // Two fillers, then the option (RFC 2018).
@@ -344,7 +408,7 @@ impl Received {
         }
         let Some((from, to)) = crate::ip_pkt::src_ip(packet).zip(crate::ip_pkt::dst_ip(packet))
         else {
-            return;
+            return false;
         };
         let port = |at: usize| u16::from_be_bytes([tcp[at], tcp[at + 1]]);
         let full = crate::ip_pkt::build_tcp_segment(
@@ -365,6 +429,7 @@ impl Received {
             });
             *packet = full;
         }
+        true
     }
 }
 
@@ -375,6 +440,16 @@ impl Received {
 struct Newest(Option<(u32, [u8; 2])>);
 
 impl Newest {
+    /// The acknowledgement in a packet that has to wait, if it is a new one, as a
+    /// packet that does not: without data, and with the number `expected`.
+    fn news_in(&self, packet: &[u8], expected: u32) -> Option<Vec<u8>> {
+        let mut said = Said::in_packet(packet, None)?;
+        let (newest, _) = self.0?;
+        said.sequence = expected;
+        (before(newest, said.acknowledged) && tcp_part(packet)?[13] & (ACK | RST | SYN) == ACK)
+            .then(|| said.again())?
+    }
+
     /// Bring the acknowledgement of a packet that was overtaken up to date.
     fn apply(&mut self, packet: &mut [u8]) {
         let carries = data_range(packet).is_some() || fin_at(packet).is_some();
@@ -455,8 +530,8 @@ pub async fn carry<S>(
     let mut tcp = Endpoint::new(local);
     let mut pipe = Pipe::new(stream);
     let mut sender = path.map(Sender::new);
-    let mut arrivals = Arrivals::new();
-    let mut received = Received::default();
+    let mut arrivals = Arrivals::default();
+    let mut said: Option<Said> = None;
     let mut unconfirmed = None;
     // Added to the sequence numbers this end sends.
     let mut shift = 0u32;
@@ -475,6 +550,9 @@ pub async fn carry<S>(
                 let Some(syn) = tcp.answer_own_syn(local, to) else {
                     return;
                 };
+                for answer in std::mem::take(&mut tcp.link.incoming) {
+                    arrivals.push(answer, Instant::now(), &mut tcp.link.incoming);
+                }
                 if leaving.send(syn.clone()).await.is_err() {
                     return;
                 }
@@ -487,13 +565,7 @@ pub async fn carry<S>(
         }
     }
     let mut leave = None;
-    let mut newest = Newest::default();
     loop {
-        arrivals.due(Instant::now(), &mut tcp.link.incoming);
-        for packet in &mut tcp.link.incoming {
-            received.add(packet);
-            newest.apply(packet);
-        }
         tcp.poll();
         if let Some(s) = &mut sender {
             s.acknowledged(tcp.socket().send_queue());
@@ -537,11 +609,22 @@ pub async fn carry<S>(
             if shift != 0 {
                 move_sequence(&mut packet, shift);
             }
-            received.report(&mut packet);
+            said = Said::in_packet(&packet, said.as_ref()).or(said);
+            arrivals.tell(&mut packet);
             if sender.as_mut().is_none_or(|s| s.sending(&packet, now))
                 && leaving.send(packet).await.is_err()
             {
                 return;
+            }
+        }
+        if arrivals.report.is_some_and(|at| at <= Instant::now()) {
+            let report = said.as_ref().and_then(Said::again);
+            arrivals.report = None;
+            if let Some(mut report) = report {
+                arrivals.tell(&mut report);
+                if leaving.send(report).await.is_err() {
+                    return;
+                }
             }
         }
         let socket = tcp.socket();
@@ -567,7 +650,7 @@ pub async fn carry<S>(
             }
             _ => tcp.next_event(),
         };
-        if let Some(at) = arrivals.deadline() {
+        if let Some(at) = arrivals.report {
             wait = wait.min(at.saturating_duration_since(now));
         }
         if let Some(at) = leave {
@@ -607,10 +690,15 @@ pub async fn carry<S>(
                         tcp.link.incoming.push_back(packet.clone());
                         arrivals.push(packet, now, &mut VecDeque::new());
                         tcp.poll();
-                        let Some(ours) = tcp.link.outgoing.pop_front().as_deref().and_then(sequence_number) else {
+                        let Some(mut answer) = tcp.link.outgoing.pop_front() else {
+                            return;
+                        };
+                        let Some(ours) = sequence_number(&answer) else {
                             return;
                         };
                         shift = chosen.wrapping_sub(ours);
+                        move_sequence(&mut answer, shift);
+                        said = Said::in_packet(&answer, None);
                     } else {
                         if shift != 0 {
                             move_acknowledgement(&mut packet, shift);
@@ -1086,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn data_after_a_gap_waits_a_moment() {
+    fn data_after_a_gap_waits_and_is_reported() {
         let (from, to) = ("10.7.0.2".parse().unwrap(), "192.0.2.1".parse().unwrap());
         let isn = u32::MAX - 1500;
         let packet = |at: u32, flags: u8, data: &[u8]| {
@@ -1094,7 +1182,7 @@ mod tests {
                 .unwrap()
         };
         let part = |n: u32| packet(1 + n * 1000, 0x18, &[n as u8; 1000]);
-        let (mut a, mut out, t) = (Arrivals::new(), VecDeque::new(), Instant::now());
+        let (mut a, mut out, t) = (Arrivals::default(), VecDeque::new(), Instant::now());
         a.push(packet(0, 0x02, &[]), t, &mut out);
         for n in [0, 2, 3, 1, 1] {
             a.push(part(n), t, &mut out);
@@ -1104,20 +1192,72 @@ mod tests {
             out.make_contiguous()[1..5],
             [part(0), part(1), part(2), part(3)]
         );
+        assert_eq!(a.report, None, "there is no gap any more");
         out.clear();
         a.push(part(5), t, &mut out);
         a.push(packet(4001, 0x10, &[]), t, &mut out);
         assert_eq!(out.len(), 1, "an acknowledgement does not wait");
-        assert_eq!(a.deadline(), Some(t + HOLD));
-        a.due(t + HOLD, &mut out);
-        assert_eq!(out.pop_back(), Some(part(5)));
-        a.push(part(4), t + HOLD, &mut out);
-        assert_eq!(out.pop_back(), Some(part(4)), "late, but delivered");
+        assert_eq!(a.report, Some(t + REPORT));
         out.clear();
         let fin = packet(7001, 0x11, &[]);
         a.push(fin.clone(), t, &mut out);
-        assert!(out.is_empty(), "the end waits for part 6");
+        assert!(out.is_empty());
+        a.push(part(4), t, &mut out);
         a.push(part(6), t, &mut out);
-        assert_eq!(out, [part(6), fin]);
+        assert_eq!(out, [part(4), part(5), part(6), fin]);
+    }
+
+    /// Whatever is reported must still be there when the gap closes, however
+    /// many gaps there are: the other side does not send it again.
+    #[test]
+    fn everything_reported_is_there() {
+        let (from, to) = ("10.7.0.2".parse().unwrap(), "192.0.2.1".parse().unwrap());
+        let packet = |at: u32, flags, data: &[u8]| {
+            crate::ip_pkt::build_tcp_segment(from, 5, to, 443, at, 0, flags, data).unwrap()
+        };
+        let mut tcp = Endpoint::new("192.0.2.1:443".parse().unwrap());
+        let (mut a, t) = (Arrivals::default(), Instant::now());
+        tcp.socket().listen(443).unwrap();
+        a.push(packet(0, 0x02, &[]), t, &mut tcp.link.incoming);
+        tcp.poll();
+        let answer = tcp.link.outgoing.pop_front().unwrap();
+        let theirs = sequence_number(&answer).unwrap().wrapping_add(1);
+        let data = |n: u32| {
+            let mut p = packet(1 + n * 100, 0x18, &[n as u8; 100]);
+            rewrite_tcp(&mut p, |tcp| {
+                tcp[8..12].copy_from_slice(&theirs.to_be_bytes())
+            });
+            p
+        };
+        // Every second packet is missing, and the first.
+        for n in (1..100).step_by(2) {
+            a.push(data(n), t, &mut tcp.link.incoming);
+        }
+        tcp.poll();
+        assert_eq!(a.received.ranges.len(), 50);
+        for n in (0..100).step_by(2) {
+            a.push(data(n), t, &mut tcp.link.incoming);
+            tcp.poll();
+        }
+        assert_eq!(tcp.socket().recv_queue(), 10_000);
+    }
+
+    #[test]
+    fn an_acknowledgement_does_not_wait_for_a_gap() {
+        let (from, to) = ("10.7.0.2".parse().unwrap(), "192.0.2.1".parse().unwrap());
+        let packet = |at, ack, flags, data: &[u8]| {
+            crate::ip_pkt::build_tcp_segment(from, 5, to, 443, at, ack, flags, data).unwrap()
+        };
+        let (mut a, mut out, t) = (Arrivals::default(), VecDeque::new(), Instant::now());
+        a.push(packet(0, 0, 0x02, &[]), t, &mut out);
+        a.push(packet(1, 50, 0x18, b"data"), t, &mut out);
+        out.clear();
+        // Two packets after a gap; only the first says something new.
+        a.push(packet(9, 90, 0x18, b"data"), t, &mut out);
+        a.push(packet(13, 90, 0x18, b"data"), t, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(sequence_number(&out[0]), Some(5));
+        assert_eq!(acknowledged_by(&out[0]), Some(90));
+        assert_eq!(data_range(&out[0]), None);
     }
 }
