@@ -2094,7 +2094,10 @@ async fn start_vpn(
         };
         #[cfg(not(target_os = "windows"))]
         let ifindex = {
-            tun::add_full_tunnel_routes(&tun.interface_name, &node_ips);
+            if let Err(e) = tun::add_full_tunnel_routes(&tun.interface_name, &node_ips) {
+                tun::remove_full_tunnel_routes(&node_ips);
+                return Err(format!("Route install failed — VPN not connected: {e}"));
+            }
             0
         };
         eprintln!(

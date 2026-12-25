@@ -5,6 +5,7 @@ One list, in order. Everything not on it is either done or deliberately out of s
 ## Before anyone else uses it
 
 - [ ] **Containment on Windows (WFP) and macOS (pf).** Until then the client there needs `containment = false`.
+- [ ] **Routes on macOS.** The client builds there but cannot send traffic through the tunnel; connecting now says so.
 - [ ] **First tagged release**, so that `install.sh` has something to install.
 
 ## Before calling it private against a strong observer
