@@ -24,8 +24,8 @@ can carry, and uploads depended on the operating system's TCP, which takes the c
 2. **All connections over a circuit share one window, one rate and one measured round trip** (`Path`), as RFC 3124
    and RFC 9040 propose and as Tor does per circuit since proposal 324. A new connection starts with what is known.
 3. **Uploads use the same sender as downloads**, whatever the operating system.
-4. **A connection keeps its circuit from the SYN to its last packet.** At level 3 there are three circuits; a new
-   connection takes the one with the shortest round trip for its number of connections. Packets of a connection
+4. **A connection keeps its circuit from the SYN to its last packet.** At level 3 there are three circuits, and new
+   connections take turns between them. Packets of a connection
    that arrive over another circuit are refused, so one exit cannot speak in a connection of another.
 5. **Order and loss are told apart.** Mixes change the order of packets, with a tail that no fixed allowance covers.
    - Packets after a gap wait at the receiver until the gap closes, and are reported at most every 10 ms.
@@ -90,6 +90,8 @@ confirm the figures.
   it lets two guards or exits see parts of the same connection. Later, if at all.
 - **Choosing relays by delay** (LASTor, ShorTor, LAMP). It shortens the round trip itself, which nothing here does. It
   also makes a client's relays depend on where the client is, and that is a clue (Tempest, 2018). Needs its own study.
+- **New connections over the quickest of the three circuits.** Built, measured and taken out again: a relay could draw
+  connections to itself by being quick, and the traffic would be spread less evenly.
 - **Names resolved by the exit.** Would save the DNS round trip for a new name, and would show the exit every name.
 - **Expired DNS answers** (RFC 8767). Fast, and sometimes wrong.
 
@@ -102,6 +104,9 @@ confirm the figures.
 - The client's port inside the tunnel is random and rests for a minute after its connection. In the first version it did
   not, and one connection in a thousand met late packets of an earlier one and broke. 6,000 short connections in a row,
   4,200 at level 3 over SOCKS5, and 1,500 with 1% loss pass.
+- The exit gets a program's first bytes before it has connected, so also when it then cannot. An honest exit gains
+  nothing it would not see a moment later, and a dishonest one could always claim to have connected. It still sees only
+  the relay before it, and the same inner address for every client.
 - The number the client chooses is random and seen by nobody but the exit.
 - The first request now follows the SYN immediately. The Guard already saw a burst when a connection opened; it now sees
   one burst where there were two or three.

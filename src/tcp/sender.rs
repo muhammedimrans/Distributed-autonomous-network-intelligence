@@ -108,13 +108,6 @@ impl Path {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// What another connection may expect here if there are `others`; less is
-    /// better. A path that nobody has measured yet is tried first.
-    pub fn cost(&self, others: usize) -> Duration {
-        let round_trip = self.state().round_trip.map_or(Duration::ZERO, |(r, _)| r);
-        round_trip * (others as u32 + 1)
-    }
-
     #[cfg(test)]
     pub fn measured(&self, round_trip: Duration, now: Instant) {
         self.state().round_trip_took(round_trip, now);

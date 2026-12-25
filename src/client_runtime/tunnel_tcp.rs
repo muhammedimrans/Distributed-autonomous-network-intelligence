@@ -40,6 +40,8 @@ struct Connections {
     /// By our port on the way to the exit; the number is the circuit.
     tunnel: HashMap<u16, (usize, Packets)>,
     circuits: Vec<Way>,
+    /// The circuit whose turn it is, counted on past the last one.
+    turn: usize,
     /// Ports of ended connections, the oldest first.
     resting: VecDeque<(Instant, u16)>,
     rests: HashSet<u16>,
@@ -215,16 +217,11 @@ impl TunnelTcp {
         if connections.tunnel.len() >= MOST {
             return None;
         }
-        // The quickest circuit, unless it is busier than others.
-        let mut open = vec![0; connections.circuits.len()];
-        for (circuit, _) in connections.tunnel.values() {
-            open[*circuit] += 1;
-        }
-        let (circuit, way) = connections
-            .circuits
-            .iter()
-            .enumerate()
-            .min_by_key(|(i, way)| (way.path.cost(open[*i]), open[*i]))?;
+        // Circuits take turns, whatever their speed. To prefer the quickest would
+        // let a relay draw connections to itself by being quick.
+        let circuit = connections.turn % connections.circuits.len().max(1);
+        connections.turn = circuit + 1;
+        let way = connections.circuits.get(circuit)?;
         let (to_exit, path) = (way.to_exit.clone(), way.path.clone());
         let broken = way.gone.child_token();
         let port = connections.free_port();
@@ -337,34 +334,15 @@ mod tests {
         (circuits.collect(), open)
     }
 
+    /// A relay must not get more of the connections by being quick.
     #[tokio::test]
-    async fn the_quicker_circuit_comes_first_until_it_is_busy() {
+    async fn circuits_take_turns_whatever_their_speed() {
         let (tunnel, _out, _) = tunnel(3);
-        let ways: Vec<_> = {
-            let connections = tunnel.connections();
-            connections
-                .circuits
-                .iter()
-                .map(|w| w.path.clone())
-                .collect()
-        };
-        for (way, ms) in ways.iter().zip([700, 500, 900]) {
+        for (circuit, ms) in [(0, 700), (1, 5), (2, 900)] {
+            let way = tunnel.connections().circuits[circuit].path.clone();
             way.measured(Duration::from_millis(ms), Instant::now());
         }
-        let (circuits, open) = next(&tunnel, 4);
-        assert_eq!(circuits, [1, 0, 2, 1]);
-        drop(open);
-    }
-
-    #[tokio::test]
-    async fn a_circuit_without_a_measurement_is_tried() {
-        let (tunnel, _out, _) = tunnel(2);
-        let way = tunnel.connections().circuits[0].path.clone();
-        way.measured(Duration::from_millis(1), Instant::now());
-        assert_eq!(next(&tunnel, 1).0, [1]);
-        // Before anything is known they take turns.
-        let (tunnel, _out, _) = self::tunnel(3);
-        assert_eq!(next(&tunnel, 4).0, [0, 1, 2, 0]);
+        assert_eq!(next(&tunnel, 7).0, [0, 1, 2, 0, 1, 2, 0]);
     }
 
     /// The exit has to see the end of a connection too, also when the program

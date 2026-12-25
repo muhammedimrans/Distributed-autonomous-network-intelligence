@@ -14,7 +14,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **Faster at every level (ADR 0054).** Connections open at once and send data behind the SYN; all connections over a
   circuit share what is known about it; order is told apart from loss; uploads no longer depend on the operating
   system's TCP. Relays must be updated before clients. `instant_connect = false` turns the first part off.
-- **At level 3 a connection stays on its circuit to the end**, and takes the quickest one. Before, a program that
+- **At level 3 a connection stays on its circuit to the end**. Before, a program that
   finished sending before it read the answer usually lost the connection.
 - **DNS** over one warm HTTP/2 connection; names in regular use are renewed before they run out.
 - The client copies the machine's real way to the internet for the Guard, also where the default route is `onlink`, and
