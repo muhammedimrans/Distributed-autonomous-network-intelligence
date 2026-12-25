@@ -42,6 +42,16 @@ repetitions of what only waited for its cell.
 | Level 3: 2 MB upload | 402 KB/s | | 84 KB/s | 160 KB/s | |
 
 
+On six real servers (25 December 2026, Mumbai guard, Oregon client), level 3:
+
+| | Rate 2 (default) | Not steady |
+|---|---|---|
+| HTTPS, first byte | 1.69 s | 1.69 s |
+| Page of 100 KB | 2.32 s | 2.68 s |
+| 24 objects of 40 KB | 6.2 s | 5.1 s |
+| 20 MB download | 176 KB/s | 1989 KB/s |
+| 2 MB upload | 81 KB/s | 326 KB/s |
+
 The guard spent 4% of a processor core on one client at rate 2, as before.
 
 ## Does it still stop the attack?
@@ -57,15 +67,25 @@ every half minute as well, and the observer tries downloads, uploads and both to
 | Level 3, the client's line | 20 | 0; on real servers 1 | 3, 2, 2 and 0, 1, 0 |
 | Level 3, what the guard passes on, without its padding | 20 | 1; on real servers 1 | 2, 0, 2 and 0, 2, 0 |
 
-With all seven minutes at once, the correlation at the right time is 0.60 to 0.81 with link padding. On steady circuits it is 0.01
-to 0.05. In a few of the comparisons only 1 to 4% of the wrong times gave as much, which may be chance among so many or a very
-faint trace. The two recordings do not show it at the same delay, and the evenness of the clock says nothing about the traffic
-either. It has to be looked at again on real servers, where the programs do not share two processors.
+On the real servers, five minutes each with uploads, 14 parts:
 
-The client's line varies by 0.6 to 2.8% from second to second. In busy and in quiet seconds it carries the same to within 1 KB/s
+| The observer sees | Not steady | Steady, rate 2 |
+|---|---|---|
+| Level 3, the client's line | 14 of 14 | 2 of 14 |
+| Level 3, what the guard passes on | 13 of 13 | 1 of 14 |
+
+**The search for faint traces found a defect.** `scripts/lab/pool.py` compares whole recordings at every delay. On the client's line it
+saw something (correlation 0.1, six times the noise) exactly one trip to the exit before the exit's own traffic. It was not the
+user's: every 4 s the client sent its keepalive to every hop of the circuit and not only to the guard. Those for the other hops went
+through the tunnel and came out at the exit, which so learned who the middle relays are, and an observer got the same beat at both
+ends. That is against ADR 0028 and older than steady circuits. The keepalive goes to the guard alone now, and a test on the wire
+checks it. With those packets taken out of the recording nothing is left at the right delay. In the lab, where the website was
+recorded without them, there was no trace either, over two recordings together.
+
+The client's line varies by 0.6 to 1.2% from second to second, and carries the same in busy and in quiet seconds to within 2 KB/s
 in 650.
 
-Two consecutive links: 99.61% of the payload bytes differ, none are identical, over 5,297 cells to the exit and 10,596 back.
+Two consecutive links: 99.61% of the payload bytes differ, none are identical, on the real servers too.
 
 ## What was considered
 

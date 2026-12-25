@@ -9,6 +9,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- **The client told the exit which relays its circuit has.** Its keepalive, every 4 s, went to all hops and not only to the guard. Those
+  for the middle relays came out of the tunnel at the exit, in step with the client's line. They go to the guard alone now
+  (ADR 0028), and a test on the wire checks it. All earlier versions are affected.
+
 ### Changed
 
 - **Steady circuits (ADRs 0055, 0056), on by default at level 3.** The client and the exit send the same number of cells around the

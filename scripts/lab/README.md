@@ -21,4 +21,4 @@ sudo scripts/lab/run.sh target/release/zero direct 1       # the same without a 
 `wire.c` is the internet: it moves packets between the namespaces with delay, jitter, loss and a limited rate.
 
 `observe.py` records what passes a machine, `browse.sh` plays a person, and `attack.py` tries to find out from two
-recordings which parts belong together (ADR 0055).
+recordings which parts belong together (ADR 0055). `pool.py` looks for traces too faint for one recording (ADR 0056).

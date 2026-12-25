@@ -1023,7 +1023,23 @@ async fn run_traffic_pass_with(
             .as_ref()
             .map(|r| String::from_utf8_lossy(r).contains(RESPONSE_MARKER))
             .unwrap_or(false);
+        // Long enough for the client's keepalive, every 4 s. It may go to the
+        // guard alone (ADR 0028): sent to the other hops as well, it came out at
+        // the exit and told it who they are, in step with the client's line.
+        tokio::time::sleep(Duration::from_millis(4500)).await;
         let frames = cap.finish();
+        let keepalives = |to_guard: bool| {
+            let is_one = |p: &[u8]| p.starts_with(&[0x30, 0x04]) || p.starts_with(&[0x11]);
+            let cells = frames.iter().filter(|f| is_one(&f.payload));
+            cells
+                .filter(|f| (f.dst_port == guard_addr.port()) == to_guard)
+                .count()
+        };
+        let (guard_got, others_got) = (keepalives(true), keepalives(false));
+        assert!(
+            guard_got > 0 && others_got == 0,
+            "[{run_label}] keepalives to the guard: {guard_got}, to other relays: {others_got}"
+        );
 
         // Keep only full 1320 B cells. Handshake and consensus traffic
         // uses other sizes, and comparing a cell against a non-cell would

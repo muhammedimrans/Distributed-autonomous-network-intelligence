@@ -12,8 +12,8 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Before calling it private against a strong observer
 
-- [ ] **Repeat on real servers** (ADRs 0055, 0056): uploads on steady circuits, and the timing attack with them on and off, with several
-      recordings: the lab cannot tell a very faint trace from chance.
+- [ ] **More recordings on real servers** (ADR 0056), now that the keepalive goes to the guard alone: `scripts/lab/pool.py` over several
+      of them shows whether a faint trace is left.
 - [ ] **A cheaper second mode** for people who cannot pay that, with padding that follows the traffic in part (Maybenot).
       Weaker by design, and it must say so.
 - [ ] **Independent security review.**
