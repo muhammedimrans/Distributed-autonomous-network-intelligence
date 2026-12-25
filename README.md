@@ -31,7 +31,7 @@ can: connections open at once, and their data follows without waiting (ADR 0054)
   place if the daemon dies, until you disconnect. If it cannot be installed, the client refuses to connect.
 - **TLS to the Guard:** `use_real_tls = true` wraps the first link in TLS 1.3 on port 8443.
 - **Steady circuits (default at level 3):** the same number of cells every second in both directions, used or not. An
-  observer of both ends then cannot simply match them by time and volume. It costs 2.6 GB an hour and speed: see
+  observer of both ends then cannot simply match them by time and volume. It costs 3.5 GB an hour and speed: see
   ADR 0055. `steady_rate = 0` turns it off, `1` to `4` sets another speed, for every level.
 - **DNS** goes through the tunnel (DoH); `.zero` names never leave the machine.
 

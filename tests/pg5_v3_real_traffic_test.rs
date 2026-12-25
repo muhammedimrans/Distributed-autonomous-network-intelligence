@@ -1426,8 +1426,8 @@ async fn run_traffic_pass_with(
             "[{run_label}] steady rate {rate}: cells in 5 s idle={idle} busy={used}; \
              answered={answered}/24 guard_padding={padding:?} logged={logged}"
         );
-        // 30 a second, one liveness probe every 5 s, and loops now and then.
-        let near = |n: u64| (140..=165).contains(&n);
+        // 60 a second, one liveness probe every 5 s, and loops now and then.
+        let near = |n: u64| (288..=320).contains(&n);
         after_ok = logged && answered == 24 && padding == Some(0) && near(idle) && near(used);
     }
 

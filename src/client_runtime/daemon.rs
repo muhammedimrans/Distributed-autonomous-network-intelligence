@@ -2044,7 +2044,9 @@ async fn start_vpn(
         tcp_in,
         tun.inject_tx.clone(),
         zero_cfg.instant_connect,
-        steady.map(|rate| rate.tick(n_circuits_built)),
+        steady.map_or_else(Default::default, |rate| {
+            crate::steady::Clock::new(rate.tick(n_circuits_built))
+        }),
     );
 
     // ── Circuit health monitor ─────────────────────────────────────────────

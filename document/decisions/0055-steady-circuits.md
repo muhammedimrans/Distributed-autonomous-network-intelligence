@@ -26,9 +26,10 @@ from data, and it left the replies alone. Most traffic is replies.
    not wait behind bulk data.
 4. **Nothing falls back.** No data leaves before the exit has shown that it knows steady circuits. If it does not within
    10 s, the client does not connect; a circuit that replaces another later is given up in the same way.
-5. **TCP follows the clock.** The client does not look for the speed of a steady circuit, it knows it. The usual search put
-   seconds of data in front of the cells at level 3, took what waited there for lost, and sent it again: an upload of 400 KB
-   took 60 s and one of 1 MB never ended. Now they take 20 and 50 s.
+5. **TCP follows the clock at both ends.** The speed of a steady circuit is known, so nobody looks for it: the client has set the
+   clock, and the exit counts the client's cells once a second. The usual search put seconds of data in front of the
+   cells, took what waited there for lost, and sent it again. At level 3 an upload of 1 MB never ended, and at rate 1 half of a
+   download was repetitions.
 6. **The rate is chosen by the user and never by the traffic.** It is divided among the circuits, so level 3 costs as much
    as level 1.
 7. **Level 3 is steady by default, at rate 2.** People choose it for privacy, and without this it does not stop the attack
@@ -44,36 +45,38 @@ clock:
 
 | `steady_rate` | To the exit | Back for each | Uses | Down at most | Up at most |
 |---|---|---|---|---|---|
-| 1 | 30/s | 4 | 0.7 GB an hour | 140 KB/s | 35 KB/s |
-| 2 | 60/s | 8 | 2.6 GB an hour | 560 KB/s | 70 KB/s |
-| 3 | 120/s | 12 | 7.6 GB an hour | 1.7 MB/s | 140 KB/s |
-| 4 | 240/s | 16 | 19.8 GB an hour | 4.5 MB/s | 280 KB/s |
+| 1 | 60/s | 2 | 0.9 GB an hour | 140 KB/s | 70 KB/s |
+| 2 | 240/s | 2 | 3.5 GB an hour | 560 KB/s | 280 KB/s |
+| 3 | 480/s | 3 | 9.3 GB an hour | 1.7 MB/s | 560 KB/s |
+| 4 | 960/s | 4 | 23.3 GB an hour | 4.5 MB/s | 1.1 MB/s |
+
+**Many cells to the exit and few back for each.** The first version had it the other way round, with 60 and 8 at rate 2. Of nine
+cells only one went to the exit, so uploads ran at 20 KB/s at level 3. Four times as many with 2 for each bring four times the
+upload, the same download, and less waiting for the next tick, for a third more data (3.5 instead of 2.6 GB an hour).
 
 For comparison, the link padding that is on by default uses 0.5 GB an hour per circuit, and 1.5 GB at level 3. The
 architecture said 8 MB; its table was wrong by a factor of 30 and is corrected.
 
 Measured in the lab (`scripts/lab`):
 
-| | Not steady | Rate 2 | Rate 3 | Rate 4 |
-|---|---|---|---|---|
-| Level 1: HTTPS, first byte | 0.98 s | 1.03 s | 0.99 s | 0.99 s |
-| Level 1: page of 100 KB | 1.15 s | 1.25 s | 1.21 s | 1.19 s |
-| Level 1: 24 objects of 40 KB | 2.8 s | 3.5 s | 2.9 s | 2.8 s |
-| Level 1: 20 MB download | 4000 KB/s | 531 KB/s | 1624 KB/s | 3832 KB/s |
-| Level 3: HTTPS, first byte | 1.47 s | 1.66 s | 1.57 s | not measured |
-| Level 3: page of 100 KB | 1.93 s | 2.57 s | 2.47 s | not measured |
-| Level 3: 24 objects of 40 KB | 4.3 s | 5.4 s | 4.6 s | not measured |
-| Level 3: 20 MB download | 2200 KB/s | 174 KB/s | 556 KB/s | not measured |
+| | Not steady | Rate 1 | Rate 2 | Rate 3 | Rate 4 |
+|---|---|---|---|---|---|
+| Level 1: HTTPS, first byte | 0.98 s | 1.01 s | 0.98 s | 0.97 s | 0.97 s |
+| Level 1: page of 100 KB | 1.15 s | 1.79 s | 1.17 s | 1.04 s | 1.00 s |
+| Level 1: 24 objects of 40 KB | 2.8 s | 9.0 s | 4.1 s | 2.9 s | 2.6 s |
+| Level 1: 20 MB download | 4000 KB/s | 135 KB/s | 532 KB/s | 1556 KB/s | 3888 KB/s |
+| Level 1: 2 MB upload | 1292 KB/s | 65 KB/s | 239 KB/s | 428 KB/s | 710 KB/s |
+| Level 3: HTTPS, first byte | 1.47 s | | 1.50 s | 1.41 s | |
+| Level 3: page of 100 KB | 1.93 s | | 2.09 s | 1.70 s | |
+| Level 3: 24 objects of 40 KB | 4.3 s | | 5.7 s | 4.4 s | |
+| Level 3: 20 MB download | 2200 KB/s | 43 KB/s (1.5 MB) | 179 KB/s | 531 KB/s | |
+| Level 3: 2 MB upload | 402 KB/s | | 84 KB/s | 160 KB/s | |
 
-At rate 1 a page of 100 KB takes 1.8 s at level 1, and a download runs at 98 KB/s. At level 3 one download gets a third of the
-rate, because there are three circuits. Rate 4 at level 3 was more than the two processor cores of the lab could do.
+At level 3 one connection gets a third of the rate, because there are three circuits.
 
-Uploads are what this costs most: 64 KB/s at level 1 and rate 2, 122 KB/s at rate 3, and **20 KB/s for one upload at level 3
-and rate 2**. A photo of 3 MB takes two and a half minutes. Pages still load in about 2 to 4 s meanwhile.
+On six real servers (25 December 2026, Mumbai guard, Oregon client) with the first split, 60 and 8, and before TCP followed the clock:
 
-On six real servers (25 December 2026, Mumbai guard, Oregon client; before TCP followed the clock, so without uploads):
-
-| | Level 3, rate 2 (default) | Level 3, not steady | Level 1, rate 2 | Level 1 (default) |
+| | Level 3, rate 2 | Level 3, not steady | Level 1, rate 2 | Level 1, not steady |
 |---|---|---|---|---|
 | HTTPS, first byte | 1.78 s | 1.65 s | 1.07 s | 1.06 s |
 | Page of 100 KB | 2.92 s | 2.58 s | 1.26 s | 1.22 s |
@@ -91,20 +94,22 @@ came from.
 10 s. The observer records both lines in steps of a tenth of a second, cuts them into parts of 20 s, and matches every part at the
 website with the most similar one at the client, at any delay up to 1.5 s.
 
-Matched correctly, of 20 parts (guessing finds 1):
+Matched correctly, of 20 parts (guessing finds 1). In the two recordings of the final split somebody uploads a file of 50 to 440 KB
+every half minute as well, and the observer tries downloads, uploads and both together:
 
-| The observer sees | Link padding (default) | Steady, rate 2 |
-|---|---|---|
-| Level 1, the client's line | 19 | 2 |
-| Level 3, the client's line | 20 | 0 |
-| Level 3, what the guard passes on, without its padding | 20 | 1 |
+| The observer sees | Link padding | Steady, 60 and 8 | Steady, 240 and 2 (final), first and second recording |
+|---|---|---|---|
+| Level 1, the client's line | 19 | 2 | not repeated |
+| Level 3, the client's line | 20 | 0; on real servers 1 | 3, 2, 2 and 0, 1, 0 |
+| Level 3, what the guard passes on, without its padding | 20 | 1; on real servers 1 | 2, 0, 2 and 0, 2, 0 |
 
-With all seven minutes at once, the correlation at the right time is 0.60 to 0.81 by default. With steady circuits it is 0.02 to
-0.04, and 21 to 81% of the wrong times give as much or more. The client's line varies by 0.7 to 2.8% from second to second.
+With all seven minutes at once, the correlation at the right time is 0.60 to 0.81 with link padding. On steady circuits it is 0.01
+to 0.05. In a few of the comparisons only 1 to 4% of the wrong times gave as much, which may be chance among so many or a very
+faint trace. The two recordings do not show it at the same delay, and the evenness of the clock says nothing about the traffic
+either. It has to be looked at again on real servers, where the programs do not share two processors.
 
-On the six real servers, level 3 with its defaults, seven minutes and 49 pages: 1 of 20 matched on the client's line and 1 of 20
-from the guard's place, which is what guessing gives. The line carried 654 KB/s down in busy seconds and 656 in quiet ones. The
-comparison without steady circuits was made in the lab only.
+The client's line varies by 0.6 to 2.8% from second to second. In busy and in quiet seconds it carries the same to within 1 KB/s
+in 650.
 
 This is one simple attack. It shows that the obvious signal is gone, not that there is none.
 
@@ -117,7 +122,7 @@ This is one simple attack. It shows that the obvious signal is gone, not that th
 - **More comes back than goes in.** Up to 32 cells for one. They only go to the client that asked, over
   its own circuit, so nobody else can be flooded with them.
 - **Relays pay as well.** Every relay on the path carries the cover. A network with many steady users needs more capacity.
-- **Speed.** The rate is also the limit. Pages are fine at rate 2, big downloads are not, and uploads at level 3 are slow. Calls were not tested.
+- **Speed.** The rate is also the limit. Pages and photos are fine at rate 2, big files are not. Calls were not tested.
 
 ## What was considered
 

@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+use crate::steady::Clock;
+
 /// A circuit may send this much before the first answer: about a web page.
 /// smoltcp's own controllers begin with 2 KB, which costs a page several round
 /// trips of three quarters of a second.
@@ -59,8 +61,8 @@ pub struct Path {
 }
 
 struct State {
-    /// The time from one cell to the next, on a steady circuit (ADR 0055).
-    clock: Option<Duration>,
+    /// Ticks on a steady circuit (ADR 0055).
+    clock: Clock,
     window: usize,
     /// Doubling ends here.
     calm_above: usize,
@@ -90,24 +92,20 @@ struct Mistake {
 
 impl Default for Path {
     fn default() -> Self {
-        Self::new(None)
+        Self::new(Clock::default())
     }
 }
 
 impl Path {
-    /// `clock`: the time from one cell to the next, if this end sends them by a
-    /// clock (ADR 0055). Then there is nothing to find out: packets leave as fast
-    /// as cells do, and no delay or loss changes that. Any more would only wait
-    /// in the queue for the cells, look lost, and be sent again.
-    pub fn new(clock: Option<Duration>) -> Self {
-        let window = clock.map_or(FIRST_WINDOW, |tick| {
-            let cells = STEADY_WINDOW.as_secs_f64() / tick.as_secs_f64();
-            ((cells * 1220.0) as usize).clamp(SMALLEST_WINDOW, LARGEST_WINDOW)
-        });
+    /// `clock`: on a steady circuit cells leave at their own time (ADR 0055). While
+    /// it ticks there is nothing to find out: packets leave as fast as cells do,
+    /// and no delay or loss changes that. Any more would only wait in the queue
+    /// for the cells, look lost, and be sent again.
+    pub fn new(clock: Clock) -> Self {
         Self {
             state: Mutex::new(State {
                 clock,
-                window,
+                window: FIRST_WINDOW,
                 calm_above: usize::MAX,
                 under_way: 0,
                 round_trip: None,
@@ -137,6 +135,13 @@ impl Path {
 }
 
 impl State {
+    fn window(&self) -> usize {
+        self.clock.tick().map_or(self.window, |tick| {
+            let cells = STEADY_WINDOW.as_secs_f64() / tick.as_secs_f64();
+            ((cells * 1220.0) as usize).clamp(SMALLEST_WINDOW, LARGEST_WINDOW)
+        })
+    }
+
     fn round_trip(&self) -> Duration {
         self.round_trip.map_or(ASSUMED_ROUND_TRIP, |(r, _)| r)
     }
@@ -144,7 +149,7 @@ impl State {
     /// `bytes` have arrived.
     fn arrived(&mut self, bytes: usize) {
         // An unused window says nothing about what the path can take.
-        if self.clock.is_none() && self.under_way > self.window / 2 {
+        if self.clock.tick().is_none() && self.under_way > self.window / 2 {
             let doubling = self.window < self.calm_above;
             self.window += if doubling { bytes } else { bytes / 8 };
             self.window = self.window.min(LARGEST_WINDOW);
@@ -215,7 +220,7 @@ impl State {
     }
 
     fn shrink_to(&mut self, window: usize, now: Instant) -> bool {
-        if self.clock.is_some() {
+        if self.clock.tick().is_some() {
             return false;
         }
         let settled = self
@@ -234,7 +239,7 @@ impl State {
     /// Count `bytes` that leave now against the rate.
     fn pace(&mut self, bytes: u32, now: Instant) {
         let earliest = now.checked_sub(CATCH_UP).unwrap_or(now);
-        if let Some(tick) = self.clock {
+        if let Some(tick) = self.clock.tick() {
             // One cell for each packet, and a few in a hundred for the rest. Small
             // packets share theirs.
             let cells = if bytes < 256 { 0.25 } else { 1.05 };
@@ -321,7 +326,7 @@ impl Sender {
     pub fn room(&self) -> usize {
         let shared = {
             let path = self.path.state();
-            path.window.saturating_sub(path.under_way)
+            path.window().saturating_sub(path.under_way)
         };
         shared.max(RESERVED.saturating_sub(self.under_way))
     }
@@ -588,9 +593,9 @@ mod tests {
     #[test]
     fn on_a_steady_circuit_packets_leave_with_the_clock_whatever_happens() {
         let tick = Duration::from_millis(50);
-        let (path, t) = (Path::new(Some(tick)), Instant::now());
+        let (path, t) = (Path::new(Clock::new(tick)), Instant::now());
         let mut state = path.state();
-        let window = state.window;
+        let window = state.window();
         assert!(window >= 40 * 1220, "two seconds of cells: {window}");
         for i in 0..100u32 {
             state.pace(1200, t);
@@ -599,7 +604,7 @@ mod tests {
             state.round_trip_took(tick * (1 + i), t + tick * i);
             state.arrived(1200);
         }
-        assert_eq!(state.window, window);
+        assert_eq!(state.window(), window);
         let took = state.next_departure.duration_since(t);
         assert!(took >= tick * 100 && took <= tick * 110, "{took:?}");
     }
