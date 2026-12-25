@@ -22,6 +22,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **Mixes delay replies too (ADR 0053).**
 - **Each consensus chains to the published one (ADR 0052).** A relay joining during an hour no longer makes the
   next hour's document unacceptable. Trust Anchors need `reconstruct_from_url`; a published period is final.
+- The client's short random hold before sending no longer limits its speed, and it writes no log line per packet.
+- **DNS:** one resolver is asked at a time instead of three at once, and only a real answer to the question counts.
 - A failed connect removes its TUN device. Relay scores are kept across restarts.
 - New command `zero roster` prints the public half of authority keys.
 

@@ -4,9 +4,6 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Before anyone else uses it
 
-- [ ] **Finish the live testnet run.** Done on 25 December: HTTPS over TUN and SOCKS5, DNS, the guard's TLS link,
-      a capture of two consecutive links, 50 of 50 fetches. Still open: an hourly change with ADR 0052 in place, a
-      hop that succeeds on the ADR 0050 retry, and speed with ADR 0053.
 - [ ] **Containment on Windows (WFP) and macOS (pf).** Until then the client there needs `containment = false`.
 - [ ] **First tagged release**, so that `install.sh` has something to install.
 
@@ -19,6 +16,9 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Later
 
+- [ ] Decide whether the ADR 0050 retry earns its place. On 25 December relays took the new consensus 5 to 9 s after the
+      hour. In that gap the retry fired for each circuit and failed, because the relay had moved on in the meantime; the
+      ordinary second attempt connected. It can only help with a relay that stays behind for longer.
 - [ ] SLH-DSA offline root key above the Trust Anchors (architecture §2.2).
 - [ ] Post-quantum key exchange on the guard's outer TLS (the cells inside already have it).
 - [ ] Hidden services: ML-KEM in the end-to-end keys, authenticated introduction points, streams instead of the
