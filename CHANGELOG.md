@@ -17,6 +17,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
   Relays must run `zero node install` again: the ML-KEM secret is now stored as its 64-byte seed.
 - A client retries a hop once, on a new circuit, when the relay still holds the previous hour's consensus
   (ADR 0050).
+- **TCP that survives mixing (ADR 0053).** The exit runs a real TCP stack (smoltcp); SOCKS5 uses the kernel's,
+  bound to the tunnel, and accepts IPv6 addresses. Returning packets are put back in order.
+- **Mixes delay replies too (ADR 0053).**
+- **Each consensus chains to the published one (ADR 0052).** A relay joining during an hour no longer makes the
+  next hour's document unacceptable. Trust Anchors need `reconstruct_from_url`; a published period is final.
+- A failed connect removes its TUN device. Relay scores are kept across restarts.
 - New command `zero roster` prints the public half of authority keys.
 
 ### Security

@@ -2528,33 +2528,40 @@ async fn start_vpn(
             // already keyed. Persists across packets, reset only if this
             // whole inbound task restarts.
             let mut bwd_reassembler = crate::bwd_reassembly::BackwardReassembler::new();
+            // One per circuit; the mixes change the order of cells on the way.
+            let mut in_order: std::collections::HashMap<[u8; 8], crate::in_order::InOrder> =
+                std::collections::HashMap::new();
+            let mut datagram = [0u8; 2048];
+            let mut turn = 0usize;
             loop {
-                // Collect all circuit sockets and reply-key windows so inbound
-                // MSG_SPHINX_REPLY can be MAC-verified against the per-circuit window.
-                let sockets: Vec<_> = {
+                let now = std::time::Instant::now();
+                for packet in in_order.values_mut().flat_map(|q| q.due(now)) {
+                    br.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                    let _ = inject_tx.send(packet).await;
+                }
+                // Read again each time: circuits are replaced while running.
+                let (sockets, uses_tls): (Vec<_>, bool) = {
                     let c = core.read().await;
-                    (0..c.circuits.len())
-                        .map(|i| c.get(i).socket.clone())
-                        .collect()
+                    in_order.retain(|cid, _| c.circuits.iter().any(|x| x.v3_cid == *cid));
+                    (
+                        (0..c.circuits.len())
+                            .map(|i| c.get(i).socket.clone())
+                            .collect(),
+                        c.circuits.iter().any(|x| x.tls_write.is_some()),
+                    )
                 };
-                // buf0/buf1/buf2 removed — dynamic fan-out uses try_recv_from instead
-                // Dynamic fan-out: poll every circuit socket with a short timeout.
-                // This works for any circuit_count — no hardcoded arity.
-                // We try each socket once per iteration; the outer loop keeps us
-                // from busy-spinning when all sockets are idle.
                 let mut recv_result: Option<(Vec<u8>, usize)> = None;
                 // Sender of a UDP-received cell (None for the TLS channel).
                 let mut recv_from_addr: Option<std::net::SocketAddr> = None;
-                'poll: for (cidx, sock) in sockets.iter().enumerate() {
-                    let mut tmp = [0u8; 65536];
-                    match sock.try_recv_from(&mut tmp) {
-                        Ok((n, from_addr)) => {
-                            recv_from_addr = Some(from_addr);
-                            recv_result = Some((tmp[..n].to_vec(), cidx));
-                            break 'poll;
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(_) => continue,
+                // A different circuit goes first each time, or a busy one
+                // would keep the others waiting.
+                turn = turn.wrapping_add(1);
+                for k in 0..sockets.len() {
+                    let cidx = turn.wrapping_add(k) % sockets.len();
+                    if let Ok((n, from_addr)) = sockets[cidx].try_recv_from(&mut datagram) {
+                        recv_from_addr = Some(from_addr);
+                        recv_result = Some((datagram[..n].to_vec(), cidx));
+                        break;
                     }
                 }
                 // Also drain the TLS inbound channel (circuit[0] when use_real_tls)
@@ -2568,13 +2575,30 @@ async fn start_vpn(
                         }
                     }
                 }
-                // If no socket had data, yield briefly then retry (avoids busy-spin)
                 let (raw_owned, recv_cidx): (Vec<u8>, usize) = match recv_result {
                     Some(d) => d,
                     None => {
+                        // Wait for a datagram, a packet whose wait is over, a
+                        // TLS cell or a replaced circuit.
+                        let longest =
+                            std::time::Duration::from_millis(if uses_tls { 2 } else { 25 });
+                        let wait = in_order
+                            .values()
+                            .filter_map(|q| q.deadline())
+                            .map(|at| at.saturating_duration_since(now))
+                            .min()
+                            .map_or(longest, |d| d.min(longest));
+                        let any_readable = std::future::poll_fn(|cx| {
+                            if sockets.iter().any(|s| s.poll_recv_ready(cx).is_ready()) {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        });
                         tokio::select! {
                             _ = ct.cancelled() => break,
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+                            _ = any_readable => {}
+                            _ = tokio::time::sleep(wait) => {}
                         }
                         continue;
                     }
@@ -2718,7 +2742,7 @@ async fn start_vpn(
                                     match crate::onion_bwd::client_peel_and_open_return_cell(
                                         v3_sess, &cell,
                                     ) {
-                                        Ok((hdr, chunk)) => {
+                                        Ok((hdr, mut chunk)) => {
                                             // ADR 0038 §4 / §5.10: an echoed L3 loop
                                             // cell is bookkeeping only — matched,
                                             // never reassembled or written to TUN.
@@ -2726,40 +2750,44 @@ async fn start_vpn(
                                                 if let Some(e) = &circ.v3_epochs {
                                                     let _ = e.loop_returned(&chunk);
                                                 }
-                                                continue;
+                                                chunk = Vec::new();
                                             }
-                                            // Runtime-4: architecture §10.3 — a response too large
-                                            // for one backward cell arrives as multiple segments
-                                            // (RedundancyHeader.segment_id/flags, already parsed
-                                            // above). Reassemble before treating the bytes as an
-                                            // IP packet; an unsegmented reply (segment_id=0, no
-                                            // continues flag) completes on the first chunk exactly
-                                            // as before Runtime-4.
-                                            let assembled = match crate::bwd_reassembly::BackwardReassembler::feed(
-                                                &mut bwd_reassembler,
-                                                recv_cidx as u64,
-                                                &hdr,
-                                                chunk,
-                                                std::time::Instant::now(),
-                                            ) {
-                                                crate::bwd_reassembly::Fed::Complete(bytes) => Some(bytes),
-                                                crate::bwd_reassembly::Fed::Pending => None,
-                                                crate::bwd_reassembly::Fed::Discarded => {
-                                                    crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                                                    None
+                                            // A reply too large for one cell arrives in segments.
+                                            let packet = if chunk.is_empty() {
+                                                chunk
+                                            } else {
+                                                match bwd_reassembler.feed(
+                                                    recv_cidx as u64,
+                                                    &hdr,
+                                                    chunk,
+                                                    now,
+                                                ) {
+                                                    crate::bwd_reassembly::Fed::Complete(bytes)
+                                                        if crate::ip_pkt::is_ip_packet(&bytes) =>
+                                                    {
+                                                        bytes
+                                                    }
+                                                    crate::bwd_reassembly::Fed::Pending => {
+                                                        Vec::new()
+                                                    }
+                                                    _ => {
+                                                        crate::obs::event_discard(
+                                                            crate::obs::DiscardReason::Malformed,
+                                                        );
+                                                        Vec::new()
+                                                    }
                                                 }
                                             };
-                                            if let Some(ip_pkt) = assembled {
-                                                if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                                    br.fetch_add(
-                                                        ip_pkt.len() as u64,
-                                                        Ordering::Relaxed,
-                                                    );
-                                                    if inject_tx.send(ip_pkt).await.is_err() {
-                                                        eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
-                                                    }
-                                                } else {
-                                                    eprintln!("[daemon→v3] Recovered V3 payload is not a valid IP packet — dropped");
+                                            let queue = in_order.entry(circ.v3_cid).or_default();
+                                            for packet in
+                                                queue.push(cell.routing.sequence, packet, now)
+                                            {
+                                                br.fetch_add(
+                                                    packet.len() as u64,
+                                                    Ordering::Relaxed,
+                                                );
+                                                if inject_tx.send(packet).await.is_err() {
+                                                    eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
                                                 }
                                             }
                                         }

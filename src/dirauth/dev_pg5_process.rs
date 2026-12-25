@@ -1873,7 +1873,7 @@ async fn predecessor(
         if held
             .previous
             .as_ref()
-            .map_or(true, |p| p.period <= doc.period)
+            .is_none_or(|p| p.period <= doc.period)
         {
             held.previous = Some(doc);
         }

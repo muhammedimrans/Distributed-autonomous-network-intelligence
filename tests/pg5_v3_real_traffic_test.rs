@@ -381,6 +381,49 @@ async fn socks5_connect(
     Ok(s)
 }
 
+/// Send 1 MB up and 4 MB down through the circuit. A stream this long meets
+/// reordering, full windows and a half-close; one page does not.
+async fn bulk_transfer_is_intact() -> bool {
+    let pattern = |len: u32, step: u32| -> Vec<u8> {
+        (0..len)
+            .map(|i| (i.wrapping_mul(step) >> 11) as u8)
+            .collect()
+    };
+    let (up, down) = (
+        pattern(1_000_000, 2_654_435_761),
+        pattern(4_000_000, 40_503),
+    );
+    let listener = tokio::net::TcpListener::bind("198.18.0.3:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (expected, answer) = (up.clone(), down.clone());
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        s.write_all(&answer).await.unwrap();
+        got == expected
+    });
+    let transfer = async {
+        let mut s = socks5_connect([198, 18, 0, 3], port).await?;
+        s.write_all(&up).await?;
+        s.shutdown().await?;
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await?;
+        std::io::Result::Ok(got)
+    };
+    let started = std::time::Instant::now();
+    let got = tokio::time::timeout(Duration::from_secs(90), transfer).await;
+    eprintln!(
+        "bulk transfer: {:?} bytes back in {:?}",
+        got.as_ref()
+            .ok()
+            .and_then(|r| r.as_ref().ok())
+            .map(Vec::len),
+        started.elapsed()
+    );
+    matches!(got, Ok(Ok(bytes)) if bytes == down) && server.await.unwrap_or(false)
+}
+
 /// One full run: bring up the real PG-5 authority chain + real Guard/
 /// Mix1/Mix2/Exit + a real client daemon against the real published
 /// consensus, build a real 3-hop V3 circuit, then drive real forward and
@@ -1117,7 +1160,7 @@ async fn run_traffic_pass_with(
                      marker={marker} version={version:?} bytes={}",
                     body.len()
                 );
-                after_ok = ok_status && marker && tls13;
+                after_ok = ok_status && marker && tls13 && bulk_transfer_is_intact().await;
             }
             Err(e) => {
                 eprintln!("[{run_label}] HTTPS through the circuit failed: {e}");
@@ -1132,6 +1175,13 @@ async fn run_traffic_pass_with(
         after_ok = std::fs::read_to_string(logs.join("client.log"))
             .map(|c| c.contains("no eligible V3 path"))
             .unwrap_or(false);
+        // The daemon still runs. A failed connect must take its device away,
+        // or the next one cannot create it (25 December testnet).
+        let devices = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        assert!(
+            !devices.contains("zp0:"),
+            "a failed connect left its TUN device"
+        );
     }
 
     if let (AfterFirstRoundTrip::Attribution, true) = (after, http_ok && response_contains_marker) {

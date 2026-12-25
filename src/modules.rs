@@ -138,6 +138,8 @@ pub mod handshake_codec;
 pub mod handshake_engine;
 #[path = "v3/handshake_runtime.rs"]
 pub mod handshake_runtime;
+#[path = "v3/in_order.rs"]
+pub mod in_order;
 #[path = "v3/kdf.rs"]
 pub mod kdf;
 #[path = "v3/mtu.rs"]

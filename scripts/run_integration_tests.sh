@@ -48,12 +48,13 @@ case "$MODE" in
     done
     ;;
   multiprocess)
+    [ "$#" -gt 1 ] && MULTIPROCESS=("${@:2}")
     # These tests run the real client, whose containment firewall blocks this
     # machine's outgoing traffic and outlives the client on purpose. In the
     # host's own network that cuts off the CI runner (or your SSH session), so
     # they get a private network namespace with an uplink that leads nowhere.
     if [ -z "${ZP_TEST_NETNS:-}" ]; then
-      exec unshare --net env ZP_TEST_NETNS=1 "$0" multiprocess
+      exec unshare --net env ZP_TEST_NETNS=1 "$0" "$@"
     fi
     export CARGO_NET_OFFLINE=true
     ip link set lo up
@@ -63,6 +64,13 @@ case "$MODE" in
     ip link set zpup0 up
     ip route add default via 10.99.0.1
     scripts/setup_test_ip_aliases.sh add lo
+    # The client's tunnelled connections go to addresses of this same machine.
+    # Look those up as routes, not as local addresses, or they never enter the
+    # tunnel; and let answers from them come back in through it.
+    sysctl -qw net.ipv4.conf.all.accept_local=1 net.ipv4.conf.default.accept_local=1
+    ip rule add pref 1 oif zp0 lookup main
+    ip rule add pref 2 lookup local
+    ip rule del pref 0
     for t in "${MULTIPROCESS[@]}"; do args+=(--test "$t"); done
     ;;
   *)

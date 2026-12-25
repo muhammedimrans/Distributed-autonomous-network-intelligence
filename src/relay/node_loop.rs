@@ -1666,8 +1666,21 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
                                 &cell.transport,
                                 &cell.routing,
                             );
-                            let cell_bytes = cell.serialize();
-                            let _ = socket.send_to(&cell_bytes, sess.upstream).await;
+                            // Mixed like the forward direction: most of the
+                            // traffic comes this way, and with it most of what
+                            // timing could give away.
+                            if mix_queue.len() >= V3_MIX_QUEUE_MAX {
+                                crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+                                continue;
+                            }
+                            crate::reply::forward(
+                                &socket,
+                                &mut mix_queue,
+                                &policy,
+                                cell.serialize().to_vec(),
+                                sess.upstream,
+                            )
+                            .await;
                             sess.last_backward_sent = Some(Instant::now());
                             node_metrics
                                 .relay_cells_forwarded
