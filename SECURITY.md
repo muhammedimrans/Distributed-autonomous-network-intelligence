@@ -25,7 +25,8 @@ Only the latest commit on `main` is supported.
   not impossible. Replies are not mixed, and constant-rate sending (`emission_scheduler`) is off by default.
 - **Website fingerprinting** on the link to the Guard is not fully addressed, for the same reason.
 - **Containment is Linux only.** On Windows and macOS, traffic can leave in the clear if the daemon dies.
-- **Authority keys** are owner-only files, not encrypted, and there is no offline root key above them yet.
+- **Authority and relay keys** are encrypted on disk only if `ZERO_KEY_PASSPHRASE` is set, and there is no offline root
+  key above the Trust Anchors yet.
 - **Hidden services** are a demonstration: end-to-end keys are X25519 only, and an introduction point does not
   check who registers.
 - **Quantum attackers who are active** (not only recording) could impersonate a relay to a client: relays prove

@@ -5,7 +5,8 @@ the votes and sign; clients accept a consensus only with `k` Trust Anchor signat
 machine, under different people, for the split to mean anything. The example uses one Admin DA and two Trust
 Anchors on one host, which is a test setup only.
 
-Build with `cargo build --release --features authority-live`. Key files are owner-only but **not encrypted**.
+Build with `cargo build --release --features authority-live`. Set `ZERO_KEY_PASSPHRASE` for every command below: it encrypts
+the key files, which are otherwise plain text readable only by their owner.
 
 ## 1. Keys
 

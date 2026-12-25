@@ -9,7 +9,6 @@ One list, in order. Everything not on it is either done or deliberately out of s
 - [ ] **Relays that missed a consensus.** On 2026-12-14 some relays never took the 09:00 and 10:00 documents.
       The cause is unknown. Relays now log why a refresh failed.
 - [ ] **Containment on Windows (WFP) and macOS (pf).** Until then the client there needs `containment = false`.
-- [ ] **Encrypt authority keys at rest**, as relay keys already are.
 - [ ] **First tagged release**, so that `install.sh` has something to install.
 
 ## Before calling it private against a strong observer
