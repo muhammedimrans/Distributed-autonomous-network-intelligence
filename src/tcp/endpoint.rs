@@ -58,6 +58,7 @@ const SYN_TRIES: u32 = 6;
 
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
 
 /// The packets waiting to go into and out of the stack.
@@ -367,6 +368,36 @@ impl Received {
     }
 }
 
+/// The newest acknowledgement the socket has seen, and the window with it.
+/// smoltcp drops a packet with an older one, and the data in it as well. Where
+/// packets change places that happens to every connection with data both ways.
+#[derive(Default)]
+struct Newest(Option<(u32, [u8; 2])>);
+
+impl Newest {
+    /// Bring the acknowledgement of a packet that was overtaken up to date.
+    fn apply(&mut self, packet: &mut [u8]) {
+        let Some(tcp) = crate::ip_pkt::l4_offset(packet).and_then(|off| packet.get_mut(off..))
+        else {
+            return;
+        };
+        let Some(acknowledged) = word(tcp, 8) else {
+            return;
+        };
+        if tcp.get(13).is_none_or(|flags| flags & (ACK | RST) != ACK) {
+            return;
+        }
+        match self.0 {
+            // The checksum is not looked at again.
+            Some((newest, window)) if before(acknowledged, newest) => {
+                tcp[8..12].copy_from_slice(&newest.to_be_bytes());
+                tcp[14..16].copy_from_slice(&window);
+            }
+            _ => self.0 = Some((acknowledged, [tcp[14], tcp[15]])),
+        }
+    }
+}
+
 /// How this end begins.
 pub enum Start {
     /// Answer the SYN that is the first packet from the other side.
@@ -452,10 +483,12 @@ pub async fn carry<S>(
         }
     }
     let mut leave = None;
+    let mut newest = Newest::default();
     loop {
         arrivals.due(Instant::now(), &mut tcp.link.incoming);
-        for packet in &tcp.link.incoming {
+        for packet in &mut tcp.link.incoming {
             received.add(packet);
+            newest.apply(packet);
         }
         tcp.poll();
         if let Some(s) = &mut sender {
@@ -887,6 +920,25 @@ mod tests {
             let links = (rough_link(0.01, 20..80, 3), rough_link(0.01, 20..80, 4));
             transfer(200_000, 600_000, links, instant).await;
         }
+    }
+
+    #[test]
+    fn an_overtaken_packet_keeps_its_data() {
+        let (a, b) = ("192.0.2.1".parse().unwrap(), "10.7.0.2".parse().unwrap());
+        let packet = |acknowledged, data: &[u8]| {
+            crate::ip_pkt::build_tcp_segment(a, 443, b, 5000, 9, acknowledged, 0x18, data).unwrap()
+        };
+        let mut newest = Newest::default();
+        for (arrives, stands) in [(u32::MAX, u32::MAX), (5, 5), (u32::MAX, 5), (6, 6)] {
+            let mut p = packet(arrives, b"data");
+            newest.apply(&mut p);
+            assert_eq!(acknowledged_by(&p), Some(stands));
+            assert!(p.ends_with(b"data"));
+        }
+    }
+
+    fn acknowledged_by(packet: &[u8]) -> Option<u32> {
+        word(tcp_part(packet)?, 8)
     }
 
     #[tokio::test]
