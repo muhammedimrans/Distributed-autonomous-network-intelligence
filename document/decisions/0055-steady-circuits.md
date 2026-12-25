@@ -26,12 +26,15 @@ from data, and it left the replies alone. Most traffic is replies.
    not wait behind bulk data.
 4. **Nothing falls back.** No data leaves before the exit has shown that it knows steady circuits. If it does not within
    10 s, the client does not connect; a circuit that replaces another later is given up in the same way.
-5. **The rate is chosen by the user and never by the traffic.** It is divided among the circuits, so level 3 costs as much
+5. **TCP follows the clock.** The client does not look for the speed of a steady circuit, it knows it. The usual search put
+   seconds of data in front of the cells at level 3, took what waited there for lost, and sent it again: an upload of 400 KB
+   took 60 s and one of 1 MB never ended. Now they take 20 and 50 s.
+6. **The rate is chosen by the user and never by the traffic.** It is divided among the circuits, so level 3 costs as much
    as level 1.
-6. **Level 3 is steady by default, at rate 2.** People choose it for privacy, and without this it does not stop the attack
+7. **Level 3 is steady by default, at rate 2.** People choose it for privacy, and without this it does not stop the attack
    below. Levels 1 and 2 stay as they were. A `steady_rate` in the configuration holds for every level, `0` turns it off. The
    client says what it costs when it connects and in `--status`.
-7. **A relay waits up to 5 s, at random, before it passes a `DESTROY` on**, on every circuit. At once, the two showed which
+8. **A relay waits up to 5 s, at random, before it passes a `DESTROY` on**, on every circuit. At once, the two showed which
    circuit on one link belongs to which on the next.
 
 ## Cost and speed
@@ -65,6 +68,18 @@ Measured in the lab (`scripts/lab`):
 At rate 1 a page of 100 KB takes 1.8 s at level 1, and a download runs at 98 KB/s. At level 3 one download gets a third of the
 rate, because there are three circuits. Rate 4 at level 3 was more than the two processor cores of the lab could do.
 
+Uploads are what this costs most: 64 KB/s at level 1 and rate 2, 122 KB/s at rate 3, and **20 KB/s for one upload at level 3
+and rate 2**. A photo of 3 MB takes two and a half minutes. Pages still load in about 2 to 4 s meanwhile.
+
+On six real servers (25 December 2026, Mumbai guard, Oregon client; before TCP followed the clock, so without uploads):
+
+| | Level 3, rate 2 (default) | Level 3, not steady | Level 1, rate 2 | Level 1 (default) |
+|---|---|---|---|---|
+| HTTPS, first byte | 1.78 s | 1.65 s | 1.07 s | 1.06 s |
+| Page of 100 KB | 2.92 s | 2.58 s | 1.26 s | 1.22 s |
+| 24 objects of 40 KB | 5.8 s | 5.1 s | 3.6 s | 3.3 s |
+| 20 MB download | 180 KB/s | 1642 KB/s | not noted | 3604 KB/s |
+
 One client at rate 2 cost the guard 4% of a processor core in the lab, about half of it for running the relay at all. One core
 should therefore carry 25 to 45 such clients; that is calculated, not tested with many clients. It was twice as much before
 this change: every cell cost a key exchange with the neighbouring relay. The key is now kept as long as the consensus it
@@ -87,7 +102,11 @@ Matched correctly, of 20 parts (guessing finds 1):
 With all seven minutes at once, the correlation at the right time is 0.60 to 0.81 by default. With steady circuits it is 0.02 to
 0.04, and 21 to 81% of the wrong times give as much or more. The client's line varies by 0.7 to 2.8% from second to second.
 
-This is one simple attack on one simulated network. It shows that the obvious signal is gone, not that there is none.
+On the six real servers, level 3 with its defaults, seven minutes and 49 pages: 1 of 20 matched on the client's line and 1 of 20
+from the guard's place, which is what guessing gives. The line carried 654 KB/s down in busy seconds and 656 in quiet ones. The
+comparison without steady circuits was made in the lab only.
+
+This is one simple attack. It shows that the obvious signal is gone, not that there is none.
 
 ## What it does not do
 
@@ -98,7 +117,7 @@ This is one simple attack on one simulated network. It shows that the obvious si
 - **More comes back than goes in.** Up to 32 cells for one. They only go to the client that asked, over
   its own circuit, so nobody else can be flooded with them.
 - **Relays pay as well.** Every relay on the path carries the cover. A network with many steady users needs more capacity.
-- **Speed.** The rate is also the limit. Pages are fine at rate 2, big downloads are not. Calls were not tested.
+- **Speed.** The rate is also the limit. Pages are fine at rate 2, big downloads are not, and uploads at level 3 are slow. Calls were not tested.
 
 ## What was considered
 

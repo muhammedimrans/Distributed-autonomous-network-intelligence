@@ -12,6 +12,8 @@ One list, in order. Everything not on it is either done or deliberately out of s
 
 ## Before calling it private against a strong observer
 
+- [ ] **Uploads at level 3** run at 20 KB/s (ADR 0055). Another split between the directions, or a rate chosen before connecting.
+- [ ] **Repeat on real servers:** uploads on steady circuits, and the timing attack with them turned off, for comparison.
 - [ ] **A cheaper second mode** for people who cannot pay that, with padding that follows the traffic in part (Maybenot).
       Weaker by design, and it must say so.
 - [ ] **Independent security review.**
