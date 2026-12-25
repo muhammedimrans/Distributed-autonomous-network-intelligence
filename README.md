@@ -19,6 +19,9 @@ client but not the destination, the Exit sees the destination but not the client
 A mix holds every cell for a random time (20 ms on average) and sends them out in a different order. That costs
 speed; use level 1 when speed matters more.
 
+Every round trip crosses the relays, 0.5 to 0.8 s when they are on three continents, so the client saves them where it
+can: connections open at once, and their data follows without waiting (ADR 0054).
+
 - **Handshake with each hop:** X25519 + ML-KEM-768, both required. There is no classical fallback.
 - **Relay keys** come only from a consensus signed by a threshold of authorities with ML-DSA-65 and Ed25519.
 - **Every cell is 1320 bytes** and is re-encrypted at every hop with Adiantum (forward) or ChaCha20
@@ -27,6 +30,9 @@ speed; use level 1 when speed matters more.
 - **Containment (Linux):** an nftables table allows only loopback, the tunnel and the Guard. It stays in
   place if the daemon dies, until you disconnect. If it cannot be installed, the client refuses to connect.
 - **TLS to the Guard:** `use_real_tls = true` wraps the first link in TLS 1.3 on port 8443.
+- **Steady circuits (default at level 3):** the same number of cells every second in both directions, used or not. An
+  observer of both ends then cannot simply match them by time and volume. It costs 2.6 GB an hour and speed: see
+  ADR 0055. `steady_rate = 0` turns it off, `1` to `4` sets another speed, for every level.
 - **DNS** goes through the tunnel (DoH); `.zero` names never leave the machine.
 
 The wire format and handshake are specified in [`spec/`](spec/), with test vectors. Why things are the way

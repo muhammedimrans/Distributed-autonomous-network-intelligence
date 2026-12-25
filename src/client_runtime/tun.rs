@@ -218,59 +218,66 @@ mod unix_tun {
         }
     }
 
-    pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) {
-        let (gw, wan_iface) = detect_default_gateway();
-        println!("[route] gateway={} wan={}", gw, wan_iface);
+    /// Send everything through `iface` except the packets to `node_ips`, the
+    /// guards. Those routes come first and must succeed: without them the
+    /// tunnel's own packets would enter the tunnel again, without end.
+    pub fn add_full_tunnel_routes(iface: &str, node_ips: &[&str]) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
-            let _ = std::process::Command::new("ip")
-                .args(["route", "del", "0.0.0.0/1"])
-                .output();
-            let _ = std::process::Command::new("ip")
-                .args(["route", "del", "128.0.0.0/1"])
-                .output();
-            for cidr in &["0.0.0.0/1", "128.0.0.0/1"] {
-                let out = std::process::Command::new("ip")
-                    .args(["route", "add", cidr, "dev", iface])
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => {
-                        println!("✔ Tunnel route: {} -> {}", cidr, iface)
-                    }
-                    Ok(o) => eprintln!(
-                        "⚠ route add {}: {}",
-                        cidr,
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
-                    Err(e) => eprintln!("⚠ route error: {}", e),
-                }
-            }
+            let default = ip_route(&["show", "default"])?;
+            let way_out = way_out(&default).ok_or("this machine has no default route")?;
             for node_ip in node_ips {
-                let _ = std::process::Command::new("ip")
-                    .args(["route", "del", &format!("{}/32", node_ip)])
-                    .output();
-                let out = std::process::Command::new("ip")
-                    .args([
-                        "route",
-                        "add",
-                        &format!("{}/32", node_ip),
-                        "via",
-                        &gw,
-                        "dev",
-                        &wan_iface,
-                    ])
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => println!("✔ Bypass: {} via {}", node_ip, gw),
-                    Ok(o) => eprintln!(
-                        "⚠ bypass {}: {}",
-                        node_ip,
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ),
-                    Err(e) => eprintln!("⚠ bypass error: {}", e),
-                }
+                let mut words = vec!["replace", node_ip];
+                words.extend(way_out.iter().copied());
+                ip_route(&words).map_err(|e| format!("route to the guard: {e}"))?;
             }
+            for half in ["0.0.0.0/1", "128.0.0.0/1"] {
+                ip_route(&["replace", half, "dev", iface])?;
+            }
+            println!("[route] everything but the guard goes through {iface}");
+            Ok(())
         }
+        // Better no connection than one that carries nothing and says otherwise.
+        #[cfg(not(target_os = "linux"))]
+        Err(format!(
+            "tunnel routes for {iface} ({} guards) are not implemented on this system",
+            node_ips.len()
+        ))
+    }
+
+    /// Run `ip route` with `words` and return what it printed.
+    #[cfg(target_os = "linux")]
+    fn ip_route(words: &[&str]) -> Result<String, String> {
+        let out = std::process::Command::new("ip")
+            .arg("route")
+            .args(words)
+            .output()
+            .map_err(|e| format!("cannot run ip: {e}"))?;
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("ip route {}: {why}", words.join(" ")));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// How the first of the default routes that `ip route show default` lists
+    /// leaves the machine: its gateway, if it has one, its device, and `onlink`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn way_out(default_routes: &str) -> Option<Vec<&str>> {
+        let words: Vec<&str> = default_routes.lines().next()?.split_whitespace().collect();
+        let after = |key: &str| {
+            let at = words.iter().position(|w| *w == key)?;
+            words.get(at + 1).copied()
+        };
+        let mut way = Vec::new();
+        if let Some(gateway) = after("via") {
+            way.extend(["via", gateway]);
+        }
+        way.extend(["dev", after("dev")?]);
+        if words.contains(&"onlink") {
+            way.push("onlink");
+        }
+        Some(way)
     }
 
     pub fn remove_full_tunnel_routes(node_ips: &[&str]) {
@@ -318,31 +325,6 @@ mod unix_tun {
                 .output();
         }
     }
-
-    fn detect_default_gateway() -> (String, String) {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(out) = std::process::Command::new("ip")
-                .args(["route", "show", "default"])
-                .output()
-            {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let parts: Vec<&str> = s.split_whitespace().collect();
-                if parts.len() >= 5 && parts[1] == "via" {
-                    return (parts[2].to_string(), parts[4].to_string());
-                }
-            }
-            ("172.20.176.1".to_string(), "eth0".to_string())
-        }
-        #[cfg(target_os = "macos")]
-        {
-            ("192.168.1.1".to_string(), "en0".to_string())
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            ("192.168.1.1".to_string(), "eth0".to_string())
-        }
-    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -351,3 +333,27 @@ pub use unix_tun::{
     add_full_tunnel_routes, add_route, create_tun, destroy_tun, remove_full_tunnel_routes,
     set_adapter_dns, TunHandle, CLIENT_TUN_IP, EXIT_TUN_IP, TUN_MTU,
 };
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::unix_tun::way_out;
+
+    #[test]
+    fn every_kind_of_default_route_is_understood() {
+        for (line, way) in [
+            (
+                "default via 192.168.1.1 dev wlan0 proto dhcp metric 600",
+                Some("via 192.168.1.1 dev wlan0"),
+            ),
+            (
+                "default via 172.31.1.1 dev eth0 onlink",
+                Some("via 172.31.1.1 dev eth0 onlink"),
+            ),
+            ("default dev ppp0 scope link", Some("dev ppp0")),
+            ("", None),
+            ("default", None),
+        ] {
+            assert_eq!(way_out(line).map(|w| w.join(" ")).as_deref(), way, "{line}");
+        }
+    }
+}

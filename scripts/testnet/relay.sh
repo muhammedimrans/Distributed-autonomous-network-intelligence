@@ -292,6 +292,40 @@ ZP_UNIT2_EOF
   systemctl daemon-reload; systemctl enable zp-cap zp-cap-an; systemctl restart zp-cap zp-cap-an   # restart: units already started at boot would keep running the OLD analyzer
   echo "ZPSTATUS[$LABEL] wire capture running on $IFACE (local $LIP, relays $RIPS)"
 fi
+# ---- optional (metadata zp-record, zp-record-args): play the observer of this server's line (record.py) ----
+if md attributes/zp-record-args >/dev/null; then
+  mkdir -p /opt/zp; md attributes/zp-record > /opt/zp/record.py
+  printf '[Unit]\nDescription=zp line recorder\n[Service]\nExecStart=/usr/bin/python3 /opt/zp/record.py %s\nRestart=always\n[Install]\nWantedBy=multi-user.target\n' "$LABEL $(md attributes/zp-record-args)" > /etc/systemd/system/zp-record.service
+  systemctl daemon-reload; systemctl enable zp-record; systemctl restart zp-record
+fi
+# ---- optional (metadata zp-watch-ip, on the exit): does the client's address ever get here? ----
+WATCH=$(md attributes/zp-watch-ip || true)
+if [ -n "$WATCH" ]; then
+  mkdir -p /opt/zp
+  cat > /opt/zp/watch.py <<'ZP_W_EOF'
+import collections, socket, sys, time
+want = [socket.inet_aton(a) for a in sys.argv[1].split(",")]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.ntohs(3))
+s.settimeout(1)
+cells, packets, found, last = collections.Counter(), 0, 0, time.time()
+while True:
+    try:
+        p, a = s.recvfrom(65535)
+    except TimeoutError:
+        p = b""
+    if len(p) >= 28 and p[0] >> 4 == 4:
+        packets += 1
+        found += any(w in p for w in want)
+        head = (p[0] & 15) * 4
+        if a[2] != socket.PACKET_OUTGOING and p[9] == 17 and len(p) - head - 8 == 1320:
+            cells[socket.inet_ntoa(p[12:16])] += 1
+    if time.time() - last > 60:
+        last = time.time()
+        print("ZPSTATUS[exit] watch: %d packets, %d with the client's address; cells come from %s" % (packets, found, dict(cells)), flush=True)
+ZP_W_EOF
+  printf '[Unit]\nDescription=zp watch for the client address\n[Service]\nExecStart=/usr/bin/python3 /opt/zp/watch.py %s\nStandardOutput=journal+console\nRestart=always\n[Install]\nWantedBy=multi-user.target\n' "$WATCH" > /etc/systemd/system/zp-watch.service
+  systemctl daemon-reload; systemctl enable zp-watch; systemctl restart zp-watch
+fi
 cat > /etc/systemd/system/zp-jlog.service <<ZP_J_EOF
 [Unit]
 Description=relay consensus lines to the console

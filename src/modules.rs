@@ -21,6 +21,8 @@ pub mod tun;
 #[cfg(target_os = "windows")]
 #[path = "client_runtime/tun_windows.rs"]
 pub mod tun_windows;
+#[path = "client_runtime/tunnel_tcp.rs"]
+pub mod tunnel_tcp;
 
 #[path = "cli.rs"]
 pub mod cli;
@@ -110,9 +112,11 @@ pub mod mix_local;
 pub mod node_loop;
 #[path = "relay/reply.rs"]
 pub mod reply;
-#[path = "relay/tcp_endpoint.rs"]
+
+// ── tcp ────────────────────────────────────────────────────────
+#[path = "tcp/endpoint.rs"]
 pub mod tcp_endpoint;
-#[path = "relay/tcp_sender.rs"]
+#[path = "tcp/sender.rs"]
 pub mod tcp_sender;
 
 // ── transports ──────────────────────────────────────────────────
@@ -134,16 +138,12 @@ pub mod consensus_fetch;
 pub mod consensus_index;
 #[path = "v3/consensus_params.rs"]
 pub mod consensus_params;
-#[path = "v3/emission.rs"]
-pub mod emission;
 #[path = "v3/handshake_codec.rs"]
 pub mod handshake_codec;
 #[path = "v3/handshake_engine.rs"]
 pub mod handshake_engine;
 #[path = "v3/handshake_runtime.rs"]
 pub mod handshake_runtime;
-#[path = "v3/in_order.rs"]
-pub mod in_order;
 #[path = "v3/kdf.rs"]
 pub mod kdf;
 #[path = "v3/mtu.rs"]
@@ -156,6 +156,8 @@ pub mod onion_fwd;
 pub mod replay;
 #[path = "v3/retry.rs"]
 pub mod retry;
+#[path = "v3/steady.rs"]
+pub mod steady;
 #[path = "v3/transcript.rs"]
 pub mod transcript;
 #[path = "v3/epoch.rs"]

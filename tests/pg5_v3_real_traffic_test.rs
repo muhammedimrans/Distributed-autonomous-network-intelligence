@@ -476,13 +476,9 @@ enum AfterFirstRoundTrip {
     /// classical handshake gets no reply and the exit has no ZERO_PROXY
     /// listener.
     V3OnlyRelays,
-    /// P2-14 / architecture §12.3 rule 2: the client runs with the slot
-    /// scheduler on at the given rate-ladder step, so a packet arriving
-    /// from the TUN device is enqueued and only the scheduler transmits.
-    /// Real forward and return traffic must still work end to end, and
-    /// the round trip is timed so the latency cost of pacing at that step
-    /// is on the record rather than guessed at.
-    SlotScheduled(u8),
+    /// ADR 0055: steady circuits at this rate. The guard must see the same number
+    /// of cells whether the user is idle or busy.
+    Steady(u8),
     /// P1-8 / CLAUDE.md's proof test: capture two consecutive links of one
     /// live circuit off the wire and compare the payload bytes. This is
     /// the capture the in-process `onion_fwd` test cannot be — it reads
@@ -871,11 +867,10 @@ async fn run_traffic_pass_with(
     if let AfterFirstRoundTrip::Padding(on) = after {
         client_env.push(("ZERO_LINK_PADDING", if on { "1" } else { "0" }));
     }
-    let emission_step_str;
-    if let AfterFirstRoundTrip::SlotScheduled(step) = after {
-        emission_step_str = step.to_string();
-        client_env.push(("ZERO_EMISSION_SCHEDULER", "1"));
-        client_env.push(("ZERO_EMISSION_STEP", emission_step_str.as_str()));
+    let steady_rate;
+    if let AfterFirstRoundTrip::Steady(step) = after {
+        steady_rate = step.to_string();
+        client_env.push(("ZERO_STEADY_RATE", steady_rate.as_str()));
     }
     let _client_child = KillOnDrop(spawn_logged(
         &bin,
@@ -941,7 +936,8 @@ async fn run_traffic_pass_with(
             .env("HOME", &client_home)
             .output();
         let mut after_counts = before.clone();
-        for _ in 0..40 {
+        // Each relay waits up to 5 s before it passes the DESTROY on.
+        for _ in 0..80 {
             tokio::time::sleep(Duration::from_millis(250)).await;
             after_counts.clear();
             for p in &monitor_ports {
@@ -1352,13 +1348,20 @@ async fn run_traffic_pass_with(
         )
         .await;
         let rebuilt = rotated && wait_for_log_line(&log, "rebuilt successfully", 120).await;
-        // Let the old circuit's DESTROY propagate.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let mut now_total = 0u64;
-        for p in &monitor_ports {
-            now_total += metric(*p, "zero_circuits_active")
-                .await
-                .unwrap_or(u64::MAX / 8);
+        // Every relay waits up to 5 s before it passes the old circuit's
+        // DESTROY on (spec/wire.md §5.7). The next rotation is 20 s away.
+        let mut now_total = u64::MAX;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            now_total = 0;
+            for p in &monitor_ports {
+                now_total += metric(*p, "zero_circuits_active")
+                    .await
+                    .unwrap_or(u64::MAX / 8);
+            }
+            if now_total == before {
+                break;
+            }
         }
         let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
         let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
@@ -1385,30 +1388,47 @@ async fn run_traffic_pass_with(
         after_ok = second_ok && rolled;
     }
 
-    // P2-14: the scheduler is the only thing that may transmit, so the
-    // proof it works is that real traffic still arrives at all. The second
-    // round trip is timed: at 50 cells/s a slot is 20 ms, so a handful of
-    // packets pays tens of milliseconds, and the number below is what
-    // "measure before switching it on by default" means in practice.
-    if let (AfterFirstRoundTrip::SlotScheduled(step), true) =
-        (after, http_ok && response_contains_marker)
+    if let (AfterFirstRoundTrip::Steady(rate), true) = (after, http_ok && response_contains_marker)
     {
+        let guard_port = monitor_ports[0];
+        let cells = |seconds: u64| async move {
+            let before = metric(guard_port, "zero_v3_forward_cells_total").await;
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            let after = metric(guard_port, "zero_v3_forward_cells_total").await;
+            after.zip(before).map_or(0, |(a, b)| a - b)
+        };
+        let idle = cells(5).await;
         let request = b"GET / HTTP/1.1\r\nHost: zero-v3-test-target\r\nConnection: close\r\n\r\n";
-        let started = std::time::Instant::now();
-        let second = socks5_connect_and_roundtrip([198, 18, 0, 3], target_port, request).await;
-        let elapsed = started.elapsed();
-        let second_ok =
-            matches!(&second, Ok(b) if String::from_utf8_lossy(b).contains(RESPONSE_MARKER));
-        let scheduled = std::fs::read_to_string(logs.join("client.log"))
-            .map(|c| c.contains("[v3] emission: slot-scheduled"))
-            .unwrap_or(false);
+        let busy = async {
+            let mut answered = 0;
+            for _ in 0..4 {
+                let mut requests = tokio::task::JoinSet::new();
+                for _ in 0..6 {
+                    requests.spawn(socks5_connect_and_roundtrip(
+                        [198, 18, 0, 3],
+                        target_port,
+                        request,
+                    ));
+                }
+                while let Some(answer) = requests.join_next().await {
+                    let body = answer.ok().and_then(Result::ok).unwrap_or_default();
+                    answered +=
+                        usize::from(String::from_utf8_lossy(&body).contains(RESPONSE_MARKER));
+                }
+            }
+            answered
+        };
+        let (answered, used) = tokio::join!(busy, cells(5));
+        let padding = metric(guard_port, "zero_link_padding_cells_total").await;
+        let logged = std::fs::read_to_string(logs.join("client.log"))
+            .is_ok_and(|c| c.contains("[steady] on: "));
         eprintln!(
-            "[{run_label}] slot-scheduled emission (ladder step {step}): \
-             scheduler_logged={scheduled} second_roundtrip={second_ok} \
-             roundtrip_latency_ms={}",
-            elapsed.as_millis()
+            "[{run_label}] steady rate {rate}: cells in 5 s idle={idle} busy={used}; \
+             answered={answered}/24 guard_padding={padding:?} logged={logged}"
         );
-        after_ok = scheduled && second_ok;
+        // 30 a second, one liveness probe every 5 s, and loops now and then.
+        let near = |n: u64| (140..=165).contains(&n);
+        after_ok = logged && answered == 24 && padding == Some(0) && near(idle) && near(used);
     }
 
     if let Ok(content) = std::fs::read_to_string(logs.join("client.log")) {
@@ -1580,27 +1600,16 @@ async fn test_real_l3_loop_cells_return() {
     );
 }
 
-/// P2-14 / architecture §12.3 rule 2: a real client with the slot
-/// scheduler on — arrival enqueues, only the scheduler transmits — still
-/// carries real forward and return traffic end to end over the real
-/// 4-hop V3 circuit, at the default rate-ladder step 0 (50 cells/s, 20 ms
-/// slots). The round-trip latency under pacing is printed, which is the
-/// measurement the switch's default-off state is waiting on.
+/// ADR 0055: the guard counts the same number of cells whether the user is idle or
+/// opens two dozen connections, and all of those are answered.
 #[tokio::test]
-async fn test_real_traffic_over_slot_scheduled_emission() {
+async fn test_real_steady_circuit_looks_the_same_idle_and_busy() {
     let _guard = SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (built, vpn, http_ok, marker, scheduled_ok) =
-        run_traffic_pass_with("slot-scheduled", AfterFirstRoundTrip::SlotScheduled(0)).await;
-    assert!(built && vpn, "circuit must build");
-    assert!(
-        http_ok && marker,
-        "the first round trip must work with the scheduler on"
-    );
-    assert!(
-        scheduled_ok,
-        "the client must log that emission is slot-scheduled, and real traffic must still \
-         complete a round trip when only the scheduler may transmit"
-    );
+    let (built, vpn, http_ok, marker, steady) =
+        run_traffic_pass_with("steady", AfterFirstRoundTrip::Steady(1)).await;
+    assert!(built && vpn, "circuit must build and the exit must agree");
+    assert!(http_ok && marker, "traffic must work on a steady circuit");
+    assert!(steady, "the guard must not see a difference");
 }
 
 /// ADR 0008 / P2-7: with the directory gone, the client keeps its consensus

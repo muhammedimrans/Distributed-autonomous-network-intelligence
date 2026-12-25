@@ -45,6 +45,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::tcp_endpoint::{carry, is_syn, End, Start};
+use crate::tcp_sender::Path;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -342,13 +346,26 @@ const MAX_TCP_FLOWS: usize = 4096;
 const MAX_TCP_FLOWS_PER_CIRCUIT: usize = 512;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Client packets waiting for one connection's task.
-const TCP_FLOW_QUEUE: usize = 256;
+const TCP_FLOW_QUEUE: usize = 1024;
+/// Packets without a connection wait this long for its SYN, which a mix may have
+/// delayed or the network lost, and are then answered with a reset. The client
+/// repeats a lost SYN sooner than that.
+const TCP_WITHOUT_SYN: Duration = Duration::from_millis(2500);
+const MAX_TCP_WITHOUT_SYN: usize = 1024;
+const MAX_PACKETS_WITHOUT_SYN: usize = 64;
+/// Circuits whose speed is remembered.
+const MAX_PATHS: usize = 4096;
+type Paths = std::collections::HashMap<[u8; 8], (Arc<Path>, std::time::Instant)>;
 
 #[derive(Clone)]
 pub struct ExitForwarder {
     /// Direct socket for sending Sphinx-wrapped replies back to daemon
     socket: Option<Arc<tokio::net::UdpSocket>>,
     tcp_flows: TcpFlows,
+    /// Packets that came before their connection's SYN.
+    tcp_early: Arc<Mutex<std::collections::HashMap<TcpFlowKey, Vec<Vec<u8>>>>>,
+    /// What is known about the way back to each circuit's client.
+    paths: Arc<Mutex<Paths>>,
 }
 
 impl Default for ExitForwarder {
@@ -362,6 +379,8 @@ impl ExitForwarder {
         Self {
             socket: None,
             tcp_flows: TcpFlows::default(),
+            tcp_early: Arc::default(),
+            paths: Arc::default(),
         }
     }
 
@@ -416,6 +435,7 @@ impl ExitForwarder {
         // verbatim, not weakened or duplicated.
         if let PolicyVerdict::Block { reason: _ } = policy.check_egress(dst_ip, dst_port) {
             crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
+            refuse(pkt, &v3_ctx).await;
             return None;
         }
 
@@ -455,8 +475,10 @@ impl ExitForwarder {
                 crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Udp);
             }
             6 => {
-                let flags = *pkt.get(crate::ip_pkt::l4_offset(pkt)? + 13)?;
-                self.forward_tcp(pkt, flags, flow, SocketAddr::new(dst_ip, dst_port), v3_ctx);
+                let destination = SocketAddr::new(dst_ip, dst_port);
+                if !self.forward_tcp(pkt, flow, destination, v3_ctx.clone()) {
+                    refuse(pkt, &v3_ctx).await;
+                }
                 crate::obs::event_exit_forward(crate::obs::ExitTrafficKind::Tcp);
             }
             _ => {}
@@ -464,32 +486,79 @@ impl ExitForwarder {
         Some(())
     }
 
+    /// What is known about the way back over circuit `cid`.
+    fn path_to(&self, cid: [u8; 8]) -> Arc<Path> {
+        const FORGET: Duration = Duration::from_secs(600);
+        let now = std::time::Instant::now();
+        let mut paths = lock(&self.paths);
+        if paths.len() >= MAX_PATHS {
+            paths.retain(|_, (_, used)| used.elapsed() < FORGET);
+        }
+        if paths.len() >= MAX_PATHS && !paths.contains_key(&cid) {
+            return Arc::default();
+        }
+        let known = paths.entry(cid).or_insert_with(|| (Arc::default(), now));
+        known.1 = now;
+        known.0.clone()
+    }
+
+    /// Keep a packet whose connection does not exist, in case its SYN is still
+    /// on the way. Otherwise the connection is over, for instance because the
+    /// client moved to a new circuit, and it should learn that.
+    fn keep_for_syn(&self, pkt: &[u8], key: TcpFlowKey, ctx: V3ReplyCtx) {
+        const RST: u8 = 0x04;
+        let mut early = lock(&self.tcp_early);
+        if let Some(waiting) = early.get_mut(&key) {
+            if waiting.len() < MAX_PACKETS_WITHOUT_SYN {
+                waiting.push(pkt.to_vec());
+            }
+            return;
+        }
+        let is_reset = crate::ip_pkt::l4_offset(pkt)
+            .and_then(|off| pkt.get(off + 13))
+            .is_none_or(|flags| flags & RST != 0);
+        if is_reset || early.len() >= MAX_TCP_WITHOUT_SYN {
+            return;
+        }
+        let reset = reset_for(pkt);
+        early.insert(key.clone(), vec![pkt.to_vec()]);
+        drop(early);
+        let early = self.tcp_early.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(TCP_WITHOUT_SYN).await;
+            let still_waiting = lock(&early).remove(&key).is_some();
+            if let Some(reset) = reset.filter(|_| still_waiting) {
+                send_v3_backward_ip(&ctx, &reset).await;
+            }
+        });
+    }
+
     /// Give a client's TCP packet to its connection, opening one for a SYN.
+    /// Returns false if there are too many already.
     fn forward_tcp(
         &self,
         pkt: &[u8],
-        flags: u8,
         flow: FlowKey,
         destination: SocketAddr,
         ctx: V3ReplyCtx,
-    ) {
-        const SYN: u8 = 0x02;
-        const ACK: u8 = 0x10;
+    ) -> bool {
         let key = (flow, ctx.cid);
         let (tx, rx) = {
             let mut flows = self.tcp_flows.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(open) = flows.get(&key) {
                 // A full queue drops the packet and TCP sends it again.
                 let _ = open.try_send(pkt.to_vec());
-                return;
+                return true;
             }
-            if flags & (SYN | ACK) != SYN {
-                return; // a late packet of a connection that is over
+            if !is_syn(pkt) {
+                drop(flows);
+                self.keep_for_syn(pkt, key, ctx);
+                return true;
             }
             let same_circuit = flows.keys().filter(|(_, cid)| *cid == ctx.cid).count();
             if flows.len() >= MAX_TCP_FLOWS || same_circuit >= MAX_TCP_FLOWS_PER_CIRCUIT {
                 crate::obs::event_discard(crate::obs::DiscardReason::Malformed);
-                return;
+                return false;
             }
             // Entered before connecting, so that a repeated SYN joins the
             // queue instead of opening a second connection.
@@ -498,11 +567,16 @@ impl ExitForwarder {
             (tx, rx)
         };
         let _ = tx.try_send(pkt.to_vec());
+        let early = lock(&self.tcp_early).remove(&key);
+        for packet in early.into_iter().flatten() {
+            let _ = tx.try_send(packet);
+        }
+        drop(tx);
+        let path = self.path_to(ctx.cid);
         let entry = TcpFlowEntry(self.tcp_flows.clone(), key);
-        let client = SocketAddr::new(entry.1 .0.src_ip, entry.1 .0.src_port);
         // The address the client dialled, which is the one it expects answers from.
         let dialled = SocketAddr::new(entry.1 .0.dst_ip, entry.1 .0.dst_port);
-        let syn_seq = tcp_sequence(pkt).unwrap_or(0);
+        let reset = reset_for(pkt);
         tokio::spawn(async move {
             let _entry = entry;
             let connecting = tokio::net::TcpStream::connect(destination);
@@ -514,10 +588,15 @@ impl ExitForwarder {
                             send_v3_backward_ip(&ctx, &packet).await;
                         }
                     };
-                    tokio::join!(
-                        crate::tcp_endpoint::serve(dialled, rx, to_client, stream),
-                        send
-                    );
+                    let _ = stream.set_nodelay(true);
+                    let end = End {
+                        local: dialled,
+                        start: Start::Answer,
+                        path: Some(path),
+                        broken: CancellationToken::new(),
+                        answered: None,
+                    };
+                    tokio::join!(carry(end, rx, to_client, stream), send);
                     return;
                 }
                 // The kind and number only: an io::Error's text can carry the
@@ -527,27 +606,48 @@ impl ExitForwarder {
             };
             eprintln!("[exit] TCP connect failed: {failure}; answering with a reset");
             crate::obs::event_transport_send_failed();
-            let reset = crate::ip_pkt::build_tcp_segment(
-                dialled.ip(),
-                dialled.port(),
-                client.ip(),
-                client.port(),
-                0,
-                syn_seq.wrapping_add(1),
-                0x14,
-                &[],
-            );
             if let Some(reset) = reset {
                 send_v3_backward_ip(&ctx, &reset).await;
             }
         });
+        true
     }
 }
 
-fn tcp_sequence(pkt: &[u8]) -> Option<u32> {
+/// Tell the client at once that a connection will not be made. It may have told
+/// its program already that it is open.
+async fn refuse(pkt: &[u8], ctx: &V3ReplyCtx) {
+    if let Some(reset) = is_syn(pkt).then(|| reset_for(pkt)).flatten() {
+        send_v3_backward_ip(ctx, &reset).await;
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The reset that answers `pkt`, for a connection that does not exist.
+pub(crate) fn reset_for(pkt: &[u8]) -> Option<Vec<u8>> {
+    const RST_ACK: u8 = 0x14;
+    let flow = FlowKey::from_packet(pkt)?;
     let off = crate::ip_pkt::l4_offset(pkt)?;
-    let bytes = pkt.get(off + 4..off + 8)?;
-    Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    let word = |at: usize| -> Option<u32> {
+        let bytes = pkt.get(off + at..off + at + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    };
+    // What the other side expects next: after a SYN, one past the number that it
+    // has chosen for us or that it does not check.
+    let opening = u32::from(is_syn(pkt));
+    crate::ip_pkt::build_tcp_segment(
+        flow.dst_ip,
+        flow.dst_port,
+        flow.src_ip,
+        flow.src_port,
+        word(8)?.wrapping_add(opening),
+        word(4)?.wrapping_add(opening),
+        RST_ACK,
+        &[],
+    )
 }
 
 /// Reply-routing context for `ExitForwarder::forward_packet_v3` — the V3
@@ -574,6 +674,8 @@ pub struct V3ReplyCtx {
     pub bwd_sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub upstream: SocketAddr,
     pub socket: std::sync::Arc<tokio::net::UdpSocket>,
+    /// On a steady circuit replies wait here for the client's clock (ADR 0055).
+    pub slots: Arc<crate::steady::Slots>,
 }
 
 async fn send_v3_backward_ip(ctx: &V3ReplyCtx, ip_packet: &[u8]) {
@@ -607,6 +709,30 @@ async fn send_v3_backward_ip(ctx: &V3ReplyCtx, ip_packet: &[u8]) {
 }
 
 async fn send_v3_segment(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id: u32) {
+    if ctx.slots.is_steady() {
+        let item = crate::steady::Item {
+            body: chunk.to_vec(),
+            flags,
+            segment: segment_id,
+        };
+        return ctx.slots.put(item).await;
+    }
+    send_v3_cell(ctx, chunk, flags, segment_id).await;
+}
+
+/// The cells that one cell from the client earns on a steady circuit. Their
+/// number never depends on what is waiting.
+pub(crate) async fn send_steady_replies(ctx: &V3ReplyCtx) {
+    for _ in 0..ctx.slots.replies() {
+        let item = ctx
+            .slots
+            .next(crate::onion_bwd::MAX_BWD_IP_LEN)
+            .unwrap_or_else(crate::steady::Item::cover_back);
+        send_v3_cell(ctx, &item.body, item.flags, item.segment).await;
+    }
+}
+
+async fn send_v3_cell(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id: u32) {
     let seq = ctx
         .bwd_sequence
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -833,6 +959,7 @@ mod v3_tcp_bridge_tests {
             cid,
             bwd_sequence: std::sync::Arc::new(AtomicU64::new(1)),
             upstream: upstream_addr,
+            slots: Arc::default(),
             socket: exit_sock,
         };
         (ctx, upstream_sock)
@@ -908,6 +1035,41 @@ mod v3_tcp_bridge_tests {
         tokio::time::timeout(Duration::from_millis(300), sock.recv_from(&mut buf))
             .await
             .is_err()
+    }
+
+    /// ADR 0055: what goes to the client depends on what came from it, and not on
+    /// how much is waiting.
+    #[tokio::test]
+    async fn a_steady_circuit_answers_every_cell_with_the_same_number() {
+        let sess = single_hop_session_pair(0xD9).await;
+        let (ctx, up) = test_ctx(&sess, [0xD9; 8]).await;
+        let site = SocketAddr::from(([192, 0, 2, 1], 443));
+        let reply = |n: usize| packet(5000, site, 1, 1, 0x10, &vec![7; n]);
+        // Not steady yet: a reply leaves at once.
+        send_v3_backward_ip(&ctx, &reply(0)).await;
+        assert_eq!(recv_and_open(&up, &sess).await.1, reply(0));
+        ctx.slots.make_steady(4);
+        for waiting in [0, 1, 3, 60] {
+            for _ in 0..waiting {
+                send_v3_backward_ip(&ctx, &reply(1000)).await;
+                send_v3_backward_ip(&ctx, &reply(0)).await;
+            }
+            assert!(stays_silent(&up).await, "nothing leaves by itself");
+            let mut found = 0;
+            for _ in 0..16 {
+                send_steady_replies(&ctx).await;
+                for _ in 0..4 {
+                    let (header, body) = recv_and_open(&up, &sess).await;
+                    if header.flags & crate::onion_fwd::FLAG_COVER == 0 {
+                        found += crate::steady::packets(header.flags, &body).count();
+                    } else {
+                        assert!(body.is_empty());
+                    }
+                }
+                assert!(up.try_recv(&mut [0; 9]).is_err(), "four, and not one more");
+            }
+            assert_eq!(found, 2 * waiting);
+        }
     }
 
     /// Two circuits use the same addresses and ports. Each gets a connection
@@ -1014,11 +1176,35 @@ mod v3_tcp_bridge_tests {
         forwarder
             .forward_packet_v3(&syn, &policy, ctx.clone())
             .await;
-        assert!(stays_silent(&up).await, "the circuit is at its limit");
+        // At its limit the circuit gets a refusal and not silence.
+        assert!(is_reset(&recv_and_open(&up, &sess).await.1));
         forwarder.tcp_flows.lock().unwrap().clear();
         fill(MAX_TCP_FLOWS, [0; 8]);
         forwarder.forward_packet_v3(&syn, &policy, ctx).await;
-        assert!(stays_silent(&up).await, "the exit is at its limit");
+        assert!(is_reset(&recv_and_open(&up, &sess).await.1));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn is_reset(packet: &[u8]) -> bool {
+        packet[33] & 0x04 != 0
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_destination_is_refused_at_once() {
+        let (to, accepted) = echo_server().await;
+        let sess = single_hop_session_pair(0xE2).await;
+        let (ctx, up) = test_ctx(&sess, [0xE2; 8]).await;
+        let policy = ExitPolicy::default();
+        let forwarder = ExitForwarder::new();
+        let syn = packet(59998, to, 1, 0, SYN, &[]);
+        forwarder
+            .forward_packet_v3(&syn, &policy, ctx.clone())
+            .await;
+        assert!(is_reset(&recv_and_open(&up, &sess).await.1));
+        // Only the SYN is answered, or every packet would cost one.
+        let data = packet(59998, to, 2, 1, 0x18, b"data");
+        forwarder.forward_packet_v3(&data, &policy, ctx).await;
+        assert!(stays_silent(&up).await);
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

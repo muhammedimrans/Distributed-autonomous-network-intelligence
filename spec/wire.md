@@ -258,7 +258,8 @@ Receiver: §7 steps 1–5 (size, version, MAC, lookup, replay); on success it
 tears down and zeroizes its session for the CID and sends its own `DESTROY`
 on the circuit's other link, if any. Nothing is sent on the arrival link. A
 relay dropping a session for its own reasons sends `DESTROY` on both links.
-Any failure is a silent discard.
+Any failure is a silent discard. A relay SHOULD wait a random time of up to 5 s before it passes a `DESTROY` on (ADR
+0055): at once, the two would tell an observer which circuit on one link belongs to which on the other.
 
 ### 5.8 Epoch rollover — FROZEN (ADR 0038)
 
@@ -303,6 +304,33 @@ removing layer 0, `check` verifies under `K_pad[0]` in constant time and the
 remaining 1264 bytes are zero; it then discards the cell (the sequence number
 is consumed by the replay window). Otherwise the cell is processed as DATA.
 
+### 5.9a Steady circuits — versioned (ADR 0055)
+
+On a steady circuit neither direction shows when, whether or how much the user sends or receives. The client's clock drives
+both. All cells are `packet_type = 0x03`; everything below is inside the exit's onion layer or the end-to-end AEAD, so the
+guard and the mixes cannot tell cover from data.
+
+```
+ cover, client → exit:   all h layers; exit-layer redundancy header flags = 0x0001 (cover),
+                         inner_len = 1, body = u8 replies, 1 ≤ replies ≤ 32
+ cover, exit → client:   an ordinary backward DATA cell; inner header flags = 0x0001, inner_len = 0
+ packed, both ways:      flags = 0x0020 (packed), body = two or more whole IP packets, one
+                         directly behind the other; each one's length is in its own IP header
+```
+
+1. The first forward cover cell of a circuit makes it steady, with the number of `replies` in it. The number does not
+   change for the life of the circuit; a different one later is ignored. A body of another length, or a number out of range,
+   makes the exit drop the cell.
+2. For **every** forward cell it can open on a steady circuit, whatever is in it, the exit sends exactly `replies` backward
+   cells at once: data that is waiting, else cover. It sends nothing else on that circuit.
+3. The client sends one forward cell per tick of a clock that does not depend on the traffic: a waiting packet, else cover.
+   Loop cells and liveness probes keep their own clocks, which do not depend on the traffic either.
+4. The client MUST NOT send a user's data on the circuit before the first backward cover cell has arrived. An exit that
+   does not know steady circuits drops the cover, and the client MUST then give up the circuit and not use it without.
+5. A receiver of a packed cell hands over the packets up to the first one that is not whole, and drops the rest.
+
+Guard padding (§5.9) is not used on a steady circuit. Vector: `spec/vectors/steady_circuit.json`.
+
 ### 5.10 `LOOP` — FROZEN (ADR 0038)
 
 L3 loop cells are also sent as `packet_type = 0x03`; `0x07` is never sent.
@@ -317,6 +345,28 @@ L3 loop cells are also sent as `packet_type = 0x03`; `0x07` is never sent.
 
 The exit MUST NOT inject a loop cell into its TUN or the internet. The
 client matches `loop_id`; a loop not returned within 10 s is counted as lost.
+
+### 5.10a TCP inside `DATA` cells — versioned (ADR 0054)
+
+The client and the exit each run a TCP stack, and the packets between them are ordinary IPv4 or IPv6 TCP packets
+(RFC 9293) in `DATA` cells. Three things go beyond that RFC or narrow it:
+
+1. **Instant SYN.** In a SYN without ACK the acknowledgement field is unused and zero. A client that does not want
+   to wait puts a random non-zero number `S` there. The exit MUST then use `S` as its initial sequence number: its
+   first byte of data has number `S + 1`. It MAY leave out the SYN-ACK, which would tell the client nothing new.
+   The client MAY send data at once, with `S + 1` as the acknowledgement number, and repeats the SYN until it hears
+   anything. With zero in the field the exit chooses its own number.
+2. **What is not negotiated.** With an instant SYN both ends use a window scale of 6, a maximum segment size of the
+   inner MTU less the headers, and selective acknowledgements (RFC 2018).
+3. **One connection, one circuit.** All packets of a connection, from the SYN to the last acknowledgement or reset,
+   MUST travel over the circuit of its SYN. The exit MUST NOT accept them over another one, and a client MUST NOT
+   accept packets of a connection from another circuit than its own.
+
+An exit keeps packets of an unknown connection for 2.5 s, because they may have overtaken their SYN, and answers
+them with a reset after that. Selective acknowledgements MUST name only data that the sender of the
+acknowledgement keeps: the other side will not send it again.
+
+`S` travels inside all onion layers, so only the exit sees it. Vector: `spec/vectors/instant_syn.json`.
 
 ### 5.11 `INTRO` control — FROZEN (ADR 0039)
 
@@ -437,6 +487,8 @@ This pipeline, applied uniformly, is what makes onion routing real rather than n
 | `spec/vectors/consensus_keepalive.json` | §5.1 KEEPALIVE payload / cell encode (ADR 0006). |
 | `spec/vectors/consensus_fetch.json` | §5.2 / §5.3 `CONSENSUS_REQ` / `CONSENSUS_RESP` including `UNCHANGED`, fragmented `FULL_DOCUMENT`, and silent discard on no cache (ADR 0008). |
 | `spec/vectors/circuit_control.json` | §5.7 DESTROY header MAC, §5.9 padding check (both directions), §5.10 loop id (ADR 0038). |
+| `spec/vectors/instant_syn.json` | §5.10a: an instant SYN, the number the exit must start with, and the reset for a failed connection (ADR 0054). |
+| `spec/vectors/steady_circuit.json` | §5.9a: the cover cell's plaintext and check, and packed bodies, whole and damaged (ADR 0055). |
 
 `fragmentation.json` is still outstanding as a standalone §6 vector file;
 `consensus_fetch.json` exercises §6 reassembly on the `FULL_DOCUMENT` path.

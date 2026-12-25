@@ -11,6 +11,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::directory::{NodeList, RemoteNode};
 
@@ -28,10 +30,14 @@ pub(crate) fn fingerprint_string_to_digest(s: &str) -> Option<[u8; 32]> {
 /// resolves a next-hop fingerprint to its consensus record, and reverse-
 /// resolves a peer address to its consensus record (used to decide whether
 /// an upstream/downstream peer is itself a relay for link-key purposes).
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub(crate) struct ConsensusNodeIndex {
     by_fingerprint: HashMap<[u8; 32], RemoteNode>,
     by_address: HashMap<SocketAddr, RemoteNode>,
+    /// Keys of this relay's links to others (ADR 0028), once computed. Every cell
+    /// needs one and it takes a key exchange. They belong to this consensus and go
+    /// with it, so a relay that is no longer listed cannot use its old one.
+    link_keys: Mutex<HashMap<SocketAddr, Zeroizing<[u8; 32]>>>,
 }
 
 impl ConsensusNodeIndex {
@@ -55,7 +61,40 @@ impl ConsensusNodeIndex {
         Self {
             by_fingerprint,
             by_address,
+            link_keys: Mutex::default(),
         }
+    }
+
+    /// The `header_mac` key for the link to `peer`, who is a relay in this
+    /// consensus: `None` if not, and `Some(None)` if its key is unusable. There is
+    /// one index for each relay, so `my_sk` is always the same.
+    pub(crate) fn link_key(
+        &self,
+        peer: &SocketAddr,
+        my_sk: &[u8; 32],
+        my_fingerprint: &[u8; 32],
+    ) -> Option<Option<[u8; 32]>> {
+        let node = self.by_address.get(peer)?;
+        let mut known = self.link_keys.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = known.get(peer) {
+            return Some(Some(**key));
+        }
+        let key = hex::decode(&node.x25519_pk)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .zip(fingerprint_string_to_digest(&node.fingerprint))
+            .and_then(|(theirs, fingerprint)| {
+                crate::handshake_runtime::derive_link_hdr_key(
+                    my_sk,
+                    &theirs,
+                    my_fingerprint,
+                    &fingerprint,
+                )
+            });
+        if let Some(key) = key {
+            known.insert(*peer, Zeroizing::new(key));
+        }
+        Some(key)
     }
 
     /// ADR 0028 §10/§12: resolve `next_hop_fingerprint` against this
@@ -113,6 +152,36 @@ mod tests {
         assert_eq!(fingerprint_string_to_digest(""), None);
         assert_eq!(fingerprint_string_to_digest("b2:not-hex"), None);
         assert_eq!(fingerprint_string_to_digest("b2:aabb"), None); // too short
+    }
+
+    /// Both ends of a link compute the same key, a repeated question gets the same
+    /// answer, and a relay that left the consensus gets none.
+    #[test]
+    fn link_keys_belong_to_their_consensus() {
+        use x25519_dalek::{PublicKey, StaticSecret};
+        let relay = |n: u8| {
+            let fingerprint = crate::descriptor::fingerprint_from_ml_dsa65_pk(&[n]);
+            let mut r = node(&fingerprint, &format!("192.0.2.{n}:9001"));
+            r.x25519_pk = hex::encode(PublicKey::from(&StaticSecret::from([n; 32])).as_bytes());
+            let digest = fingerprint_string_to_digest(&fingerprint).unwrap();
+            (r.address.parse::<SocketAddr>().unwrap(), digest, r)
+        };
+        let ((a, fa, ra), (b, fb, rb)) = (relay(1), relay(2));
+        let index = |nodes: Vec<RemoteNode>| {
+            ConsensusNodeIndex::build(&NodeList {
+                relays: nodes,
+                guards: vec![],
+                mix_nodes: vec![],
+                exits: vec![],
+                online_nodes: 0,
+                total_nodes: 0,
+            })
+        };
+        let both = index(vec![ra.clone(), rb]);
+        let at_a = both.link_key(&b, &[1; 32], &fa).unwrap().unwrap();
+        assert_eq!(both.link_key(&b, &[1; 32], &fa), Some(Some(at_a)));
+        assert_eq!(both.link_key(&a, &[2; 32], &fb), Some(Some(at_a)));
+        assert_eq!(index(vec![ra]).link_key(&b, &[1; 32], &fa), None);
     }
 
     #[test]

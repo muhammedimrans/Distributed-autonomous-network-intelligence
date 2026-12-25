@@ -5,14 +5,23 @@ One list, in order. Everything not on it is either done or deliberately out of s
 ## Before anyone else uses it
 
 - [ ] **Containment on Windows (WFP) and macOS (pf).** Until then the client there needs `containment = false`.
+- [ ] **No gap while reconnecting.** Connecting again or changing the level takes containment down for the seconds it takes
+      to fetch the relay list and build circuits. The list that is already there, or the old circuit, could be used.
+- [ ] **Routes on macOS.** The client builds there but cannot send traffic through the tunnel; connecting now says so.
 - [ ] **First tagged release**, so that `install.sh` has something to install.
 
 ## Before calling it private against a strong observer
 
-- [ ] **Turn on constant-rate sending.** Measure `emission_scheduler` per rate step, then choose a default.
-- [ ] **Cover traffic for replies.** Mixes now delay replies (ADR 0053), but the exit → client direction still has
-      no cover of its own beyond the guard link. Published attacks on mixnets use it. Needs a design and an ADR.
+- [ ] **Uploads at level 3** run at 20 KB/s (ADR 0055). Another split between the directions, or a rate chosen before connecting.
+- [ ] **Repeat on real servers:** uploads on steady circuits, and the timing attack with them turned off, for comparison.
+- [ ] **A cheaper second mode** for people who cannot pay that, with padding that follows the traffic in part (Maybenot).
+      Weaker by design, and it must say so.
 - [ ] **Independent security review.**
+
+## Speed (ADR 0054)
+
+- [ ] A limit for the memory of all TCP connections together, at the exit. Each uses up to 4 MB.
+- [ ] Study relays chosen by delay: the only thing that shortens the round trip itself, and a clue about the client.
 
 ## Later
 

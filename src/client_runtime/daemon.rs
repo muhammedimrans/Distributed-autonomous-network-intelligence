@@ -59,12 +59,9 @@ pub struct CircuitCore {
     /// `std::sync::Mutex` for interior mutability, since this circuit is
     /// normally accessed through a `RwLock` read guard.
     v3_bwd_replay: Arc<std::sync::Mutex<crate::replay::SlidingReplayWindow>>,
-    /// P2-14: packets waiting for an emission slot on this circuit.
-    /// Always present; used only when the slot scheduler is on
-    /// (`ZeroConfig::emission_scheduler`), in which case arrival from the
-    /// TUN device enqueues here and nothing else, and
-    /// `spawn_emission_scheduler` is the only thing that transmits.
-    pub(crate) emission: Arc<crate::emission::EmissionQueue>,
+    /// What waits for its cell, on a steady circuit (ADR 0055). Steady here means
+    /// that the exit has agreed; no data leaves before that.
+    pub(crate) slots: Arc<crate::steady::Slots>,
 }
 
 impl CircuitCore {
@@ -109,72 +106,62 @@ impl CircuitCore {
         }
     }
 
-    /// Slot-scheduled emission (P2-14, architecture §12.3 rule 2; the
-    /// padding cell itself is ADR 0038 §4).
-    ///
-    /// `slots` rate-ladder slots have elapsed since this circuit's
-    /// forward-cell total was `last_total`. Cells that already went out in
-    /// those slots — real data on the unscheduled path, loop cells, control
-    /// cells — pay for their own slots. Every slot still owed carries the
-    /// oldest queued packet if the emission queue has one, and PADDING
-    /// otherwise: *a slot is never skipped and never empty*, which is the
-    /// whole of rule 2. Returns the new total to compare against next time.
-    ///
-    /// `shaper` makes the real-vs-padding decision and keeps the
-    /// link-aggregate counts; it is shared across circuits because §12.3 is
-    /// a property of the client↔guard link, not of one circuit.
-    pub async fn v3_emit_slots(
-        &self,
-        last_total: u64,
-        slots: u64,
-        shaper: &mut crate::traffic_shaping::LinkShaper,
-    ) -> u64 {
+    /// Fill `slots` padding slots (ADR 0038 §4) that have passed since this
+    /// circuit's forward-cell total was `last_total`. Cells that went out in the
+    /// meantime pay for their own slots. Returns the new total.
+    async fn top_up_padding(&self, last_total: u64, slots: u64) -> u64 {
         let Some(e) = &self.v3_epochs else {
             return last_total;
         };
-        let already_sent = e.sends_total().saturating_sub(last_total);
-        for _ in 0..crate::circuit_control::padding_shortfall(slots, already_sent) {
-            // Popped before the decision, and the cell is built *after* it:
-            // epoch and sequence are drawn at transmit time, so a padding
-            // cell can never overtake a queued packet's sequence number.
-            let queued = self.emission.pop();
+        let sent = e.sends_total().saturating_sub(last_total);
+        for _ in 0..crate::circuit_control::padding_shortfall(slots, sent) {
             let Some(slot) = e.next_send(std::time::Instant::now()) else {
                 break;
             };
             let Some(guard) = slot.keys.first() else {
                 break;
             };
-            match shaper.next_slot(queued.is_some(), false) {
-                crate::traffic_shaping::SlotKind::Real => {
-                    let Some(packet) = queued else { break };
-                    if let Ok(cell) = crate::onion_fwd::build_client_forward_cell(
-                        &slot.keys,
-                        self.v3_cid,
-                        slot.epoch,
-                        slot.sequence,
-                        &packet,
-                    ) {
-                        self.send_to_guard(&cell.serialize()).await;
-                    }
-                }
-                // Loop cells have their own scheduler (`spawn_loop_cells`)
-                // and consume slots through `sends_total` above, so this
-                // shaper is never told a loop is due and the arm is the
-                // padding arm.
-                crate::traffic_shaping::SlotKind::Loop
-                | crate::traffic_shaping::SlotKind::Padding => {
-                    if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
-                        guard,
-                        self.v3_cid,
-                        slot.epoch,
-                        slot.sequence,
-                    ) {
-                        self.send_to_guard(&cell.serialize()).await;
-                    }
-                }
+            if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
+                guard,
+                self.v3_cid,
+                slot.epoch,
+                slot.sequence,
+            ) {
+                self.send_to_guard(&cell.serialize()).await;
             }
         }
         e.sends_total()
+    }
+
+    /// One tick of a steady circuit (ADR 0055): exactly one cell for the exit, with
+    /// what is waiting or with cover.
+    async fn send_steady(&self, replies: u8) {
+        let Some(slot) = self.v3_next_send() else {
+            return;
+        };
+        let waiting = if self.slots.is_steady() {
+            self.slots.next(crate::onion_fwd::MAX_IP_PACKET_LEN)
+        } else {
+            None
+        };
+        let item = waiting.unwrap_or_else(|| crate::steady::Item::cover(replies));
+        let payload = crate::onion_fwd::build_client_forward_payload_with_flags(
+            &slot.keys,
+            slot.epoch,
+            slot.sequence,
+            &item.body,
+            item.flags,
+        );
+        if let (Some(guard), Ok(payload)) = (slot.keys.first(), payload) {
+            let cell = crate::onion_fwd::build_forward_data_cell(
+                guard,
+                self.v3_cid,
+                slot.epoch,
+                slot.sequence,
+                payload,
+            );
+            self.send_to_guard(&cell.serialize()).await;
+        }
     }
 
     /// Recognise guard→client link padding (header MAC already verified):
@@ -350,9 +337,8 @@ impl std::fmt::Debug for CircuitCore {
 // MultiCircuit — pool of parallel circuits for multipath routing
 // ---------------------------------------------------------------------------
 
-/// A pool of N circuits used for flow-level multipath routing.
-/// Each new flow is assigned to the next circuit in round-robin order.
-/// Individual packets within a flow stay on the same circuit.
+/// A pool of N circuits. TCP connections choose theirs in `tunnel_tcp`; other
+/// packets take turns.
 #[derive(Debug)]
 pub struct MultiCircuit {
     pub circuits: Vec<CircuitCore>,
@@ -380,171 +366,6 @@ impl MultiCircuit {
     /// Get a specific circuit by index.
     pub fn get(&self, idx: usize) -> &CircuitCore {
         &self.circuits[idx % self.circuits.len()]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TCP flow → circuit affinity
-// ---------------------------------------------------------------------------
-//
-// Root cause: `MultiCircuit`'s own doc comment above ("Individual packets
-// within a flow stay on the same circuit") was never actually implemented —
-// the outbound task called `c.next()` unconditionally on every packet,
-// including every packet of an already-open TCP flow, not just on the
-// flow's first (SYN) packet. A TCP flow whose SYN happened to select
-// circuit A could have its ClientHello, data, or ACKs independently
-// round-robined onto circuit B/C on the very next packet. Those packets are
-// sealed under circuit B/C's own V3 CID, and the exit's TCP flow table is
-// deliberately keyed by `(5-tuple, cid)` (`forwarder.rs` — a real security
-// property that must not be weakened: it stops one circuit's traffic from
-// being spliced into another circuit's stream after rotation). A non-SYN
-// packet whose `(5-tuple, cid)` has no matching flow falls through the
-// exit's branch chain with no trailing `else` and is silently dropped — no
-// RST, no log, no counter. Symptom: TUN traffic partially corrupted mid-
-// stream (the real destination server legitimately alerts
-// `bad_record_mac` on the gapped byte stream it receives), SOCKS5 traffic
-// hangs outright when the flow's one-shot ClientHello segment draws a
-// mismatched circuit.
-//
-// Fix: pin every non-SYN/ACK/data/FIN/RST packet of a TCP 5-tuple to
-// whichever circuit its SYN was assigned by the *existing* round-robin
-// (`MultiCircuit::next`) — new flows still load-balance exactly as before;
-// only packets within one already-open flow stop being independently
-// re-rolled. Cleaned up on FIN/RST, mirroring the same lifecycle every
-// other per-flow table in this codebase already uses (`tun_stack.rs`'s
-// `conns4`/`conns6`, `forwarder.rs`'s `v3_tcp_conns`). Bounded, per
-// CLAUDE.md's "no unbounded allocation from network input": once at
-// capacity, a newly-seen 5-tuple simply doesn't get pinned (falls back to
-// today's per-packet round-robin for that flow only) rather than growing
-// without limit or rejecting the connection outright.
-//
-// Scope is deliberately narrow: this only ever touches which of the
-// already-built V3 circuits a TCP packet is sealed under. It does not
-// touch UDP/ICMP (unaffected — those protocols have no flow/stream
-// identity for a mismatched CID to break), the wire format, onion_fwd/
-// onion_bwd, cryptography, the Exit's per-CID flow scoping, or DiversityValidator.
-
-/// Identifies one TCP flow by its 5-tuple (protocol is always TCP here —
-/// this key is only ever constructed by `tcp_flow_key`, which already
-/// filters on `ip_protocol(pkt) == 6`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct TcpFlowKey {
-    src_ip: std::net::IpAddr,
-    src_port: u16,
-    dst_ip: std::net::IpAddr,
-    dst_port: u16,
-}
-
-/// Extract a TCP flow key and the segment's raw TCP flags byte from a
-/// captured or synthesized IP packet. `None` for anything that isn't a
-/// well-formed TCP segment — including every non-TCP protocol, which
-/// callers must continue routing via the unmodified per-packet
-/// round-robin (this fix is TCP-only, per its own scope).
-fn tcp_flow_key(pkt: &[u8]) -> Option<(TcpFlowKey, u8)> {
-    if crate::ip_pkt::ip_protocol(pkt) != 6 {
-        return None;
-    }
-    let off = crate::ip_pkt::l4_offset(pkt)?;
-    if pkt.len() < off + 14 {
-        return None;
-    }
-    let src_ip = crate::ip_pkt::src_ip(pkt)?;
-    let dst_ip = crate::ip_pkt::dst_ip(pkt)?;
-    let src_port = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
-    let dst_port = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-    let flags = pkt[off + 13];
-    Some((
-        TcpFlowKey {
-            src_ip,
-            src_port,
-            dst_ip,
-            dst_port,
-        },
-        flags,
-    ))
-}
-
-const TCP_FLOW_FLAG_FIN: u8 = 0x01;
-const TCP_FLOW_FLAG_RST: u8 = 0x04;
-
-/// Bounds `TcpFlowAffinity`'s map, matching the same "bounded, not
-/// unbounded" shape as `forwarder.rs::MAX_V3_TCP_FLOWS` (that constant is
-/// exit-side and not reused here — this is a separate, client-side-only
-/// table, deliberately not sharing state or a type with relay code).
-const MAX_TCP_FLOW_AFFINITY_ENTRIES: usize = 4096;
-
-/// Sticky circuit assignment for TCP flows. One instance owned exclusively
-/// by the outbound task (single writer, no locking needed). New flows are
-/// assigned via the caller-supplied `assign` closure — always the existing
-/// `MultiCircuit::next()` round-robin in production, so new-flow load
-/// balancing is completely unchanged; only already-assigned flows stop
-/// being re-rolled per packet.
-struct TcpFlowAffinity {
-    map: std::collections::HashMap<TcpFlowKey, usize>,
-}
-
-impl TcpFlowAffinity {
-    fn new() -> Self {
-        Self {
-            map: std::collections::HashMap::new(),
-        }
-    }
-
-    /// Resolve the circuit index for one TCP packet, or `None` if this
-    /// packet must not be sent at all.
-    ///
-    /// `flags` is the packet's raw TCP flags byte — a FIN or RST clears the
-    /// flow's affinity entry after resolving this packet's index (the
-    /// FIN/RST itself still goes out on the flow's existing circuit, so the
-    /// exit can match and tear down its own flow state; the *next*
-    /// connection to reuse this 5-tuple gets a fresh, independent
-    /// assignment).
-    ///
-    /// At capacity, a never-before-seen 5-tuple is refused outright —
-    /// `None` — rather than resolved via a one-off, unrecorded call to
-    /// `assign`. That one-off fallback was the bug this whole fix exists to
-    /// remove: recording nothing means every later packet of the same flow
-    /// would independently hit this same "unknown key" branch and get its
-    /// own fresh, unrelated `assign()` call, i.e. the flow would silently
-    /// round-robin per packet for as long as the table stayed full —
-    /// exactly the correctness violation (packets of one flow landing on
-    /// different circuits/CIDs) this affinity table exists to prevent.
-    /// Refusing instead guarantees the invariant unconditionally: a flow
-    /// either gets one circuit for its entire observed lifetime, or gets
-    /// none of its packets sent — never a mix. This mirrors the exact
-    /// precedent `forwarder.rs`'s own exit-side `v3_tcp_conns` table
-    /// already sets one hop away for the identical situation (new flow,
-    /// table at capacity): reject the new flow, do not let it through in a
-    /// form that breaks an invariant. No eviction policy exists anywhere in
-    /// this codebase for either table, and this change does not invent one
-    /// — an already-pinned flow is completely unaffected by capacity
-    /// pressure from other flows, since its lookup never reaches the
-    /// capacity check at all.
-    fn resolve(
-        &mut self,
-        key: TcpFlowKey,
-        flags: u8,
-        mut assign: impl FnMut() -> usize,
-    ) -> Option<usize> {
-        let idx = if let Some(&pinned) = self.map.get(&key) {
-            pinned
-        } else {
-            if self.map.len() >= MAX_TCP_FLOW_AFFINITY_ENTRIES {
-                return None;
-            }
-            let idx = assign();
-            self.map.insert(key, idx);
-            idx
-        };
-        if flags & (TCP_FLOW_FLAG_FIN | TCP_FLOW_FLAG_RST) != 0 {
-            self.map.remove(&key);
-        }
-        Some(idx)
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.map.len()
     }
 }
 
@@ -628,6 +449,7 @@ enum VpnState {
         bytes_sent: Arc<std::sync::atomic::AtomicU64>,
         bytes_recv: Arc<std::sync::atomic::AtomicU64>,
         connected_at: i64,
+        steady_mb_per_hour: Option<u64>,
         /// Cancel token — drop to stop both outbound and inbound tasks
         cancel: CancellationToken,
         circuit_rotations: Arc<std::sync::atomic::AtomicU32>,
@@ -671,6 +493,7 @@ impl DaemonState {
                 bytes_sent,
                 bytes_recv,
                 connected_at,
+                steady_mb_per_hour,
                 circuit_rotations,
                 ..
             } => DaemonStatus {
@@ -690,6 +513,7 @@ impl DaemonState {
                 bytes_sent: bytes_sent.load(std::sync::atomic::Ordering::Relaxed),
                 bytes_recv: bytes_recv.load(std::sync::atomic::Ordering::Relaxed),
                 connected_at: Some(*connected_at),
+                steady_mb_per_hour: *steady_mb_per_hour,
                 version: env!("CARGO_PKG_VERSION").to_string(),
             },
         }
@@ -875,32 +699,64 @@ fn spawn_consensus_refresh(
     });
 }
 
-/// Slot-scheduled emission (P2-14, architecture §12.3; ADR 0038 §4).
-///
-/// Every `step` slot (20 ms at step 0), each V3 circuit that owes the link
-/// a cell for that slot sends one: the oldest packet waiting in its
-/// emission queue if there is one, and PADDING otherwise (§12.3 rule 2).
-/// The rate comes from the ladder step alone and never from demand (rule
-/// 4) — a busy circuit and an idle one emit the same number of cells per
-/// second, and the queue only changes *what* the slot carries.
-///
-/// With `ZeroConfig::emission_scheduler` off (the default), nothing is
-/// ever in the queue — arrival transmits directly, from the TUN task —
-/// and this degenerates to the link padding top-up it grew out of.
-///
-/// The [`LinkShaper`](crate::traffic_shaping::LinkShaper) is one per link,
-/// not one per circuit: it holds the ladder step (and the 60 s minimum
-/// hold on changing it, §12.3 rule 4) and the aggregate real/padding
-/// counts. Only link totals are logged — never a per-circuit count, which
-/// is on CLAUDE.md's forbidden list.
-fn spawn_emission_scheduler(
+/// How long an exit has to agree to a steady circuit.
+const STEADY_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Drives the steady circuits (ADR 0055). Nothing that arrives can change when a
+/// cell leaves: that is decided here, by the clock alone.
+fn spawn_steady_clock(
     core: Arc<RwLock<MultiCircuit>>,
     cancel: CancellationToken,
-    step: crate::traffic_shaping::RateLadderStep,
+    rate: crate::steady::Rate,
+    circuits: usize,
 ) {
-    let slot = step.slot_interval();
     tokio::spawn(async move {
-        let mut shaper = crate::traffic_shaping::LinkShaper::new();
+        let mut clock = tokio::time::interval(rate.tick(circuits));
+        // A late tick is made up for, so that a busy moment on this machine does
+        // not show as fewer cells.
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+        // By circuit: which one it was, and when it started.
+        let mut since: Vec<([u8; 8], tokio::time::Instant)> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                now = clock.tick() => {
+                    let c = core.read().await;
+                    since.resize(c.circuits.len(), ([0; 8], now));
+                    for (circ, started) in c.circuits.iter().zip(&mut since) {
+                        if started.0 != circ.v3_cid {
+                            *started = (circ.v3_cid, now);
+                        }
+                        // Without it the circuit must not be used at all.
+                        if !circ.slots.is_steady() && now.duration_since(started.1) > STEADY_ANSWER {
+                            circ.v3_mark_destroyed();
+                        }
+                        circ.send_steady(rate.replies).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Whether every exit has agreed to a steady circuit in time.
+async fn all_steady(core: &RwLock<MultiCircuit>) -> bool {
+    let until = tokio::time::Instant::now() + STEADY_ANSWER;
+    while tokio::time::Instant::now() < until {
+        if (core.read().await.circuits.iter()).all(|c| c.slots.is_steady()) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Link padding (ADR 0038 §4) for circuits that are not steady: 50 cells a second
+/// on each, of which real cells take their part. It hides from an observer of the
+/// first link that nothing is happening, and nothing more.
+fn spawn_link_padding(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken) {
+    let slot = crate::circuit::LINK_PADDING_SLOT;
+    tokio::spawn(async move {
         let mut tick = tokio::time::interval(slot);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Per circuit: forward-cell total at the last accounted slot, and
@@ -939,7 +795,7 @@ fn spawn_emission_scheduler(
                 if slots == 0 {
                     continue;
                 }
-                let new_total = circ.v3_emit_slots(total, slots, &mut shaper).await;
+                let new_total = circ.top_up_padding(total, slots).await;
                 let next_boundary = if slots > crate::circuit_control::MAX_PADDING_BACKLOG_SLOTS {
                     now
                 } else {
@@ -1012,6 +868,7 @@ fn spawn_loop_cells(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken, 
 #[allow(clippy::too_many_arguments)]
 fn spawn_health_monitor(
     core: Arc<RwLock<MultiCircuit>>,
+    tcp: Arc<crate::tunnel_tcp::TunnelTcp>,
     cancel: CancellationToken,
     rep: Arc<tokio::sync::Mutex<crate::reputation::ReputationStore>>,
     dir_url: String,
@@ -1296,6 +1153,7 @@ fn spawn_health_monitor(
                             let mut mc = core.write().await;
                             let old = std::mem::replace(&mut mc.circuits[idx], new_core);
                             drop(mc);
+                            tcp.circuit_replaced(idx);
                             // ADR 0038 §1: the replaced circuit is torn down
                             // on the wire (a no-op if a DESTROY already
                             // closed it).
@@ -1591,7 +1449,7 @@ async fn handle_command(
                     t_connect_cmd.elapsed().as_millis(),
                     was_connected
                 );
-                disconnect_vpn(state, false).await;
+                disconnect_vpn(state, true).await;
                 eprintln!(
                     "[TIMING] +{}ms disconnect_vpn finish ({}ms)",
                     t_connect_cmd.elapsed().as_millis(),
@@ -1656,7 +1514,7 @@ async fn handle_command(
         }
 
         DaemonCommand::SetLevel { level } => {
-            disconnect_vpn(state, false).await;
+            disconnect_vpn(state, true).await;
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             match start_vpn(level, state, dir_url).await {
                 Ok(()) => {
@@ -1692,6 +1550,11 @@ async fn start_vpn(
     let t_vpn = std::time::Instant::now();
     eprintln!("[TIMING][vpn] +0ms start_vpn L{}", level_u8);
     let zero_cfg = crate::config::ZeroConfig::load();
+    let steady_rate = zero_cfg.steady_rate_at(level_u8);
+    let steady = crate::steady::Rate::from_setting(steady_rate);
+    if steady.is_none() && steady_rate != 0 {
+        return Err("steady_rate must be a number from 0 (off) to 4".into());
+    }
     use crate::tun::{self, CLIENT_TUN_IP, TUN_MTU};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2094,7 +1957,10 @@ async fn start_vpn(
         };
         #[cfg(not(target_os = "windows"))]
         let ifindex = {
-            tun::add_full_tunnel_routes(&tun.interface_name, &node_ips);
+            if let Err(e) = tun::add_full_tunnel_routes(&tun.interface_name, &node_ips) {
+                tun::remove_full_tunnel_routes(&node_ips);
+                return Err(format!("Route install failed — VPN not connected: {e}"));
+            }
             0
         };
         eprintln!(
@@ -2171,6 +2037,15 @@ async fn start_vpn(
     let circuit_rotations = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let core = Arc::new(RwLock::new(MultiCircuit::new(circuit_cores)));
     let n_circuits_built = core.read().await.circuits.len();
+    let (tcp_in, tcp_out): (Vec<_>, Vec<_>) = (0..n_circuits_built)
+        .map(|_| tokio::sync::mpsc::channel(1024))
+        .unzip();
+    let tunnel_tcp = crate::tunnel_tcp::TunnelTcp::new(
+        tcp_in,
+        tun.inject_tx.clone(),
+        zero_cfg.instant_connect,
+        steady.map(|rate| rate.tick(n_circuits_built)),
+    );
 
     // ── Circuit health monitor ─────────────────────────────────────────────
     eprintln!(
@@ -2196,6 +2071,7 @@ async fn start_vpn(
         let mc_health = core.clone();
         spawn_health_monitor(
             mc_health,
+            tunnel_tcp.clone(),
             cancel.clone(),
             rep_for_health,
             dir_url.to_string(),
@@ -2219,16 +2095,8 @@ async fn start_vpn(
     }
     // ADR 0008: keep the consensus fresh; in-network fallback via the guard.
     spawn_consensus_refresh(core.clone(), cancel.clone(), dir_url.to_string());
-    // ADR 0038 §4–5 link padding and P2-14 slot-scheduled emission share
-    // one task: both are "what does this slot carry". Always an explicit,
-    // logged decision — never silently off.
-    //
-    // With the scheduler on, the task is also the only thing that
-    // transmits real data, so it must run even if link padding was turned
-    // off — otherwise queued packets would never reach the wire.
-    let emission_step = crate::traffic_shaping::RateLadderStep::from_step(zero_cfg.emission_step)
-        .unwrap_or(crate::traffic_shaping::RateLadderStep::Step0_50);
-    let slot_scheduled_emission = zero_cfg.emission_scheduler;
+    // ADR 0055 steady circuits, or else ADR 0038 link padding. Always an explicit,
+    // logged decision.
     let poisson_mixing = zero_cfg.poisson_mixing;
     if poisson_mixing {
         eprintln!(
@@ -2237,20 +2105,23 @@ async fn start_vpn(
             crate::traffic_shaping::POISSON_HOLD_MEAN_MS
         );
     }
-    if zero_cfg.link_padding || slot_scheduled_emission {
-        spawn_emission_scheduler(core.clone(), cancel.clone(), emission_step);
-        if slot_scheduled_emission {
-            eprintln!(
-                "[v3] emission: slot-scheduled (§12.3 rule 2) at ladder step {} = {} cells/s                  per V3 circuit; real traffic leaves on its slot, not on arrival                  (ZERO_EMISSION_SCHEDULER=0 turns it off)",
-                emission_step.step_number(),
-                emission_step.cells_per_sec()
-            );
-        } else {
-            eprintln!(
-                "[v3] link padding: on ({} cells/s per V3 circuit; ZERO_LINK_PADDING=0 turns it                  off). Emission is arrival-driven: ZERO_EMISSION_SCHEDULER=1 paces real traffic                  onto slots too.",
-                emission_step.cells_per_sec()
-            );
-        }
+    if let Some(rate) = steady {
+        spawn_steady_clock(core.clone(), cancel.clone(), rate, n_circuits_built);
+        let (_, down) = rate.cost();
+        eprintln!(
+            "[steady] on: {} cells/s to the exits and {} back for each, whatever you do. This uses \
+             {} MB an hour, up to {} KB/s down (steady_rate = {}; 0 turns it off)",
+            rate.up,
+            rate.replies,
+            rate.mb_per_hour(),
+            down / 1000,
+            steady_rate
+        );
+    } else if zero_cfg.link_padding {
+        spawn_link_padding(core.clone(), cancel.clone());
+        eprintln!(
+            "[v3] link padding: on (50 cells/s per V3 circuit; ZERO_LINK_PADDING=0 turns it off)"
+        );
     } else {
         eprintln!("[v3] link padding: OFF (link_padding=false / ZERO_LINK_PADDING=0)");
     }
@@ -2286,14 +2157,25 @@ async fn start_vpn(
     // pipeline, whose exit-side `forward_packet_v3` handles TCP end to end.
     // Each packet comes with the time it may leave.
     let (sphinx_pkt_tx, sphinx_pkt_rx) =
-        tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(1024);
+        tokio::sync::mpsc::channel::<(tokio::time::Instant, Option<usize>, Vec<u8>)>(1024);
     let capture_rx_orig = tun.capture_rx;
     {
         let sp_tx = sphinx_pkt_tx.clone();
         let mtu_inject = tun.inject_tx.clone();
+        // What goes into the circuits: our own TCP, each packet with the number
+        // of its circuit, and everybody's other packets.
+        let (to_circuits, mut out) = tokio::sync::mpsc::channel::<(Option<usize>, Vec<u8>)>(1024);
+        for (circuit, mut tcp) in tcp_out.into_iter().enumerate() {
+            let to_circuits = to_circuits.clone();
+            tokio::spawn(async move {
+                while let Some(pkt) = tcp.recv().await {
+                    let _ = to_circuits.send((Some(circuit), pkt)).await;
+                }
+            });
+        }
+        let programs = tunnel_tcp.clone();
         tokio::spawn(async move {
             let mut rx = capture_rx_orig;
-            let mut last_departure = tokio::time::Instant::now();
             while let Some(pkt) = rx.recv().await {
                 if !crate::ip_pkt::is_ip_packet(&pkt) {
                     continue;
@@ -2330,16 +2212,24 @@ async fn start_vpn(
                         _ => {}
                     }
                 }
-                // P3-4: V3-only — every protocol (TCP included) goes to the
-                // real V3 onion-forward path; the direct-to-exit tun_stack
-                // shortcut is gone.
-                //
+                if crate::ip_pkt::ip_protocol(&pkt) == 6 {
+                    programs.packet_from_program(pkt);
+                } else {
+                    let _ = to_circuits.send((None, pkt)).await;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut last_departure = tokio::time::Instant::now();
+            while let Some((circuit, pkt)) = out.recv().await {
                 // Hold every packet for a moment, so that its arrival here
                 // does not show on the wire: up to 5 ms, or with
                 // `poisson_mixing` an exponential time of 40 ms on average.
                 // The times overlap, so holding costs delay but no speed, and
                 // no packet overtakes another.
-                let hold = if poisson_mixing {
+                let hold = if steady.is_some() {
+                    std::time::Duration::ZERO
+                } else if poisson_mixing {
                     crate::traffic_shaping::PoissonDelay::sample_from_os(
                         crate::traffic_shaping::POISSON_HOLD_MEAN_MS as f64,
                         POISSON_MAX_HOLD,
@@ -2348,7 +2238,7 @@ async fn start_vpn(
                     std::time::Duration::from_micros(rand::random::<u64>() % 5000)
                 };
                 last_departure = last_departure.max(tokio::time::Instant::now() + hold);
-                let _ = sp_tx.send((last_departure, pkt)).await;
+                let _ = sp_tx.send((last_departure, circuit, pkt)).await;
             }
         });
     }
@@ -2360,78 +2250,26 @@ async fn start_vpn(
         let mut capture_rx = sphinx_pkt_rx;
 
         tokio::spawn(async move {
-            let mut tcp_flow_affinity = TcpFlowAffinity::new();
             loop {
                 tokio::select! {
                     _ = ct.cancelled() => break,
-                    Some((departs, ip_pkt)) = capture_rx.recv() => {
+                    Some((departs, circuit, ip_pkt)) = capture_rx.recv() => {
                         if ip_pkt.len() > TUN_MTU { continue; }
                         bs.fetch_add(ip_pkt.len() as u64, Ordering::Relaxed);
 
                         tokio::time::sleep_until(departs).await;
 
                         let c = core.read().await;
-                        // Round-robin across ALL circuits including circuit[0].
-                        // The previous code skipped circuit[0] due to a "key timing
-                        // concern" but circuit[0] has the primary cloud path and its
-                        // sessions are fully established by the time user traffic flows.
-                        // Skipping it meant circuits[1,2] — which may fall back to
-                        // localhost paths when select_path fails — handled all ICMP/UDP,
-                        // causing Sphinx build failures and 100% packet loss.
-                        //
-                        // TCP flow affinity: a TCP packet belonging to an
-                        // already-assigned flow reuses that flow's circuit
-                        // instead of rolling `c.next()` again — see
-                        // `TcpFlowAffinity`'s doc comment for why. Every other
-                        // packet (a TCP flow's first/SYN packet, and all
-                        // ICMP/UDP traffic) is unaffected and still round-robins
-                        // exactly as before.
-                        let n = c.circuits.len();
-                        let sphinx_idx = match tcp_flow_key(&ip_pkt) {
-                            Some((key, flags)) => {
-                                match tcp_flow_affinity.resolve(key, flags, || c.next() % n) {
-                                    Some(idx) => idx,
-                                    None => {
-                                        // Affinity table at capacity for a
-                                        // never-before-seen flow — refuse
-                                        // this packet outright rather than
-                                        // let it (and every later packet of
-                                        // the same flow) round-robin
-                                        // unpinned. See `TcpFlowAffinity::
-                                        // resolve`'s doc comment.
-                                        drop(c);
-                                        crate::obs::event_discard(
-                                            crate::obs::DiscardReason::Malformed,
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                            None => c.next() % n,
-                        };
-                        let circ = c.get(sphinx_idx);
+                        let circ = c.get(circuit.unwrap_or_else(|| c.next()));
                         let first_addr = circ.path.hops[0].address;
 
                         // ── Zero Protocol V3 Forward Data Path ──────────────────────────────
                         if circ.is_v3_ready() {
-                            // P2-14 / architecture §12.3 rule 2: with the
-                            // slot scheduler on, arrival enqueues and does
-                            // nothing else. There is deliberately no
-                            // fallback send when the queue is full — a
-                            // direct transmit here is exactly the
-                            // arrival-to-emission edge the scheduler
-                            // exists to remove, so a full queue drops the
-                            // packet (bounded, counted) and lets the
-                            // transport retransmit.
-                            if slot_scheduled_emission {
-                                if !circ.emission.try_enqueue(ip_pkt) {
-                                    let (_, dropped) = circ.emission.counters();
-                                    if dropped.is_power_of_two() {
-                                        eprintln!(
-                                            "[v3] emission queue full — {dropped} packets dropped                                              so far (raise ZERO_EMISSION_STEP for more slots/s)"
-                                        );
-                                    }
-                                }
+                            // On a steady circuit an arriving packet waits for
+                            // its cell and causes none. There is no other way
+                            // out: a full queue drops it, and TCP repeats it.
+                            if steady.is_some() {
+                                circ.slots.offer(crate::steady::Item::packet(ip_pkt));
                                 continue;
                             }
                             if let Some(slot) = circ.v3_next_send() {
@@ -2493,9 +2331,9 @@ async fn start_vpn(
     // SOCKS5 proxy — TCP tunnel through exit node
     {
         let s5_cancel = cancel.clone();
-        let interface = tun.interface_name.clone();
+        let tcp = tunnel_tcp.clone();
         tokio::spawn(async move {
-            crate::socks5::start_socks5_proxy(s5_cancel, interface).await;
+            crate::socks5::start_socks5_proxy(s5_cancel, tcp).await;
         });
     }
 
@@ -2508,6 +2346,7 @@ async fn start_vpn(
         let last_pong_ms_inbound = last_pong_ms.clone();
         let tls_in_rx_clone = tls_in_rx.clone();
         let observations = dir.observations();
+        let tcp = tunnel_tcp.clone();
 
         tokio::spawn(async move {
             // Runtime-4: one reassembly state machine for the general V3
@@ -2517,21 +2356,13 @@ async fn start_vpn(
             // already keyed. Persists across packets, reset only if this
             // whole inbound task restarts.
             let mut bwd_reassembler = crate::bwd_reassembly::BackwardReassembler::new();
-            // One per circuit; the mixes change the order of cells on the way.
-            let mut in_order: std::collections::HashMap<[u8; 8], crate::in_order::InOrder> =
-                std::collections::HashMap::new();
             let mut datagram = [0u8; 2048];
             let mut turn = 0usize;
             loop {
                 let now = std::time::Instant::now();
-                for packet in in_order.values_mut().flat_map(|q| q.due(now)) {
-                    br.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                    let _ = inject_tx.send(packet).await;
-                }
                 // Read again each time: circuits are replaced while running.
                 let (sockets, uses_tls): (Vec<_>, bool) = {
                     let c = core.read().await;
-                    in_order.retain(|cid, _| c.circuits.iter().any(|x| x.v3_cid == *cid));
                     (
                         (0..c.circuits.len())
                             .map(|i| c.get(i).socket.clone())
@@ -2567,16 +2398,8 @@ async fn start_vpn(
                 let (raw_owned, recv_cidx): (Vec<u8>, usize) = match recv_result {
                     Some(d) => d,
                     None => {
-                        // Wait for a datagram, a packet whose wait is over, a
-                        // TLS cell or a replaced circuit.
-                        let longest =
-                            std::time::Duration::from_millis(if uses_tls { 2 } else { 25 });
-                        let wait = in_order
-                            .values()
-                            .filter_map(|q| q.deadline())
-                            .map(|at| at.saturating_duration_since(now))
-                            .min()
-                            .map_or(longest, |d| d.min(longest));
+                        // Wait for a datagram, a TLS cell or a replaced circuit.
+                        let wait = std::time::Duration::from_millis(if uses_tls { 2 } else { 25 });
                         let any_readable = std::future::poll_fn(|cx| {
                             if sockets.iter().any(|s| s.poll_recv_ready(cx).is_ready()) {
                                 std::task::Poll::Ready(())
@@ -2731,7 +2554,15 @@ async fn start_vpn(
                                     match crate::onion_bwd::client_peel_and_open_return_cell(
                                         v3_sess, &cell,
                                     ) {
-                                        Ok((hdr, mut chunk)) => {
+                                        Ok((hdr, chunk)) => {
+                                            // ADR 0055: cover from the exit, which
+                                            // also says that it has agreed.
+                                            if hdr.flags & crate::onion_fwd::FLAG_COVER != 0 {
+                                                if let Some(rate) = steady {
+                                                    circ.slots.make_steady(rate.replies);
+                                                }
+                                                continue;
+                                            }
                                             // ADR 0038 §4 / §5.10: an echoed L3 loop
                                             // cell is bookkeeping only — matched,
                                             // never reassembled or written to TUN.
@@ -2739,7 +2570,7 @@ async fn start_vpn(
                                                 if let Some(e) = &circ.v3_epochs {
                                                     let _ = e.loop_returned(&chunk);
                                                 }
-                                                chunk = Vec::new();
+                                                continue;
                                             }
                                             // A reply too large for one cell arrives in segments.
                                             let packet = if chunk.is_empty() {
@@ -2767,15 +2598,19 @@ async fn start_vpn(
                                                     }
                                                 }
                                             };
-                                            let queue = in_order.entry(circ.v3_cid).or_default();
-                                            for packet in
-                                                queue.push(cell.routing.sequence, packet, now)
+                                            br.fetch_add(packet.len() as u64, Ordering::Relaxed);
+                                            for packet in crate::steady::packets(hdr.flags, &packet)
                                             {
-                                                br.fetch_add(
-                                                    packet.len() as u64,
-                                                    Ordering::Relaxed,
-                                                );
-                                                if inject_tx.send(packet).await.is_err() {
+                                                if crate::ip_pkt::ip_protocol(packet) == 6 {
+                                                    tcp.packet_from_exit(
+                                                        recv_cidx,
+                                                        packet.to_vec(),
+                                                    );
+                                                } else if inject_tx
+                                                    .send(packet.to_vec())
+                                                    .await
+                                                    .is_err()
+                                                {
                                                     eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
                                                 }
                                             }
@@ -2899,6 +2734,22 @@ async fn start_vpn(
         );
     }
 
+    if steady.is_some() && !all_steady(&core).await {
+        cancel.cancel();
+        let guards: Vec<&str> = bypass_ips.iter().map(String::as_str).collect();
+        crate::tun::remove_full_tunnel_routes(&guards);
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::tun::restore_physical_dns(&dns_snapshot);
+            crate::tun::clear_adapter_dns(&interface);
+        }
+        return Err(
+            "an exit did not agree to a steady circuit; it may run an older version. Not \
+             connected, because without it your traffic could be seen to come and go. Set \
+             steady_rate = 0 in config.toml to connect without"
+                .into(),
+        );
+    }
     eprintln!(
         "[TIMING][vpn] +{}ms setting VpnState::Connected",
         t_vpn.elapsed().as_millis()
@@ -2912,6 +2763,7 @@ async fn start_vpn(
             bytes_sent,
             bytes_recv,
             connected_at,
+            steady_mb_per_hour: steady.map(|r| r.mb_per_hour()),
             circuit_rotations,
             cancel,
             dns_snapshot,
@@ -3403,14 +3255,34 @@ async fn build_circuit_attempt(
         socket,
         tls_write,
         cid,
-        emission: Arc::new(crate::emission::EmissionQueue::new()),
+        slots: Arc::default(),
         v3_bwd_replay: Arc::new(std::sync::Mutex::new(
             crate::replay::SlidingReplayWindow::new(),
         )),
     })
 }
 
-async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
+/// `explicit`: the user asked for it, also as part of connecting anew. That is the
+/// only thing that takes containment down (ADR 0041), and it does so without a
+/// connection too: a failed connect leaves the machine contained.
+async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, explicit: bool) {
+    if !explicit {
+        if crate::containment::is_active() {
+            eprintln!(
+            "[containment] stays: nothing leaves this machine until `zero daemon --disconnect` \
+             (or, without a daemon: nft delete table inet {})",
+            crate::containment::TABLE
+        );
+        }
+    } else if let Err(e) = crate::containment::remove() {
+        eprintln!(
+            "[containment] WARNING: could not remove the filter ({e}). This machine may still \
+             be limited to the tunnel. Remove it with: nft delete table inet {}",
+            crate::containment::TABLE
+        );
+    } else {
+        println!("[containment] removed (explicit disconnect)");
+    }
     let t_disc = std::time::Instant::now();
     eprintln!("[TIMING][disc] +0ms disconnect_vpn start");
     let (token, iface, dns_snap, bypass_ips) = {
@@ -3447,18 +3319,6 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
         {
             #[cfg(target_os = "windows")]
             crate::tun::disable_kill_switch();
-            // P2-13: an explicit disconnect is the ONLY thing that takes
-            // containment down. Idempotent, so a disconnect with nothing
-            // installed (or after a crash-and-restart) is not an error.
-            match crate::containment::remove() {
-                Ok(()) => println!("[containment] removed (explicit disconnect)"),
-                Err(e) => eprintln!(
-                    "[containment] WARNING: could not remove the filter ({e}) — \
-                     this host may still be restricted to the tunnel. \
-                     Remove it with: nft delete table inet {}",
-                    crate::containment::TABLE
-                ),
-            }
             eprintln!(
                 "[TIMING][disc] +{}ms disable_kill_switch finish",
                 t_disc.elapsed().as_millis()
@@ -3613,6 +3473,7 @@ pub async fn print_status() {
     match send_command(DaemonCommand::Status).await {
         Ok(resp) => {
             if let Some(status) = resp.status {
+                let steady = status.steady_line();
                 // State with icon
                 let icon = match status.state.as_str() {
                     "connected" => "✓",
@@ -3629,6 +3490,10 @@ pub async fn print_status() {
                         l,
                         status.level_name.unwrap_or_default()
                     );
+                }
+
+                if let Some(line) = &steady {
+                    println!("  Traffic : {line}");
                 }
 
                 // Uptime
@@ -3953,369 +3818,6 @@ mod nat_punch_scope_tests {
             result.is_err(),
             "handshake to an unreachable Guard must fail closed, never \
              silently succeed or fall back"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TCP flow → circuit affinity — regression tests for the round-robin/CID
-// mismatch root cause documented above `TcpFlowKey`. Uses
-// `ip_pkt::build_tcp_segment` (the same packet builder `forwarder.rs` and
-// `socks5.rs` already use) to synthesize real IPv4 TCP segments rather than
-// hand-rolling packet bytes.
-// ---------------------------------------------------------------------------
-#[cfg(test)]
-mod tcp_flow_affinity_tests {
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
-
-    const SYN: u8 = 0x02;
-    const ACK: u8 = 0x10;
-    const PSH_ACK: u8 = 0x18;
-    const FIN_ACK: u8 = 0x11;
-    const RST: u8 = 0x04;
-
-    fn client_ip() -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2))
-    }
-
-    fn dest_ip(n: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(93, 184, 216, n))
-    }
-
-    fn seg(src_port: u16, dst_ip: IpAddr, dst_port: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
-        crate::ip_pkt::build_tcp_segment(
-            client_ip(),
-            src_port,
-            dst_ip,
-            dst_port,
-            1,
-            1,
-            flags,
-            payload,
-        )
-        .expect("build_tcp_segment should succeed for well-formed v4 args")
-    }
-
-    /// A round-robin stand-in identical in shape to `MultiCircuit::next() %
-    /// n` — a plain incrementing counter mod `n`, tracked separately so
-    /// tests can assert exactly how many times (and with what result) the
-    /// underlying round-robin was actually invoked.
-    struct FakeRoundRobin {
-        next: usize,
-        n: usize,
-        calls: usize,
-    }
-    impl FakeRoundRobin {
-        fn new(n: usize) -> Self {
-            Self {
-                next: 0,
-                n,
-                calls: 0,
-            }
-        }
-        fn assign(&mut self) -> usize {
-            self.calls += 1;
-            let idx = self.next % self.n;
-            self.next += 1;
-            idx
-        }
-    }
-
-    // A. New TCP flow: SYN selects a circuit using the existing round-robin.
-    #[test]
-    fn new_flow_syn_uses_round_robin() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-        let pkt = seg(40000, dest_ip(1), 443, SYN, &[]);
-        let (key, flags) = tcp_flow_key(&pkt).expect("SYN packet must parse as a TCP flow key");
-        let idx = affinity
-            .resolve(key, flags, || rr.assign())
-            .expect("table has room — must resolve");
-        assert_eq!(idx, 0, "first assignment must come from the round-robin");
-        assert_eq!(rr.calls, 1);
-        assert_eq!(affinity.len(), 1);
-    }
-
-    // B. Same TCP flow: subsequent packets remain on the same circuit.
-    #[test]
-    fn same_flow_stays_pinned_across_packets() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-
-        let syn = seg(40001, dest_ip(1), 443, SYN, &[]);
-        let (key, flags) = tcp_flow_key(&syn).unwrap();
-        let syn_idx = affinity.resolve(key, flags, || rr.assign()).unwrap();
-
-        // ClientHello-equivalent data packet, same 5-tuple.
-        let data = seg(40001, dest_ip(1), 443, PSH_ACK, b"client hello bytes");
-        let (key2, flags2) = tcp_flow_key(&data).unwrap();
-        let data_idx = affinity.resolve(key2, flags2, || rr.assign()).unwrap();
-
-        assert_eq!(
-            syn_idx, data_idx,
-            "data packet must reuse the SYN's circuit"
-        );
-        assert_eq!(
-            rr.calls, 1,
-            "round-robin must be consulted only once — at the SYN, not again for data"
-        );
-    }
-
-    // C. Multiple flows: different new TCP flows may still distribute
-    // across multiple active circuits.
-    #[test]
-    fn distinct_flows_distribute_across_circuits() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-
-        let mut idxs = vec![];
-        for port in [40010u16, 40011, 40012] {
-            let syn = seg(port, dest_ip(1), 443, SYN, &[]);
-            let (key, flags) = tcp_flow_key(&syn).unwrap();
-            idxs.push(affinity.resolve(key, flags, || rr.assign()).unwrap());
-        }
-
-        assert_eq!(
-            idxs,
-            vec![0, 1, 2],
-            "three new flows must draw three distinct round-robin slots"
-        );
-        assert_eq!(rr.calls, 3);
-    }
-
-    // D. Retransmitted/data/ACK/FIN/RST packets for one flow remain pinned.
-    #[test]
-    fn full_lifecycle_stays_pinned_until_teardown() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-
-        let syn = seg(40020, dest_ip(1), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&syn).unwrap();
-        let pinned = affinity.resolve(k, f, || rr.assign()).unwrap();
-
-        // client ACK of the SYN-ACK
-        let ack = seg(40020, dest_ip(1), 443, ACK, &[]);
-        let (k, f) = tcp_flow_key(&ack).unwrap();
-        assert_eq!(affinity.resolve(k, f, || rr.assign()).unwrap(), pinned);
-
-        // data, and a retransmission of the same data (same seq/flags here —
-        // affinity keys purely on the 5-tuple, not on seq, so this is
-        // indistinguishable from — and must behave identically to — a
-        // genuine retransmit)
-        let data = seg(40020, dest_ip(1), 443, PSH_ACK, b"GET / HTTP/1.1\r\n\r\n");
-        let (k, f) = tcp_flow_key(&data).unwrap();
-        assert_eq!(affinity.resolve(k, f, || rr.assign()).unwrap(), pinned);
-        let retransmit = seg(40020, dest_ip(1), 443, PSH_ACK, b"GET / HTTP/1.1\r\n\r\n");
-        let (k, f) = tcp_flow_key(&retransmit).unwrap();
-        assert_eq!(affinity.resolve(k, f, || rr.assign()).unwrap(), pinned);
-
-        assert_eq!(
-            rr.calls, 1,
-            "no packet after the SYN should ever consult the round-robin"
-        );
-
-        // FIN tears the flow down.
-        let fin = seg(40020, dest_ip(1), 443, FIN_ACK, &[]);
-        let (k, f) = tcp_flow_key(&fin).unwrap();
-        assert_eq!(
-            affinity.resolve(k, f, || rr.assign()).unwrap(),
-            pinned,
-            "the FIN itself must still go out on the flow's own circuit"
-        );
-        assert_eq!(
-            affinity.len(),
-            0,
-            "FIN must clear the flow's affinity entry"
-        );
-    }
-
-    #[test]
-    fn rst_also_clears_affinity_entry() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-        let syn = seg(40021, dest_ip(1), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&syn).unwrap();
-        affinity.resolve(k, f, || rr.assign()).unwrap();
-        assert_eq!(affinity.len(), 1);
-
-        let rst = seg(40021, dest_ip(1), 443, RST, &[]);
-        let (k, f) = tcp_flow_key(&rst).unwrap();
-        affinity.resolve(k, f, || rr.assign()).unwrap();
-        assert_eq!(
-            affinity.len(),
-            0,
-            "RST must clear the flow's affinity entry"
-        );
-    }
-
-    // E. Two different TCP 5-tuples are not incorrectly treated as the same
-    // flow (differing only by destination — same source port, common for
-    // two connections to different sites opened back-to-back).
-    #[test]
-    fn distinct_five_tuples_never_collide() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-
-        let a = seg(40030, dest_ip(1), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&a).unwrap();
-        let idx_a = affinity.resolve(k, f, || rr.assign()).unwrap();
-
-        let b = seg(40030, dest_ip(2), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&b).unwrap();
-        let idx_b = affinity.resolve(k, f, || rr.assign()).unwrap();
-
-        assert_eq!(
-            affinity.len(),
-            2,
-            "both flows must have independent entries"
-        );
-        assert_eq!(
-            rr.calls, 2,
-            "each distinct 5-tuple must independently draw from the round-robin"
-        );
-        // Not asserting idx_a != idx_b (round-robin could legitimately repeat
-        // with n=... no — n=3 here so they will differ, but the property
-        // that actually matters is independence, not inequality):
-        let _ = (idx_a, idx_b);
-    }
-
-    // F. Cleanup: once the flow is removed/closed, a new connection reusing
-    // the same tuple can select a circuit normally (fresh round-robin draw,
-    // not stuck reusing the torn-down flow's old assignment).
-    #[test]
-    fn tuple_reuse_after_teardown_gets_a_fresh_assignment() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-
-        let syn1 = seg(40040, dest_ip(1), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&syn1).unwrap();
-        let first_idx = affinity.resolve(k, f, || rr.assign()).unwrap();
-
-        let fin = seg(40040, dest_ip(1), 443, FIN_ACK, &[]);
-        let (k, f) = tcp_flow_key(&fin).unwrap();
-        affinity.resolve(k, f, || rr.assign()).unwrap();
-        assert_eq!(affinity.len(), 0);
-
-        // Same 5-tuple, brand new connection.
-        let syn2 = seg(40040, dest_ip(1), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&syn2).unwrap();
-        let second_idx = affinity.resolve(k, f, || rr.assign()).unwrap();
-
-        assert_eq!(
-            rr.calls, 2,
-            "teardown then reconnect must consult the round-robin again"
-        );
-        assert_eq!(second_idx, 1, "round-robin state keeps advancing — the new connection is not silently pinned to the old flow's circuit");
-        let _ = first_idx;
-    }
-
-    // Capacity bound, corrected: a never-before-seen 5-tuple arriving while
-    // the table is full is refused outright (`None`) — it must NOT fall
-    // back to an unrecorded, one-off round-robin call, because that
-    // fallback would itself reproduce the exact bug this fix exists to
-    // remove (every later packet of the same flow would independently
-    // re-roll, landing on a different circuit/CID each time). Mirrors
-    // `forwarder.rs`'s own exit-side capacity handling: refuse the new
-    // flow rather than let it through in a form that breaks the
-    // one-flow-one-circuit invariant.
-    #[test]
-    fn new_flow_beyond_capacity_is_refused_not_unpinned() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-
-        for port in 0..MAX_TCP_FLOW_AFFINITY_ENTRIES as u16 {
-            let syn = seg(port, dest_ip(1), 443, SYN, &[]);
-            let (k, f) = tcp_flow_key(&syn).unwrap();
-            affinity.resolve(k, f, || rr.assign()).unwrap();
-        }
-        assert_eq!(affinity.len(), MAX_TCP_FLOW_AFFINITY_ENTRIES);
-        let calls_before = rr.calls;
-
-        let overflow_port = MAX_TCP_FLOW_AFFINITY_ENTRIES as u16;
-        let syn = seg(overflow_port, dest_ip(1), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&syn).unwrap();
-        let result = affinity.resolve(k, f, || rr.assign());
-
-        assert_eq!(
-            result, None,
-            "a new flow at capacity must be refused, never silently resolved"
-        );
-        assert_eq!(
-            rr.calls, calls_before,
-            "a refused flow must not consult the round-robin at all — there is nothing to record, so nothing must be assigned"
-        );
-        assert_eq!(
-            affinity.len(),
-            MAX_TCP_FLOW_AFFINITY_ENTRIES,
-            "table must not grow past its bound"
-        );
-
-        // And the refusal is consistent on retry, not a one-shot fluke —
-        // every packet of this never-admitted flow is refused identically
-        // for as long as the table stays full.
-        let data = seg(overflow_port, dest_ip(1), 443, PSH_ACK, b"still refused");
-        let (k, f) = tcp_flow_key(&data).unwrap();
-        assert_eq!(affinity.resolve(k, f, || rr.assign()), None);
-    }
-
-    // Requirement 7: capacity pressure from OTHER new flows must never
-    // cause an ALREADY-PINNED flow to move circuits. An established flow's
-    // lookup hits `self.map.get(&key)` and returns immediately — it never
-    // reaches the capacity check, which only ever gates admission of a
-    // never-before-seen key.
-    #[test]
-    fn established_flow_is_immune_to_capacity_pressure_from_other_flows() {
-        let mut affinity = TcpFlowAffinity::new();
-        let mut rr = FakeRoundRobin::new(3);
-
-        // Pin a real flow first, while there is plenty of room.
-        let syn = seg(50000, dest_ip(9), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&syn).unwrap();
-        let pinned = affinity.resolve(k, f, || rr.assign()).unwrap();
-
-        // Fill the rest of the table with distinct other flows so the next
-        // never-before-seen flow will be refused.
-        for port in 1..MAX_TCP_FLOW_AFFINITY_ENTRIES as u16 {
-            let other = seg(port, dest_ip(1), 443, SYN, &[]);
-            let (k, f) = tcp_flow_key(&other).unwrap();
-            affinity.resolve(k, f, || rr.assign()).unwrap();
-        }
-        assert_eq!(affinity.len(), MAX_TCP_FLOW_AFFINITY_ENTRIES);
-
-        // A brand-new flow is now refused — confirms the table really is
-        // at capacity for this test.
-        let new_flow = seg(60000, dest_ip(1), 443, SYN, &[]);
-        let (k, f) = tcp_flow_key(&new_flow).unwrap();
-        assert_eq!(affinity.resolve(k, f, || rr.assign()), None);
-
-        // The original, already-pinned flow — data, ACK, retransmit, all
-        // while the table remains completely full — must keep resolving to
-        // exactly its original circuit, every single time.
-        for _ in 0..5 {
-            let data = seg(50000, dest_ip(9), 443, PSH_ACK, b"payload");
-            let (k, f) = tcp_flow_key(&data).unwrap();
-            assert_eq!(
-                affinity.resolve(k, f, || rr.assign()),
-                Some(pinned),
-                "an established flow must never switch circuits due to \
-                 capacity pressure from unrelated new flows"
-            );
-        }
-    }
-
-    // Non-TCP traffic (ICMP/UDP) must be completely untouched by this fix —
-    // `tcp_flow_key` returns `None` and callers fall back to the unmodified
-    // per-packet round-robin.
-    #[test]
-    fn non_tcp_protocol_is_not_a_flow_key() {
-        let mut pkt = seg(40050, dest_ip(1), 443, SYN, &[]);
-        // Flip the IPv4 protocol field (byte 9) from TCP(6) to UDP(17) —
-        // same technique `ip_pkt::ip_protocol` itself reads from.
-        pkt[9] = 17;
-        assert!(
-            tcp_flow_key(&pkt).is_none(),
-            "a non-TCP packet must never be treated as a TCP flow"
         );
     }
 }

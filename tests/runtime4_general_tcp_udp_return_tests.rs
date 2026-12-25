@@ -549,7 +549,7 @@ fn node_loop_tcp_udp_exit_dispatch_uses_v3_forwarder_not_legacy() {
         .map(|i| start + i)
         .unwrap_or(src.len());
     let body = &src[start..end];
-    assert!(body.contains(".forward_packet_v3(&ip_pkt, &exit_policy, v3_ctx)"));
+    assert!(body.contains(".forward_packet_v3(ip_pkt, &exit_policy, v3_ctx)"));
     assert!(
         !body.contains("MSG_SPHINX"),
         "the V3 TCP/UDP exit dispatch must never emit MSG_SPHINX"

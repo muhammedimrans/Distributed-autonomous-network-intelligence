@@ -71,6 +71,10 @@ case "$MODE" in
     ip rule add pref 1 oif zp0 lookup main
     ip rule add pref 2 lookup local
     ip rule del pref 0
+    # Nobody answers there. Without this the exit, which is on the same machine
+    # as the client, would look for the resolvers through the client's tunnel,
+    # and every question would go round until all connections are used up.
+    for a in 1.1.1.1 8.8.8.8 9.9.9.9; do ip route add unreachable "$a"; done
     for t in "${MULTIPROCESS[@]}"; do args+=(--test "$t"); done
     ;;
   *)

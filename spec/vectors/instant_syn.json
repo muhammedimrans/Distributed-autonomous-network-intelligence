@@ -1,0 +1,14 @@
+{
+  "description": "TCP inside DATA cells, spec/wire.md 5.10a (ADR 0054). Packets are complete IPv4 packets. The chosen number is close to the wrap on purpose.",
+  "client": "10.7.0.2:40000",
+  "server": "192.0.2.1:443",
+  "client_sequence": 1000,
+  "chosen": 4294967294,
+  "syn": "45000028000000004006aec60a070002c00002019c4001bb000003e8fffffffe5002ffff41f60000",
+  "early_data": "4500002d000000004006aec10a070002c00002019c4001bb000003e9ffffffff501880007e06000068656c6c6f",
+  "syn_ack_sequence": 4294967294,
+  "first_data_sequence": 4294967295,
+  "refused_sequence": 4294967295,
+  "refused_acknowledgement": 1001,
+  "plain_syn": "45000028000000004006aec60a070002c00002019c4001bb000003e8000000005002ffff41f50000"
+}

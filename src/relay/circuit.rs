@@ -69,6 +69,9 @@ pub(crate) struct V3RelaySession {
     /// client, so link padding tops the return direction up only when the
     /// link would otherwise be idle.
     pub(crate) last_backward_sent: Option<Instant>,
+    /// Exit only (ADR 0055): what waits for a cell, once the client has made the
+    /// circuit a steady one.
+    pub(crate) slots: Arc<crate::steady::Slots>,
 }
 
 /// One link-padding slot at rate ladder step 0 (50 cells/s).
@@ -292,6 +295,7 @@ impl V3RelaySession {
     pub(crate) fn close(&mut self) {
         set_key_cell(&self.key_cell, None);
         self.prev_epoch = None;
+        self.slots.close();
     }
 }
 
@@ -318,6 +322,7 @@ mod v3_session_lifecycle_tests {
             last_active: Instant::now(),
             bwd_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             last_backward_sent: None,
+            slots: Arc::default(),
         }
     }
 

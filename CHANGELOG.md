@@ -11,14 +11,33 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Steady circuits (ADR 0055), on by default at level 3.** The client and the exit send the same number of cells around the
+  clock, so nobody on the way can see when or how much is used. **This uses 2.6 GB an hour and limits the speed: at level 3
+  to about 180 KB/s for one download and 20 KB/s for one upload.**
+  `steady_rate = 0` turns it off, `1` to `4` sets the speed for every level. The client does not connect if an exit
+  does not know it, so exits must be updated first. Replaces `emission_scheduler` and `emission_step`.
+- **Containment follows ADR 0041 now.** It stays when the daemon is stopped or finds its routes changed; before, both took it
+  down. `--disconnect` also removes it after a failed connect, which used to leave the machine cut off.
+- Relays compute the key of a link once for each relay list and not for every cell: less than half the processor time.
+- A relay waits up to 5 s before it passes on that a circuit was closed.
+- The documentation gave the cost of link padding 30 times too low. It is 0.5 GB an hour per circuit.
+- **Faster at every level (ADR 0054).** Connections open at once and send data behind the SYN; all connections over a
+  circuit share what is known about it; order is told apart from loss; uploads no longer depend on the operating
+  system's TCP. Relays must be updated before clients. `instant_connect = false` turns the first part off.
+- **At level 3 a connection stays on its circuit to the end**. Before, a program that
+  finished sending before it read the answer usually lost the connection.
+- **DNS** over one warm HTTP/2 connection; names in regular use are renewed before they run out.
+- The client copies the machine's real way to the internet for the Guard, also where the default route is `onlink`, and
+  does not connect when it cannot. On macOS connecting now fails with a clear message.
+- `scripts/lab` measures the real binaries over the delays of a real network, on one Linux machine.
 - **Consolidation (ADR 0051).** One module tree, no unreachable code, and the documentation cut to what is true
   now. The table of removed parts and the 16 defects found on the way are in the ADR.
 - Crypto libraries: ml-kem 0.3.8 (was a pre-release), curve25519-dalek 5.1.0 (RUSTSEC-2026-0620), rustls 0.23.49.
   Relays must run `zero node install` again: the ML-KEM secret is now stored as its 64-byte seed.
 - A client retries a hop once, on a new circuit, when the relay still holds the previous hour's consensus
   (ADR 0050).
-- **TCP that survives mixing (ADR 0053).** The exit runs a real TCP stack (smoltcp); SOCKS5 uses the kernel's,
-  bound to the tunnel, and accepts IPv6 addresses. Returning packets are put back in order.
+- **TCP that survives mixing (ADR 0053).** The exit runs a real TCP stack (smoltcp). SOCKS5 accepts IPv6
+  addresses.
 - **Mixes delay replies too (ADR 0053).**
 - **Each consensus chains to the published one (ADR 0052).** A relay joining during an hour no longer makes the
   next hour's document unacceptable. Trust Anchors need `reconstruct_from_url`; a published period is final.

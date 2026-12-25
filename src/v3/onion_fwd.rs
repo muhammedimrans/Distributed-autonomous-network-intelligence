@@ -42,6 +42,8 @@ pub const FLAG_INTRO: u16 = 1 << 3;
 /// §9.4 flag bit: HS rendezvous control (ADR 0039 §5.12); terminal hop is a
 /// rendezvous point.
 pub const FLAG_RENDEZVOUS: u16 = 1 << 4;
+/// Several whole IP packets in one cell (`spec/wire.md` §5.9a).
+pub const FLAG_PACKED: u16 = 1 << 5;
 
 // ---------------------------------------------------------------------------
 // Error types

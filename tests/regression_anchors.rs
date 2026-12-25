@@ -184,23 +184,19 @@ fn anchor_eds_003_t01_return_traffic_differs_per_link() {
 // ANCHOR 4 — EDS-006-T01 · INV-COVER-01 · finding ZP-C-28
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Observed emission rate must be independent of real traffic rate.
-///
-/// **Defect:** cover traffic is emitted on a fixed-period timer unconditionally, so total
-/// emission is real traffic plus a constant and the real rate is recoverable by
-/// subtraction.
-///
-/// **Target:** a memoryless schedule where real traffic substitutes into scheduled slots
-/// (ADR-013, ADR-021 Am.01).
+/// On a steady circuit the rate is that of the clock, and an observer cannot
+/// subtract a constant to find the real traffic (ADR 0055).
 #[test]
 fn anchor_eds_006_t01_emission_rate_independent_of_traffic() {
-    let has_ladder =
-        contains_in_any_src("rate_ladder").is_some() || contains_in_any_src("RateLadder").is_some();
+    let daemon = read_src("client_runtime/daemon.rs");
+    let clock = &daemon[daemon
+        .find("fn spawn_steady_clock")
+        .expect("the steady clock")..];
+    let clock = &clock[..clock.find("\n}\n").unwrap()];
+    assert!(clock.contains("interval(rate.tick(circuits))"));
     assert!(
-        has_ladder,
-        "ANCHOR EDS-006-T01 (INV-COVER-01, ZP-C-28): no rate ladder exists in the source. \
-         Cover emission is a fixed-interval unconditional timer, so observed rate is real \
-         rate plus a constant and provides no correlation resistance."
+        !clock.contains("slots.next") && !clock.contains("waiting"),
+        "ANCHOR EDS-006-T01: the clock looks at what is waiting"
     );
 }
 
@@ -208,50 +204,21 @@ fn anchor_eds_006_t01_emission_rate_independent_of_traffic() {
 // ANCHOR 5 — EDS-006-T02 · INV-COVER-01 · finding ZP-C-28
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// No code path may lead from traffic arrival to emission.
-///
-/// **Defect:** real traffic arrival triggers transmission directly rather than being
-/// enqueued for the next scheduled slot.
-///
-/// **Target:** arrival enqueues and does nothing else; only the scheduler emits.
-///
-/// **Form:** structural, and no longer the strongest evidence available.
-/// Closed 2026-09-28 by P2-14. The slot scheduler is
-/// `daemon::spawn_emission_scheduler` driving
-/// `CircuitCore::v3_emit_slots`, and the behavioural evidence for the
-/// §12.3 properties it has to hold — a real cell in every slot that has
-/// one queued and PADDING in every slot that does not, a cell rate that
-/// does not move with demand, no additive cover, a bounded queue — is
-/// `tests/phase6_emission_scheduler_tests.rs`. This anchor is kept as the
-/// cheap guard that the mechanism has not been deleted and that arrival
-/// has not grown a second, direct path to the wire behind it.
+/// On a steady circuit an arriving packet waits in the queue and does nothing else,
+/// at the client and at the exit. The behaviour is tested in `src/v3/steady.rs`,
+/// `src/relay/forwarder.rs` and `tests/pg5_v3_real_traffic_test.rs`.
 #[test]
 fn anchor_eds_006_t02_no_arrival_to_emission_path() {
-    let has_scheduler = contains_in_any_src("emission_schedule").is_some()
-        || contains_in_any_src("EmissionSchedule").is_some();
-    assert!(
-        has_scheduler,
-        "ANCHOR EDS-006-T02 (INV-COVER-01, ZP-C-28): no emission scheduler exists. Real \
-         traffic reaches the wire on arrival rather than through a scheduled slot, which is \
-         the direct arrival-to-emission edge the architecture forbids."
-    );
-
-    // Arrival's only move, on the scheduled path, is to enqueue. If this
-    // disappears the scheduler is still there but nothing feeds it, and
-    // real traffic is back on the arrival-to-emission edge.
     let daemon = read_src("client_runtime/daemon.rs");
+    let arrival = daemon
+        .find("circ.slots.offer(crate::steady::Item::packet(ip_pkt));")
+        .expect("ANCHOR EDS-006-T02: arriving packets no longer wait for their cell");
+    let direct = daemon.find("build_client_forward_cell(&slot.keys").unwrap();
+    assert!(arrival < direct && daemon[arrival..direct].contains("continue;"));
+    let exit = read_src("relay/forwarder.rs");
     assert!(
-        daemon.contains("slot_scheduled_emission")
-            && daemon.contains("circ.emission.try_enqueue(ip_pkt)"),
-        "ANCHOR EDS-006-T02: the TUN arrival path no longer hands packets to the emission \
-         queue, so the scheduler cannot be what puts real traffic on the wire."
-    );
-
-    // And the scheduler is the only thing that empties the queue.
-    assert!(
-        daemon.contains("fn spawn_emission_scheduler") && daemon.contains("v3_emit_slots"),
-        "ANCHOR EDS-006-T02: the slot scheduler that drains the emission queue is gone; \
-         anything enqueued would never reach the wire."
+        exit.contains("if ctx.slots.is_steady() {") && exit.contains("ctx.slots.put(item).await"),
+        "ANCHOR EDS-006-T02: the exit's replies no longer wait for their cell"
     );
 }
 
@@ -472,13 +439,11 @@ fn open_defects_in_source() -> Vec<&'static str> {
         ("EDS-003-T01", relay.contains("MSG_SPHINX_REPLY")),
         (
             "EDS-006-T01",
-            contains_in_any_src("rate_ladder").is_none()
-                && contains_in_any_src("RateLadder").is_none(),
+            contains_in_any_src("fn spawn_steady_clock").is_none(),
         ),
         (
             "EDS-006-T02",
-            contains_in_any_src("emission_schedule").is_none()
-                && contains_in_any_src("EmissionSchedule").is_none(),
+            contains_in_any_src("fn spawn_steady_clock").is_none(),
         ),
         (
             "EDS-007-T01",

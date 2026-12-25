@@ -1,0 +1,24 @@
+# One-way delays in ms between the regions of the 25 December testnet.
+node authority 34.34.0.1
+node guard     34.93.0.1
+node mix1      35.205.0.1
+node mix2      35.229.0.1
+node exit      35.193.0.1
+node client    136.67.0.1
+node site      93.184.0.1
+delay client guard 110
+delay guard mix1 65
+delay guard mix2 105
+delay guard exit 125
+delay mix1 mix2 47
+delay mix1 exit 50
+delay mix2 exit 17
+delay exit site 2
+delay client exit 20
+delay client site 20
+delay authority client 70
+delay authority guard 60
+delay authority mix1 5
+delay authority mix2 45
+delay authority exit 52
+jitter 1
