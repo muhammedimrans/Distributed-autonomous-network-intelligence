@@ -208,7 +208,7 @@ impl ReputationStore {
             let _ = std::fs::create_dir_all(p);
         }
         if let Ok(s) = serde_json::to_string_pretty(&self.entries) {
-            let _ = std::fs::write(&self.path, s);
+            let _ = crate::enrollment::write_atomic(&self.path, s.as_bytes(), 0o600);
         }
     }
 

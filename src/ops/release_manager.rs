@@ -210,7 +210,8 @@ pub fn generate_and_save_signing_key() -> Result<(Vec<u8>, String), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {}", e))?;
     }
-    std::fs::write(&path, seed).map_err(|e| format!("cannot write signing key: {}", e))?;
+    crate::enrollment::write_atomic(&path, &seed, 0o600)
+        .map_err(|e| format!("cannot write signing key: {}", e))?;
     Ok((seed.to_vec(), pubkey_hex))
 }
 

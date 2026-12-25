@@ -65,7 +65,7 @@ pub fn generate_or_load_node_tls_cert(port: u16) -> (Vec<u8>, Vec<u8>) {
             if !c.is_empty() && !k.is_empty() {
                 if !crate::key_protect::is_protected(&k_raw) {
                     if let Some(protected) = crate::key_protect::protect(&k) {
-                        let _ = std::fs::write(&key_path, &protected);
+                        let _ = crate::enrollment::write_atomic(&key_path, &protected, 0o600);
                     }
                 }
                 return (c, k);
@@ -76,12 +76,7 @@ pub fn generate_or_load_node_tls_cert(port: u16) -> (Vec<u8>, Vec<u8>) {
     let (cert_der, key_der) = generate_self_signed_cert();
     let _ = std::fs::write(&cert_path, &cert_der);
     let key_to_write = crate::key_protect::protect(&key_der).unwrap_or_else(|| key_der.clone());
-    let _ = std::fs::write(&key_path, &key_to_write);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    }
+    let _ = crate::enrollment::write_atomic(&key_path, &key_to_write, 0o600);
     (cert_der, key_der)
 }
 
@@ -148,7 +143,7 @@ impl tokio_rustls::rustls::client::danger::ServerCertVerifier for TofuVerifier {
                 self.peer
             ))),
             None => {
-                let _ = std::fs::write(&self.pin_path, fp);
+                let _ = crate::enrollment::write_atomic(&self.pin_path, fp.as_ref(), 0o600);
                 Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
             }
             Some(_) => Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion()),

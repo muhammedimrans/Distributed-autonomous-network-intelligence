@@ -151,7 +151,7 @@ pub fn write_ipc_token(token: &str) {
             payload.into_bytes()
         }
     };
-    let _ = std::fs::write(&path, to_write);
+    let _ = crate::enrollment::write_atomic(&path, to_write.as_ref(), 0o600);
 }
 
 /// Read the token. Tries DPAPI first, then plaintext-with-timestamp, then

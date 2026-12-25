@@ -23,10 +23,7 @@ pub async fn run() {
         .expect("failed to install rustls ring CryptoProvider");
     let args: Vec<String> = std::env::args().collect();
 
-    let dir_url = args
-        .windows(2)
-        .find(|w| w[0] == "--dir")
-        .map(|w| w[1].as_str())
+    let dir_url = flag(&args, "--dir")
         .unwrap_or(directory::DEFAULT_DIRECTORY_URL)
         .to_string();
 
@@ -53,28 +50,14 @@ pub async fn run() {
                 print_node_usage();
                 return;
             }
-            let role_str = args
-                .windows(2)
-                .find(|w| w[0] == "--type")
-                .map(|w| w[1].as_str())
-                .unwrap_or("guard");
-            let bind = args
-                .windows(2)
-                .find(|w| w[0] == "--bind")
-                .map(|w| w[1].as_str())
-                .unwrap_or("0.0.0.0:9001");
+            let role_str = flag(&args, "--type").unwrap_or("guard");
+            let bind = flag(&args, "--bind").unwrap_or("0.0.0.0:9001");
             // ADR 0041: --announce is the externally reachable ip:port advertised in
             // the descriptor; --bind is only the local listen address. --dir is
             // written into the service unit only when given explicitly (the global
             // `dir_url` above always has a default and must not be persisted).
-            let announce = args
-                .windows(2)
-                .find(|w| w[0] == "--announce")
-                .map(|w| w[1].clone());
-            let explicit_dir = args
-                .windows(2)
-                .find(|w| w[0] == "--dir")
-                .map(|w| w[1].clone());
+            let announce = flag(&args, "--announce").map(str::to_string);
+            let explicit_dir = flag(&args, "--dir").map(str::to_string);
             let write_service = !args.iter().any(|a| a == "--no-service");
             match node_install::NodeRole::from_str(role_str) {
                 Some(role) => {
@@ -112,10 +95,7 @@ pub async fn run() {
         Some("node") if args.get(2).map(String::as_str) == Some("submit-descriptor") => {
             #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
             {
-                let admin_da_url = args
-                    .windows(2)
-                    .find(|w| w[0] == "--admin-da")
-                    .map(|w| w[1].clone());
+                let admin_da_url = flag(&args, "--admin-da").map(str::to_string);
                 let Some(admin_da_url) = admin_da_url else {
                     eprintln!(
                         "Usage: zero node submit-descriptor --admin-da <http://host:port/submit> [--token <admission-token>]"
@@ -128,10 +108,7 @@ pub async fn run() {
                 // `dirauth::relay_admission`. Absent (`None`) preserves
                 // the pre-ADR-0034 behavior against an Admin DA that has
                 // admission disabled.
-                let token = args
-                    .windows(2)
-                    .find(|w| w[0] == "--token")
-                    .map(|w| w[1].clone());
+                let token = flag(&args, "--token").map(str::to_string);
                 let Some(desc) = relay_publish::read_self_descriptor() else {
                     eprintln!(
                         "[submit-descriptor] no descriptor.json found — run `zero node install` first"
@@ -173,15 +150,10 @@ pub async fn run() {
             let addr = args.get(2).map(String::as_str).unwrap_or("127.0.0.1:9001");
             let level = parse_level(args.get(3).map(String::as_str).unwrap_or("2"));
             // Allow explicit --type override so operators can register as "guard", "mix", etc.
-            let explicit_type = args
-                .windows(2)
-                .find(|w| w[0] == "--type")
-                .map(|w| w[1].clone());
+            let explicit_type = flag(&args, "--type").map(str::to_string);
             // Optional in-process metrics endpoint: --monitor-port N
-            let monitor_port: Option<u16> = args
-                .windows(2)
-                .find(|w| w[0] == "--monitor-port")
-                .and_then(|w| w[1].parse().ok());
+            let monitor_port: Option<u16> =
+                flag(&args, "--monitor-port").and_then(|v| v.parse().ok());
             if let Some(t) = explicit_type {
                 node_loop::run_node_typed_with_monitor(addr, level, &dir_url, &t, monitor_port)
                     .await;
@@ -193,10 +165,8 @@ pub async fn run() {
         Some("dev-consensus-service") => {
             #[cfg(feature = "dev-fixtures")]
             {
-                let bind = args
-                    .windows(2)
-                    .find(|w| w[0] == "--bind")
-                    .map(|w| w[1].clone())
+                let bind = flag(&args, "--bind")
+                    .map(str::to_string)
                     .unwrap_or_else(|| "127.0.0.1:8080".to_string());
                 let relay_descriptor_paths: Vec<std::path::PathBuf> = args
                     .windows(2)
@@ -227,18 +197,9 @@ pub async fn run() {
             {
                 match args.get(2).map(String::as_str) {
                     Some("keygen") => {
-                        let out = args
-                            .windows(2)
-                            .find(|w| w[0] == "--out")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
-                        let key_id = args
-                            .windows(2)
-                            .find(|w| w[0] == "--key-id")
-                            .map(|w| w[1].clone());
-                        let index: Option<u8> = args
-                            .windows(2)
-                            .find(|w| w[0] == "--index")
-                            .and_then(|w| w[1].parse().ok());
+                        let out = flag(&args, "--out").map(std::path::PathBuf::from);
+                        let key_id = flag(&args, "--key-id").map(str::to_string);
+                        let index: Option<u8> = flag(&args, "--index").and_then(|v| v.parse().ok());
                         match (out, key_id) {
                             (Some(out), Some(key_id)) => {
                                 if let Err(e) = dirauth::dev_pg5_process::keygen(
@@ -262,10 +223,7 @@ pub async fn run() {
                         }
                     }
                     Some("start") => {
-                        let config_path = args
-                            .windows(2)
-                            .find(|w| w[0] == "--config")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = flag(&args, "--config").map(std::path::PathBuf::from);
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero admin-da start --config <path>");
                             std::process::exit(1);
@@ -311,18 +269,9 @@ pub async fn run() {
             {
                 match args.get(2).map(String::as_str) {
                     Some("keygen") => {
-                        let out = args
-                            .windows(2)
-                            .find(|w| w[0] == "--out")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
-                        let key_id = args
-                            .windows(2)
-                            .find(|w| w[0] == "--key-id")
-                            .map(|w| w[1].clone());
-                        let index: Option<u8> = args
-                            .windows(2)
-                            .find(|w| w[0] == "--index")
-                            .and_then(|w| w[1].parse().ok());
+                        let out = flag(&args, "--out").map(std::path::PathBuf::from);
+                        let key_id = flag(&args, "--key-id").map(str::to_string);
+                        let index: Option<u8> = flag(&args, "--index").and_then(|v| v.parse().ok());
                         match (out, key_id) {
                             (Some(out), Some(key_id)) => {
                                 if let Err(e) = dirauth::dev_pg5_process::keygen(
@@ -346,10 +295,7 @@ pub async fn run() {
                         }
                     }
                     Some("run-once") => {
-                        let config_path = args
-                            .windows(2)
-                            .find(|w| w[0] == "--config")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = flag(&args, "--config").map(std::path::PathBuf::from);
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero trust-anchor run-once --config <path>");
                             std::process::exit(1);
@@ -392,14 +338,9 @@ pub async fn run() {
                         }
                     }
                     Some("start") => {
-                        let config_path = args
-                            .windows(2)
-                            .find(|w| w[0] == "--config")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
-                        let interval_secs: u64 = args
-                            .windows(2)
-                            .find(|w| w[0] == "--interval-secs")
-                            .and_then(|w| w[1].parse().ok())
+                        let config_path = flag(&args, "--config").map(std::path::PathBuf::from);
+                        let interval_secs: u64 = flag(&args, "--interval-secs")
+                            .and_then(|v| v.parse().ok())
                             .unwrap_or(10);
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero trust-anchor start --config <path> [--interval-secs N]");
@@ -426,10 +367,7 @@ pub async fn run() {
                         }
                     }
                     Some("partial-sign") => {
-                        let config_path = args
-                            .windows(2)
-                            .find(|w| w[0] == "--config")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = flag(&args, "--config").map(std::path::PathBuf::from);
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero trust-anchor partial-sign --config <path>");
                             std::process::exit(1);
@@ -463,10 +401,7 @@ pub async fn run() {
                         }
                     }
                     Some("merge-once") => {
-                        let config_path = args
-                            .windows(2)
-                            .find(|w| w[0] == "--config")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
+                        let config_path = flag(&args, "--config").map(std::path::PathBuf::from);
                         let Some(config_path) = config_path else {
                             eprintln!(
                                 "Usage: zero trust-anchor merge-once --config <path> [--period N]"
@@ -485,10 +420,8 @@ pub async fn run() {
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs();
-                        let period: u64 = args
-                            .windows(2)
-                            .find(|w| w[0] == "--period")
-                            .and_then(|w| w[1].parse().ok())
+                        let period: u64 = flag(&args, "--period")
+                            .and_then(|v| v.parse().ok())
                             .unwrap_or(now_unix / 3600);
                         match dirauth::dev_pg5_process::run_trust_anchor_merge_once(config, period)
                             .await
@@ -513,14 +446,9 @@ pub async fn run() {
                         }
                     }
                     Some("merge-start") => {
-                        let config_path = args
-                            .windows(2)
-                            .find(|w| w[0] == "--config")
-                            .map(|w| std::path::PathBuf::from(&w[1]));
-                        let interval_secs: u64 = args
-                            .windows(2)
-                            .find(|w| w[0] == "--interval-secs")
-                            .and_then(|w| w[1].parse().ok())
+                        let config_path = flag(&args, "--config").map(std::path::PathBuf::from);
+                        let interval_secs: u64 = flag(&args, "--interval-secs")
+                            .and_then(|v| v.parse().ok())
                             .unwrap_or(10);
                         let Some(config_path) = config_path else {
                             eprintln!("Usage: zero trust-anchor merge-start --config <path> [--interval-secs N]");
@@ -564,27 +492,42 @@ pub async fn run() {
             }
         }
 
+        // Public keys of an authority key file, ready to paste into a config:
+        // zero roster <admin_roster|trust_roster|authorities> <key.toml>...
+        #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
+        Some("roster") => {
+            let (Some(table), Some(files)) = (args.get(2), args.get(3..).filter(|f| !f.is_empty()))
+            else {
+                eprintln!(
+                    "Usage: zero roster <admin_roster|trust_roster|authorities> <key.toml>..."
+                );
+                std::process::exit(1);
+            };
+            for file in files {
+                match dirauth::dev_pg5_process::DevKeyMaterial::roster_entry(file.as_ref(), table) {
+                    Ok(entry) => println!("{entry}"),
+                    Err(e) => {
+                        eprintln!("[roster] {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+
         Some("relay-admission") => {
             #[cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
             {
                 use dirauth::relay_admission::RelayAdmissionRoster;
 
-                let roster_path = args
-                    .windows(2)
-                    .find(|w| w[0] == "--roster")
-                    .map(|w| std::path::PathBuf::from(&w[1]))
+                let roster_path = flag(&args, "--roster")
+                    .map(std::path::PathBuf::from)
                     .unwrap_or_else(RelayAdmissionRoster::default_path);
 
                 match args.get(2).map(String::as_str) {
                     Some("admit") => {
-                        let fingerprint = args
-                            .windows(2)
-                            .find(|w| w[0] == "--fingerprint")
-                            .map(|w| w[1].clone());
-                        let label = args
-                            .windows(2)
-                            .find(|w| w[0] == "--label")
-                            .map(|w| w[1].clone())
+                        let fingerprint = flag(&args, "--fingerprint").map(str::to_string);
+                        let label = flag(&args, "--label")
+                            .map(str::to_string)
                             .unwrap_or_default();
                         let Some(fingerprint) = fingerprint else {
                             eprintln!(
@@ -614,10 +557,7 @@ pub async fn run() {
                         );
                     }
                     Some("revoke") => {
-                        let fingerprint = args
-                            .windows(2)
-                            .find(|w| w[0] == "--fingerprint")
-                            .map(|w| w[1].clone());
+                        let fingerprint = flag(&args, "--fingerprint").map(str::to_string);
                         let Some(fingerprint) = fingerprint else {
                             eprintln!(
                                 "Usage: zero relay-admission revoke --fingerprint <b2:...> [--roster <path>]"
@@ -715,14 +655,8 @@ pub async fn run() {
                 eprintln!("usage: zero hs-serve <intro_addr> --dir <url> [--pubkey-out <file>] [--seed N]");
                 std::process::exit(2);
             };
-            let pubkey_out = args
-                .windows(2)
-                .find(|w| w[0] == "--pubkey-out")
-                .map(|w| w[1].clone());
-            let seed = args
-                .windows(2)
-                .find(|w| w[0] == "--seed")
-                .and_then(|w| w[1].parse::<u8>().ok());
+            let pubkey_out = flag(&args, "--pubkey-out").map(str::to_string);
+            let seed = flag(&args, "--seed").and_then(|v| v.parse::<u8>().ok());
             #[cfg(feature = "dev-fixtures")]
             let identity = match seed {
                 Some(n) => hidden_service::HsIdentity::from_seed(n),
@@ -800,16 +734,15 @@ pub async fn run() {
 
         // ── zero backup — identity + config archive ───────────────────────────
         Some("backup") => {
-            let output = args
-                .windows(2)
-                .find(|w| w[0] == "--output")
-                .map(|w| std::path::PathBuf::from(&w[1]))
+            let output = flag(&args, "--output")
+                .map(std::path::PathBuf::from)
                 .unwrap_or_else(node_ops::default_backup_path);
             if args.iter().any(|a| a == "--encrypt") {
-                let pw = std::env::var("ZERO_BACKUP_PASSWORD").unwrap_or_else(|_| {
-                    eprintln!("ZERO_BACKUP_PASSWORD not set; using empty password (insecure)");
-                    String::new()
-                });
+                let pw = std::env::var("ZERO_BACKUP_PASSWORD").unwrap_or_default();
+                if pw.is_empty() {
+                    eprintln!("✗ Set ZERO_BACKUP_PASSWORD to encrypt the backup");
+                    std::process::exit(1);
+                }
                 match node_ops::backup_encrypted(&output, &pw) {
                     Ok(n) => println!("✓ Encrypted {} file(s) to {}", n, output.display()),
                     Err(e) => {
@@ -894,11 +827,7 @@ pub async fn run() {
                 }
             }
             Some("sign") => {
-                let version = args
-                    .windows(2)
-                    .find(|w| w[0] == "--version")
-                    .map(|w| w[1].as_str())
-                    .unwrap_or("0.0.0-dev");
+                let version = flag(&args, "--version").unwrap_or("0.0.0-dev");
                 let sk = match release_manager::load_persistent_signing_key() {
                     Some(k) => {
                         println!(
@@ -932,14 +861,8 @@ pub async fn run() {
                 }
             }
             Some("configure") => {
-                let release_url = args
-                    .windows(2)
-                    .find(|w| w[0] == "--url")
-                    .map(|w| w[1].as_str());
-                let release_pubkey = args
-                    .windows(2)
-                    .find(|w| w[0] == "--pubkey")
-                    .map(|w| w[1].as_str());
+                let release_url = flag(&args, "--url");
+                let release_pubkey = flag(&args, "--pubkey");
                 if release_url.is_none() && release_pubkey.is_none() {
                     eprintln!("Usage: zero release configure [--url <URL>] [--pubkey <HEX>]");
                     std::process::exit(1);
@@ -1026,10 +949,8 @@ pub async fn run() {
 
         // ── zero monitor — Prometheus metrics server ──────────────────────────
         Some("monitor") => {
-            let port: u16 = args
-                .windows(2)
-                .find(|w| w[0] == "--port")
-                .and_then(|w| w[1].parse().ok())
+            let port: u16 = flag(&args, "--port")
+                .and_then(|v| v.parse().ok())
                 .unwrap_or(node_monitor::DEFAULT_MONITOR_PORT);
             let m = node_monitor::NodeMetrics::new();
             if let Err(e) = node_monitor::start_monitor(port, m).await {
@@ -1170,21 +1091,45 @@ fn print_node_usage() {
     eprintln!("  zero node install --type <guard|mix|exit> --bind <addr> [--announce <public-ip:port>] [--dir <https-url>] [--no-service]");
     eprintln!("  zero node enroll init|activate|status     (see `zero node enroll`)");
     eprintln!("  zero node upgrade [--check | --rollback]");
-    eprintln!("  zero node register");
     eprintln!(
         "  zero node submit-descriptor --admin-da <url> [--token <admission-token>]   (requires --features dev-fixtures or authority-live)\n"
     );
 }
 
+/// The value after `name` on the command line.
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].as_str())
+}
+
 fn print_usage() {
-    eprintln!("\nZero Protocol\n");
-    eprintln!("  cargo run -- demo   <level>          ← one terminal test");
-    eprintln!("  cargo run -- node   <addr> [level]   ← standalone node");
-    eprintln!("  cargo run -- client <level>          ← test client");
-    eprintln!("  sudo cargo run -- vpn <level>        ← VPN mode\n");
-    eprintln!("  sudo zero daemon                     ← start background daemon");
-    eprintln!("  zero daemon --status                 ← show status");
-    eprintln!("  zero daemon --connect 2              ← connect at L2");
-    eprintln!("  zero daemon --disconnect             ← disconnect\n");
-    eprintln!("Levels:  1/l1  2/l2  3/l3  4/l4\n");
+    eprintln!(
+        "
+Zero Protocol
+
+Client (needs root / Administrator)
+  zero daemon --dir <url>              run the client daemon
+  zero daemon --connect <1|2|3>        connect: 2, 3 or 4 hops (3 mixes traffic)
+  zero daemon --status | --disconnect
+
+Relay
+  zero node install --type <guard|mix|exit> --bind <addr> --announce <public-ip:port> --dir <url>
+  zero node enroll init|activate|status
+  zero node <bind_addr> 2 --type <guard|mix|exit> --dir <url>
+  zero node --help
+
+Authority (build with --features authority-live)
+  zero admin-da keygen|start
+  zero trust-anchor keygen|run-once|start|partial-sign|merge-once|merge-start
+  zero roster <admin_roster|trust_roster|authorities> <key.toml>...
+  zero relay-admission admit|revoke|request|issue|list
+
+Hidden service (echo demonstration)
+  zero hs-serve | hs-connect
+
+Maintenance
+  zero doctor | monitor | reputation | backup | restore | recover | release
+"
+    );
 }

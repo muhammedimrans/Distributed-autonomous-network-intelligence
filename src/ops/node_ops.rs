@@ -453,7 +453,7 @@ pub fn backup_to(output_path: &Path) -> Result<usize, String> {
         }
     }
 
-    std::fs::write(output_path, archive.to_string())
+    crate::enrollment::write_atomic(output_path, archive.to_string().as_bytes(), 0o600)
         .map_err(|e| format!("cannot write backup archive: {}", e))?;
 
     Ok(file_count)
@@ -539,12 +539,23 @@ fn restore_from_value(json: &serde_json::Value) -> Result<usize, String> {
         let bytes =
             hex::decode(hex_str).map_err(|e| format!("invalid hex for '{}': {}", rel, e))?;
 
+        // The archive is input: it may only name files below our directory.
+        let inside = !rel.is_empty()
+            && std::path::Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !inside {
+            return Err(format!(
+                "backup names a file outside the config directory: '{rel}'"
+            ));
+        }
         let full = dir.join(rel);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create dir for '{}': {}", rel, e))?;
         }
-        std::fs::write(&full, &bytes).map_err(|e| format!("cannot write '{}': {}", rel, e))?;
+        crate::enrollment::write_atomic(&full, &bytes, 0o600)
+            .map_err(|e| format!("cannot write '{}': {}", rel, e))?;
         count += 1;
     }
 
@@ -670,7 +681,7 @@ pub fn backup_encrypted(output_path: &Path, password: &str) -> Result<usize, Str
         }
     }
 
-    std::fs::write(output_path, encrypted)
+    crate::enrollment::write_atomic(output_path, encrypted.as_ref(), 0o600)
         .map_err(|e| format!("cannot write encrypted backup: {}", e))?;
 
     Ok(file_count)
@@ -950,6 +961,14 @@ mod tests {
         let archive = tmp.path().join("bad.json");
         std::fs::write(&archive, r#"{"manifest": {}}"#).unwrap();
         assert!(restore_from(&archive).is_err());
+    }
+
+    #[test]
+    fn restore_refuses_paths_outside_the_config_directory() {
+        for rel in ["../escape", "/etc/escape", "a/../../escape", "./x/../y", ""] {
+            let json = serde_json::json!({ "data": { rel: "00" } });
+            assert!(restore_from_value(&json).is_err(), "{rel:?} was accepted");
+        }
     }
 
     #[test]

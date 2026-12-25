@@ -277,16 +277,15 @@ impl DevKeyMaterial {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), ProcessError> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let s = toml::to_string(self).map_err(|e| ProcessError::KeyParse {
             path: path.to_path_buf(),
             detail: e.to_string(),
         })?;
-        std::fs::write(path, s).map_err(|e| ProcessError::KeyParse {
-            path: path.to_path_buf(),
-            detail: e.to_string(),
+        crate::enrollment::write_atomic(path, s.as_bytes(), 0o600).map_err(|e| {
+            ProcessError::KeyParse {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            }
         })
     }
 
@@ -315,6 +314,29 @@ impl DevKeyMaterial {
             });
         }
         Ok(material)
+    }
+
+    /// The public half, as the `[[table]]` entry that authority configs and
+    /// clients' trust roots contain.
+    pub fn roster_entry(path: &Path, table: &str) -> Result<String, ProcessError> {
+        use ml_dsa::Keypair;
+        let bad = |detail: String| ProcessError::KeyParse {
+            path: path.to_path_buf(),
+            detail,
+        };
+        let raw = std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?;
+        // Not the parse error itself: it would quote the secret line.
+        let key: Self = toml::from_str(&raw).map_err(|_| bad("not a key file".into()))?;
+        let ml = crate::crypto::ml_dsa65_signing_key_from_seed(&key.ml_dsa65_seed()?)
+            .verifying_key()
+            .encode();
+        let ed = ed25519_dalek::SigningKey::from_bytes(&key.ed25519_seed()?).verifying_key();
+        Ok(format!(
+            "[[{table}]]\nkey_id = {:?}\nml_dsa65_pk_hex = \"{}\"\ned25519_pk_hex = \"{}\"\nrevoked = false\n",
+            key.key_id,
+            hex::encode(ml.as_slice()),
+            hex::encode(ed.to_bytes())
+        ))
     }
 
     fn ml_dsa65_seed(&self) -> Result<[u8; MLDSA65_SEED_LEN], ProcessError> {
@@ -4728,5 +4750,39 @@ mod tests {
 
         process_task.abort();
         admin_handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod key_file_tests {
+    use super::*;
+
+    #[test]
+    fn key_files_are_private_and_their_roster_entry_verifies_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys/ta.toml");
+        keygen(ROLE_TRUST_ANCHOR, "trust-anchor-01".into(), None, &path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let entry = DevKeyMaterial::roster_entry(&path, "authorities").unwrap();
+        let set: TrustedAuthoritySet = toml::from_str(&format!("k = 1\n{entry}")).unwrap();
+        let key = DevKeyMaterial::load(&path, ROLE_TRUST_ANCHOR).unwrap();
+        assert!(!entry.contains(&key.ed25519_seed_hex) && !entry.contains(&key.ml_dsa65_seed_hex));
+
+        let a = set.get("trust-anchor-01").unwrap();
+        let sig = crate::crypto::ml_dsa65_sign(&key.ml_dsa65_seed().unwrap(), b"m").unwrap();
+        assert!(crate::crypto::ml_dsa65_verify(
+            &a.ml_dsa65_pk().unwrap(),
+            b"m",
+            &sig
+        ));
+        let sig = crate::crypto::ed25519_sign(&key.ed25519_seed().unwrap(), b"m");
+        let pk: [u8; 32] = hex::decode(&a.ed25519_pk_hex).unwrap().try_into().unwrap();
+        assert!(crate::crypto::ed25519_verify(&pk, b"m", &sig));
     }
 }
