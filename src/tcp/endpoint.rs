@@ -377,6 +377,7 @@ struct Newest(Option<(u32, [u8; 2])>);
 impl Newest {
     /// Bring the acknowledgement of a packet that was overtaken up to date.
     fn apply(&mut self, packet: &mut [u8]) {
+        let carries = data_range(packet).is_some() || fin_at(packet).is_some();
         let Some(tcp) = crate::ip_pkt::l4_offset(packet).and_then(|off| packet.get_mut(off..))
         else {
             return;
@@ -388,6 +389,9 @@ impl Newest {
             return;
         }
         match self.0 {
+            // Without data it has nothing to say any more, and would count as a
+            // repeat of the newest.
+            Some((newest, _)) if before(acknowledged, newest) && !carries => {}
             // The checksum is not looked at again.
             Some((newest, window)) if before(acknowledged, newest) => {
                 tcp[8..12].copy_from_slice(&newest.to_be_bytes());
@@ -935,6 +939,9 @@ mod tests {
             assert_eq!(acknowledged_by(&p), Some(stands));
             assert!(p.ends_with(b"data"));
         }
+        let mut bare = packet(3, b"");
+        newest.apply(&mut bare);
+        assert_eq!(acknowledged_by(&bare), Some(3));
     }
 
     fn acknowledged_by(packet: &[u8]) -> Option<u32> {
