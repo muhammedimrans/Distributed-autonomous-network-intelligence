@@ -65,7 +65,9 @@ if [ "$MODE" = multiprocess ]; then
   # so run each test binary in its own invocation, serially.
   for t in "${MULTIPROCESS[@]}"; do
     echo "── multiprocess: $t ──"
-    cargo test --no-fail-fast --features "$FEATURES" --test "$t" -- --test-threads=1 || status=$?
+    # A hung network test must name itself, not stall the whole run.
+    timeout --kill-after=10 600 cargo test --no-fail-fast --features "$FEATURES" --test "$t" -- --test-threads=1 \
+      || { code=$?; echo "── $t: exit $code (124 = timed out)"; status=$code; }
   done
 else
   cargo test --no-fail-fast --features "$FEATURES" "${args[@]}" || status=$?

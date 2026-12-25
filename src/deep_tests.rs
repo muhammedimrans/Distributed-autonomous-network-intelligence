@@ -357,16 +357,6 @@ mod privacy_invariants {
             assert_eq!(lvl.mix_batch_min(), 1);
         }
     }
-
-    /// C3-1: level 4 (formerly `L4FullMix`) is no longer selectable through
-    /// any parsing path — see `docs/migration/L4_RETIREMENT_DEPENDENCY_AUDIT.md`.
-    #[test]
-    fn l4_cannot_be_selected() {
-        assert_eq!(PrivacyLevel::from_u8(4), None);
-        assert_eq!(PrivacyLevel::parse_level("4"), None);
-        assert_eq!(PrivacyLevel::parse_level("l4"), None);
-        assert_eq!(PrivacyLevel::parse_level("full"), None);
-    }
 }
 
 // ── STUN module (pure-logic tests, no network) ──────────────────────────────

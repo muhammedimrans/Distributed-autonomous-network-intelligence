@@ -55,6 +55,7 @@ jobs:
   test-multiprocess:
     name: Tests (multi-process network)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

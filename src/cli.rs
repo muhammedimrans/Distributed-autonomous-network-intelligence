@@ -622,7 +622,12 @@ pub async fn run() {
                     daemon::print_status().await;
                 }
                 Some("--connect") => {
-                    let level = args.get(3).and_then(|s| s.parse::<u8>().ok()).unwrap_or(2);
+                    let level = args.get(3).and_then(|s| s.parse::<u8>().ok());
+                    // Never guess: a mistyped level must not become a weaker one.
+                    let Some(level @ 1..=3) = level else {
+                        eprintln!("Usage: zero daemon --connect <1|2|3>");
+                        std::process::exit(1);
+                    };
                     match daemon::send_command(ipc::DaemonCommand::Connect { level }).await {
                         Ok(r) if r.ok => println!("✓ Connected at L{}", level),
                         Ok(r) => eprintln!("✗ {}", r.error.unwrap_or_default()),

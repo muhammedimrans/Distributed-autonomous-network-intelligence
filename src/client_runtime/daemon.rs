@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 // Hot-swappable circuit core (used for soft handover during rotation)
 // ---------------------------------------------------------------------------
 
-pub(crate) struct CircuitCore {
+pub struct CircuitCore {
     /// Per-hop V3 keys, epoch and forward sequence (ADR 0038): allocated
     /// together per cell by `ClientEpochs::next_send`, which also rekeys.
     pub(crate) v3_epochs: Option<Arc<crate::v3_epoch::ClientEpochs>>,

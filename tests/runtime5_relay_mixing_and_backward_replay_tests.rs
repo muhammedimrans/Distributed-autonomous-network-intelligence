@@ -47,7 +47,7 @@ fn slice_from<'a>(src: &'a str, marker: &str, end_pat: &str) -> &'a str {
 // PART A — V3 relay mixing (items 1-10)
 // ===========================================================================
 
-const V3_MIX_MARKER: &str = "// Runtime-5: V3 forward relay-hop traffic now goes";
+const V3_MIX_MARKER: &str = "// A mix holds the cell for a random time; other";
 
 // ── Item 1: V3 cell enters mix queue (no more raw send_to in this arm) ────
 #[test]

@@ -36,16 +36,6 @@ pub enum PrivacyLevel {
 }
 
 impl PrivacyLevel {
-    /// Parse from a CLI string ("1"/"l1"/"fast"/"direct" etc.)
-    pub fn parse_level(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "1" | "l1" | "fast" | "direct" => Some(Self::L1Direct),
-            "2" | "l2" | "standard" | "multihop" => Some(Self::L2MultiHop),
-            "3" | "l3" | "selective" | "maximum" | "max" => Some(Self::L3SelectiveMix),
-            _ => None,
-        }
-    }
-
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::L1Direct),
@@ -224,31 +214,11 @@ mod tests {
     }
 
     #[test]
-    fn from_str_aliases() {
-        assert_eq!(
-            PrivacyLevel::parse_level("l1"),
-            Some(PrivacyLevel::L1Direct)
-        );
-        assert_eq!(
-            PrivacyLevel::parse_level("direct"),
-            Some(PrivacyLevel::L1Direct)
-        );
-        assert_eq!(PrivacyLevel::parse_level("garbage"), None);
-    }
-
-    /// C3-1: L4 (ADR 0014 "Dead Code & Migration" — `L4FullMix` removed) must no
-    /// longer be selectable through any of its old string or numeric spellings.
-    /// `from_str`/`from_u8` returning `None` is the existing, already-shipped,
-    /// safe-failure contract (see `main.rs::parse_level`,
-    /// `client.rs`/`vpn.rs`'s `.unwrap_or(PrivacyLevel::L2MultiHop)`,
-    /// `daemon.rs`'s `.unwrap_or(PrivacyLevel::L3SelectiveMix)` /
-    /// `.ok_or_else(...)?` — none of which were changed by this removal).
-    #[test]
-    fn l4_cannot_be_selected() {
-        assert_eq!(PrivacyLevel::parse_level("4"), None);
-        assert_eq!(PrivacyLevel::parse_level("l4"), None);
-        assert_eq!(PrivacyLevel::parse_level("full"), None);
-        assert_eq!(PrivacyLevel::from_u8(4), None);
+    fn only_levels_one_to_three_exist() {
+        assert!((1..=3).all(|n| PrivacyLevel::from_u8(n).is_some()));
+        assert!([0, 4, 255]
+            .iter()
+            .all(|n| PrivacyLevel::from_u8(*n).is_none()));
     }
 
     #[test]
