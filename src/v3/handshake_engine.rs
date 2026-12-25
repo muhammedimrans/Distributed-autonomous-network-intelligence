@@ -832,10 +832,7 @@ mod tests {
 
         // Valid client ML-KEM-768 encapsulation key for successful pq_encapsulate.
         let pq_kp = crate::crypto::pq_generate_keypair();
-        let client_mlkem_ek: [u8; 1184] = pq_kp
-            .ek
-            .try_into()
-            .expect("ML-KEM-768 ek must be 1184 bytes");
+        let client_mlkem_ek: [u8; 1184] = pq_kp.ek;
 
         // relay_static_mlkem_ek is only a TH input, not an encapsulation target;
         // any 1184-byte value is sufficient for this smoke test.
@@ -938,11 +935,7 @@ mod tests {
     fn test_client_relay_round_trip() {
         let (relay_static_x25519_pk, relay_static_x25519_sk) = crate::crypto::generate_keypair();
         let relay_pq_kp = crate::crypto::pq_generate_keypair();
-        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp
-            .ek
-            .as_slice()
-            .try_into()
-            .expect("pq_generate_keypair always produces 1184-byte ek");
+        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp.ek;
         let relay_fingerprint = [0x42u8; 32];
         let consensus_hash = [0u8; 32];
         let network_id = 1u32;
@@ -995,11 +988,7 @@ mod tests {
     fn test_client_rejects_bad_auth_tag() {
         let (relay_static_x25519_pk, relay_static_x25519_sk) = crate::crypto::generate_keypair();
         let relay_pq_kp = crate::crypto::pq_generate_keypair();
-        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp
-            .ek
-            .as_slice()
-            .try_into()
-            .expect("pq_generate_keypair always produces 1184-byte ek");
+        let relay_static_mlkem_ek: [u8; 1184] = relay_pq_kp.ek;
         let relay_fingerprint = [0x42u8; 32];
         let consensus_hash = [0u8; 32];
 
@@ -1119,7 +1108,7 @@ mod ratchet_tests {
         );
         let (pk, sk) = crate::crypto::generate_keypair();
         let kp = crate::crypto::pq_generate_keypair();
-        let ek: [u8; 1184] = kp.ek.clone().try_into().unwrap();
+        let ek: [u8; 1184] = kp.ek;
         let (created, relay) =
             relay_process_create(&create, &sk, &pk, &ek, &[7u8; 32], 1, &[9u8; 32], 1, 0).unwrap();
         let client = client_complete(pending, &created, &[7u8; 32], &pk, &ek, &[9u8; 32]).unwrap();

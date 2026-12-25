@@ -51,8 +51,6 @@
 #[path = "common/src_path.rs"]
 mod src_path;
 
-use std::path::PathBuf;
-
 fn read_src(file: &str) -> String {
     src_path::read_src_file(file)
 }

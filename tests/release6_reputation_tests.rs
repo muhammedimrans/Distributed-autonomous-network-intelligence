@@ -17,46 +17,6 @@ fn store() -> ReputationStore {
     ReputationStore::default()
 }
 
-fn online_node(addr: &str, node_type: &str, weight: u32) -> RemoteNode {
-    RemoteNode {
-        public_key: format!("pk_{}", addr),
-        address: addr.to_string(),
-        node_type: node_type.to_string(),
-        bandwidth: 100,
-        uptime: 1.0,
-        weight,
-        online: true,
-        ed25519_pk: String::new(),
-        ml_dsa65_pk: String::new(),
-        x25519_pk: String::new(),
-        ml_kem_768: String::new(),
-        fingerprint: String::new(),
-        family: Vec::new(),
-        stake: zero_protocol::descriptor::Stake::default(),
-        revoked: false,
-        network_attribution: None,
-    }
-}
-
-fn offline_node(addr: &str) -> RemoteNode {
-    let mut n = online_node(addr, "exit", 50);
-    n.online = false;
-    n
-}
-
-fn node_list_l3() -> NodeList {
-    NodeList {
-        // Distinct IPv4 /16 per hop: ADR 0013 §4.1 Rule 3 rejects any two
-        // hops sharing a /16, so four 127.0.0.1 ports can never form a path.
-        guards: vec![online_node("1.1.0.1:9001", "guard", 50)],
-        relays: vec![online_node("2.2.0.1:9002", "relay", 50)],
-        mix_nodes: vec![online_node("3.3.0.1:9003", "mix", 50)],
-        exits: vec![online_node("4.4.0.1:9004", "exit", 50)],
-        online_nodes: 4,
-        total_nodes: 4,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Phase 1: Constants & Types
 // ---------------------------------------------------------------------------

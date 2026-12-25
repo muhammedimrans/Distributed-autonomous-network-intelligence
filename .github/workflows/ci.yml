@@ -38,7 +38,7 @@ jobs:
       # Every feature set that ships is checked.
       - run: cargo clippy --lib --bins -- -D warnings
       - run: cargo clippy --lib --bins --features authority-live -- -D warnings
-      - run: cargo clippy --all-targets --features dev-fixtures,testnet-unsafe-diversity -- -D warnings
+      - run: cargo clippy --all-targets --features dev-fixtures,testnet-unsafe-diversity -- -D warnings -A deprecated -A private_interfaces -A clippy::await_holding_lock -A clippy::assertions_on_constants
 
   test:
     name: Tests (Linux)

@@ -460,7 +460,7 @@ pub async fn start_dev_probe_echo_server(
                         }
                     });
                 }
-                Err(_) => break,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
             }
         }
     });

@@ -183,10 +183,6 @@ impl BoundedSequenceReplaySet {
 mod tests {
     use super::*;
 
-    fn nonce_from(bytes: [u8; 24]) -> [u8; 24] {
-        bytes
-    }
-
     // ── SlidingReplayWindow (§9.5) ──────────────────────────────────────────
 
     #[test]

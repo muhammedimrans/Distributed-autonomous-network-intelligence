@@ -1,10 +1,7 @@
 //! Phase 6: Privacy Profiles, Traffic Shaping, and Link-Level Padding Test Suite (ADR 0014 / Architecture §12).
 
-use std::time::{Duration, Instant};
-use zero_protocol::path_selection::PathProfile;
-use zero_protocol::privacy::PrivacyLevel;
-use zero_protocol::traffic_shaping::{LinkShaper, LoopScheduler, PoissonDelay, RateLadderStep};
-use zero_protocol::wire_cell::CELL_TOTAL_LEN;
+use std::time::Duration;
+use zero_protocol::traffic_shaping::PoissonDelay;
 
 #[test]
 fn test_poisson_inverse_transform_sampling() {

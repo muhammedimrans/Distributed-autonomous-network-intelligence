@@ -396,6 +396,12 @@ pub struct ExitForwarder {
     v3_pending_connects: V3PendingConnects,
 }
 
+impl Default for ExitForwarder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ExitForwarder {
     pub fn new() -> Self {
         Self {
@@ -1182,8 +1188,11 @@ mod v3_tcp_bridge_tests {
         .expect("backward cell must arrive")
         .unwrap();
         let cell = crate::wire_cell::WireCell::parse(&buf[..n]).unwrap();
-        crate::onion_bwd::client_peel_and_open_return_cell(&[sess.client_side.clone()], &cell)
-            .unwrap()
+        crate::onion_bwd::client_peel_and_open_return_cell(
+            std::slice::from_ref(&sess.client_side),
+            &cell,
+        )
+        .unwrap()
     }
 
     fn permissive_policy() -> ExitPolicy {
@@ -1565,20 +1574,6 @@ mod v3_tcp_bridge_tests {
 #[cfg(test)]
 mod egress_chokepoint_tests {
     use super::*;
-
-    fn syn_to(dst: IpAddr, port: u16) -> Vec<u8> {
-        crate::ip_pkt::build_tcp_segment(
-            IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
-            40_001,
-            dst,
-            port,
-            1,
-            0,
-            0x02,
-            &[],
-        )
-        .unwrap()
-    }
 
     #[test]
     fn check_egress_is_the_one_policy_entry_point() {

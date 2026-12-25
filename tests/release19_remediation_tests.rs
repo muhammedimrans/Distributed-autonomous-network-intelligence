@@ -164,7 +164,7 @@ fn r19_3_trusted_verifying_key_returns_none_for_placeholder() {
     assert_eq!(bytes, vec![0u8; 32], "placeholder must be 32 zero bytes");
 
     // A real key must decode correctly
-    use rand::rngs::OsRng;
+
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let pk_hex = hex::encode(sk.verifying_key().to_bytes());
     let pk_bytes = hex::decode(&pk_hex).unwrap();
@@ -177,7 +177,7 @@ fn r19_3_trusted_verifying_key_returns_none_for_placeholder() {
 fn r19_3_generate_and_load_persistent_signing_key() {
     // We can't use the real config dir safely in tests, but we can verify
     // the key generation logic produces consistent keypairs
-    use rand::rngs::OsRng;
+
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let seed = sk.to_bytes();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
@@ -236,7 +236,6 @@ fn r19_3_check_for_update_returns_none_when_no_url_configured() {
 
 #[test]
 fn r19_3_manifest_sign_verify_roundtrip() {
-    use rand::rngs::OsRng;
     use zero_protocol::release_manager::ChannelManifest;
 
     let sk = zero_protocol::crypto::ed25519_signing_key();
@@ -263,7 +262,6 @@ fn r19_3_manifest_sign_verify_roundtrip() {
 
 #[test]
 fn r19_3_manifest_signature_fails_with_wrong_key() {
-    use rand::rngs::OsRng;
     use zero_protocol::release_manager::ChannelManifest;
 
     let sk1 = zero_protocol::crypto::ed25519_signing_key();

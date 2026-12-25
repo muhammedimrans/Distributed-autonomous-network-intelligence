@@ -378,7 +378,7 @@ fn independent_verification_full_lifecycle_byte_exact() {
     //    `build_self_descriptor`/`generate_identity` — the raw primitive.
     let pq = pq_generate_keypair();
     assert_eq!(pq.ek.len(), MLKEM768_EK_SIZE);
-    let independent_ek_hex = hex::encode(&pq.ek);
+    let independent_ek_hex = hex::encode(pq.ek);
 
     // Hand-assemble a NodeIdentity around that independently-generated key,
     // reusing `generate_identity()` only for the classical Ed25519/ML-DSA-65/

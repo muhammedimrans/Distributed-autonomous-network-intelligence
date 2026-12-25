@@ -20,18 +20,11 @@
 #[path = "common/src_path.rs"]
 mod src_path;
 
-use std::fs;
-use std::path::PathBuf;
-
 use zero_protocol::config::ZeroConfig;
 use zero_protocol::descriptor::Stake;
 use zero_protocol::directory::{
     select_path_require_v3, HopInfo, NodeList, RemoteNode, V3PathError,
 };
-
-fn crate_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
 
 fn read_src(name: &str) -> String {
     src_path::read_src_file(name)

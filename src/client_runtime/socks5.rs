@@ -1,22 +1,8 @@
-//! SOCKS5 proxy for Zero Protocol.
-//!
-//! `.zero` domain interception:
-//! If the destination hostname ends with `.zero`, the SOCKS5 handler bypasses
-//! normal DNS resolution and instead performs a DHT descriptor lookup. This
-//! allows `curl http://blog.zero` to transparently resolve hidden services.
-//!
-//! Connection path for `.zero` (Release 4B, partial):
-//!   1. Detect `.zero` suffix in CONNECT request.
-//!   2. Derive DHT key: BLAKE2b-256("zero-hs-v1-desc" || service_pubkey).
-//!   3. Look up HiddenServiceDescriptor via DHT iterative_find_value.
-//!   4. Validate descriptor signature.
-//!   5. [Release 4C] Build rendezvous circuit + send INTRODUCE1.
-//!   6. [Release 4C] Complete RENDEZVOUS2 handshake → encrypted tunnel.
-//!
-//! In Release 4B, steps 5-6 return SOCKS5 error 0x03 (Network unreachable)
-//! with a diagnostic message indicating what was found.
+//! SOCKS5 proxy (127.0.0.1:1080). CONNECT to IPv4 addresses and host names is
+//! carried through the V3 circuit. `.zero` names are refused; hidden services
+//! are reached with `zero hs-connect`.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
@@ -27,11 +13,7 @@ use tokio::sync::mpsc;
 pub const SOCKS5_PORT: u16 = 1080;
 
 // ---------------------------------------------------------------------------
-// V3 bridge — carries SOCKS5 bytes through the real onion-routed V3
-// forward/backward pipeline (`onion_fwd`/`onion_bwd`/`forward_packet_v3`)
-// instead of the direct, unauthenticated `TcpStream::connect(exit_addr)`
-// used by the classical path below. See
-// docs/migration/CRITICAL_TCP_V3_BYPASS_REMEDIATION_REPORT.md.
+// V3 bridge
 //
 // SOCKS5 has no captured TUN packet to piggyback on, so this synthesizes
 // one: each SOCKS5 CONNECT is assigned a synthetic local port (from a
@@ -228,25 +210,18 @@ impl V3SocksFlowTable {
     }
 }
 
-/// Everything `handle_socks5` needs to bridge into the V3 data plane
-/// instead of connecting directly to the exit. `None` (via
-/// `start_socks5_proxy`'s `v3` parameter) preserves the classical,
-/// non-`require_v3` behavior below completely unchanged.
+/// Everything `handle_socks5` needs to bridge into the V3 data plane.
 #[derive(Clone)]
 pub struct Socks5V3Context {
     pub sphinx_tx: mpsc::Sender<Vec<u8>>,
     pub flows: Arc<V3SocksFlowTable>,
 }
 
-pub async fn start_socks5_proxy(
-    exit_addr: SocketAddr,
-    cancel: tokio_util::sync::CancellationToken,
-    v3: Socks5V3Context,
-) {
+pub async fn start_socks5_proxy(cancel: tokio_util::sync::CancellationToken, v3: Socks5V3Context) {
     let bind = format!("127.0.0.1:{}", SOCKS5_PORT);
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => {
-            println!("[socks5] listening on {} -> {}", bind, exit_addr);
+            println!("[socks5] listening on {}", bind);
             l
         }
         Err(e) => {
@@ -260,10 +235,9 @@ pub async fn start_socks5_proxy(
             result = listener.accept() => {
                 match result {
                     Ok((stream, _from)) => {
-                        let exit = exit_addr;
                         let v3_2 = v3.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_socks5(stream, exit, v3_2).await {
+                            if let Err(e) = handle_socks5(stream, v3_2).await {
                                 eprintln!("[socks5] connection failed: {}", e);
                             }
                         });
@@ -275,11 +249,7 @@ pub async fn start_socks5_proxy(
     }
 }
 
-async fn handle_socks5(
-    mut client: TcpStream,
-    exit_addr: SocketAddr,
-    v3: Socks5V3Context,
-) -> Result<(), String> {
+async fn handle_socks5(mut client: TcpStream, v3: Socks5V3Context) -> Result<(), String> {
     let mut buf = [0u8; 256];
     let n = client.read(&mut buf).await.map_err(|e| e.to_string())?;
     if n < 2 || buf[0] != 5 {
@@ -396,10 +366,8 @@ async fn handle_socks5(
 
     println!("[socks5] CONNECT request received");
 
-    // .zero domain interception: bypass normal DNS and route through DHT.
-    // Full circuit integration is pending Release 4C (intro+rendezvous circuits).
     if host.ends_with(".zero") {
-        return handle_zero_domain(&mut client, &host, port, exit_addr).await;
+        return refuse_zero_domain(&mut client).await;
     }
 
     // P3-5: every SOCKS5 CONNECT goes through the real V3 onion path. The
@@ -435,10 +403,8 @@ async fn handle_connect_v3(
             Ok(v4) => IpAddr::V4(v4),
             Err(e) => {
                 let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                return Err(format!(
-                    "[socks5-v3] DNS resolution failed for {}: {:?}",
-                    host, e
-                ));
+                // Never the name: this text reaches the daemon's log.
+                return Err(format!("[socks5-v3] DNS resolution failed: {e:?}"));
             }
         }
     };
@@ -447,10 +413,7 @@ async fn handle_connect_v3(
     // represented yet — reject explicitly rather than silently failing.
     if !matches!(dst_ip, IpAddr::V4(_)) {
         let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-        return Err(format!(
-            "[socks5-v3] IPv6 destinations not yet supported: {}",
-            host
-        ));
+        return Err("[socks5-v3] IPv6 destinations not yet supported".into());
     }
 
     let (tx, mut rx) = mpsc::channel::<V3Socks5Event>(64);
@@ -593,58 +556,20 @@ async fn handle_connect_v3(
     println!("[socks5-v3] tunnel closed on synthetic port {}", local_port);
     Ok(())
 }
-/// Handle a SOCKS5 CONNECT to a `.zero` hidden service domain.
-///
-/// P4-6 (ADR 0039): the classical intro/rendezvous client transport
-/// (`intro_circuit`/`rendezvous_circuit`/`hs_circuit`, `crypto::onion_*`,
-/// `RelayCell`) was removed. The V3-native path is `zero hs-connect`
-/// (`hs_v3_conn`), pending its wiring into SOCKS5 via descriptor-over-V3
-/// resolution (P4-5). Until then a `.zero` CONNECT is refused, never
-/// silently downgraded onto a removed classical path.
-async fn handle_zero_domain(
-    client: &mut TcpStream,
-    domain: &str,
-    _port: u16,
-    _exit_addr: std::net::SocketAddr,
-) -> Result<(), String> {
+/// `.zero` names are not resolvable over SOCKS5 yet; hidden services are
+/// reached with `zero hs-connect`. Refused here, never sent to an exit.
+async fn refuse_zero_domain(client: &mut TcpStream) -> Result<(), String> {
     let _ = client
         .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await; // SOCKS5 "host unreachable"
-    Err(format!(
-        "[socks5] .zero ({domain}): classical HS client removed (P4-6); use `zero hs-connect`"
-    ))
+    Err(".zero is not available over SOCKS5; use `zero hs-connect`".into())
 }
 
-// ---------------------------------------------------------------------------
-// ICMP proxy — exit-side handler for ZERO_ICMP requests
-// ---------------------------------------------------------------------------
-
-#[cfg(target_os = "windows")]
-async fn handle_icmp_proxy(mut stream: TcpStream, dst_ip: Ipv4Addr) {
-    let _ = stream
-        .write_all(b"ERR icmp not supported on windows exit\r\n")
-        .await;
-    let _ = dst_ip;
-    eprintln!("[icmp] ZERO_ICMP unsupported on windows exit");
-}
-
-// RFC 1071 checksum — see `crate::ip_pkt::internet_checksum` (imported
-// below, Unix-only to match this file's sole caller). Code Health Audit
-// finding D3: this file previously carried its own copy under the name
-// `icmp_checksum`, confirmed byte-for-byte equivalent to the canonical
-// one, now consolidated.
-#[cfg(not(target_os = "windows"))]
 // ---------------------------------------------------------------------------
 // V3 SOCKS5 bridge — focused tests (CRITICAL_TCP_V3_BYPASS_REMEDIATION_
 // REPORT.md §11). `V3SocksFlowTable`'s port-allocation and backward-packet
 // classification logic is pure and synchronous, so it is tested directly
-// here rather than via a running SOCKS5 proxy. Note (same honest-scope
-// caveat as `tests/runtime4_general_tcp_udp_return_tests.rs`): `socks5.rs`
-// is bin-only, so these run only via `cargo test --bin zero`, which is
-// currently blocked crate-wide by pre-existing, unrelated compile breakage
-// in handshake_runtime.rs/directory.rs/onion_fwd.rs/onion_bwd.rs/
-// zdil/privacy_filter.rs (none touched by this remediation) — see the
-// report's §11/§16 for the disclosed scope.
+// here rather than via a running SOCKS5 proxy.
 #[cfg(test)]
 mod v3_socks5_bridge_tests {
     use super::*;

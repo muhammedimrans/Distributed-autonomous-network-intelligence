@@ -117,11 +117,4 @@ mod tests {
         assert!(!out.contains_key("not_a_real_param"));
         assert_eq!(out.len(), crate::dirauth::PARAM_DEFAULTS.len());
     }
-
-    // `live()` backs a process-wide OnceLock: cargo test runs #[test] fns
-    // concurrently by default, so any test that mutates it via
-    // apply_verified_params() must serialize against other such tests in
-    // this module (this lock cannot protect against unrelated tests
-    // elsewhere in the crate touching the same global).
-    static GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

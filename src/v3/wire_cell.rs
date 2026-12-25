@@ -856,7 +856,7 @@ mod tests {
     use super::*;
     use crate::onion_fwd::FLAG_COVER;
     use crate::onion_fwd::FLAG_LOOP;
-    use crate::replay::SlidingReplayWindow;
+
     use serde_json::Value;
 
     fn hex(s: &str) -> Vec<u8> {

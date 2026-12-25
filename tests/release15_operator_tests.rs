@@ -4,7 +4,7 @@
 //! channel set/get, encrypted backup round-trip, recovery workflow, extended doctor.
 
 use zero_protocol::node_ops::{
-    decrypt_backup_json, encrypt_backup_json, run_doctor, run_recovery, CheckStatus, DoctorCheck,
+    decrypt_backup_json, encrypt_backup_json, run_doctor, run_recovery, CheckStatus,
     RecoveryReport, RecoveryStatus, RecoveryStep,
 };
 use zero_protocol::release_manager::{
@@ -52,9 +52,6 @@ fn r15_channel_manifest_canonical_bytes_deterministic() {
 
 #[test]
 fn r15_channel_manifest_sign_and_verify() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 
@@ -66,9 +63,6 @@ fn r15_channel_manifest_sign_and_verify() {
 
 #[test]
 fn r15_channel_manifest_wrong_key_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let wrong_sk = zero_protocol::crypto::ed25519_signing_key();
     let wrong_vk = wrong_sk.verifying_key();
@@ -84,9 +78,6 @@ fn r15_channel_manifest_wrong_key_rejects() {
 
 #[test]
 fn r15_channel_manifest_tampered_version_fails() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
 

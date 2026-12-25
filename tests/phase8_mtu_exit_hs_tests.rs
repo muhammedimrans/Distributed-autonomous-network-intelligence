@@ -8,6 +8,3 @@
 //! 5. Post-quantum self-authenticating base32 `.zero` hidden service address encode/decode/tamper checks.
 //! 6. 3-tier Vanguard topology path selection (Guard -> L2 -> L3 -> Target).
 //! 7. Intro point Proof-of-Work puzzle generation, client solving, and verification.
-
-use std::time::Instant;
-use zero_protocol::mtu::*;

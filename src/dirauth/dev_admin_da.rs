@@ -21,11 +21,6 @@
 
 #![cfg(any(feature = "dev-fixtures", feature = "authority-live"))]
 
-#[cfg(test)]
-use crate::{
-    crypto::dual_sign,
-    descriptor::{SignatureEntry, ALG_ED25519, ALG_ML_DSA65},
-};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -542,32 +537,6 @@ pub fn load_admin_durable_state(state_dir: &std::path::Path) -> Option<DevAdminD
     let path = state_dir.join(ADMIN_DURABLE_STATE_FILENAME);
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
-}
-
-/// Convenience: sign an already-built vote content with an explicit
-/// key_id override, used only by tests that need to construct a
-/// deliberately-forged vote (e.g. a wrong-voter signature) — kept in this
-/// module rather than duplicated in every test file needing it. Not used
-/// by any real admission path.
-#[cfg(test)]
-pub(crate) fn sign_raw(
-    ml_dsa65_seed: &[u8; MLDSA65_SEED_LEN],
-    ed25519_seed: &[u8; 32],
-    msg: &[u8],
-) -> Vec<SignatureEntry> {
-    let dual = dual_sign(ml_dsa65_seed, ed25519_seed, msg).expect("dual_sign");
-    vec![
-        SignatureEntry {
-            alg: ALG_ML_DSA65.to_string(),
-            key_id: "unused".to_string(),
-            sig: hex::encode(&dual.ml_dsa65),
-        },
-        SignatureEntry {
-            alg: ALG_ED25519.to_string(),
-            key_id: "unused".to_string(),
-            sig: hex::encode(dual.ed25519),
-        },
-    ]
 }
 
 // ---------------------------------------------------------------------------

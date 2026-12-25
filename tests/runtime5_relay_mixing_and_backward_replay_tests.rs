@@ -21,7 +21,6 @@
 #[path = "common/src_path.rs"]
 mod src_path;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use zero_protocol::replay::SlidingReplayWindow;

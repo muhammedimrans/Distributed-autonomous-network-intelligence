@@ -13,10 +13,10 @@ pub use crate::ip_pkt::{CLIENT_TUN_IPV6, EXIT_TUN_IPV6};
 
 #[cfg(target_os = "windows")]
 pub use crate::tun_windows::{
-    add_full_tunnel_routes, add_route, check_route, clear_adapter_dns, create_tun, destroy_tun,
-    disable_kill_switch, enable_kill_switch, print_setup_instructions, remove_full_tunnel_routes,
-    restore_physical_dns, set_adapter_dns, snapshot_and_redirect_physical_dns,
-    verify_split_routes_installed, CLIENT_TUN_IP, TUN_MTU,
+    add_full_tunnel_routes, add_route, clear_adapter_dns, create_tun, destroy_tun,
+    disable_kill_switch, enable_kill_switch, remove_full_tunnel_routes, restore_physical_dns,
+    set_adapter_dns, snapshot_and_redirect_physical_dns, verify_split_routes_installed,
+    CLIENT_TUN_IP, TUN_MTU,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -319,22 +319,6 @@ mod unix_tun {
         }
     }
 
-    pub fn disable_kill_switch(_iface: &str, _node_ips: &[&str]) {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(gw_str) = std::fs::read_to_string("/tmp/zero_gw_backup") {
-                let parts: Vec<&str> = gw_str.split_whitespace().collect();
-                if parts.len() >= 5 && parts[1] == "via" {
-                    let _ = std::process::Command::new("ip")
-                        .args(["route", "add", "default", "via", parts[2], "dev", parts[4]])
-                        .output();
-                }
-                let _ = std::fs::remove_file("/tmp/zero_gw_backup");
-            }
-            println!("[killswitch] disabled");
-        }
-    }
-
     fn detect_default_gateway() -> (String, String) {
         #[cfg(target_os = "linux")]
         {
@@ -364,6 +348,6 @@ mod unix_tun {
 #[cfg(not(target_os = "windows"))]
 #[allow(unused_imports)]
 pub use unix_tun::{
-    add_full_tunnel_routes, add_route, create_tun, destroy_tun, disable_kill_switch,
-    remove_full_tunnel_routes, set_adapter_dns, TunHandle, CLIENT_TUN_IP, EXIT_TUN_IP, TUN_MTU,
+    add_full_tunnel_routes, add_route, create_tun, destroy_tun, remove_full_tunnel_routes,
+    set_adapter_dns, TunHandle, CLIENT_TUN_IP, EXIT_TUN_IP, TUN_MTU,
 };

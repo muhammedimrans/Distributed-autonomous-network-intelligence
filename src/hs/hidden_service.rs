@@ -260,17 +260,17 @@ impl HiddenService {
         mh.update(b"zero-hs-v1-handshake");
         mh.update(dh1.as_bytes());
         mh.update(dh2.as_bytes());
-        mh.update(&cookie.0);
+        mh.update(cookie.0);
         let master: [u8; 32] = mh.finalize().into();
 
         let mut ch = Blake2b256::new();
         ch.update(b"zero-hs-v1-cs");
-        ch.update(&master);
+        ch.update(master);
         let k_cs: [u8; 32] = ch.finalize().into();
 
         let mut sh = Blake2b256::new();
         sh.update(b"zero-hs-v1-sc");
-        sh.update(&master);
+        sh.update(master);
         let k_sc: [u8; 32] = sh.finalize().into();
 
         (k_cs, k_sc)
@@ -280,10 +280,6 @@ impl HiddenService {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_identity() -> HsIdentity {
-        HsIdentity::generate()
-    }
 
     #[test]
     fn derive_session_keys_symmetric() {
@@ -313,15 +309,15 @@ mod tests {
         mh.update(b"zero-hs-v1-handshake");
         mh.update(dh1_s.as_bytes());
         mh.update(dh2_s.as_bytes());
-        mh.update(&cookie.0);
+        mh.update(cookie.0);
         let master: [u8; 32] = mh.finalize().into();
         let mut ch = B256::new();
         ch.update(b"zero-hs-v1-cs");
-        ch.update(&master);
+        ch.update(master);
         let k_cs_s: [u8; 32] = ch.finalize().into();
         let mut sh = B256::new();
         sh.update(b"zero-hs-v1-sc");
-        sh.update(&master);
+        sh.update(master);
         let k_sc_s: [u8; 32] = sh.finalize().into();
 
         assert_eq!(k_cs_c, k_cs_s, "k_cs must match between client and service");
@@ -346,7 +342,7 @@ mod tests {
         let mut h = B256::new();
         h.update(b"zero-hs-v1-rz1-auth");
         h.update(dh2.as_bytes());
-        h.update(&cookie.0);
+        h.update(cookie.0);
         let expected: [u8; 32] = h.finalize().into();
 
         assert_eq!(tag, expected, "auth tag must be verifiable by client");

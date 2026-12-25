@@ -490,6 +490,7 @@ pub(crate) mod topology {
     use std::collections::{BTreeMap, BTreeSet};
 
     #[derive(Debug)]
+    #[allow(dead_code)] // printed through Debug in assertions
     pub enum RoundError {
         InvalidAdminPool(AuthorityPoolConfigError),
         InvalidTrustPool(AuthorityPoolConfigError),
@@ -1437,7 +1438,7 @@ mod tests {
         // Roster non-overlap, independent of any particular round.
         let admin_roster = TrustedAuthoritySet {
             authorities: (1u8..=5)
-                .map(|i| DevAdminDaIdentity::dev_fixture(i))
+                .map(DevAdminDaIdentity::dev_fixture)
                 .map(|id| TrustedAuthority {
                     key_id: id.key_id,
                     ml_dsa65_pk_hex: hex::encode(&id.ml_dsa65_pk),

@@ -16,7 +16,6 @@ pub const MSG_KEEPALIVE: u8 = 0x11; // NAT keepalive
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     // ── pad_to_cell / unpad_cell ─────────────────────────────────────────────
 

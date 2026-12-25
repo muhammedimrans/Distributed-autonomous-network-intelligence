@@ -198,7 +198,7 @@ pub enum SlotKind {
 // ---------------------------------------------------------------------------
 
 /// Constant-rate link shaper pacing outbound packets onto the physical link.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct LinkShaper {
     /// Total real data cells transmitted.
     real_cells_count: u64,
@@ -248,7 +248,6 @@ impl LinkShaper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire_cell::CELL_TOTAL_LEN;
 
     #[test]
     fn test_rate_ladder_intervals_and_rates() {

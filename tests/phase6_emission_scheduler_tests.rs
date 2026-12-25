@@ -15,8 +15,6 @@
 //! from here is the crypto: building the actual cell needs a live circuit,
 //! and that is the multi-process suite's job.
 
-use std::time::{Duration, Instant};
-
 use zero_protocol::circuit_control::{padding_shortfall, MAX_PADDING_BACKLOG_SLOTS};
 use zero_protocol::emission::{EmissionQueue, MAX_EMISSION_QUEUE_CELLS};
 use zero_protocol::traffic_shaping::{LinkShaper, RateLadderStep, SlotKind};

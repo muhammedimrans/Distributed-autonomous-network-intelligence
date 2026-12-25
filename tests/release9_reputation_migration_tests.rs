@@ -1,6 +1,6 @@
 //! Release 9 — Phase R9-3 — Reputation by Ed25519 pubkey migration tests.
 
-use zero_protocol::reputation::{ReputationEntry, ReputationStore, SCORE_INITIAL};
+use zero_protocol::reputation::{ReputationEntry, ReputationStore};
 
 // ---------------------------------------------------------------------------
 // Migration idempotency — regression tests for legacy_* double-prefix bug

@@ -19,51 +19,6 @@ static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // M-01: Reputation enforcement helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn make_remote_node(address: &str, weight: u32) -> RemoteNode {
-    RemoteNode {
-        address: address.to_string(),
-        public_key: String::new(),
-        node_type: "guard".to_string(),
-        bandwidth: 100,
-        uptime: 1.0,
-        weight,
-        online: true,
-        ed25519_pk: String::new(),
-        ml_dsa65_pk: String::new(),
-        x25519_pk: String::new(),
-        ml_kem_768: String::new(),
-        fingerprint: String::new(),
-        family: Vec::new(),
-        stake: zero_protocol::descriptor::Stake::default(),
-        revoked: false,
-        network_attribution: None,
-    }
-}
-
-fn four_node_list() -> NodeList {
-    NodeList {
-        guards: vec![
-            make_remote_node("1.2.3.4:9001", 50),
-            make_remote_node("1.2.3.5:9001", 50),
-        ],
-        relays: vec![],
-        // Distinct /16 between the two mixes (F-034/Phase 3 Part 1 subnet
-        // check): relays is empty above, so L3/L4 draw both the relay-role
-        // and mix-role hop from this same pool — they must be mutually
-        // diverse for that to succeed.
-        mix_nodes: vec![
-            make_remote_node("2.2.3.4:9002", 50),
-            make_remote_node("2.5.3.5:9002", 50),
-        ],
-        exits: vec![
-            make_remote_node("3.2.3.4:9004", 50),
-            make_remote_node("3.2.3.5:9004", 50),
-        ],
-        online_nodes: 6,
-        total_nodes: 6,
-    }
-}
-
 #[test]
 fn m01_initial_score_is_score_initial() {
     let rep = ReputationStore::default();
@@ -169,8 +124,7 @@ fn beta2_release_server_config_fails_with_placeholder_pubkey() {
 #[test]
 fn beta2_release_server_config_succeeds_with_valid_key_and_url() {
     let _guard = ENV_MUTEX.lock().unwrap();
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
+
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_URL", "https://releases.example.com");
@@ -190,8 +144,7 @@ fn beta2_release_server_config_succeeds_with_valid_key_and_url() {
 #[test]
 fn beta2_release_server_config_manifest_url_format() {
     let _guard = ENV_MUTEX.lock().unwrap();
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
+
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_URL", "https://releases.example.com/");
@@ -237,8 +190,7 @@ fn beta3_trusted_verifying_key_returns_none_for_placeholder() {
 #[test]
 fn beta3_trusted_verifying_key_returns_some_for_real_key() {
     let _guard = ENV_MUTEX.lock().unwrap();
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
+
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);
@@ -252,8 +204,6 @@ fn beta3_trusted_verifying_key_returns_some_for_real_key() {
 
 #[test]
 fn beta3_manifest_signature_valid_accepts() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let mut manifest = ChannelManifest {
@@ -272,8 +222,6 @@ fn beta3_manifest_signature_valid_accepts() {
 
 #[test]
 fn beta3_manifest_signature_wrong_key_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     let sk1 = zero_protocol::crypto::ed25519_signing_key();
     let sk2 = zero_protocol::crypto::ed25519_signing_key();
     let vk2 = sk2.verifying_key();
@@ -294,8 +242,6 @@ fn beta3_manifest_signature_wrong_key_rejects() {
 
 #[test]
 fn beta3_manifest_signature_tampered_payload_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let mut manifest = ChannelManifest {
@@ -316,8 +262,6 @@ fn beta3_manifest_signature_tampered_payload_rejects() {
 
 #[test]
 fn beta3_manifest_signature_bad_hex_rejects() {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let vk = sk.verifying_key();
     let manifest = ChannelManifest {
@@ -412,8 +356,7 @@ fn beta_upgrade_gate_requires_both_url_and_key() {
     std::env::remove_var("ZERO_RELEASE_URL");
 
     // Key only → still blocked (no URL).
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
+
     let sk = zero_protocol::crypto::ed25519_signing_key();
     let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
     std::env::set_var("ZERO_RELEASE_PUBKEY", &pubkey_hex);

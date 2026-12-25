@@ -3210,7 +3210,7 @@ mod tests {
         // anchor's roster only trusts a DIFFERENT admin DA (index 2) —
         // the measurement's own measurer is not a roster member.
         let (vote, record) = one_relay_state_with_measurement(1, period, 42);
-        let roster = vec![DevAdminDaIdentity::dev_fixture(2)]
+        let roster = [DevAdminDaIdentity::dev_fixture(2)]
             .iter()
             .map(|id| TrustedAuthority {
                 key_id: id.key_id.clone(),
@@ -4349,8 +4349,7 @@ mod tests {
     #[tokio::test]
     async fn test_partial_signing_process_restart_same_identity() {
         let dir = tmp_dir("partial-restart");
-        let (urls, roster, mut handles, admin) =
-            spin_up_admin_and_n_partial_signers(&dir, 2, 2).await;
+        let (urls, roster, handles, admin) = spin_up_admin_and_n_partial_signers(&dir, 2, 2).await;
         let period = current_period();
         let before = fetch_all_partials(&urls, period).await;
 

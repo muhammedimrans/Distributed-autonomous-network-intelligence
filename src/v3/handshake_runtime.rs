@@ -578,7 +578,7 @@ mod tests {
         // Setup Relay Keys
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_pq = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek;
         let relay_fingerprint = [0x55u8; 32];
         let consensus_hash = [0xAAu8; 32];
         let network_id = 1u32;
@@ -675,7 +675,7 @@ mod tests {
 
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_pq = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek;
         let relay_fingerprint = [0x55u8; 32];
         let consensus_hash = [0xAAu8; 32];
         let network_id = 1u32;
@@ -831,7 +831,7 @@ mod tests {
     fn test_v3_handshake_transcript_mismatch_fails() {
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_pq = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek.as_slice().try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_pq.ek;
         let relay_fingerprint = [0x55u8; 32];
         let consensus_hash = [0xAAu8; 32];
         let network_id = 1u32;
@@ -907,7 +907,7 @@ mod tests {
 
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_kp = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek.try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek;
         let relay_ed25519 = hex::encode([0x33u8; 32]);
         let relay_fingerprint = derive_relay_fingerprint(&relay_ed25519, &relay_pk);
 
@@ -1034,7 +1034,7 @@ mod retry_handshake_tests {
 
         let (relay_pk, relay_sk) = crate::crypto::generate_keypair();
         let relay_kp = crate::crypto::pq_generate_keypair();
-        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek.try_into().unwrap();
+        let relay_mlkem_ek: [u8; 1184] = relay_kp.ek;
         let relay_fingerprint = [0x44u8; 32];
         let consensus_hash = [0x55u8; 32];
         let cid = [9u8; 8];

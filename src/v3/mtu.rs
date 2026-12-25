@@ -438,7 +438,6 @@ fn compute_ipv6_pseudo_checksum(src: &[u8], dst: &[u8], next_hdr: u8, len: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn syn_with_mss_1460() -> Vec<u8> {
         vec![

@@ -1747,8 +1747,8 @@ async fn run_suite() {
     // here with a real, previously-published, valid relay identity that is
     // simply not part of THIS round, rather than a never-published one.
     {
-        let doc =
-            build_signed_document(&[guard_desc_path.clone()]).expect("build guard-only document");
+        let doc = build_signed_document(std::slice::from_ref(&guard_desc_path))
+            .expect("build guard-only document");
         // True by construction: this document's relay list is built from
         // ONLY guard_desc_path above, so Mix1 is not part of this round —
         // asserted directly on the object rather than assumed.

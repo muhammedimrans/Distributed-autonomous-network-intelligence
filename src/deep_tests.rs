@@ -8,8 +8,6 @@
 mod crypto_tests {
     use crate::crypto::*;
 
-    fn init() {}
-
     // P3-10: the X25519 session-derivation and classical onion-layer tests
     // are gone with the code they covered. V3's key schedule and onion
     // layers are vector-pinned in `src/v3/kdf.rs`, `src/v3/onion_fwd.rs`
@@ -58,7 +56,6 @@ mod crypto_tests {
 
 #[cfg(test)]
 mod packet_tests {
-    use crate::packet::*;
 
     // P3-10: `RelayPayload` and the classical outer `MSG_*` framing are
     // deleted. The V3 cell's own type byte and layout are vector-pinned in
@@ -68,14 +65,7 @@ mod packet_tests {
 // ── Replay protection ───────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod replay_tests {
-
-    fn nonce(b: [u8; 24]) -> [u8; 24] {
-        b
-    }
-
-    fn init() {}
-}
+mod replay_tests {}
 
 // ── Reputation system ───────────────────────────────────────────────────────
 
@@ -204,7 +194,6 @@ mod reputation_tests {
 #[cfg(test)]
 mod directory_tests {
 
-    use crate::directory::NodeList;
     use crate::directory::RemoteNode;
     fn node(addr: &str, kind: &str) -> RemoteNode {
         RemoteNode {
@@ -226,78 +215,6 @@ mod directory_tests {
             stake: crate::descriptor::Stake::default(),
             revoked: false,
             network_attribution: None,
-        }
-    }
-
-    /// Like `node()` but with an explicit fingerprint/family for the new
-    /// §4.1 diversity tests — the two axes `node()` deliberately leaves inert.
-    fn node_with_identity(
-        addr: &str,
-        kind: &str,
-        fingerprint: &str,
-        family: &[&str],
-    ) -> RemoteNode {
-        let mut n = node(addr, kind);
-        n.fingerprint = fingerprint.to_string();
-        n.family = family.iter().map(|s| s.to_string()).collect();
-        n
-    }
-
-    /// Like `node_with_identity` but also sets `network_attribution` — for
-    /// F-045 clauses (a)/(b)'s guard/exit-positional country and AS tests.
-    fn node_with_na(
-        addr: &str,
-        kind: &str,
-        fingerprint: &str,
-        as_number: u32,
-        provider: &str,
-        country: &str,
-    ) -> RemoteNode {
-        let mut n = node_with_identity(addr, kind, fingerprint, &[]);
-        n.network_attribution = Some(crate::directory::NetworkAttribution {
-            as_number,
-            provider: provider.to_string(),
-            country: country.to_string(),
-        });
-        n
-    }
-
-    // `select_path()` for level >= 2 consults `crate::guard::load_set()`,
-    // a real file at $HOME/.zero/guard_set.json — guard.rs's own tests use
-    // this identical HOME_MUTEX + tempdir pattern for the same reason: a
-    // guard set persisted by an earlier test (or a prior real run) would
-    // silently override the `NodeList` a test constructs here, defeating
-    // exactly the diversity invariant being tested. Only needed by tests
-    // whose assertion depends on *which* guard was actually used.
-    static HOME_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Runs `f` with `HOME` pointed at a fresh, empty temp directory, so
-    /// `select_path()`'s guard-set persistence starts from nothing and is
-    /// built strictly from the `NodeList` `f` constructs.
-    fn with_isolated_guard_state<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = HOME_MUTEX.lock().unwrap();
-        let tmpdir = tempfile::tempdir().unwrap();
-        let prior_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", tmpdir.path());
-        let result = f();
-        match prior_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-        result
-    }
-
-    fn full_nodelist() -> NodeList {
-        NodeList {
-            // Distinct /16 per node (F-034/Phase 3 Part 1 subnet-diversity
-            // check) — same-/16 nodes used to be fine to combine into one
-            // path; that's exactly what this phase makes fail closed.
-            guards: vec![node("1.0.0.1:9001", "guard")],
-            relays: vec![node("2.0.0.2:9002", "relay")],
-            mix_nodes: vec![node("3.0.0.3:9003", "mix"), node("4.0.0.4:9004", "mix")],
-            exits: vec![node("5.0.0.5:9005", "exit")],
-            online_nodes: 5,
-            total_nodes: 5,
         }
     }
 
@@ -411,7 +328,6 @@ mod config_tests {
 #[cfg(test)]
 mod privacy_invariants {
     use crate::privacy::PrivacyLevel;
-    use std::time::Duration;
 
     #[test]
     fn higher_level_never_less_delay_than_lower() {

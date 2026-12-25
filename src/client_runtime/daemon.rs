@@ -634,6 +634,8 @@ enum VpnState {
         circuit_rotations: Arc<std::sync::atomic::AtomicU32>,
         /// Physical adapter DNS state captured on connect; restored on disconnect.
         dns_snapshot: std::collections::HashMap<String, Vec<String>>,
+        /// Guards with a host route around the tunnel; removed on disconnect.
+        bypass_ips: Vec<String>,
     },
     Error(String),
 }
@@ -2035,7 +2037,7 @@ async fn start_vpn(
     }
 
     // ── Fix 1: Install split-default routes with interface pinning + verify ──
-    let _tun_ifindex: u32 = {
+    let (_tun_ifindex, bypass_ips): (u32, Vec<String>) = {
         let mut bypass_set: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         // Only each circuit's Guard is reached directly; everything else goes
@@ -2058,18 +2060,14 @@ async fn start_vpn(
 
         let bypass_strings: Vec<String> = bypass_set.into_iter().collect();
         let node_ips: Vec<&str> = bypass_strings.iter().map(|s| s.as_str()).collect();
-        eprintln!(
-            "[daemon] Bypass routes for {} IPs: {:?}",
-            node_ips.len(),
-            node_ips
-        );
+        eprintln!("[daemon] bypass routes for {} guard(s)", node_ips.len());
 
         eprintln!(
             "[TIMING][vpn] +{}ms add_full_tunnel_routes start",
             t_vpn.elapsed().as_millis()
         );
         #[cfg(target_os = "windows")]
-        let _route_result = match tun::add_full_tunnel_routes(&tun.interface_name, &node_ips) {
+        let ifindex = match tun::add_full_tunnel_routes(&tun.interface_name, &node_ips) {
             Ok(idx) => {
                 eprintln!(
                     "[TIMING][vpn] +{}ms add_full_tunnel_routes finish",
@@ -2080,7 +2078,7 @@ async fn start_vpn(
                     "[TIMING][vpn] +{}ms enable_kill_switch start",
                     t_vpn.elapsed().as_millis()
                 );
-                tun::enable_kill_switch(&tun.interface_name, &node_ips);
+                tun::enable_kill_switch();
                 eprintln!(
                     "[TIMING][vpn] +{}ms enable_kill_switch finish",
                     t_vpn.elapsed().as_millis()
@@ -2103,12 +2101,15 @@ async fn start_vpn(
             }
         };
         #[cfg(not(target_os = "windows"))]
-        tun::add_full_tunnel_routes(&tun.interface_name, &node_ips);
+        let ifindex = {
+            tun::add_full_tunnel_routes(&tun.interface_name, &node_ips);
+            0
+        };
         eprintln!(
             "[TIMING][vpn] +{}ms routes+killswitch done",
             t_vpn.elapsed().as_millis()
         );
-        0u32
+        (ifindex, bypass_strings)
     };
 
     // P3-10: the STUN-derived return address is gone with the classical
@@ -2501,19 +2502,6 @@ async fn start_vpn(
     }
     // SOCKS5 proxy — TCP tunnel through exit node
     {
-        let exit_addr: std::net::SocketAddr = {
-            let c = core.read().await;
-            let circ = c.get(0);
-            circ.path
-                .hops
-                .last()
-                .map(|h| {
-                    let a = h.address;
-                    // Exit node ZERO_PROXY port = node_port + 1000
-                    std::net::SocketAddr::new(a.ip(), a.port() + 1000)
-                })
-                .unwrap_or_else(|| "204.168.195.49:10004".parse().unwrap())
-        };
         let s5_cancel = cancel.clone();
         // V3 bridge context — SOCKS5 is V3-only (P3-5).
         let s5_v3 = crate::socks5::Socks5V3Context {
@@ -2521,12 +2509,8 @@ async fn start_vpn(
             flows: socks5_v3_flows.clone(),
         };
         tokio::spawn(async move {
-            crate::socks5::start_socks5_proxy(exit_addr, s5_cancel, s5_v3).await;
+            crate::socks5::start_socks5_proxy(s5_cancel, s5_v3).await;
         });
-        eprintln!(
-            "[daemon] SOCKS5 proxy started on 127.0.0.1:1080 -> {}",
-            exit_addr
-        );
     }
 
     // Inbound task — grabs current socket each iteration for soft handover
@@ -2928,6 +2912,7 @@ async fn start_vpn(
             circuit_rotations,
             cancel,
             dns_snapshot,
+            bypass_ips,
         };
     }
     eprintln!(
@@ -3423,24 +3408,26 @@ async fn build_circuit_attempt(
 async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
     let t_disc = std::time::Instant::now();
     eprintln!("[TIMING][disc] +0ms disconnect_vpn start");
-    let (token, iface, dns_snap) = {
+    let (token, iface, dns_snap, bypass_ips) = {
         let mut s = state.lock().await;
         match &s.vpn {
             VpnState::Connected {
                 cancel,
                 interface,
                 dns_snapshot,
+                bypass_ips,
                 ..
             } => {
                 let t = cancel.clone();
+                let bypass = bypass_ips.clone();
                 let iface = interface.clone();
                 let snap = dns_snapshot.clone();
                 s.vpn = VpnState::Disconnected;
-                (Some(t), Some(iface), Some(snap))
+                (Some(t), Some(iface), Some(snap), bypass)
             }
             _ => {
                 s.vpn = VpnState::Disconnected;
-                (None, None, None)
+                (None, None, None, Vec::new())
             }
         }
     };
@@ -3453,18 +3440,8 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
         //   5. Flush DNS cache
         //   6. Tear down TUN
         {
-            let node_ips: Vec<&str> = vec![
-                "89.167.84.13",
-                "204.168.177.167",
-                "204.168.174.147",
-                "204.168.195.49",
-            ];
-            // Restore firewall + re-enable IPv6 on physical adapters
-            eprintln!(
-                "[TIMING][disc] +{}ms disable_kill_switch start",
-                t_disc.elapsed().as_millis()
-            );
-            crate::tun::disable_kill_switch("zp0", &node_ips);
+            #[cfg(target_os = "windows")]
+            crate::tun::disable_kill_switch();
             // P2-13: an explicit disconnect is the ONLY thing that takes
             // containment down. Idempotent, so a disconnect with nothing
             // installed (or after a crash-and-restart) is not an error.
@@ -3486,6 +3463,7 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, _explicit: bool) {
                 "[TIMING][disc] +{}ms remove_full_tunnel_routes start",
                 t_disc.elapsed().as_millis()
             );
+            let node_ips: Vec<&str> = bypass_ips.iter().map(String::as_str).collect();
             crate::tun::remove_full_tunnel_routes(&node_ips);
             eprintln!(
                 "[TIMING][disc] +{}ms remove_full_tunnel_routes finish",
@@ -3692,7 +3670,7 @@ pub async fn print_status() {
                 );
 
                 // Kill switch status
-                let ks = if std::path::Path::new("/tmp/zero_gw_backup").exists() {
+                let ks = if crate::containment::is_active() {
                     "armed"
                 } else {
                     "off"
