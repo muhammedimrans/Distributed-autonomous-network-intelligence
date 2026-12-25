@@ -910,7 +910,7 @@ pub fn snapshot_and_redirect_physical_dns() -> Result<HashMap<String, Vec<String
         // DHCP cannot restore the original servers during the session.
         let redirect_cmd = format!(
             "Set-DnsClientServerAddress -InterfaceAlias {} -ServerAddresses '127.0.0.1'",
-            ps_quote(alias)
+            ps_quote(&alias)
         );
         match std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &redirect_cmd])
