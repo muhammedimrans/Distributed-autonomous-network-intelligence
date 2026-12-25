@@ -57,7 +57,27 @@ can carry, and uploads depended on the operating system's TCP, which takes the c
 `scripts/lab` runs the real binaries in network namespaces with the delays of the 25 December testnet. The
 figures are medians of three to five requests, before and after, on one machine.
 
-@TABLE@
+| | Level 1 | Level 2 | Level 3 |
+|---|---|---|---|
+| Connection open | 0.48 → 0.00 s | 0.53 → 0.00 s | 0.71 → 0.00 s |
+| HTTPS, first byte | 1.46 → 0.98 s | 1.61 → 1.08 s | 2.21 → 1.48 s |
+| HTTPS page of 100 KB | 2.06 → 1.14 s | 2.39 → 1.28 s | 3.12 → 2.04 s |
+| 24 objects of 40 KB, 6 at once | 3.45 → 2.80 s | 3.99 → 2.97 s | 5.28 → 4.47 s |
+| 5 MB download | 1021 → 2292 KB/s | 864 → 2502 KB/s | 589 → 1194 KB/s |
+| 20 MB download | 1709 → 3997 KB/s | 1413 → 2585 KB/s | 953 → 2258 KB/s |
+| 2 MB upload | 286 → 1292 KB/s | 241 → 1127 KB/s | 216 → 402 KB/s |
+
+The same with 0.5% of all packets lost on every link and 40 Mbit/s per link:
+
+| | Level 1 | Level 3 |
+|---|---|---|
+| Connection open | 0.49 → 0.00 s | 0.69 → 0.00 s |
+| HTTPS, first byte | 1.47 → 0.99 s | 2.78 → 1.47 s |
+| HTTPS page of 100 KB | 2.89 → 2.42 s | 3.57 → 2.85 s |
+| 24 objects of 40 KB, 6 at once | 6.85 → 5.80 s | 9.67 → 8.84 s |
+| 5 MB download | 95 → 1039 KB/s | 35 → 410 KB/s |
+| 20 MB download | 96 → 1382 KB/s | 16 → 319 KB/s |
+| 2 MB upload | 159 → 582 KB/s | — |
 
 The lab has no competing traffic, and all its relays share two processor cores. A run on real servers still has to
 confirm the figures.
@@ -77,6 +97,9 @@ confirm the figures.
   instead of "connection refused". SOCKS5 clients are told of success in advance for the same reason.
 - **Relays first, then clients.** An older exit does not know the instant SYN, and such a connection fails. An older
   client works with a new exit.
+- The client's port inside the tunnel is random and rests for a minute after its connection. In the first version it did
+  not, and one connection in a thousand met late packets of an earlier one and broke. 6,000 short connections in a row,
+  4,200 at level 3 over SOCKS5, and 1,500 with 1% loss pass.
 - The number the client chooses is random and seen by nobody but the exit.
 - The first request now follows the SYN immediately. The Guard already saw a burst when a connection opened; it now sees
   one burst where there were two or three.
