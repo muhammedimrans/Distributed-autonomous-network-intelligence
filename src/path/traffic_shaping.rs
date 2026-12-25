@@ -1,70 +1,8 @@
-//! Traffic Shaping, Link-Level Padding, and Rate Ladder Subsystem (§12 / ADR 0014).
-//!
-//! Provides:
-//! 1. 4-step Link Rate Ladder (50, 200, 800, 3200 cells/s) with 60s minimum hold times.
-//! 2. Memoryless Poisson Delay Generator ($Δt = -\ln(U)/\lambda$).
-//! 3. Link-level slot pacer injecting real packets, L3 loop cells, or constant dummy padding.
-//! 4. Synthetic Chaff & Loop Cell Generator adhering to 1320-byte wire geometry.
+//! Random delays that have no memory: the client's optional hold, and the times
+//! of loop cells (architecture §12.4, §12.5).
 
 use rand::{rngs::OsRng, RngCore};
-use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-
-// ---------------------------------------------------------------------------
-// Rate Ladder (§12.3)
-// ---------------------------------------------------------------------------
-
-/// The standard 4-step rate ladder for link-level constant-rate shaping.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum RateLadderStep {
-    /// Step 0: 50 cells/s (~0.5 Mbit/s) — Mobile / metered links (~8 MB/h idle cost)
-    Step0_50 = 0,
-    /// Step 1: 200 cells/s (~2.0 Mbit/s) — Default standard (~33 MB/h idle cost)
-    #[default]
-    Step1_200 = 1,
-    /// Step 2: 800 cells/s (~8.0 Mbit/s) — High bandwidth (~130 MB/h idle cost)
-    Step2_800 = 2,
-    /// Step 3: 3200 cells/s (~32.0 Mbit/s) — Ultra performance (~520 MB/h idle cost)
-    Step3_3200 = 3,
-}
-
-impl RateLadderStep {
-    /// Decode from step integer (0..=3).
-    pub fn from_step(step: u8) -> Option<Self> {
-        match step {
-            0 => Some(Self::Step0_50),
-            1 => Some(Self::Step1_200),
-            2 => Some(Self::Step2_800),
-            3 => Some(Self::Step3_3200),
-            _ => None,
-        }
-    }
-
-    /// Step number (0..=3).
-    pub fn step_number(&self) -> u8 {
-        *self as u8
-    }
-
-    /// Number of 1320-byte cells emitted per second at this step.
-    pub fn cells_per_sec(&self) -> u32 {
-        match self {
-            Self::Step0_50 => 50,
-            Self::Step1_200 => 200,
-            Self::Step2_800 => 800,
-            Self::Step3_3200 => 3200,
-        }
-    }
-
-    /// Time interval between consecutive slot emissions.
-    pub fn slot_interval(&self) -> Duration {
-        match self {
-            Self::Step0_50 => Duration::from_micros(20_000), // 20.0 ms
-            Self::Step1_200 => Duration::from_micros(5_000), // 5.0 ms
-            Self::Step2_800 => Duration::from_micros(1_250), // 1.25 ms
-            Self::Step3_3200 => Duration::from_nanos(312_500), // 312.5 µs
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Poisson Delay Generator (§12.5)
@@ -169,118 +107,12 @@ impl LoopScheduler {
 }
 
 // ---------------------------------------------------------------------------
-// Chaff & Synthetic Cell Generator (§12.1, §12.3)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Link Shaper Slot Decision
-// ---------------------------------------------------------------------------
-
-/// What a shaping slot carries, as a decision separate from the bytes.
-///
-/// The V3 data plane builds its own wire cells (`circuit_control`,
-/// `onion_fwd`) with the epoch and sequence drawn at transmit time, so it
-/// needs the §12.3 rule-2 decision without [`ShapedSlot`]'s pre-built
-/// chaff. [`LinkShaper::next_slot`] is that decision; [`ShapedSlot`] is
-/// the same decision with the legacy chaff bytes attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlotKind {
-    /// A real user cell was queued, so the slot carries it.
-    Real,
-    /// Nothing real was queued and a loop cell is due.
-    Loop,
-    /// Nothing real was queued and no loop is due: PADDING.
-    Padding,
-}
-
-// ---------------------------------------------------------------------------
-// Link Shaper (§12.3)
-// ---------------------------------------------------------------------------
-
-/// Constant-rate link shaper pacing outbound packets onto the physical link.
-#[derive(Debug, Default)]
-pub struct LinkShaper {
-    /// Total real data cells transmitted.
-    real_cells_count: u64,
-    /// Total dummy padding cells transmitted.
-    padding_cells_count: u64,
-    /// Total loop cells transmitted.
-    loop_cells_count: u64,
-}
-
-impl LinkShaper {
-    /// Initialize shaper at specified rate step.
-    pub fn new() -> Self {
-        Self {
-            real_cells_count: 0,
-            padding_cells_count: 0,
-            loop_cells_count: 0,
-        }
-    }
-
-    /// Decide what this slot carries, and count it.
-    ///
-    /// This is §12.3 rule 2 on its own: a slot carries a real cell when one
-    /// is queued, and otherwise it still carries something. There is no
-    /// branch in which a slot goes empty, and none in which the queue's
-    /// depth changes *when* the slot happens — the rate comes from the
-    /// ladder, never from demand (rule 4).
-    ///
-    /// Priority: real user data, then a due loop cell, then PADDING.
-    pub fn next_slot(&mut self, has_real: bool, is_loop_due: bool) -> SlotKind {
-        if has_real {
-            self.real_cells_count += 1;
-            SlotKind::Real
-        } else if is_loop_due {
-            self.loop_cells_count += 1;
-            SlotKind::Loop
-        } else {
-            self.padding_cells_count += 1;
-            SlotKind::Padding
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_rate_ladder_intervals_and_rates() {
-        assert_eq!(RateLadderStep::Step0_50.cells_per_sec(), 50);
-        assert_eq!(
-            RateLadderStep::Step0_50.slot_interval(),
-            Duration::from_millis(20)
-        );
-        assert_eq!(RateLadderStep::Step1_200.cells_per_sec(), 200);
-        assert_eq!(
-            RateLadderStep::Step1_200.slot_interval(),
-            Duration::from_millis(5)
-        );
-        assert_eq!(RateLadderStep::Step2_800.cells_per_sec(), 800);
-        assert_eq!(
-            RateLadderStep::Step2_800.slot_interval(),
-            Duration::from_micros(1250)
-        );
-        assert_eq!(RateLadderStep::Step3_3200.cells_per_sec(), 3200);
-        assert_eq!(
-            RateLadderStep::Step3_3200.slot_interval(),
-            Duration::from_nanos(312500)
-        );
-    }
-
-    #[test]
-    fn test_rate_ladder_step_codec() {
-        for s in 0u8..=3 {
-            let step = RateLadderStep::from_step(s).expect("valid step");
-            assert_eq!(step.step_number(), s);
-        }
-        assert!(RateLadderStep::from_step(4).is_none());
-    }
 
     #[test]
     fn test_poisson_delay_formula() {

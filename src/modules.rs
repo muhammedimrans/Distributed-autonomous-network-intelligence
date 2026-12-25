@@ -138,8 +138,6 @@ pub mod consensus_fetch;
 pub mod consensus_index;
 #[path = "v3/consensus_params.rs"]
 pub mod consensus_params;
-#[path = "v3/emission.rs"]
-pub mod emission;
 #[path = "v3/handshake_codec.rs"]
 pub mod handshake_codec;
 #[path = "v3/handshake_engine.rs"]
@@ -158,6 +156,8 @@ pub mod onion_fwd;
 pub mod replay;
 #[path = "v3/retry.rs"]
 pub mod retry;
+#[path = "v3/steady.rs"]
+pub mod steady;
 #[path = "v3/transcript.rs"]
 pub mod transcript;
 #[path = "v3/epoch.rs"]

@@ -674,6 +674,8 @@ pub struct V3ReplyCtx {
     pub bwd_sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub upstream: SocketAddr,
     pub socket: std::sync::Arc<tokio::net::UdpSocket>,
+    /// On a steady circuit replies wait here for the client's clock (ADR 0055).
+    pub slots: Arc<crate::steady::Slots>,
 }
 
 async fn send_v3_backward_ip(ctx: &V3ReplyCtx, ip_packet: &[u8]) {
@@ -707,6 +709,30 @@ async fn send_v3_backward_ip(ctx: &V3ReplyCtx, ip_packet: &[u8]) {
 }
 
 async fn send_v3_segment(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id: u32) {
+    if ctx.slots.is_steady() {
+        let item = crate::steady::Item {
+            body: chunk.to_vec(),
+            flags,
+            segment: segment_id,
+        };
+        return ctx.slots.put(item).await;
+    }
+    send_v3_cell(ctx, chunk, flags, segment_id).await;
+}
+
+/// The cells that one cell from the client earns on a steady circuit. Their
+/// number never depends on what is waiting.
+pub(crate) async fn send_steady_replies(ctx: &V3ReplyCtx) {
+    for _ in 0..ctx.slots.replies() {
+        let item = ctx
+            .slots
+            .next(crate::onion_bwd::MAX_BWD_IP_LEN)
+            .unwrap_or_else(crate::steady::Item::cover_back);
+        send_v3_cell(ctx, &item.body, item.flags, item.segment).await;
+    }
+}
+
+async fn send_v3_cell(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id: u32) {
     let seq = ctx
         .bwd_sequence
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -933,6 +959,7 @@ mod v3_tcp_bridge_tests {
             cid,
             bwd_sequence: std::sync::Arc::new(AtomicU64::new(1)),
             upstream: upstream_addr,
+            slots: Arc::default(),
             socket: exit_sock,
         };
         (ctx, upstream_sock)
@@ -1008,6 +1035,41 @@ mod v3_tcp_bridge_tests {
         tokio::time::timeout(Duration::from_millis(300), sock.recv_from(&mut buf))
             .await
             .is_err()
+    }
+
+    /// ADR 0055: what goes to the client depends on what came from it, and not on
+    /// how much is waiting.
+    #[tokio::test]
+    async fn a_steady_circuit_answers_every_cell_with_the_same_number() {
+        let sess = single_hop_session_pair(0xD9).await;
+        let (ctx, up) = test_ctx(&sess, [0xD9; 8]).await;
+        let site = SocketAddr::from(([192, 0, 2, 1], 443));
+        let reply = |n: usize| packet(5000, site, 1, 1, 0x10, &vec![7; n]);
+        // Not steady yet: a reply leaves at once.
+        send_v3_backward_ip(&ctx, &reply(0)).await;
+        assert_eq!(recv_and_open(&up, &sess).await.1, reply(0));
+        ctx.slots.make_steady(4);
+        for waiting in [0, 1, 3, 60] {
+            for _ in 0..waiting {
+                send_v3_backward_ip(&ctx, &reply(1000)).await;
+                send_v3_backward_ip(&ctx, &reply(0)).await;
+            }
+            assert!(stays_silent(&up).await, "nothing leaves by itself");
+            let mut found = 0;
+            for _ in 0..16 {
+                send_steady_replies(&ctx).await;
+                for _ in 0..4 {
+                    let (header, body) = recv_and_open(&up, &sess).await;
+                    if header.flags & crate::onion_fwd::FLAG_COVER == 0 {
+                        found += crate::steady::packets(header.flags, &body).count();
+                    } else {
+                        assert!(body.is_empty());
+                    }
+                }
+                assert!(up.try_recv(&mut [0; 9]).is_err(), "four, and not one more");
+            }
+            assert_eq!(found, 2 * waiting);
+        }
     }
 
     /// Two circuits use the same addresses and ports. Each gets a connection

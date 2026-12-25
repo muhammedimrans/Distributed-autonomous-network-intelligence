@@ -20,18 +20,3 @@ fn test_poisson_inverse_transform_sampling() {
     let d3 = PoissonDelay::sample_delay(20.0, Duration::from_millis(50), 0.001);
     assert_eq!(d3, Duration::from_millis(50));
 }
-
-#[test]
-fn test_json_vectors_load_and_validate_phase6() {
-    let json_bytes = include_bytes!("phase6_traffic_shaping_vectors.json");
-    let parsed: serde_json::Value = serde_json::from_slice(json_bytes)
-        .expect("Failed to parse phase6_traffic_shaping_vectors.json");
-
-    assert_eq!(
-        parsed["title"],
-        "Phase 6 Traffic Shaping & Rate Ladder Test Vectors"
-    );
-    assert_eq!(parsed["version"], "3.0.0");
-    let test_cases = parsed["test_cases"].as_array().expect("test_cases array");
-    assert!(!test_cases.is_empty());
-}

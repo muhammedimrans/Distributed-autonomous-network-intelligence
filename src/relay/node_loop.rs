@@ -370,6 +370,8 @@ fn resolve_relay_session_cid(
 
 const V3_SESSION_IDLE_TIMEOUT_SECS: u64 = 600; // 10 minutes idle
 const MAX_V3_SESSIONS: usize = 4096;
+/// Longest wait before a `DESTROY` is passed on.
+const DESTROY_WAIT_MS: u64 = 5000;
 
 /// Remove one V3 relay session and every index entry pointing at it.
 pub(crate) fn remove_v3_relay_session(
@@ -969,6 +971,7 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
                                     std::sync::atomic::AtomicU64::new(rand::random::<u64>()),
                                 ),
                                 last_backward_sent: None,
+                                slots: Default::default(),
                             };
                             v3_relay_sessions.insert(cell.routing.cid, v3_relay_sess);
                             let evicted = evict_stale_v3_relay_sessions(
@@ -1516,7 +1519,14 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
                             let _ = socket.send_to(&out.serialize(), sess.upstream).await;
                         }
                     } else if let Some((out, addr)) = sess.destroy_toward_downstream() {
-                        let _ = socket.send_to(&out.serialize(), addr).await;
+                        // Not at once, or the two would show which circuit on one
+                        // link belongs to which on the other (spec/wire.md §5.7).
+                        let socket = socket.clone();
+                        let wait = Duration::from_millis(rand::random::<u64>() % DESTROY_WAIT_MS);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(wait).await;
+                            let _ = socket.send_to(&out.serialize(), addr).await;
+                        });
                     }
                     sess.close();
                     // ADR 0039 §5: if this circuit was a spliced rendezvous
@@ -1735,16 +1745,63 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
                             continue;
                         }
 
+                        // How this hop answers the client. ADR 0028: the peer
+                        // towards the client is the client itself only at hop 0
+                        // and otherwise a relay, authenticated by the link key.
+                        macro_rules! reply_ctx {
+                            ($sess:expr, $keys:expr) => {
+                                crate::forwarder::V3ReplyCtx {
+                                    keys: $sess.key_cell.clone(),
+                                    hdr_key: resolve_hop_hdr_key(
+                                        &consensus_index,
+                                        &node_sk,
+                                        &relay_fingerprint,
+                                        $sess.upstream,
+                                        &$keys.hdr,
+                                    )
+                                    .await
+                                    .unwrap_or($keys.hdr),
+                                    hop_index: $sess.hop_index,
+                                    cid: $sess.cid,
+                                    bwd_sequence: $sess.bwd_sequence.clone(),
+                                    upstream: $sess.upstream,
+                                    socket: socket.clone(),
+                                    slots: $sess.slots.clone(),
+                                }
+                            };
+                        }
                         // 4. Try exit payload recovery
                         match crate::onion_fwd::recover_exit_payload(&keys, sess.hop_index, &cell) {
                             Ok((rhdr, ip_pkt)) => {
+                                // ADR 0055: on a steady circuit every cell earns
+                                // the same number of cells back, whatever is in it.
+                                let is_cover = rhdr.flags & crate::onion_fwd::FLAG_COVER != 0;
+                                if let (true, true, [replies]) = (is_exit, is_cover, &ip_pkt[..]) {
+                                    sess.slots.make_steady(*replies);
+                                }
+                                if sess.slots.is_steady() {
+                                    let ctx = reply_ctx!(sess, keys);
+                                    crate::forwarder::send_steady_replies(&ctx).await;
+                                }
+                                if is_cover {
+                                    continue;
+                                }
                                 // ADR 0038 §4 / spec/wire.md §5.10: an L3 loop
                                 // cell is echoed to the client as a backward
                                 // DATA cell with the loop flag and the same
                                 // body. It is NEVER injected into the TUN or
                                 // the internet — a malformed one is dropped.
                                 if rhdr.flags & crate::onion_fwd::FLAG_LOOP != 0 {
-                                    if crate::circuit_control::is_loop(rhdr.flags, &ip_pkt) {
+                                    if !crate::circuit_control::is_loop(rhdr.flags, &ip_pkt) {
+                                        continue;
+                                    }
+                                    if sess.slots.is_steady() {
+                                        sess.slots.offer(crate::steady::Item {
+                                            body: ip_pkt,
+                                            flags: crate::onion_fwd::FLAG_LOOP,
+                                            segment: 0,
+                                        });
+                                    } else {
                                         let loop_key = resolve_hop_hdr_key(
                                             &consensus_index,
                                             &node_sk,
@@ -1840,128 +1897,107 @@ pub async fn run_node(bind: &str, dir_url: &str, node_type: &str, monitor_port: 
                                 node_metrics
                                     .relay_cells_forwarded
                                     .fetch_add(1, Ordering::Relaxed);
-                                let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(&ip_pkt);
-                                if is_icmp_echo {
-                                    if let Some(reply) =
-                                        crate::ip_pkt::build_icmp_echo_reply(&ip_pkt)
-                                    {
-                                        if reply.len() <= crate::onion_bwd::MAX_BWD_IP_LEN {
-                                            // ADR 0028: header_mac on this leg must use the
-                                            // upstream-peer-appropriate key (link key for a
-                                            // relay peer, session hdr for the real client at
-                                            // hop 0) — same resolution as the Data/Extend
-                                            // backward paths, not always sess.keys.hdr.
-                                            let icmp_key = resolve_hop_hdr_key(
-                                                &consensus_index,
-                                                &node_sk,
-                                                &relay_fingerprint,
-                                                sess.upstream,
-                                                &keys.hdr,
-                                            )
-                                            .await
-                                            .unwrap_or(keys.hdr);
-                                            // ADR 0028: draw from this session's own
-                                            // monotonic bwd_sequence, exactly like the
-                                            // TCP/UDP path (V3ReplyCtx::bwd_sequence)
-                                            // — never reuse cell.routing.sequence (the
-                                            // FORWARD value). Every backward cell this
-                                            // session ever sends must share one
-                                            // coherent, monotonically-increasing
-                                            // sequence space so an upstream relay's
-                                            // SlidingReplayWindow (anchored once this
-                                            // session's own randomized start value is
-                                            // first seen) doesn't fall permanently out
-                                            // of range for a later reply that instead
-                                            // echoed back a small forward-side number.
-                                            let icmp_seq =
-                                                sess.bwd_sequence.fetch_add(1, Ordering::Relaxed);
-                                            match crate::onion_bwd::build_exit_return_cell(
-                                                &keys,
-                                                &icmp_key,
-                                                sess.hop_index,
-                                                sess.cid,
-                                                cell.routing.epoch,
-                                                icmp_seq,
-                                                &reply,
-                                            ) {
-                                                Ok(ret_cell) => {
-                                                    let ret_bytes = ret_cell.serialize();
-                                                    let _ = socket
-                                                        .send_to(&ret_bytes, sess.upstream)
-                                                        .await;
-                                                    crate::obs::event_exit_forward(
-                                                        crate::obs::ExitTrafficKind::Icmp,
-                                                    );
+                                for ip_pkt in crate::steady::packets(rhdr.flags, &ip_pkt) {
+                                    let is_icmp_echo = crate::ip_pkt::is_icmp_echo_request(ip_pkt);
+                                    if is_icmp_echo {
+                                        if let Some(reply) =
+                                            crate::ip_pkt::build_icmp_echo_reply(ip_pkt)
+                                        {
+                                            if sess.slots.is_steady() {
+                                                sess.slots
+                                                    .offer(crate::steady::Item::packet(reply));
+                                            } else if reply.len()
+                                                <= crate::onion_bwd::MAX_BWD_IP_LEN
+                                            {
+                                                // ADR 0028: header_mac on this leg must use the
+                                                // upstream-peer-appropriate key (link key for a
+                                                // relay peer, session hdr for the real client at
+                                                // hop 0) — same resolution as the Data/Extend
+                                                // backward paths, not always sess.keys.hdr.
+                                                let icmp_key = resolve_hop_hdr_key(
+                                                    &consensus_index,
+                                                    &node_sk,
+                                                    &relay_fingerprint,
+                                                    sess.upstream,
+                                                    &keys.hdr,
+                                                )
+                                                .await
+                                                .unwrap_or(keys.hdr);
+                                                // ADR 0028: draw from this session's own
+                                                // monotonic bwd_sequence, exactly like the
+                                                // TCP/UDP path (V3ReplyCtx::bwd_sequence)
+                                                // — never reuse cell.routing.sequence (the
+                                                // FORWARD value). Every backward cell this
+                                                // session ever sends must share one
+                                                // coherent, monotonically-increasing
+                                                // sequence space so an upstream relay's
+                                                // SlidingReplayWindow (anchored once this
+                                                // session's own randomized start value is
+                                                // first seen) doesn't fall permanently out
+                                                // of range for a later reply that instead
+                                                // echoed back a small forward-side number.
+                                                let icmp_seq = sess
+                                                    .bwd_sequence
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                match crate::onion_bwd::build_exit_return_cell(
+                                                    &keys,
+                                                    &icmp_key,
+                                                    sess.hop_index,
+                                                    sess.cid,
+                                                    cell.routing.epoch,
+                                                    icmp_seq,
+                                                    &reply,
+                                                ) {
+                                                    Ok(ret_cell) => {
+                                                        let ret_bytes = ret_cell.serialize();
+                                                        let _ = socket
+                                                            .send_to(&ret_bytes, sess.upstream)
+                                                            .await;
+                                                        crate::obs::event_exit_forward(
+                                                            crate::obs::ExitTrafficKind::Icmp,
+                                                        );
+                                                    }
+                                                    Err(_e) => {
+                                                        crate::obs::event_discard(
+                                                            crate::obs::DiscardReason::Malformed,
+                                                        );
+                                                    }
                                                 }
-                                                Err(_e) => {
-                                                    crate::obs::event_discard(
-                                                        crate::obs::DiscardReason::Malformed,
-                                                    );
-                                                }
+                                            } else {
+                                                crate::obs::event_discard(
+                                                    crate::obs::DiscardReason::Malformed,
+                                                );
                                             }
-                                        } else {
+                                        }
+                                    } else if crate::ip_pkt::is_ip_packet(ip_pkt) {
+                                        // Runtime-4: general TCP/UDP V3 return data plane.
+                                        // require_v3 circuits reach this exclusively through
+                                        // the real, authenticated V3 forward/backward onion
+                                        // layer above — never the classical reply message
+                                        // type, never the legacy reverse-route table.
+                                        let proto = crate::ip_pkt::ip_protocol(ip_pkt);
+                                        if !is_exit {
+                                            // Any hop a client names last can open the
+                                            // exit layer; only an operator who chose the
+                                            // exit role sends traffic to the internet.
                                             crate::obs::event_discard(
                                                 crate::obs::DiscardReason::Malformed,
                                             );
-                                        }
-                                    }
-                                } else if crate::ip_pkt::is_ip_packet(&ip_pkt) {
-                                    // Runtime-4: general TCP/UDP V3 return data plane.
-                                    // require_v3 circuits reach this exclusively through
-                                    // the real, authenticated V3 forward/backward onion
-                                    // layer above — never the classical reply message
-                                    // type, never the legacy reverse-route table.
-                                    let proto = crate::ip_pkt::ip_protocol(&ip_pkt);
-                                    if !is_exit {
-                                        // Any hop a client names last can open the
-                                        // exit layer; only an operator who chose the
-                                        // exit role sends traffic to the internet.
-                                        crate::obs::event_discard(
-                                            crate::obs::DiscardReason::Malformed,
-                                        );
-                                    } else if proto == 6 || proto == 17 {
-                                        // ADR 0028: sess.upstream is now this
-                                        // hop's physical peer, which for hop
-                                        // 1+ is another relay authenticated
-                                        // via the static-ECDH link key, never
-                                        // this session's client-shared hdr —
-                                        // same resolution the ICMP-echo reply
-                                        // above and the Data/Extended
-                                        // backward paths already use. Without
-                                        // this, every V3 TCP/UDP return cell
-                                        // from a telescoped circuit fails
-                                        // header_mac verification at the next
-                                        // hop upstream.
-                                        let tcp_udp_hdr_key = resolve_hop_hdr_key(
-                                            &consensus_index,
-                                            &node_sk,
-                                            &relay_fingerprint,
-                                            sess.upstream,
-                                            &keys.hdr,
-                                        )
-                                        .await
-                                        .unwrap_or(keys.hdr);
-                                        let v3_ctx = crate::forwarder::V3ReplyCtx {
-                                            keys: sess.key_cell.clone(),
-                                            hdr_key: tcp_udp_hdr_key,
-                                            hop_index: sess.hop_index,
-                                            cid: sess.cid,
-                                            bwd_sequence: sess.bwd_sequence.clone(),
-                                            upstream: sess.upstream,
-                                            socket: socket.clone(),
-                                        };
-                                        let _ = forwarder
-                                            .forward_packet_v3(&ip_pkt, &exit_policy, v3_ctx)
-                                            .await;
-                                        crate::obs::event_exit_forward(if proto == 6 {
-                                            crate::obs::ExitTrafficKind::Tcp
+                                        } else if proto == 6 || proto == 17 {
+                                            let v3_ctx = reply_ctx!(sess, keys);
+                                            let _ = forwarder
+                                                .forward_packet_v3(ip_pkt, &exit_policy, v3_ctx)
+                                                .await;
+                                            crate::obs::event_exit_forward(if proto == 6 {
+                                                crate::obs::ExitTrafficKind::Tcp
+                                            } else {
+                                                crate::obs::ExitTrafficKind::Udp
+                                            });
                                         } else {
-                                            crate::obs::ExitTrafficKind::Udp
-                                        });
-                                    } else {
-                                        crate::obs::event_exit_forward(
-                                            crate::obs::ExitTrafficKind::Other,
-                                        );
+                                            crate::obs::event_exit_forward(
+                                                crate::obs::ExitTrafficKind::Other,
+                                            );
+                                        }
                                     }
                                 }
                             }

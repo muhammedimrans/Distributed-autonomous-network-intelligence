@@ -51,7 +51,7 @@ pub struct ZeroConfig {
     #[serde(default = "default_true")]
     pub require_v3: bool,
     /// ADR 0038 §5: client↔guard link padding on V3 circuits (PADDING
-    /// cells, rate ladder step 0 = 50 cells/s per circuit). Default on.
+    /// cells, 50 a second per circuit). Default on. Not used with `steady_rate`.
     /// Env override `ZERO_LINK_PADDING=0|1` (session-only).
     #[serde(default = "default_true")]
     pub link_padding: bool,
@@ -71,30 +71,24 @@ pub struct ZeroConfig {
     /// implementation yet (macOS pf, Windows WFP) need this to connect.
     #[serde(default = "default_true")]
     pub containment: bool,
-    /// Slot-scheduled emission (architecture §12.3 rule 2, P2-14): a
-    /// packet arriving from the TUN device is enqueued and nothing else;
-    /// the slot scheduler is the only thing that transmits, so the gaps
-    /// between cells carry the ladder's rate rather than the shape of the
-    /// user's traffic.
+    /// Steady circuits (ADR 0055): the client sends the same number of cells every
+    /// second, and gets the same number back, whatever the user does. Nobody
+    /// between client and exit can then tell when, whether or how much is sent.
     ///
-    /// Default **off**. Turning it on caps the tunnel at
-    /// `emission_step`'s cell rate — 50 cells/s at step 0 is ~0.5 Mbit/s —
-    /// so the throughput and latency cost has to be measured, per rate
-    /// step, before this can become the default. It is a privacy/latency
-    /// trade, not a correctness one: with it off the link still runs at a
-    /// constant cell rate (link padding tops up idle slots), but a real
-    /// packet leaves on arrival rather than on its slot.
-    /// Env override `ZERO_EMISSION_SCHEDULER=0|1` (session-only).
+    /// `0` = off. `1` to `4` = how fast, for all circuits together. The number is
+    /// the speed limit and also what is used around the clock:
+    ///
+    /// | | down at most | up at most | uses |
+    /// |---|---|---|---|
+    /// | 1 | 140 KB/s | 35 KB/s | 0.7 GB an hour |
+    /// | 2 | 560 KB/s | 70 KB/s | 2.6 GB an hour |
+    /// | 3 | 1.7 MB/s | 140 KB/s | 7.6 GB an hour |
+    /// | 4 | 4.5 MB/s | 280 KB/s | 19.8 GB an hour |
+    ///
+    /// Env override `ZERO_STEADY_RATE=0..4` (session-only). Other values refuse to
+    /// connect.
     #[serde(default)]
-    pub emission_scheduler: bool,
-    /// Rate-ladder step for the emission scheduler and for link padding:
-    /// `0` = 50 cells/s (20 ms slots), `1` = 200, `2` = 800, `3` = 3200.
-    /// Out-of-range values fall back to `0`. The step is fixed for the
-    /// session — §12.3 rule 4 forbids the rate tracking demand, and a
-    /// change costs a 60 s hold.
-    /// Env override `ZERO_EMISSION_STEP=0..3` (session-only).
-    #[serde(default)]
-    pub emission_step: u8,
+    pub steady_rate: u8,
     /// Hold each outbound packet for a memoryless (exponential) delay, mean
     /// `traffic_shaping::POISSON_HOLD_MEAN_MS`, instead of 0–5 ms uniform
     /// jitter. A real anonymity gain bought with ~40 ms of latency per
@@ -124,8 +118,7 @@ impl Default for ZeroConfig {
             link_padding: true,
             loop_cells: true,
             containment: true,
-            emission_scheduler: false,
-            emission_step: 0,
+            steady_rate: 0,
             poisson_mixing: false,
             instant_connect: true,
         }
@@ -205,18 +198,12 @@ impl ZeroConfig {
         if let Some(on) = env_switch("ZERO_CONTAINMENT") {
             cfg.containment = on;
         }
-        // P2-14 slot-scheduled emission: off unless explicitly asked for.
-        if let Some(on) = env_switch("ZERO_EMISSION_SCHEDULER") {
-            cfg.emission_scheduler = on;
-        }
         if let Some(on) = env_switch("ZERO_POISSON_MIXING") {
             cfg.poisson_mixing = on;
         }
-        if let Some(step) = std::env::var("ZERO_EMISSION_STEP")
-            .ok()
-            .and_then(|v| v.trim().parse::<u8>().ok())
-        {
-            cfg.emission_step = step;
+        if let Ok(rate) = std::env::var("ZERO_STEADY_RATE") {
+            // Not a number: a value that refuses to connect, rather than none.
+            cfg.steady_rate = rate.trim().parse().unwrap_or(u8::MAX);
         }
         cfg
     }

@@ -59,12 +59,9 @@ pub struct CircuitCore {
     /// `std::sync::Mutex` for interior mutability, since this circuit is
     /// normally accessed through a `RwLock` read guard.
     v3_bwd_replay: Arc<std::sync::Mutex<crate::replay::SlidingReplayWindow>>,
-    /// P2-14: packets waiting for an emission slot on this circuit.
-    /// Always present; used only when the slot scheduler is on
-    /// (`ZeroConfig::emission_scheduler`), in which case arrival from the
-    /// TUN device enqueues here and nothing else, and
-    /// `spawn_emission_scheduler` is the only thing that transmits.
-    pub(crate) emission: Arc<crate::emission::EmissionQueue>,
+    /// What waits for its cell, on a steady circuit (ADR 0055). Steady here means
+    /// that the exit has agreed; no data leaves before that.
+    pub(crate) slots: Arc<crate::steady::Slots>,
 }
 
 impl CircuitCore {
@@ -109,72 +106,62 @@ impl CircuitCore {
         }
     }
 
-    /// Slot-scheduled emission (P2-14, architecture §12.3 rule 2; the
-    /// padding cell itself is ADR 0038 §4).
-    ///
-    /// `slots` rate-ladder slots have elapsed since this circuit's
-    /// forward-cell total was `last_total`. Cells that already went out in
-    /// those slots — real data on the unscheduled path, loop cells, control
-    /// cells — pay for their own slots. Every slot still owed carries the
-    /// oldest queued packet if the emission queue has one, and PADDING
-    /// otherwise: *a slot is never skipped and never empty*, which is the
-    /// whole of rule 2. Returns the new total to compare against next time.
-    ///
-    /// `shaper` makes the real-vs-padding decision and keeps the
-    /// link-aggregate counts; it is shared across circuits because §12.3 is
-    /// a property of the client↔guard link, not of one circuit.
-    pub async fn v3_emit_slots(
-        &self,
-        last_total: u64,
-        slots: u64,
-        shaper: &mut crate::traffic_shaping::LinkShaper,
-    ) -> u64 {
+    /// Fill `slots` padding slots (ADR 0038 §4) that have passed since this
+    /// circuit's forward-cell total was `last_total`. Cells that went out in the
+    /// meantime pay for their own slots. Returns the new total.
+    async fn top_up_padding(&self, last_total: u64, slots: u64) -> u64 {
         let Some(e) = &self.v3_epochs else {
             return last_total;
         };
-        let already_sent = e.sends_total().saturating_sub(last_total);
-        for _ in 0..crate::circuit_control::padding_shortfall(slots, already_sent) {
-            // Popped before the decision, and the cell is built *after* it:
-            // epoch and sequence are drawn at transmit time, so a padding
-            // cell can never overtake a queued packet's sequence number.
-            let queued = self.emission.pop();
+        let sent = e.sends_total().saturating_sub(last_total);
+        for _ in 0..crate::circuit_control::padding_shortfall(slots, sent) {
             let Some(slot) = e.next_send(std::time::Instant::now()) else {
                 break;
             };
             let Some(guard) = slot.keys.first() else {
                 break;
             };
-            match shaper.next_slot(queued.is_some(), false) {
-                crate::traffic_shaping::SlotKind::Real => {
-                    let Some(packet) = queued else { break };
-                    if let Ok(cell) = crate::onion_fwd::build_client_forward_cell(
-                        &slot.keys,
-                        self.v3_cid,
-                        slot.epoch,
-                        slot.sequence,
-                        &packet,
-                    ) {
-                        self.send_to_guard(&cell.serialize()).await;
-                    }
-                }
-                // Loop cells have their own scheduler (`spawn_loop_cells`)
-                // and consume slots through `sends_total` above, so this
-                // shaper is never told a loop is due and the arm is the
-                // padding arm.
-                crate::traffic_shaping::SlotKind::Loop
-                | crate::traffic_shaping::SlotKind::Padding => {
-                    if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
-                        guard,
-                        self.v3_cid,
-                        slot.epoch,
-                        slot.sequence,
-                    ) {
-                        self.send_to_guard(&cell.serialize()).await;
-                    }
-                }
+            if let Ok(cell) = crate::circuit_control::build_forward_padding_cell(
+                guard,
+                self.v3_cid,
+                slot.epoch,
+                slot.sequence,
+            ) {
+                self.send_to_guard(&cell.serialize()).await;
             }
         }
         e.sends_total()
+    }
+
+    /// One tick of a steady circuit (ADR 0055): exactly one cell for the exit, with
+    /// what is waiting or with cover.
+    async fn send_steady(&self, replies: u8) {
+        let Some(slot) = self.v3_next_send() else {
+            return;
+        };
+        let waiting = if self.slots.is_steady() {
+            self.slots.next(crate::onion_fwd::MAX_IP_PACKET_LEN)
+        } else {
+            None
+        };
+        let item = waiting.unwrap_or_else(|| crate::steady::Item::cover(replies));
+        let payload = crate::onion_fwd::build_client_forward_payload_with_flags(
+            &slot.keys,
+            slot.epoch,
+            slot.sequence,
+            &item.body,
+            item.flags,
+        );
+        if let (Some(guard), Ok(payload)) = (slot.keys.first(), payload) {
+            let cell = crate::onion_fwd::build_forward_data_cell(
+                guard,
+                self.v3_cid,
+                slot.epoch,
+                slot.sequence,
+                payload,
+            );
+            self.send_to_guard(&cell.serialize()).await;
+        }
     }
 
     /// Recognise guard→client link padding (header MAC already verified):
@@ -709,32 +696,64 @@ fn spawn_consensus_refresh(
     });
 }
 
-/// Slot-scheduled emission (P2-14, architecture §12.3; ADR 0038 §4).
-///
-/// Every `step` slot (20 ms at step 0), each V3 circuit that owes the link
-/// a cell for that slot sends one: the oldest packet waiting in its
-/// emission queue if there is one, and PADDING otherwise (§12.3 rule 2).
-/// The rate comes from the ladder step alone and never from demand (rule
-/// 4) — a busy circuit and an idle one emit the same number of cells per
-/// second, and the queue only changes *what* the slot carries.
-///
-/// With `ZeroConfig::emission_scheduler` off (the default), nothing is
-/// ever in the queue — arrival transmits directly, from the TUN task —
-/// and this degenerates to the link padding top-up it grew out of.
-///
-/// The [`LinkShaper`](crate::traffic_shaping::LinkShaper) is one per link,
-/// not one per circuit: it holds the ladder step (and the 60 s minimum
-/// hold on changing it, §12.3 rule 4) and the aggregate real/padding
-/// counts. Only link totals are logged — never a per-circuit count, which
-/// is on CLAUDE.md's forbidden list.
-fn spawn_emission_scheduler(
+/// How long an exit has to agree to a steady circuit.
+const STEADY_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Drives the steady circuits (ADR 0055). Nothing that arrives can change when a
+/// cell leaves: that is decided here, by the clock alone.
+fn spawn_steady_clock(
     core: Arc<RwLock<MultiCircuit>>,
     cancel: CancellationToken,
-    step: crate::traffic_shaping::RateLadderStep,
+    rate: crate::steady::Rate,
+    circuits: usize,
 ) {
-    let slot = step.slot_interval();
     tokio::spawn(async move {
-        let mut shaper = crate::traffic_shaping::LinkShaper::new();
+        let mut clock = tokio::time::interval(rate.tick(circuits));
+        // A late tick is made up for, so that a busy moment on this machine does
+        // not show as fewer cells.
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+        // By circuit: which one it was, and when it started.
+        let mut since: Vec<([u8; 8], tokio::time::Instant)> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                now = clock.tick() => {
+                    let c = core.read().await;
+                    since.resize(c.circuits.len(), ([0; 8], now));
+                    for (circ, started) in c.circuits.iter().zip(&mut since) {
+                        if started.0 != circ.v3_cid {
+                            *started = (circ.v3_cid, now);
+                        }
+                        // Without it the circuit must not be used at all.
+                        if !circ.slots.is_steady() && now.duration_since(started.1) > STEADY_ANSWER {
+                            circ.v3_mark_destroyed();
+                        }
+                        circ.send_steady(rate.replies).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Whether every exit has agreed to a steady circuit in time.
+async fn all_steady(core: &RwLock<MultiCircuit>) -> bool {
+    let until = tokio::time::Instant::now() + STEADY_ANSWER;
+    while tokio::time::Instant::now() < until {
+        if (core.read().await.circuits.iter()).all(|c| c.slots.is_steady()) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Link padding (ADR 0038 §4) for circuits that are not steady: 50 cells a second
+/// on each, of which real cells take their part. It hides from an observer of the
+/// first link that nothing is happening, and nothing more.
+fn spawn_link_padding(core: Arc<RwLock<MultiCircuit>>, cancel: CancellationToken) {
+    let slot = crate::circuit::LINK_PADDING_SLOT;
+    tokio::spawn(async move {
         let mut tick = tokio::time::interval(slot);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Per circuit: forward-cell total at the last accounted slot, and
@@ -773,7 +792,7 @@ fn spawn_emission_scheduler(
                 if slots == 0 {
                     continue;
                 }
-                let new_total = circ.v3_emit_slots(total, slots, &mut shaper).await;
+                let new_total = circ.top_up_padding(total, slots).await;
                 let next_boundary = if slots > crate::circuit_control::MAX_PADDING_BACKLOG_SLOTS {
                     now
                 } else {
@@ -1528,6 +1547,10 @@ async fn start_vpn(
     let t_vpn = std::time::Instant::now();
     eprintln!("[TIMING][vpn] +0ms start_vpn L{}", level_u8);
     let zero_cfg = crate::config::ZeroConfig::load();
+    let steady = crate::steady::Rate::from_setting(zero_cfg.steady_rate);
+    if steady.is_none() && zero_cfg.steady_rate != 0 {
+        return Err("steady_rate must be a number from 0 (off) to 4".into());
+    }
     use crate::tun::{self, CLIENT_TUN_IP, TUN_MTU};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2064,16 +2087,8 @@ async fn start_vpn(
     }
     // ADR 0008: keep the consensus fresh; in-network fallback via the guard.
     spawn_consensus_refresh(core.clone(), cancel.clone(), dir_url.to_string());
-    // ADR 0038 §4–5 link padding and P2-14 slot-scheduled emission share
-    // one task: both are "what does this slot carry". Always an explicit,
-    // logged decision — never silently off.
-    //
-    // With the scheduler on, the task is also the only thing that
-    // transmits real data, so it must run even if link padding was turned
-    // off — otherwise queued packets would never reach the wire.
-    let emission_step = crate::traffic_shaping::RateLadderStep::from_step(zero_cfg.emission_step)
-        .unwrap_or(crate::traffic_shaping::RateLadderStep::Step0_50);
-    let slot_scheduled_emission = zero_cfg.emission_scheduler;
+    // ADR 0055 steady circuits, or else ADR 0038 link padding. Always an explicit,
+    // logged decision.
     let poisson_mixing = zero_cfg.poisson_mixing;
     if poisson_mixing {
         eprintln!(
@@ -2082,20 +2097,23 @@ async fn start_vpn(
             crate::traffic_shaping::POISSON_HOLD_MEAN_MS
         );
     }
-    if zero_cfg.link_padding || slot_scheduled_emission {
-        spawn_emission_scheduler(core.clone(), cancel.clone(), emission_step);
-        if slot_scheduled_emission {
-            eprintln!(
-                "[v3] emission: slot-scheduled (§12.3 rule 2) at ladder step {} = {} cells/s                  per V3 circuit; real traffic leaves on its slot, not on arrival                  (ZERO_EMISSION_SCHEDULER=0 turns it off)",
-                emission_step.step_number(),
-                emission_step.cells_per_sec()
-            );
-        } else {
-            eprintln!(
-                "[v3] link padding: on ({} cells/s per V3 circuit; ZERO_LINK_PADDING=0 turns it                  off). Emission is arrival-driven: ZERO_EMISSION_SCHEDULER=1 paces real traffic                  onto slots too.",
-                emission_step.cells_per_sec()
-            );
-        }
+    if let Some(rate) = steady {
+        spawn_steady_clock(core.clone(), cancel.clone(), rate, n_circuits_built);
+        let (up, down) = rate.cost();
+        eprintln!(
+            "[steady] on: {} cells/s to the exits and {} back for each, whatever you do. This uses \
+             {} MB an hour, up to {} KB/s down (steady_rate = {})",
+            rate.up,
+            rate.replies,
+            (up + down) * 3600 / 1_000_000,
+            down / 1000,
+            zero_cfg.steady_rate
+        );
+    } else if zero_cfg.link_padding {
+        spawn_link_padding(core.clone(), cancel.clone());
+        eprintln!(
+            "[v3] link padding: on (50 cells/s per V3 circuit; ZERO_LINK_PADDING=0 turns it off)"
+        );
     } else {
         eprintln!("[v3] link padding: OFF (link_padding=false / ZERO_LINK_PADDING=0)");
     }
@@ -2201,7 +2219,9 @@ async fn start_vpn(
                 // `poisson_mixing` an exponential time of 40 ms on average.
                 // The times overlap, so holding costs delay but no speed, and
                 // no packet overtakes another.
-                let hold = if poisson_mixing {
+                let hold = if steady.is_some() {
+                    std::time::Duration::ZERO
+                } else if poisson_mixing {
                     crate::traffic_shaping::PoissonDelay::sample_from_os(
                         crate::traffic_shaping::POISSON_HOLD_MEAN_MS as f64,
                         POISSON_MAX_HOLD,
@@ -2237,24 +2257,11 @@ async fn start_vpn(
 
                         // ── Zero Protocol V3 Forward Data Path ──────────────────────────────
                         if circ.is_v3_ready() {
-                            // P2-14 / architecture §12.3 rule 2: with the
-                            // slot scheduler on, arrival enqueues and does
-                            // nothing else. There is deliberately no
-                            // fallback send when the queue is full — a
-                            // direct transmit here is exactly the
-                            // arrival-to-emission edge the scheduler
-                            // exists to remove, so a full queue drops the
-                            // packet (bounded, counted) and lets the
-                            // transport retransmit.
-                            if slot_scheduled_emission {
-                                if !circ.emission.try_enqueue(ip_pkt) {
-                                    let (_, dropped) = circ.emission.counters();
-                                    if dropped.is_power_of_two() {
-                                        eprintln!(
-                                            "[v3] emission queue full — {dropped} packets dropped                                              so far (raise ZERO_EMISSION_STEP for more slots/s)"
-                                        );
-                                    }
-                                }
+                            // On a steady circuit an arriving packet waits for
+                            // its cell and causes none. There is no other way
+                            // out: a full queue drops it, and TCP repeats it.
+                            if steady.is_some() {
+                                circ.slots.offer(crate::steady::Item::packet(ip_pkt));
                                 continue;
                             }
                             if let Some(slot) = circ.v3_next_send() {
@@ -2540,6 +2547,14 @@ async fn start_vpn(
                                         v3_sess, &cell,
                                     ) {
                                         Ok((hdr, chunk)) => {
+                                            // ADR 0055: cover from the exit, which
+                                            // also says that it has agreed.
+                                            if hdr.flags & crate::onion_fwd::FLAG_COVER != 0 {
+                                                if let Some(rate) = steady {
+                                                    circ.slots.make_steady(rate.replies);
+                                                }
+                                                continue;
+                                            }
                                             // ADR 0038 §4 / §5.10: an echoed L3 loop
                                             // cell is bookkeeping only — matched,
                                             // never reassembled or written to TUN.
@@ -2576,12 +2591,20 @@ async fn start_vpn(
                                                 }
                                             };
                                             br.fetch_add(packet.len() as u64, Ordering::Relaxed);
-                                            if crate::ip_pkt::ip_protocol(&packet) == 6 {
-                                                tcp.packet_from_exit(recv_cidx, packet);
-                                            } else if !packet.is_empty()
-                                                && inject_tx.send(packet).await.is_err()
+                                            for packet in crate::steady::packets(hdr.flags, &packet)
                                             {
-                                                eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                                if crate::ip_pkt::ip_protocol(packet) == 6 {
+                                                    tcp.packet_from_exit(
+                                                        recv_cidx,
+                                                        packet.to_vec(),
+                                                    );
+                                                } else if inject_tx
+                                                    .send(packet.to_vec())
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    eprintln!("[daemon→v3] TUN inject FAILED — inject_tx receiver closed");
+                                                }
                                             }
                                         }
                                         Err(e) => {
@@ -2703,6 +2726,22 @@ async fn start_vpn(
         );
     }
 
+    if steady.is_some() && !all_steady(&core).await {
+        cancel.cancel();
+        let guards: Vec<&str> = bypass_ips.iter().map(String::as_str).collect();
+        crate::tun::remove_full_tunnel_routes(&guards);
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::tun::restore_physical_dns(&dns_snapshot);
+            crate::tun::clear_adapter_dns(&interface);
+        }
+        return Err(
+            "steady_rate is set, but an exit did not agree to a steady circuit; it may run an \
+                    older version. Not connected, because without it your traffic could be seen to \
+                    come and go. Set steady_rate = 0 to connect without"
+                .into(),
+        );
+    }
     eprintln!(
         "[TIMING][vpn] +{}ms setting VpnState::Connected",
         t_vpn.elapsed().as_millis()
@@ -3207,7 +3246,7 @@ async fn build_circuit_attempt(
         socket,
         tls_write,
         cid,
-        emission: Arc::new(crate::emission::EmissionQueue::new()),
+        slots: Arc::default(),
         v3_bwd_replay: Arc::new(std::sync::Mutex::new(
             crate::replay::SlidingReplayWindow::new(),
         )),
