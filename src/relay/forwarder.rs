@@ -486,18 +486,19 @@ impl ExitForwarder {
         Some(())
     }
 
-    /// What is known about the way back over circuit `cid`.
-    fn path_to(&self, cid: [u8; 8]) -> Arc<Path> {
+    /// What is known about the way back over a circuit.
+    fn path_to(&self, ctx: &V3ReplyCtx) -> Arc<Path> {
         const FORGET: Duration = Duration::from_secs(600);
         let now = std::time::Instant::now();
         let mut paths = lock(&self.paths);
         if paths.len() >= MAX_PATHS {
             paths.retain(|_, (_, used)| used.elapsed() < FORGET);
         }
-        if paths.len() >= MAX_PATHS && !paths.contains_key(&cid) {
-            return Arc::default();
+        if paths.len() >= MAX_PATHS && !paths.contains_key(&ctx.cid) {
+            return Arc::new(Path::new(ctx.slots.clock()));
         }
-        let known = paths.entry(cid).or_insert_with(|| (Arc::default(), now));
+        let known =
+            (paths.entry(ctx.cid)).or_insert_with(|| (Arc::new(Path::new(ctx.slots.clock())), now));
         known.1 = now;
         known.0.clone()
     }
@@ -572,7 +573,7 @@ impl ExitForwarder {
             let _ = tx.try_send(packet);
         }
         drop(tx);
-        let path = self.path_to(ctx.cid);
+        let path = self.path_to(&ctx);
         let entry = TcpFlowEntry(self.tcp_flows.clone(), key);
         // The address the client dialled, which is the one it expects answers from.
         let dialled = SocketAddr::new(entry.1 .0.dst_ip, entry.1 .0.dst_port);
@@ -723,6 +724,7 @@ async fn send_v3_segment(ctx: &V3ReplyCtx, chunk: &[u8], flags: u16, segment_id:
 /// The cells that one cell from the client earns on a steady circuit. Their
 /// number never depends on what is waiting.
 pub(crate) async fn send_steady_replies(ctx: &V3ReplyCtx) {
+    ctx.slots.cell_came(std::time::Instant::now());
     for _ in 0..ctx.slots.replies() {
         let item = ctx
             .slots

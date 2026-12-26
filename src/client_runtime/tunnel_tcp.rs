@@ -8,6 +8,7 @@
 //! With several circuits every connection gets one when it opens and stays there
 //! to its last packet: the exit knows a connection only together with its circuit.
 
+use crate::steady::Clock;
 use crate::tcp_endpoint::{carry, is_syn, End, Start};
 use crate::tcp_sender::Path;
 use rand::Rng;
@@ -79,16 +80,16 @@ struct Way {
     /// What is known about the way to its exit.
     path: Arc<Path>,
     /// See [`Path::new`].
-    clock: Option<Duration>,
+    clock: Clock,
     /// Cancelled when the circuit is gone, and its connections with it.
     gone: CancellationToken,
 }
 
 impl Way {
-    fn new(to_exit: Packets, clock: Option<Duration>) -> Self {
+    fn new(to_exit: Packets, clock: Clock) -> Self {
         Self {
             to_exit,
-            path: Arc::new(Path::new(clock)),
+            path: Arc::new(Path::new(clock.clone())),
             clock,
             gone: CancellationToken::new(),
         }
@@ -120,11 +121,13 @@ impl TunnelTcp {
         circuits: Vec<Packets>,
         to_programs: Packets,
         instant: bool,
-        clock: Option<Duration>,
+        clock: Clock,
     ) -> Arc<Self> {
         Arc::new(Self {
             connections: Mutex::new(Connections {
-                circuits: (circuits.into_iter()).map(|c| Way::new(c, clock)).collect(),
+                circuits: (circuits.into_iter())
+                    .map(|c| Way::new(c, clock.clone()))
+                    .collect(),
                 ..Default::default()
             }),
             to_programs,
@@ -138,7 +141,7 @@ impl TunnelTcp {
     pub fn circuit_replaced(&self, circuit: usize) {
         if let Some(way) = self.connections().circuits.get_mut(circuit) {
             way.gone.cancel();
-            *way = Way::new(way.to_exit.clone(), way.clock);
+            *way = Way::new(way.to_exit.clone(), way.clock.clone());
         }
     }
 
@@ -331,7 +334,7 @@ mod tests {
         let (to_exit, out) = (0..circuits).map(|_| mpsc::channel(256)).unzip();
         let (to_programs, programs) = mpsc::channel(256);
         (
-            TunnelTcp::new(to_exit, to_programs, true, None),
+            TunnelTcp::new(to_exit, to_programs, true, Clock::default()),
             out,
             programs,
         )

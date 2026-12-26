@@ -9,11 +9,17 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- **The client told the exit which relays its circuit has.** Its keepalive, every 4 s, went to all hops and not only to the guard. Those
+  for the middle relays came out of the tunnel at the exit, in step with the client's line. They go to the guard alone now
+  (ADR 0028), and a test on the wire checks it. All earlier versions are affected.
+
 ### Changed
 
-- **Steady circuits (ADR 0055), on by default at level 3.** The client and the exit send the same number of cells around the
-  clock, so nobody on the way can see when or how much is used. **This uses 2.6 GB an hour and limits the speed: at level 3
-  to about 180 KB/s for one download and 20 KB/s for one upload.**
+- **Steady circuits (ADRs 0055, 0056), on by default at level 3.** The client and the exit send the same number of cells around the
+  clock, so nobody on the way can see when or how much is used. **This uses 3.5 GB an hour and limits the speed: at level 3
+  to about 180 KB/s for one download and 80 KB/s for one upload.**
   `steady_rate = 0` turns it off, `1` to `4` sets the speed for every level. The client does not connect if an exit
   does not know it, so exits must be updated first. Replaces `emission_scheduler` and `emission_step`.
 - **Containment follows ADR 0041 now.** It stays when the daemon is stopped or finds its routes changed; before, both took it

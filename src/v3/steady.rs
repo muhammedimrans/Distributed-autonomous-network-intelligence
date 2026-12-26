@@ -11,8 +11,8 @@
 use crate::onion_fwd::{FLAG_COVER, FLAG_PACKED};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Most cells an exit sends for one it receives.
@@ -32,10 +32,10 @@ impl Rate {
     /// exist.
     pub fn from_setting(setting: u8) -> Option<Self> {
         let (up, replies) = match setting {
-            1 => (30, 4),
-            2 => (60, 8),
-            3 => (120, 12),
-            4 => (240, 16),
+            1 => (60, 2),
+            2 => (240, 2),
+            3 => (480, 3),
+            4 => (960, 4),
             _ => return None,
         };
         Some(Self { up, replies })
@@ -56,6 +56,31 @@ impl Rate {
     pub fn mb_per_hour(&self) -> u64 {
         let (up, down) = self.cost();
         (up + down) * 3600 / 1_000_000
+    }
+}
+
+/// The time from one cell with room for data to the next, on a steady circuit. TCP
+/// goes by it. The client sets it; the exit measures it.
+#[derive(Debug, Clone, Default)]
+pub struct Clock(Arc<AtomicU64>);
+
+impl Clock {
+    pub fn new(tick: Duration) -> Self {
+        let clock = Self::default();
+        clock.set(tick);
+        clock
+    }
+
+    fn set(&self, tick: Duration) {
+        let sane = tick.clamp(Duration::from_micros(50), Duration::from_secs(1));
+        self.0.store(sane.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// `None`: the circuit is not steady, or not yet measured.
+    pub fn tick(&self) -> Option<Duration> {
+        Some(self.0.load(Ordering::Relaxed))
+            .filter(|ns| *ns > 0)
+            .map(Duration::from_nanos)
     }
 }
 
@@ -93,6 +118,10 @@ pub struct Slots {
     /// Exit: cells to send for each one received; 0 while the circuit is an
     /// ordinary one. Client: what the exit was asked for, once it has agreed.
     replies: AtomicU8,
+    /// Exit: how fast the client's cells let its own leave.
+    clock: Clock,
+    /// Since when they are counted, the latest of them, and how many.
+    counted: Mutex<Option<(Instant, Instant, u32)>>,
 }
 
 impl Slots {
@@ -115,6 +144,32 @@ impl Slots {
             let _ = self
                 .replies
                 .compare_exchange(0, replies, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    pub fn clock(&self) -> Clock {
+        self.clock.clone()
+    }
+
+    /// Exit: a cell of the client has come. Once a second this tells how fast
+    /// they come. After a pause, such as a laptop's sleep, it starts again.
+    pub fn cell_came(&self, now: Instant) {
+        const LONG_ENOUGH: Duration = Duration::from_secs(1);
+        let mut counted = self.counted.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((since, latest, cells)) = counted.as_mut() else {
+            *counted = Some((now, now, 0));
+            return;
+        };
+        if now.saturating_duration_since(*latest) > LONG_ENOUGH {
+            *counted = Some((now, now, 0));
+            return;
+        }
+        (*latest, *cells) = (now, *cells + 1);
+        let took = now.saturating_duration_since(*since);
+        if took >= LONG_ENOUGH {
+            self.clock
+                .set(took / (*cells * u32::from(self.replies().max(1))));
+            *counted = Some((now, now, 0));
         }
     }
 
@@ -270,7 +325,6 @@ fn packet_length(packet: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn vector() -> serde_json::Value {
         serde_json::from_str(include_str!("../../spec/vectors/steady_circuit.json")).unwrap()
@@ -371,6 +425,24 @@ mod tests {
         slots.offer(segment.clone());
         slots.offer(Item::packet(packet(40, 1)));
         assert_eq!(slots.next(1220), Some(segment));
+    }
+
+    #[test]
+    fn the_exit_measures_the_clock_and_forgets_pauses() {
+        let (slots, mut t) = (Slots::default(), Instant::now());
+        slots.make_steady(2);
+        let cells = |count: u32, t: &mut Instant| {
+            for _ in 0..count {
+                slots.cell_came(*t);
+                *t += Duration::from_millis(10);
+            }
+            slots.clock().tick()
+        };
+        assert_eq!(cells(50, &mut t), None, "not yet");
+        let expected = Some(Duration::from_millis(5));
+        assert_eq!(cells(60, &mut t), expected);
+        t += Duration::from_secs(3600);
+        assert_eq!(cells(250, &mut t), expected);
     }
 
     #[test]

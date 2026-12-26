@@ -51,9 +51,13 @@ pub async fn punch_hops(socket: &UdpSocket, hops: &[SocketAddr]) {
 }
 
 /// NAT `0x11` keepalive plus optional wire `0x04` consensus advertise when tip is set.
+///
+/// To the guard and nobody else: it is the only relay the client may contact (ADR
+/// 0028). What goes to another one is routed through the tunnel, comes out at the
+/// exit, and tells it which relays the circuit has.
 pub fn start_keepalive_with_tip(
     socket: Arc<UdpSocket>,
-    peers: Vec<SocketAddr>,
+    guard: SocketAddr,
     cancel: CancellationToken,
     tip: ConsensusTip,
 ) {
@@ -72,23 +76,16 @@ pub fn start_keepalive_with_tip(
                 .and_then(|g| *g)
                 .filter(|(p, _)| *p != 0)
                 .map(|(p, h)| crate::wire_cell::encode_consensus_keepalive_cell(p, &h));
-            for &peer in &peers {
-                match advertise {
-                    // The 1320 B 0x04 cell travels the same path and keeps the
-                    // NAT mapping open by itself, so the extra datagram adds
-                    // nothing but a second packet per tick (ADR 0047).
-                    Some(ref cell) => {
-                        let _ = socket.send_to(cell, peer).await;
-                    }
-                    // No consensus tip yet: fall back to the NAT keepalive,
-                    // padded to a full cell so its length is not a marker.
-                    None => {
-                        let _ = socket
-                            .send_to(&nat_control_datagram(MSG_KEEPALIVE), peer)
-                            .await;
-                    }
-                }
-            }
+            let datagram = match advertise {
+                // The 1320 B 0x04 cell travels the same path and keeps the
+                // NAT mapping open by itself, so the extra datagram adds
+                // nothing but a second packet per tick (ADR 0047).
+                Some(cell) => cell,
+                // No consensus tip yet: fall back to the NAT keepalive,
+                // padded to a full cell so its length is not a marker.
+                None => nat_control_datagram(MSG_KEEPALIVE),
+            };
+            let _ = socket.send_to(&datagram, guard).await;
         }
     });
 }

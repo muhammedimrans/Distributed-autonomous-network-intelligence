@@ -81,10 +81,10 @@ pub struct ZeroConfig {
     ///
     /// | | down at most | up at most | uses |
     /// |---|---|---|---|
-    /// | 1 | 140 KB/s | 35 KB/s | 0.7 GB an hour |
-    /// | 2 | 560 KB/s | 70 KB/s | 2.6 GB an hour |
-    /// | 3 | 1.7 MB/s | 140 KB/s | 7.6 GB an hour |
-    /// | 4 | 4.5 MB/s | 280 KB/s | 19.8 GB an hour |
+    /// | 1 | 140 KB/s | 70 KB/s | 0.9 GB an hour |
+    /// | 2 | 560 KB/s | 280 KB/s | 3.5 GB an hour |
+    /// | 3 | 1.7 MB/s | 560 KB/s | 9.3 GB an hour |
+    /// | 4 | 4.5 MB/s | 1.1 MB/s | 23.3 GB an hour |
     ///
     /// Env override `ZERO_STEADY_RATE=0..4` (session-only). Other values refuse to
     /// connect.

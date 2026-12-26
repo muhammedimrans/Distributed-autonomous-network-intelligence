@@ -40,7 +40,7 @@ pub struct CapturedDatagram {
 /// and the capture comes back with zero cells on link 2. That is exactly
 /// how this failed the first time it ran inside the full suite, where the
 /// round trip starts later than it does in isolation.
-const MAX_CAPTURED_PER_PORT: usize = 128;
+const MAX_CAPTURED_PER_PORT: usize = 4096;
 
 pub struct LoopbackCapture {
     stop: Arc<AtomicBool>,

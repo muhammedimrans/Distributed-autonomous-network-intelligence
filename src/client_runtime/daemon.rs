@@ -2044,7 +2044,9 @@ async fn start_vpn(
         tcp_in,
         tun.inject_tx.clone(),
         zero_cfg.instant_connect,
-        steady.map(|rate| rate.tick(n_circuits_built)),
+        steady.map_or_else(Default::default, |rate| {
+            crate::steady::Clock::new(rate.tick(n_circuits_built))
+        }),
     );
 
     // ── Circuit health monitor ─────────────────────────────────────────────
@@ -2720,15 +2722,10 @@ async fn start_vpn(
     // Update state
     // NAT keepalive — clone cancel before it is moved into VpnState
     // ADR 0006: also advertise (period, hash) via wire 0x04 when tip is held.
-    {
-        let hop_addrs: Vec<std::net::SocketAddr> = path_arc
-            .hops
-            .iter()
-            .filter_map(|h| h.address.to_string().parse().ok())
-            .collect();
+    if let Some(guard) = path_arc.hops.first() {
         crate::nat::start_keepalive_with_tip(
             socket.clone(),
-            hop_addrs,
+            guard.address,
             cancel.clone(),
             dir.consensus_tip(),
         );
