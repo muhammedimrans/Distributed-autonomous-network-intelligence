@@ -14,6 +14,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **The client told the exit which relays its circuit has.** Its keepalive, every 4 s, went to all hops and not only to the guard. Those
   for the middle relays came out of the tunnel at the exit, in step with the client's line. They go to the guard alone now
   (ADR 0028), and a test on the wire checks it. All earlier versions are affected.
+- **Connecting again and changing the level left the machine open for 2 to 3 s**: other programs used the network from the real address.
+  The firewall now stays up in between (ADR 0057).
 
 ### Changed
 
@@ -24,6 +26,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
   does not know it, so exits must be updated first. Replaces `emission_scheduler` and `emission_step`.
 - **Containment follows ADR 0041 now.** It stays when the daemon is stopped or finds its routes changed; before, both took it
   down. `--disconnect` also removes it after a failed connect, which used to leave the machine cut off.
+- **The client connects again by itself** when all circuits are dead, and goes on until it works. The one attempt before always failed
+  (ADR 0057).
 - Relays compute the key of a link once for each relay list and not for every cell: less than half the processor time.
 - A relay waits up to 5 s before it passes on that a circuit was closed.
 - The documentation gave the cost of link padding 30 times too low. It is 0.5 GB an hour per circuit.

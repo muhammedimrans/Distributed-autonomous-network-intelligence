@@ -5,15 +5,12 @@ One list, in order. Everything not on it is either done or deliberately out of s
 ## Before anyone else uses it
 
 - [ ] **Containment on Windows (WFP) and macOS (pf).** Until then the client there needs `containment = false`.
-- [ ] **No gap while reconnecting.** Connecting again or changing the level takes containment down for the seconds it takes
-      to fetch the relay list and build circuits. The list that is already there, or the old circuit, could be used.
 - [ ] **Routes on macOS.** The client builds there but cannot send traffic through the tunnel; connecting now says so.
 - [ ] **First tagged release**, so that `install.sh` has something to install.
 
 ## Before calling it private against a strong observer
 
-- [ ] **More recordings on real servers** (ADR 0056), now that the keepalive goes to the guard alone: `scripts/lab/pool.py` over several
-      of them shows whether a faint trace is left.
+- [ ] **Notice a change of network at once.** After moving to another Wi-Fi the client waits five minutes before it connects again.
 - [ ] **A cheaper second mode** for people who cannot pay that, with padding that follows the traffic in part (Maybenot).
       Weaker by design, and it must say so.
 - [ ] **Independent security review.**

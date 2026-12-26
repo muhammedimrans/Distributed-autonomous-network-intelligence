@@ -296,6 +296,41 @@ impl std::error::Error for DirectoryFetchError {
     }
 }
 
+fn host_and_port(url: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+    Some((host, url.port_or_known_default()?))
+}
+
+/// Where the directory at `url` is. Looked up now, or, if that is not possible
+/// because there is no tunnel and the firewall is up, as it was the last time
+/// (kept in `memory`). Empty: not known.
+pub async fn addresses(url: &str, memory: &std::path::Path) -> Vec<SocketAddr> {
+    const PATIENCE: Duration = Duration::from_secs(3);
+    let Some((host, port)) = host_and_port(url) else {
+        return Vec::new();
+    };
+    let name = format!("{host} {port}");
+    let lookup = tokio::net::lookup_host((host.as_str(), port));
+    if let Ok(Ok(found)) = tokio::time::timeout(PATIENCE, lookup).await {
+        let mut found: Vec<SocketAddr> = found.collect();
+        found.sort();
+        found.dedup();
+        if !found.is_empty() {
+            let lines: Vec<String> = found.iter().map(SocketAddr::to_string).collect();
+            // Only a convenience for the next time.
+            let _ = std::fs::write(memory, format!("{name}\n{}\n", lines.join("\n")));
+            return found;
+        }
+    }
+    let known = std::fs::read_to_string(memory).unwrap_or_default();
+    let mut lines = known.lines();
+    if lines.next() != Some(name.as_str()) {
+        return Vec::new();
+    }
+    lines.filter_map(|l| l.parse().ok()).collect()
+}
+
 pub struct DirectoryClient {
     base_url: String,
     client: reqwest::Client,
@@ -323,15 +358,22 @@ pub struct DirectoryClient {
 
 impl DirectoryClient {
     pub fn new(base_url: &str) -> Self {
+        Self::new_at(base_url, &[])
+    }
+
+    /// `addresses`: where the directory is, if that is known already. Its name is
+    /// then not looked up.
+    pub fn new_at(base_url: &str, addresses: &[SocketAddr]) -> Self {
         if let Err(e) = crate::url_validation::validate_directory_url(base_url) {
             panic!("DirectoryClient::new called with an insecure URL — {e}");
         }
+        let mut client = reqwest::Client::builder().timeout(Duration::from_secs(5));
+        if let (Some((host, _)), false) = (host_and_port(base_url), addresses.is_empty()) {
+            client = client.resolve_to_addrs(&host, addresses);
+        }
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap(),
+            client: client.build().unwrap(),
             trusted: load_trusted_authorities(),
             tip: crate::dirauth::live_consensus_tip(),
             observations: std::sync::Arc::new(std::sync::Mutex::new(
@@ -2335,6 +2377,24 @@ mod consensus_hash_singleton_tests {
 
     /// TASK 10 item 5 — failed re-fetch while an old tip is still valid
     /// must retain the old tip AND its freshness entry, not clear either.
+    /// Without a tunnel and with the firewall up nothing can be looked up.
+    #[tokio::test]
+    async fn the_directorys_address_is_remembered_for_when_it_cannot_be_looked_up() {
+        let memory = std::env::temp_dir().join(format!("zero-directory-{}", std::process::id()));
+        let there: SocketAddr = "127.0.0.1:8001".parse().unwrap();
+        assert_eq!(addresses("http://127.0.0.1:8001", &memory).await, [there]);
+
+        let nowhere = "https://directory.invalid";
+        assert!(addresses(nowhere, &memory).await.is_empty(), "another one");
+        std::fs::write(&memory, "directory.invalid 443\n192.0.2.7:443\nnonsense\n").unwrap();
+        let known: SocketAddr = "192.0.2.7:443".parse().unwrap();
+        assert_eq!(addresses(nowhere, &memory).await, [known]);
+        assert!(addresses("https://directory.invalid:8443", &memory)
+            .await
+            .is_empty());
+        let _ = std::fs::remove_file(&memory);
+    }
+
     #[tokio::test]
     async fn failed_refetch_retains_old_tip_and_freshness() {
         let _env_guard = ENV_MUTEX.lock().unwrap();

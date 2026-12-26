@@ -22,3 +22,6 @@ sudo scripts/lab/run.sh target/release/zero direct 1       # the same without a 
 
 `observe.py` records what passes a machine, `browse.sh` plays a person, and `attack.py` tries to find out from two
 recordings which parts belong together (ADR 0055). `pool.py` looks for traces too faint for one recording (ADR 0056).
+
+`switch.sh` checks that no other program gets out while the level is changed, the client connects again, or the network
+is away (ADR 0057).

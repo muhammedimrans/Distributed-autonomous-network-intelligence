@@ -63,7 +63,7 @@ anchor ta1 1 "$VOTE" 127.0.0.1:0 8094 "" "$FROM"; anchor ta2 2 "$VOTE" 127.0.0.1
 anchor merge 1 "" 0.0.0.0:8096 0 '"http://127.0.0.1:8094/partial", "http://127.0.0.1:8095/partial"' 'min_relays = 4'
 auth="ip netns exec authority"
 bg admin $auth "$Z" admin-da start --config admin.toml; sleep 2
-for n in guard mix1 mix2 exit client; do bg "forward-$n" ip netns exec "$n" python3 "$HERE/forward.py" "$(ip_of authority)"; mkdir -p "$W/$n/.zero_protocol"; cp roots.toml "$W/$n/.zero_protocol/dirauth_roots.toml"; done
+for n in guard mix1 mix2 exit client; do bg "forward-$n" ip netns exec "$n" python3 "$HERE/forward.py" "$(ip_of authority)" $([ "$n" = client ] && echo authority); mkdir -p "$W/$n/.zero_protocol"; cp roots.toml "$W/$n/.zero_protocol/dirauth_roots.toml"; done
 for n in guard mix1 mix2 exit; do
   a=$(ip_of "$n"):9001
   HOME=$W/$n ip netns exec "$n" "$Z" node install --type "${n%[0-9]}" --bind "$a" --announce "$a" --dir http://127.0.0.1:8096 --no-service >"$n.install.log" 2>&1

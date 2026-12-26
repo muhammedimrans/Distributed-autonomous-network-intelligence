@@ -595,32 +595,6 @@ const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 /// How many consecutive missed pings before a circuit is declared dead
 const MAX_MISSED_PINGS: u32 = 3;
 
-/// F-036 stopgap, KNOWN FRAGILE — not a real fix. `start_vpn` returns
-/// `Result<(), String>`; its verification-class `DirectoryFetchError`
-/// classification (`is_verification_failure()` in `directory.rs`) is
-/// already flattened to text by the time it reaches a `start_vpn` caller,
-/// via `start_vpn`'s own F-033 site-3 fix
-/// (`format!("network identity could not be verified: {e}")`, ~line 1695).
-/// This substring match is the only way to recover that distinction at a
-/// `start_vpn` call site today — there is no compiler-enforced link to
-/// that message text 700+ lines away, and it silently stops matching if
-/// that wording ever changes elsewhere. Confirmed via full enumeration of
-/// `start_vpn`'s ~15 other error strings that none collide with this one
-/// currently (see F-036's Step 0 investigation). Real fix is widening
-/// `start_vpn`'s return type to carry `DirectoryFetchError`'s
-/// classification through directly — not done here.
-///
-/// Pulled out as its own function (rather than inlined at the one call
-/// site that uses it today) specifically so this fragile match is
-/// unit-testable on its own: no test harness in this codebase can reach
-/// the `tokio::spawn`'d closure that calls it — that requires a real TUN
-/// device and a directory via `start_vpn`, the same blocker as
-/// F-033 sites 3-6 — so this function's own tests are the only
-/// meaningful coverage this stopgap can honestly get.
-fn is_verification_rejection_stopgap(start_vpn_err: &str) -> bool {
-    start_vpn_err.contains("network identity could not be verified")
-}
-
 /// ADR 0008: fetch the consensus through the guard of the first V3
 /// circuit (CONSENSUS_REQ / RESP), for when the HTTP directory is
 /// unreachable. The result goes through exactly the same verify-then-load
@@ -979,7 +953,7 @@ fn spawn_health_monitor(
                     // send failure ignored — pong staleness is the real liveness signal
                     let _ = idx;
                 } else {
-                    // Check if we received a pong recently (within 15s)
+                    // Check if we received a pong recently
                     // last_pong_ms is updated by the inbound task
                     let last = if idx < last_pong_ms.len() {
                         last_pong_ms[idx].load(std::sync::atomic::Ordering::Relaxed)
@@ -988,7 +962,8 @@ fn spawn_health_monitor(
                     };
 
                     let age_ms = now_ms.saturating_sub(last);
-                    // Allow 15s grace — covers 3 x 5s intervals
+                    // Long, because connections survive an outage as long as the
+                    // circuit does, and a new circuit ends them.
                     let stale = last > 0 && age_ms > 300_000;
 
                     if stale {
@@ -1177,29 +1152,37 @@ fn spawn_health_monitor(
                 let state_clone = state.clone();
                 let du = dir_url.clone();
                 let lv = level;
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    eprintln!("[health] Triggering full VPN restart...");
-                    if let Err(e) = crate::daemon::start_vpn(lv, &state_clone, &du).await {
-                        // F-036 stopgap — see is_verification_rejection_stopgap()'s
-                        // doc comment for the full fragility disclosure. Also note
-                        // (F-037, separate, not fixed here): neither branch below
-                        // actually retries. This whole reconnect attempt is
-                        // one-shot and unsupervised regardless of failure cause —
-                        // this stopgap only makes a trust-chain rejection
-                        // distinguishable in the log from every other failure
-                        // reason, it does not add recovery for either.
-                        if is_verification_rejection_stopgap(&e) {
-                            eprintln!("[health] Auto-reconnect refused — {} — not retrying", e);
-                        } else {
-                            eprintln!("[health] Auto-reconnect failed: {} — not retrying", e);
-                        }
-                    }
-                });
+                tokio::spawn(reconnect_until_it_works(lv, state_clone, du));
                 break;
             }
         }
     });
+}
+
+/// After all circuits are gone, such as when a laptop wakes up elsewhere. Goes on
+/// until there is a connection or the user does something else. Containment is up
+/// all the time.
+async fn reconnect_until_it_works(level: u8, state: Arc<Mutex<DaemonState>>, dir_url: String) {
+    let mut wait = std::time::Duration::from_secs(3);
+    loop {
+        tokio::time::sleep(wait).await;
+        {
+            let mut s = state.lock().await;
+            if !matches!(s.vpn, VpnState::Connected { .. } | VpnState::Error(_)) {
+                return;
+            }
+            if let VpnState::Error(_) = s.vpn {
+                s.vpn = VpnState::Connecting;
+            }
+        }
+        let Err(e) = connect_anew(level, &state, &dir_url).await else {
+            return;
+        };
+        wait = (wait * 2).min(std::time::Duration::from_secs(60));
+        eprintln!("[health] reconnecting failed: {e}");
+        fail(&state, e).await;
+        write_status(&state).await;
+    }
 }
 
 pub async fn run_daemon(dir_url: &str) {
@@ -1438,6 +1421,7 @@ async fn handle_command(
                     return DaemonResponse::err("Already connecting");
                 }
             }
+            let held;
             let was_connected = {
                 let s = state.lock().await;
                 matches!(s.vpn, VpnState::Connected { .. })
@@ -1449,7 +1433,10 @@ async fn handle_command(
                     t_connect_cmd.elapsed().as_millis(),
                     was_connected
                 );
-                disconnect_vpn(state, true).await;
+                held = match end_connection(state, dir_url).await {
+                    Ok(held) => held,
+                    Err(e) => return DaemonResponse::err(&e),
+                };
                 eprintln!(
                     "[TIMING] +{}ms disconnect_vpn finish ({}ms)",
                     t_connect_cmd.elapsed().as_millis(),
@@ -1479,7 +1466,7 @@ async fn handle_command(
                 "[TIMING] +{}ms start_vpn begin",
                 t_connect_cmd.elapsed().as_millis()
             );
-            match start_vpn(level, state, dir_url).await {
+            match start_vpn(level, state, dir_url, held).await {
                 Ok(()) => {
                     eprintln!(
                         "[TIMING] +{}ms Connected total",
@@ -1494,9 +1481,7 @@ async fn handle_command(
                         t_connect_cmd.elapsed().as_millis(),
                         e
                     );
-                    let mut s = state.lock().await;
-                    s.vpn = VpnState::Error(e.clone());
-                    DaemonResponse::err(&e)
+                    fail(state, e).await
                 }
             }
         }
@@ -1513,17 +1498,13 @@ async fn handle_command(
             DaemonResponse::ok(s.to_status())
         }
 
-        DaemonCommand::SetLevel { level } => {
-            disconnect_vpn(state, true).await;
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            match start_vpn(level, state, dir_url).await {
-                Ok(()) => {
-                    let s = state.lock().await;
-                    DaemonResponse::ok(s.to_status())
-                }
-                Err(e) => DaemonResponse::err(&e),
+        DaemonCommand::SetLevel { level } => match connect_anew(level, state, dir_url).await {
+            Ok(()) => {
+                let s = state.lock().await;
+                DaemonResponse::ok(s.to_status())
             }
-        }
+            Err(e) => fail(state, e).await,
+        },
     }
 }
 
@@ -1542,10 +1523,85 @@ impl Drop for RemoveTunOnFailure {
     }
 }
 
+/// What the firewall lets out while there is no tunnel: the directory, and the
+/// guards once they are known. Nothing else, whoever sends it.
+fn while_connecting(
+    directory: &[std::net::SocketAddr],
+    guards: &[std::net::SocketAddr],
+    tls_port: Option<u16>,
+) -> crate::containment::ContainmentSpec {
+    use crate::containment::{AllowedPeer, ContainmentSpec, Proto};
+    let peer = |addr, proto| AllowedPeer { addr, proto };
+    let mut peers: Vec<_> = directory.iter().map(|a| peer(*a, Proto::Tcp)).collect();
+    for guard in guards {
+        peers.push(peer(*guard, Proto::Udp));
+        peers.extend(tls_port.map(|p| peer((guard.ip(), p).into(), Proto::Tcp)));
+    }
+    ContainmentSpec {
+        tun_interface: "zp0".to_string(),
+        peers,
+    }
+}
+
+/// Ends the connection there is, before a new one. Containment stays up: it only
+/// lets the directory through as well. Returns where that is, or `None` if this
+/// machine was not contained.
+async fn end_connection(
+    state: &Arc<Mutex<DaemonState>>,
+    dir_url: &str,
+) -> Result<Option<Vec<std::net::SocketAddr>>, String> {
+    // While there may still be a tunnel to look it up through.
+    let memory = crate::node_ops::config_dir().join("directory_address");
+    let directory = crate::directory::addresses(dir_url, &memory).await;
+    let contained =
+        crate::config::ZeroConfig::load().containment && crate::containment::is_active();
+    if contained {
+        if directory.is_empty() {
+            return Err(
+                "the directory's address is not known, and this machine is contained, so it \
+                 cannot be looked up. Run `zero daemon --disconnect` first: then other \
+                 programs can reach the internet without the tunnel until you are connected"
+                    .to_string(),
+            );
+        }
+        crate::containment::install(&while_connecting(&directory, &[], None))
+            .map_err(|e| format!("containment could not be kept while connecting: {e}"))?;
+    }
+    disconnect_vpn(state, !contained).await;
+    Ok(contained.then_some(directory))
+}
+
+async fn connect_anew(
+    level: u8,
+    state: &Arc<Mutex<DaemonState>>,
+    dir_url: &str,
+) -> Result<(), String> {
+    let held = end_connection(state, dir_url).await?;
+    state.lock().await.vpn = VpnState::Connecting;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    start_vpn(level, state, dir_url, held).await
+}
+
+/// Says that connecting failed, unless the old connection is still there.
+async fn fail(state: &Arc<Mutex<DaemonState>>, mut why: String) -> DaemonResponse {
+    if crate::containment::is_active() {
+        why += ". Nothing leaves this machine until it is connected or you run \
+                `zero daemon --disconnect`";
+    }
+    let answer = DaemonResponse::err(&why);
+    let mut s = state.lock().await;
+    if !matches!(s.vpn, VpnState::Connected { .. }) {
+        s.vpn = VpnState::Error(why);
+    }
+    answer
+}
+
+/// `held`: see [`end_connection`].
 async fn start_vpn(
     level_u8: u8,
     state: &Arc<Mutex<DaemonState>>,
     dir_url: &str,
+    held: Option<Vec<std::net::SocketAddr>>,
 ) -> Result<(), String> {
     let t_vpn = std::time::Instant::now();
     eprintln!("[TIMING][vpn] +0ms start_vpn L{}", level_u8);
@@ -1589,7 +1645,8 @@ async fn start_vpn(
     // can create it.
     let mut unfinished = RemoveTunOnFailure(Some(interface.clone()));
 
-    let dir = crate::directory::DirectoryClient::new(dir_url);
+    let dir =
+        crate::directory::DirectoryClient::new_at(dir_url, held.as_deref().unwrap_or_default());
     // ADR 0006 part A: the tip that keepalives advertise. Best effort, because
     // paths come from the fetch below, which must succeed; but a document that
     // fails verification is worth a warning.
@@ -1611,6 +1668,13 @@ async fn start_vpn(
         .fetch_nodes()
         .await
         .map_err(|e| format!("no verified consensus available: {e}"))?;
+    if let Some(directory) = &held {
+        let tls_port = zero_cfg.use_real_tls.then_some(zero_cfg.tls_guard_port);
+        let guards = node_list.guards.iter().map(|g| g.address.parse());
+        let guards: Vec<_> = guards.filter_map(Result::ok).collect();
+        crate::containment::install(&while_connecting(directory, &guards, tls_port))
+            .map_err(|e| format!("containment could not be kept while connecting: {e}"))?;
+    }
 
     // Fetch path for circuit[0] — guard node is pinned across sessions.
     //
@@ -3266,8 +3330,8 @@ async fn disconnect_vpn(state: &Arc<Mutex<DaemonState>>, explicit: bool) {
     if !explicit {
         if crate::containment::is_active() {
             eprintln!(
-            "[containment] stays: nothing leaves this machine until `zero daemon --disconnect` \
-             (or, without a daemon: nft delete table inet {})",
+            "[containment] stays: nothing leaves this machine until it is connected again or you \
+             run `zero daemon --disconnect` (or, without a daemon: nft delete table inet {})",
             crate::containment::TABLE
         );
         }
@@ -3556,65 +3620,6 @@ fn fmt_bytes(b: u64) -> String {
         format!("{:.1}KB", b as f64 / 1024.0)
     } else {
         format!("{:.1}MB", b as f64 / (1024.0 * 1024.0))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// F-036 — is_verification_rejection_stopgap()'s fragile string match, tested
-// on its own. Honest scope note: no test harness anywhere in this codebase
-// reaches spawn_health_monitor's auto-reconnect closure (daemon.rs ~668-681)
-// — it requires a real TUN device and a directory via start_vpn, same
-// blocker documented at F-033 sites 3-6. This tests the actual fragile part
-// (does the substring match correctly track start_vpn's real error text)
-// rather than fabricating integration coverage that doesn't exist.
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod f036_stopgap_tests {
-    use super::*;
-
-    #[test]
-    fn matches_start_vpns_actual_verification_error_text() {
-        // Mirrors start_vpn's real F-033 site-3 format string exactly
-        // (daemon.rs ~line 1695): format!("network identity could not be
-        // verified: {e}"). If that wording ever changes, this is the one
-        // place that would need updating too — and the one test that would
-        // NOT catch the drift, since it hardcodes the same string rather
-        // than importing it from a shared constant. That coupling is
-        // exactly the fragility this stopgap's doc comment warns about;
-        // recorded here rather than hidden by a false sense of safety.
-        let sample = format!(
-            "network identity could not be verified: {}",
-            "consensus rejected: parse: expected value"
-        );
-        assert!(is_verification_rejection_stopgap(&sample));
-    }
-
-    #[test]
-    fn does_not_false_positive_on_start_vpns_other_error_strings() {
-        // start_vpn's other real error-construction points (enumerated in
-        // F-036's Step 0 investigation) — none should match the
-        // verification-rejection substring.
-        assert!(!is_verification_rejection_stopgap("Invalid level: 9"));
-        assert!(!is_verification_rejection_stopgap(
-            "TUN failed: permission denied"
-        ));
-        assert!(!is_verification_rejection_stopgap(
-            "Circuit[0] failed: handshake timeout"
-        ));
-        assert!(!is_verification_rejection_stopgap(
-            "Route install failed — VPN not connected: no such device"
-        ));
-        assert!(!is_verification_rejection_stopgap("timeout hop 2"));
-        assert!(!is_verification_rejection_stopgap(
-            "bad server pk rotation hop 1"
-        ));
-    }
-
-    #[test]
-    fn empty_and_unrelated_strings_do_not_match() {
-        assert!(!is_verification_rejection_stopgap(""));
-        assert!(!is_verification_rejection_stopgap("connection refused"));
     }
 }
 
@@ -4019,5 +4024,34 @@ mod previous_period_retry_tests {
                 .is_err()
         );
         assert_fresh(&second, 1);
+    }
+}
+
+#[cfg(test)]
+mod while_connecting_tests {
+    use super::*;
+
+    /// Between two connections nothing but the directory and the guards.
+    #[test]
+    fn only_the_directory_and_the_guards_are_let_through_while_connecting() {
+        let directory = ["192.0.2.7:443".parse().unwrap()];
+        let holes = |guards: &[std::net::SocketAddr], tls| {
+            let spec = while_connecting(&directory, guards, tls);
+            let rules = crate::containment::render_ruleset(&spec).unwrap();
+            assert!(rules.contains("policy drop;"));
+            let holes = rules.lines().filter(|l| l.contains("daddr"));
+            holes.map(|l| l.trim().to_string()).collect::<Vec<_>>()
+        };
+        let to_directory = "ip daddr 192.0.2.7 tcp dport 443 accept";
+        assert_eq!(holes(&[], Some(8443)), [to_directory]);
+        let guard = "203.0.113.7:9001".parse().unwrap();
+        assert_eq!(
+            holes(&[guard], Some(8443)),
+            [
+                to_directory,
+                "ip daddr 203.0.113.7 udp dport 9001 accept",
+                "ip daddr 203.0.113.7 tcp dport 8443 accept",
+            ]
+        );
     }
 }

@@ -1,6 +1,7 @@
 """127.0.0.1:8096 to the authority: the client accepts a plain http:// directory
-only on the loopback address."""
-import asyncio, sys
+only on the loopback address. For the client it connects from inside the authority's
+namespace, because the client's firewall lets nothing out but the tunnel."""
+import asyncio, os, sys
 
 async def copy(r, w):
     try:
@@ -16,5 +17,6 @@ async def serve(r, w):
 
 async def main():
     await asyncio.start_server(serve, "127.0.0.1", 8096)
+    if sys.argv[2:]: os.setns(os.open(f"/run/netns/{sys.argv[2]}", os.O_RDONLY), os.CLONE_NEWNET)
     await asyncio.Event().wait()
 asyncio.run(main())
